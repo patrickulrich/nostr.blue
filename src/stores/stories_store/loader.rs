@@ -34,8 +34,9 @@ async fn rail_authors() -> Option<Vec<String>> {
                     authors.extend(follows.into_iter().map(|p| p.to_hex()));
                 }
                 Err(e) => {
-                    // The kind 3 may not be cached yet; the home feed's load
-                    // will populate it and the next refresh picks it up.
+                    // The kind 3 may not be cached yet; the post-login
+                    // follow-list load will populate it and the next
+                    // refresh picks it up.
                     log::debug!("Stories: contact DB query failed: {e}");
                 }
             }

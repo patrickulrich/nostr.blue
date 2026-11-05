@@ -768,9 +768,7 @@ fn fallback_route_for(current_route: &Route) -> Option<Route> {
         | Route::ChessPgnViewer { .. } => Some(Route::ChessHome {}),
         Route::ChessHome {} => Some(Route::GamesHub {}),
         Route::ArticleDetail { .. } | Route::ArticleNew {} => Some(Route::Articles {}),
-        Route::StoryNew {} => Some(Route::Home {
-            list: String::new(),
-        }),
+        Route::StoryNew {} => Some(Route::Photos {}),
         Route::VideosVerts {}
         | Route::VideoDetail { .. }
         | Route::VideoNewLandscape {}

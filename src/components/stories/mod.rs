@@ -1,5 +1,5 @@
 //! Stories: 24-hour expiring picture/video posts (NKBIP-05) — the rail
-//! above the home feed, the full-screen viewer, and the composer's text
+//! above the photos feed, the full-screen viewer, and the composer's text
 //! sticker editor.
 
 pub use rail::StoriesRail;

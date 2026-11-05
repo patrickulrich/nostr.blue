@@ -1,4 +1,4 @@
-//! The stories rail: the horizontal circle rail above the home feed.
+//! The stories rail: the horizontal circle rail above the photos feed.
 //!
 //! The story button (your avatar with a plus) is always at the head for
 //! anyone who can post; once you have published, a second circle shows your

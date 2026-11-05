@@ -48,9 +48,7 @@ pub fn StoryNew() -> Element {
     let is_authenticated = auth_store::AUTH_STATE.read().is_authenticated;
     use_effect(move || {
         if !is_authenticated {
-            navigator.push(crate::routes::Route::Home {
-                list: String::new(),
-            });
+            navigator.push(crate::routes::Route::Photos {});
         }
     });
     if !is_authenticated {
@@ -143,9 +141,7 @@ pub fn StoryNew() -> Element {
                     if let Some(event) = &result.event {
                         stories_store::add_published(event);
                     }
-                    navigator.push(crate::routes::Route::Home {
-                        list: String::new(),
-                    });
+                    navigator.push(crate::routes::Route::Photos {});
                 }
                 Err(e) => {
                     log::error!("Failed to publish story: {e}");

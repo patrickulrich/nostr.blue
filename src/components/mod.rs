@@ -73,6 +73,7 @@ pub mod shared_states;
 pub mod sheet;
 pub mod shop;
 pub mod stories;
+// The stories rail renders above the photos feed.
 pub use stories::StoriesRail;
 pub mod threaded_comment;pub mod text_with_links;
 #[cfg(feature = "cashu")]

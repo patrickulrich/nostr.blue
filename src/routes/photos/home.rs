@@ -1,4 +1,4 @@
-use crate::components::{ClientInitializing, PhotoCard};
+use crate::components::{ClientInitializing, PhotoCard, StoriesRail};
 use crate::hooks::use_infinite_scroll_with_generation;
 use crate::stores::feed_cache::FeedCacheKey;
 use crate::stores::{auth_store, feed_cache, nostr_client};
@@ -298,6 +298,7 @@ pub fn Photos() -> Element {
                 }
             }
             div { class: "p-4",
+                StoriesRail {}
                 if !*nostr_client::CLIENT_INITIALIZED.read()
                     || (*nostr_client::HAS_SIGNER.read()
                         && !*crate::stores::relay::USER_RELAYS_APPLIED.read())
