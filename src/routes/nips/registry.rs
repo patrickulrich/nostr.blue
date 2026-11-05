@@ -201,6 +201,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
     nip_entry("28", "Public Chat", Some(include_str!("content/nip_28.md"))),
     nip_entry("29", "Relay-based Groups", Some(include_str!("content/nip_29.md"))),
     nip_entry("30", "Custom Emoji", Some(include_str!("content/nip_30.md"))),
+    nip_entry("32", "Labeling", Some(include_str!("content/nip_32.md"))),
     nip_entry("34", "Git stuff", Some(include_str!("content/nip_34.md"))),
     nip_entry("36", "Sensitive Content", Some(include_str!("content/nip_36.md"))),
     nip_entry("37", "Draft Events", Some(include_str!("content/nip_37.md"))),
@@ -445,6 +446,15 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         kinds: Some("30042-30045"),
         upstream_url: "https://nostr.blue/wiki/nkbip-04",
         notes: Some(include_str!("content/nkbip_04.md")),
+        naddr: None,
+    },
+    SupportedSpec {
+        spec_type: SpecType::Nkbip,
+        number: "05",
+        title: "Stories",
+        kinds: Some("20, 22"),
+        upstream_url: "https://nostr.blue/wiki/nkbip-05",
+        notes: Some(include_str!("content/nkbip_05.md")),
         naddr: None,
     },
     SupportedSpec {

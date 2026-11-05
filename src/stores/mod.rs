@@ -78,6 +78,7 @@ pub mod profiles;
 pub mod relay;
 pub mod shop_database;
 pub mod shop_store;
+pub mod stories_store;
 pub mod signer;
 pub mod notification_dispatcher;
 pub mod notification_event_cache;

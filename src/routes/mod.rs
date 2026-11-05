@@ -42,6 +42,7 @@ pub mod mostro;
 pub mod packs;
 pub mod photo_new;
 pub mod photos;
+pub mod story_new;
 pub mod pin;
 pub mod podcast;
 pub mod polls;
@@ -127,6 +128,7 @@ use mostro::{
 use packs::{PackDetail, PackNew, PacksHome};
 use photo_new::PhotoNew;
 use photos::{PhotoDetail, Photos};
+use story_new::StoryNew;
 use pin::{PinBoardDetail, PinBoardEdit, PinBoardNew, PinBoardsHome, PinNew, UserPins};
 use podcast::{
     PodcastHome, PodcastNostrDetail, PodcastNostrEpisodeDetail, PodcastRssEpisodeDetail,
@@ -541,6 +543,8 @@ pub enum Route {
     ArticleNew {},
     #[route("/photos/new")]
     PhotoNew {},
+    #[route("/story/new")]
+    StoryNew {},
     #[route("/videos/new/landscape")]
     VideoNewLandscape {},
     #[route("/videos/new/portrait")]
@@ -764,6 +768,9 @@ fn fallback_route_for(current_route: &Route) -> Option<Route> {
         | Route::ChessPgnViewer { .. } => Some(Route::ChessHome {}),
         Route::ChessHome {} => Some(Route::GamesHub {}),
         Route::ArticleDetail { .. } | Route::ArticleNew {} => Some(Route::Articles {}),
+        Route::StoryNew {} => Some(Route::Home {
+            list: String::new(),
+        }),
         Route::VideosVerts {}
         | Route::VideoDetail { .. }
         | Route::VideoNewLandscape {}
@@ -1416,6 +1423,7 @@ fn Layout() -> Element {
         Route::NoteNew { .. }
             | Route::ArticleNew {}
             | Route::PhotoNew {}
+            | Route::StoryNew {}
             | Route::VideoNewLandscape {}
             | Route::VideoNewPortrait {}
             | Route::LiveStreamNew {}

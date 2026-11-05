@@ -176,6 +176,108 @@ pub async fn publish_picture(
         .await
         .map(|result| result.event_id)
 }
+
+/// Publish a story (NKBIP-05): a kind 20 picture or kind 22 short video
+/// that carries the story labels, a NIP-40 expiration 24 hours out, and
+/// the text stickers as `story-text` tags (their hashtags also travel as
+/// `t` tags, so stories surface in hashtag searches like any other post).
+///
+/// `is_video` is the uploader's knowledge of the file — Blossom URLs carry
+/// no extension, so the kind cannot always be derived from the URL.
+pub async fn publish_story_tracked(
+    caption: String,
+    media_url: String,
+    preview_url: Option<String>,
+    is_video: bool,
+    overlays: Vec<crate::utils::nkbips::nkbip05::StoryText>,
+) -> std::result::Result<PublishResult, String> {
+    use crate::utils::nkbips::nkbip05 as wire;
+    let _client = get_client().ok_or("Client not initialized")?;
+    if !*HAS_SIGNER.read() {
+        return Err("No signer attached. Cannot publish events.".to_string());
+    }
+    let media_url = media_url.trim().to_string();
+    if media_url.is_empty() {
+        return Err("A picture or video is required".to_string());
+    }
+    Url::parse(&media_url).map_err(|e| format!("Invalid media URL '{media_url}': {e}"))?;
+    let mime = detect_mime_type(&media_url);
+    log::info!("Publishing story ({} media)", if is_video { "video" } else { "picture" });
+
+    let mut imeta_fields = vec![format!("url {media_url}")];
+    if let Some(mime_type) = &mime {
+        imeta_fields.push(format!("m {mime_type}"));
+    }
+    // BUD-08: content-address the attachment so receivers can verify bytes.
+    if let Some(hash) = nostr_blossom::bud03::extract_sha256(&media_url) {
+        imeta_fields.push(format!("x {hash}"));
+    }
+    if let Some(preview) = preview_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        if Url::parse(preview).is_ok() {
+            imeta_fields.push(format!("image {preview}"));
+        }
+    }
+
+    let title = story_title(&caption);
+    let now = crate::platform::timestamp::now_secs();
+    let expires_at = now.saturating_add(wire::STORY_WINDOW_SECS);
+    let alt = if is_video { "24-hour story video" } else { "24-hour story photo" };
+
+    let mut tags: Vec<Tag> = vec![
+        Tag::custom("title", vec![title.clone()]),
+        Tag::custom("imeta", imeta_fields),
+    ];
+    tags.extend(wire::label_tags());
+    for overlay in overlays.iter().take(wire::STORY_TEXT_MAX_COUNT) {
+        tags.push(overlay.to_tag());
+    }
+    let mut texts: Vec<&str> = vec![caption.as_str()];
+    texts.extend(overlays.iter().map(|o| o.text.as_str()));
+    for hashtag in wire::extract_hashtags(&texts) {
+        tags.push(Tag::hashtag(hashtag));
+    }
+    tags.push(Tag::custom("alt", vec![alt.to_string()]));
+    tags.push(Tag::expiration(Timestamp::from(expires_at)));
+
+    let builder =
+        nostr::event::EventBuilder::new(wire::story_kind(is_video), caption.clone())
+            .tags(tags);
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign story: {e}"))?;
+    let event_id = event.id.to_hex();
+    log::info!("Story '{title}' queued");
+    let queue_id = crate::stores::publish_queue::enqueue(
+        event.clone(),
+        crate::stores::publish_queue::types::QueueEventType::Media,
+        None,
+        std::collections::HashMap::new(),
+    )
+    .await;
+    let result = PublishResult::queued_with_event(queue_id, event);
+    log::info!("Story published: {event_id}");
+    Ok(result)
+}
+
+/// Short title for a story: the first line of the caption without its
+/// hashtags, capped, with a plain fallback.
+fn story_title(caption: &str) -> String {
+    for line in caption.lines() {
+        let cleaned: String = line
+            .split_whitespace()
+            .filter(|word| !word.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !cleaned.is_empty() {
+            return if cleaned.chars().count() > 80 {
+                format!("{}…", cleaned.chars().take(79).collect::<String>())
+            } else {
+                cleaned
+            };
+        }
+    }
+    "Story".to_string()
+}
 /// Publish a video post as addressable event (Kind 34235 for landscape, Kind 34236 for portrait)
 /// NIP-71: https://github.com/nostr-protocol/nips/blob/master/71.md
 ///

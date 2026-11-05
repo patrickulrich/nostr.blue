@@ -4,7 +4,9 @@ pub mod login;
 mod engagement;
 mod feed_list;
 
-use crate::components::{ClientInitializing, NoteCardSkeleton, NoteComposer};
+use crate::components::{
+    ClientInitializing, NoteCardSkeleton, NoteComposer, StoriesRail,
+};
 use crate::components::note_composer::NoteMode;
 use crate::error::NostrBlueError;
 use crate::feeds::classify::classify_event;
@@ -4338,6 +4340,7 @@ pub fn Home(list: String) -> Element {
                     }
                 }
             }
+            StoriesRail {}
             if auth.is_authenticated {
                 NoteComposer { mode: NoteMode::Inline }
             }

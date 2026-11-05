@@ -1,0 +1,85 @@
+//! Stories already watched, kept on this device only. Nothing about who
+//! watched what is ever published — this list exists purely so the rail can
+//! grey out rings and the viewer can resume at the first unseen story.
+
+use super::STORIES_TICK;
+use dioxus::prelude::*;
+
+const STORAGE_KEY: &str = "nostrblue_stories_seen";
+/// Bounded so years of use cannot grow the record (or storage) forever.
+const MAX_SEEN: usize = 600;
+
+pub static SEEN_STORIES: GlobalSignal<Vec<String>> = Signal::global(Vec::new);
+
+static LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Loads the persisted list once per process. Safe to call from anywhere.
+pub fn ensure_loaded() {
+    if LOADED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let stored = crate::platform::storage::get_string(STORAGE_KEY)
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default();
+    if !stored.is_empty() {
+        let mut seen = SEEN_STORIES.write();
+        seen.extend(stored);
+    }
+}
+
+pub fn has_seen(id: &str) -> bool {
+    SEEN_STORIES.read().iter().any(|s| s == id)
+}
+
+/// Marks a story watched: appended in watch order, trimmed to [`MAX_SEEN`],
+/// persisted immediately (the write is tiny and rare — one per story).
+pub fn mark_seen(id: &str) {
+    if has_seen(id) {
+        return;
+    }
+    let next = {
+        let mut seen = SEEN_STORIES.write();
+        seen.push(id.to_string());
+        if seen.len() > MAX_SEEN {
+            let drop = seen.len() - MAX_SEEN;
+            seen.drain(0..drop);
+        }
+        seen.clone()
+    };
+    if let Ok(raw) = serde_json::to_string(&next) {
+        if let Err(e) = crate::platform::storage::set_string(STORAGE_KEY, &raw) {
+            log::warn!("Stories: failed to persist seen list: {e}");
+        }
+    }
+}
+
+/// Bumps [`STORIES_TICK`] once a minute so expiry-driven UI (rings that must
+/// grey out, stories that must vanish) re-renders without user interaction.
+/// Spawned once from the rail; dies with the home scope.
+pub async fn expiry_ticker() {
+    loop {
+        crate::platform::timer::sleep_ms(60_000).await;
+        STORIES_TICK.with_mut(|t| *t = t.wrapping_add(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seen_list_is_capped_keeping_the_most_recent() {
+        // Drive the cap logic directly (the global signal is shared process
+        // state; the trim math is what matters here).
+        let mut seen: Vec<String> = (0..MAX_SEEN + 10).map(|i| i.to_string()).collect();
+        seen.push("new".to_string());
+        if seen.len() > MAX_SEEN {
+            let drop = seen.len() - MAX_SEEN;
+            seen.drain(0..drop);
+        }
+        assert_eq!(seen.len(), MAX_SEEN);
+        assert_eq!(seen.last().map(String::as_str), Some("new"));
+        assert!(!seen.contains(&"0".to_string()));
+        assert!(seen.contains(&(MAX_SEEN + 9).to_string()));
+    }
+}

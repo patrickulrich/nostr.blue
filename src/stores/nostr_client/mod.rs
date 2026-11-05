@@ -119,9 +119,9 @@ pub(crate) use fetching::fetch_events_from_connected_relays_with_client;
 #[cfg(feature = "native")]
 pub use fetching::fetch_events_ndb_first;
 pub use media::{
-    publish_picture, publish_picture_tracked, publish_video, publish_video_tracked,
-    publish_voice_message, publish_voice_message_reply, publish_voice_message_reply_tracked,
-    publish_voice_message_tracked,
+    publish_picture, publish_picture_tracked, publish_story_tracked, publish_video,
+    publish_video_tracked, publish_voice_message, publish_voice_message_reply,
+    publish_voice_message_reply_tracked, publish_voice_message_tracked,
 };
 pub use muting::{
     block_user, get_blocked_users, get_mute_list_data, get_muted_posts, get_muted_words,
