@@ -467,6 +467,8 @@ pub(crate) async fn derive_wallet_seed() -> Result<[u8; 64], String> {
     seed.zeroize();
     Ok(result)
 }
+use crate::utils::format::safe_slice;
+
 pub(crate) use super::errors::{
     is_insufficient_funds_error_string, is_p2pk_unlock_error, is_token_already_spent_error,
     is_token_spent_error_string,
@@ -561,10 +563,28 @@ pub(crate) async fn validate_proofs_with_mint(
 ///
 /// Checks proof states with mint and removes spent/reserved/pending proofs.
 /// Returns (count_cleaned, sats_cleaned).
+/// The original token events a cleanup may ask relays to delete (NIP-09):
+/// exactly those whose every proof the mint confirmed spent.
+///
+/// An original that still carries a live proof — kept because the mint
+/// reports it pending, or merely reserved — is superseded through the new
+/// token event's `del` list instead, never deleted: a deletion would ask
+/// relays to drop an event whose proofs are still payable.
+fn fully_spent_event_ids(
+    event_secrets: &[(String, Vec<String>)],
+    spent_secrets: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    event_secrets
+        .iter()
+        .filter(|(_, secrets)| !secrets.is_empty() && secrets.iter().all(|secret| spent_secrets.contains(secret)))
+        .map(|(event_id, _)| event_id.clone())
+        .collect()
+}
+
 pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usize, u64), String> {
     use nostr::prelude::{EventId, Kind, PublicKey};
     log::info!("Checking for spent proofs on {}", mint_url);
-    let (cdk_proofs, event_ids_to_delete, all_mint_proofs) = {
+    let (cdk_proofs, event_secrets, all_mint_proofs, unit) = {
         let store = WALLET_TOKENS.read();
         let data = store.data();
         let tokens = data.read();
@@ -576,7 +596,17 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
             log::info!("No proofs to check");
             return Ok((0, 0));
         }
-        let event_ids: Vec<String> = mint_tokens.iter().map(|t| t.event_id.clone()).collect();
+        // Per original token event: the secrets it carries, so the cleanup can
+        // tell originals that are fully spent from ones still holding live proofs.
+        let event_secrets: Vec<(String, Vec<String>)> = mint_tokens
+            .iter()
+            .map(|t| {
+                (
+                    t.event_id.clone(),
+                    t.proofs.iter().map(|p| p.secret.clone()).collect(),
+                )
+            })
+            .collect();
         let all_proofs: Vec<ProofData> = mint_tokens
             .iter()
             .flat_map(|t| &t.proofs)
@@ -584,8 +614,14 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
             .collect();
         let cdk_proofs: Result<Vec<_>, _> =
             all_proofs.iter().map(proof_data_to_cdk_proof).collect();
-        (cdk_proofs?, event_ids, all_proofs)
+        let unit = mint_tokens.first().map(|t| t.unit.clone());
+        (cdk_proofs?, event_secrets, all_proofs, unit)
     };
+    // Every original is superseded by the new token event (its `del` list)
+    // and replaced in the local store. The republished event carries the
+    // tokens' own unit (one mint, one unit) rather than assuming sats.
+    let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
+    let token_unit: String = unit.unwrap_or_else(|| "sat".to_string());
     let wallet = create_ephemeral_wallet(mint_url, vec![]).await?;
     let states = wallet
         .check_proofs_spent(cdk_proofs.clone())
@@ -593,15 +629,35 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
         .map_err(|e| format!("Failed to check proof states: {}", e))?;
     let mut unavailable_secrets = std::collections::HashSet::new();
     let mut unavailable_amount = 0u64;
+    // Secrets the mint has confirmed spent. Only these may cost a proof its
+    // place in the wallet and its original event a NIP-09 deletion.
+    let mut spent_secrets = std::collections::HashSet::new();
     for ((state, proof), local_proof) in states
         .iter()
         .zip(cdk_proofs.iter())
         .zip(all_mint_proofs.iter())
     {
         match state.state {
-            State::Spent | State::Pending => {
+            State::Spent => {
+                spent_secrets.insert(proof.secret.to_string());
                 unavailable_secrets.insert(proof.secret.to_string());
                 unavailable_amount += u64::from(proof.amount);
+            }
+            State::Pending => {
+                // In flight at the mint: the spend may still fail and the
+                // proof return to spendable, so the proof is kept and tracked
+                // in the registry the recovery path uses (so it is held back
+                // until the mint settles). It used to be purged — and its
+                // original event deleted — exactly like a spent proof, which
+                // destroyed still-payable tokens whenever a payment failed.
+                let secret = proof.secret.to_string();
+                if !super::proofs::is_proof_pending_at_mint(&secret) {
+                    super::proofs::register_proofs_pending_at_mint(std::slice::from_ref(&secret));
+                    log::debug!(
+                        "Proof {} pending at mint, kept and registered",
+                        safe_slice(&secret, 8)
+                    );
+                }
             }
             State::Reserved => {
                 if local_proof.transaction_id.is_none() {
@@ -657,9 +713,9 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
             .collect();
         let token_event_data = ExtendedTokenEvent {
             mint: mint_url.to_string(),
-            unit: "sat".to_string(),
+            unit: token_unit.clone(),
             proofs: extended_proofs,
-            del: event_ids_to_delete.clone(),
+            del: all_event_ids.clone(),
         };
         let json_content = serde_json::to_string(&token_event_data)
             .map_err(|e| format!("Failed to serialize token event: {}", e))?;
@@ -704,6 +760,11 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
             }
         }
     }
+    // A NIP-09 deletion asks relays to drop the event, so it is only correct
+    // for originals whose every proof the mint confirmed spent. Originals that
+    // still hold live proofs (kept or pending) are superseded through the new
+    // token event's `del` list instead, which names every original.
+    let event_ids_to_delete = fully_spent_event_ids(&event_secrets, &spent_secrets);
     let allow_deletion = available_proofs.is_empty() || new_event_id.is_some();
     let mut deletion_recorded = !allow_deletion || event_ids_to_delete.is_empty();
     if allow_deletion && !event_ids_to_delete.is_empty() {
@@ -762,7 +823,7 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
         vec![super::types::TokenData {
             event_id: event_id.clone(),
             mint: mint_url.to_string(),
-            unit: "sat".to_string(),
+            unit: token_unit.clone(),
             proofs: available_proofs,
             created_at: chrono::Utc::now().timestamp() as u64,
         }]
@@ -779,7 +840,7 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
         vec![super::types::TokenData {
             event_id: synthetic_id,
             mint: mint_url.to_string(),
-            unit: "sat".to_string(),
+            unit: token_unit.clone(),
             proofs: available_proofs,
             created_at: chrono::Utc::now().timestamp() as u64,
         }]
@@ -790,7 +851,7 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
         || !tokens_to_add.is_empty()
         || (available_proofs_is_empty && deletion_recorded);
     if can_replace_locally {
-        if let Err(e) = super::signals::atomic_token_replace(tokens_to_add, &event_ids_to_delete) {
+        if let Err(e) = super::signals::atomic_token_replace(tokens_to_add, &all_event_ids) {
             log::error!("Failed atomic token replacement during cleanup: {}", e);
         } else {
             super::proofs::rebuild_proof_event_map();
@@ -1187,5 +1248,89 @@ pub(crate) async fn try_swap_or_recover(
             }
             Err(err_str)
         }
+    }
+}
+
+#[cfg(test)]
+mod cleanup_selection_tests {
+    use super::*;
+
+    fn secrets(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn only_fully_spent_originals_are_deleted() {
+        let events = vec![
+            ("all-spent".to_string(), secrets(&["a", "b"])),
+            ("one-live".to_string(), secrets(&["b", "live"])),
+            ("all-live".to_string(), secrets(&["live", "pending"])),
+        ];
+        let spent: std::collections::HashSet<String> = secrets(&["a", "b"]).into_iter().collect();
+        assert_eq!(fully_spent_event_ids(&events, &spent), vec!["all-spent".to_string()]);
+    }
+
+    #[test]
+    fn empty_originals_are_never_selected() {
+        let events = vec![("empty".to_string(), vec![])];
+        assert!(fully_spent_event_ids(&events, &Default::default()).is_empty());
+    }
+
+    #[test]
+    fn nothing_spent_means_no_deletions() {
+        let events = vec![("e".to_string(), secrets(&["a"]))];
+        assert!(fully_spent_event_ids(&events, &Default::default()).is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "cashu_native"))]
+mod redb_scoping_tests {
+    use super::*;
+
+    #[test]
+    fn account_path_uses_the_first_16_hex_chars_of_the_pubkey() {
+        let dir = std::path::Path::new("/data");
+        let hex = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a";
+        assert_eq!(
+            account_redb_path(dir, Some(hex)),
+            dir.join("wallet_63fe6318dc5856c0.redb")
+        );
+        // No (or a too-short) pubkey keeps the legacy shared name.
+        assert_eq!(account_redb_path(dir, None), dir.join(LEGACY_REDB_NAME));
+        assert_eq!(account_redb_path(dir, Some("abc")), dir.join(LEGACY_REDB_NAME));
+    }
+
+    #[test]
+    fn migration_sets_the_legacy_file_aside_and_the_first_account_claims_it() {
+        let dir = std::env::temp_dir().join(format!("nostrblue-redb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join(LEGACY_REDB_NAME);
+        std::fs::write(&legacy, b"legacy-bytes").unwrap();
+        let account = dir.join("wallet_0123456789abcdef.redb");
+
+        migrate_legacy_redb(&dir, &account);
+        assert!(!legacy.exists(), "legacy file is renamed aside");
+        assert!(dir.join(LEGACY_REDB_ASIDE_NAME).exists(), "aside copy is retained");
+        assert_eq!(std::fs::read(&account).unwrap(), b"legacy-bytes", "first account claims the data");
+
+        // Idempotent, and a second account with its own file does not overwrite it.
+        let second = dir.join("wallet_fedcba9876543210.redb");
+        std::fs::write(&second, b"second").unwrap();
+        migrate_legacy_redb(&dir, &second);
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        assert!(dir.join(LEGACY_REDB_ASIDE_NAME).exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_without_a_legacy_file_is_a_no_op() {
+        let dir = std::env::temp_dir().join(format!("nostrblue-redb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let account = dir.join("wallet_0123456789abcdef.redb");
+        migrate_legacy_redb(&dir, &account);
+        assert!(!account.exists());
+        assert!(!dir.join(LEGACY_REDB_ASIDE_NAME).exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
