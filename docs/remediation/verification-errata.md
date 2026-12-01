@@ -121,3 +121,35 @@ tests should describe the real mechanism)
   (AGENTS.md:467 is wrong today), `relay::coverage::clear_coverage`,
   `cashu::signals::reset_wallet_state`/`clear_shared_localstore`,
   `mostro::admin_keys::clear`.
+
+## B4 — the CSP meta tag is deferred, not shipped (S1)
+
+The plan's S1 entry lands a `<meta http-equiv="Content-Security-Policy">`
+with a baseline directive set, marked as the batch's "deferred question" to
+verify against the app's surfaces. That verification cannot be done without
+a browser, and the surfaces it has to admit are known to break the plan's
+baseline:
+
+* `index.html` carries a **required inline boot script** (the
+  `console.createTask` removal that must run before the wasm module loads),
+  and Dioxus injects its own inline module loader at build time —
+  `script-src 'self'` without `'unsafe-inline'` takes the app down on load.
+* The page loads video.js/hls assets from `cdn.jsdelivr.net`, `unpkg.com`
+  and `vjs.zencdn.net`; embedded players need `frame-src https:`.
+* Web workers (git, SQLite OPFS) need `worker-src 'self' blob:`.
+
+The injection chain S1 exists for is closed by the sanitize-last pipeline
+regardless of the CSP. A wrong directive on a static host has no rollback
+except a revert, so the tag is **not** in this batch. To land it:
+
+1. Externalize the inline boot script (`public/boot.js`) so scripts can be
+   `script-src 'self' 'wasm-unsafe-eval' <the three CDNs>`; Dioxus's
+   injected loader still forces `'unsafe-inline'` for scripts until the
+   loader is externalized too — a `dx serve` smoke decides.
+2. Candidate set to smoke against every surface (relay websockets,
+   Blossom/NIP-96 uploads, AI-chat streaming, remote media, embedded
+   players, OPFS workers, the vendored MoQ bundle, Dioxus inline styles):
+   `default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://vjs.zencdn.net; worker-src 'self' blob:; connect-src 'self' https: wss:; img-src 'self' https: data: blob:; media-src 'self' https: blob:; frame-src https:; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'`.
+3. Ship it first as a response header on the preview deployment
+   (`Content-Security-Policy-Report-Only`) to collect violations, then as
+   the meta tag once a release has passed without reports.
