@@ -48,7 +48,8 @@ impl EoseTracker {
                             crate::stores::nostr_client::platform_sleep_ms(1000).await;
                             continue;
                         };
-                        let mut notifications = client.notifications();
+                        let generation = crate::stores::nostr_client::client_generation();
+let mut notifications = client.notifications();
                         loop {
                             match notifications.next().await {
                                 Some(ClientNotification::Message {
@@ -85,9 +86,7 @@ impl EoseTracker {
                                 Some(_) => {}
                             }
                         }
-                        // Brief backoff so a shut-down-but-still-present client
-                        // (empty stream) can't hot-spin this loop.
-                        crate::stores::nostr_client::platform_sleep_ms(1000).await;
+                        crate::stores::nostr_client::wait_for_client_rebuild(generation).await;
                     }
                 });
             });
@@ -104,7 +103,8 @@ impl EoseTracker {
                     crate::stores::nostr_client::platform_sleep_ms(1000).await;
                     continue;
                 };
-                let mut notifications = client.notifications();
+                let generation = crate::stores::nostr_client::client_generation();
+let mut notifications = client.notifications();
                 loop {
                     match notifications.next().await {
                         Some(ClientNotification::Message {
@@ -146,9 +146,7 @@ impl EoseTracker {
                         }
                     }
                 }
-                // Brief backoff so a shut-down-but-still-present client
-                // (empty stream) can't hot-spin this loop.
-                crate::stores::nostr_client::platform_sleep_ms(1000).await;
+                crate::stores::nostr_client::wait_for_client_rebuild(generation).await;
             }
         });
         }

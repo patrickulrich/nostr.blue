@@ -5,6 +5,7 @@ use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use nostr_sdk::prelude::{Filter, FromBech32, Kind, PublicKey, SingleLetterTag, SubscriptionId, EventId};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const NOTIFICATIONS_CHECKED_AT_KEY: &str = "notifications_checked_at";
 /// Minimum interval between NIP-78 publishes (10 minutes)
 const PUBLISH_THROTTLE_SECONDS: i64 = 10 * 60;
@@ -12,9 +13,43 @@ const PUBLISH_THROTTLE_SECONDS: i64 = 10 * 60;
 pub static UNREAD_COUNT: GlobalSignal<usize> = Signal::global(|| 0);
 /// Track the current real-time subscription ID
 pub static SUBSCRIPTION_ID: GlobalSignal<Option<SubscriptionId>> = Signal::global(|| None);
+/// The live mention subscription, tagged with the realtime generation that
+/// issued it — a superseded re-arm loop must only ever close its own.
 static REALTIME_SUB: GlobalSignal<
-    Option<crate::stores::subscription_manager::SpawnedSubscription>,
+    Option<(u64, crate::stores::subscription_manager::SpawnedSubscription)>,
 > = Signal::global(|| None);
+/// e/q-tag helper subscriptions (replies/quotes to own notes), likewise
+/// tagged per generation.
+static ETAG_QTAG_SUBS: GlobalSignal<
+    Vec<(u64, crate::stores::subscription_manager::SpawnedSubscription)>,
+> = Signal::global(Vec::new);
+/// Realtime generation: bumped by every `start_realtime_subscription` and
+/// `stop_realtime_subscription`. A loop or listener armed for generation N
+/// stands down as soon as it reads a different value (superseded or
+/// stopped) — it never re-arms a subscription somebody else owns.
+static REALTIME_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Set synchronously by `stop_realtime_subscription` and cleared by
+/// `start_realtime_subscription`: the explicit "stopped on purpose" verdict
+/// that outranks every re-arm decision.
+static REALTIME_STOPPED: AtomicBool = AtomicBool::new(false);
+/// How often the realtime mention subscription is re-armed (seconds): a
+/// fresh REQ with `since` = last sync, so a relay that silently dropped the
+/// REQ never leaves the badge dead until restart. Matches the 600 s the
+/// subscription used to auto-close after — with nobody re-issuing it.
+const REALTIME_REARM_INTERVAL_SECS: u64 = 600;
+/// Retry delay when issuing the subscription fails outright.
+const REALTIME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+/// Lookback cap for the mention `since` (seconds): bounds the backfill on
+/// fresh installs where the last-checked pointer is still 0.
+const REALTIME_LOOKBACK_SECS: u64 = 7 * 86400;
+/// Own-note ids packed into one e/q-tag filter (64 hex chars each, so one
+/// REQ carries ~13 KiB of ids across its two filters).
+const ETAG_QTAG_IDS_PER_FILTER: usize = 100;
+/// Hard cap on tracked e/q-tag subscriptions (own ids are capped at 500 by
+/// the lookup below — previously up to 20 untracked REQs, 50 ids at a time).
+const ETAG_QTAG_MAX_SUBSCRIPTIONS: usize = 5;
+/// Per-filter result cap for the e/q-tag REQs (unchanged from before).
+const ETAG_QTAG_FILTER_LIMIT: usize = 100;
 /// Phase 6 staged rollout: when true, the unread badge is DERIVED from the
 /// SDK database via `nostr_client::observe` (initial catch-up of offline
 /// events + debounced live re-queries through a re-derivable
@@ -198,8 +233,14 @@ pub async fn fetch_and_merge_from_nip78() {
         }
     }
 }
+
 /// Start real-time notification subscription (limit: 20 for recent notifications only)
 /// This should be called once when the app initializes and user is authenticated
+///
+/// Supersedes whatever is running: the generation bump stands any live
+/// re-arm loop down at its next check, its REQs are closed here, and a new
+/// [`run_realtime_rearm_loop`] takes over. The loop owns the subscription
+/// from here on — nothing else needs to re-arm it.
 pub async fn start_realtime_subscription() {
     let is_authenticated = auth_store::is_authenticated();
     let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -207,19 +248,6 @@ pub async fn start_realtime_subscription() {
         log::warn!(
             "Cannot start notification subscription: not authenticated or client not initialized"
         );
-        return;
-    }
-    // End the Write borrow at the semicolon: an if-let scrutinee temporary
-    // lives to the end of the statement (edition 2021), which would hold the
-    // signal guard across the `shutdown().await` below and panic with
-    // `AlreadyBorrowed` if a concurrent task touches REALTIME_SUB.
-    let old_sub = REALTIME_SUB.write().take();
-    if let Some(old_sub) = old_sub {
-        log::info!("Shutting down old notification subscription");
-        old_sub.shutdown().await;
-    }
-    if SUBSCRIPTION_ID.read().is_some() {
-        log::debug!("Real-time notification subscription already active");
         return;
     }
     let my_pubkey_str = match auth_store::get_pubkey() {
@@ -238,53 +266,48 @@ pub async fn start_realtime_subscription() {
             return;
         }
     };
-    let client = match nostr_client::get_client() {
-        Some(c) => c,
-        None => {
-            log::error!("Cannot start notification subscription: no client");
-            return;
-        }
-    };
+    if nostr_client::get_client().is_none() {
+        log::error!("Cannot start notification subscription: no client");
+        return;
+    }
+    // Supersede any running loop: the bump makes it stand down at its next
+    // check, and retiring here closes its REQs. Both the published id and
+    // the guard slots are emptied before the first await below.
+    REALTIME_STOPPED.store(false, Ordering::SeqCst);
+    let generation = REALTIME_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    *SUBSCRIPTION_ID.write() = None;
+    retire_realtime_subscriptions(None).await;
+
     // Wait for user relay lists before subscribing (prevents empty subscriptions on NIP-46 mobile)
     crate::stores::relay::wait_for_user_relays(
         std::time::Duration::from_secs(5),
         "start_realtime_subscription",
     )
     .await;
-    // Re-check after await: another call may have started, or user may have logged out
-    if SUBSCRIPTION_ID.read().is_some() {
-        log::debug!("Notification subscription started by another call during relay wait");
+
+    // Re-check after await: a newer start, a stop, or a logout may have
+    // landed during the relay wait.
+    if !realtime_generation_is_live(generation) {
+        log::debug!("Notification subscription start {generation} superseded during relay wait");
         return;
     }
     if auth_store::get_pubkey().as_deref() != Some(my_pubkey_str.as_str()) {
         log::warn!("Pubkey changed during relay wait, aborting notification subscription");
         return;
     }
-    nostr_client::ensure_relays_ready(&client).await;
-    // Bound the backfill: events older than `checked_at` are ignored by the
-    // unread counter anyway (fetched-then-discarded today), and without a
-    // `since` they are still persisted into the shared event database where
-    // paginated home-feed reads can surface them. Cap the lookback at 7 days
-    // so fresh installs (checked_at = 0) don't pull the full mention history.
-    let now_secs = crate::platform::timestamp::now_secs();
-    let checked_at = get_checked_at().max(0) as u64;
-    let since_secs = now_secs.saturating_sub(7 * 86400).max(checked_at);
-    let filter = Filter::new()
-        .kinds(vec![
-            Kind::TextNote,
-            Kind::Repost,
-            Kind::Reaction,
-            Kind::ZapReceipt,
-        ])
-        .pubkey(my_pubkey)
-        .since(nostr::types::time::Timestamp::from(since_secs))
-        .limit(20);
+
     // Phase 6 first consumer (staged): DB-derived unread badge via observe.
     // Same event universe as the live counter below (mention kinds, p-tag =
     // me, own-author events excluded in the callback), but the count comes
     // from a re-derivable unread-since-last-checked DB query — so offline
     // arrivals are counted on boot and "mark checked" resets the window.
     if OBSERVE_BADGE_ENABLED {
+        let client = match nostr_client::get_client() {
+            Some(c) => c,
+            None => return,
+        };
+        nostr_client::ensure_relays_ready(&client).await;
+        let since_secs = realtime_since(crate::platform::timestamp::now_secs(), get_checked_at());
         let my_pk = my_pubkey;
         let kinds = vec![
             Kind::TextNote,
@@ -299,9 +322,10 @@ pub async fn start_realtime_subscription() {
             .since(nostr::types::time::Timestamp::from(since_secs));
         let make_query: crate::stores::nostr_client::observe::MakeQueryFilter = Arc::new(
             move || {
-                let checked = crate::platform::timestamp::now_secs()
-                    .saturating_sub(7 * 86400)
-                    .max(get_checked_at().max(0) as u64);
+                let checked = realtime_since(
+                    crate::platform::timestamp::now_secs(),
+                    get_checked_at(),
+                );
                 Filter::new()
                     .kinds(kinds.clone())
                     .pubkey(my_pk)
@@ -331,13 +355,14 @@ pub async fn start_realtime_subscription() {
                 log::info!("Notification badge observing (phase 6 staged)");
                 *OBSERVE_BADGE_GUARD.write() = Some(guard);
                 // Still run the e/q-tag helper subscriptions (client is
-                // consumed here; the live-counter path below only runs when
+                // consumed here; the re-arm loop below only runs when
                 // observe failed, in which case this spawn never happened).
                 let client_for_etag = client.clone();
                 spawn(async move {
-                    spawn_etag_qtag_subscriptions(client_for_etag, my_pubkey).await;
+                    spawn_etag_qtag_subscriptions(client_for_etag, my_pubkey, generation).await;
                 });
-            }            Err(e) => {
+            }
+            Err(e) => {
                 log::error!("observe badge failed, falling back to live counter: {e}");
                 // Fall through to the live-counter path below.
             }
@@ -348,88 +373,318 @@ pub async fn start_realtime_subscription() {
     }
 
     log::info!("Starting real-time notification subscription using gossip (limit: 20)");
-    // Same idle auto-close as the previous subscribe_realtime(Some(600)).
-    let close_opts = nostr_sdk::relay::SubscribeAutoCloseOptions::default().exit_policy(
-        nostr_sdk::relay::ReqExitPolicy::WaitDurationAfterEOSE(std::time::Duration::from_secs(
-            600,
-        )),
+    crate::platform::spawn::spawn_forever_catch_unwind(
+        "notif_rearm_loop",
+        run_realtime_rearm_loop(my_pubkey, generation),
     );
-    let my_pubkey_clone = my_pubkey;
-    let client_for_etag = client.clone();
-    let result = subscription_manager::spawn_subscription_forever_with_end(
-        client,
-        subscription_manager::SubTarget::Auto(filter),
-        Some(close_opts),
-        // App-lifetime: lifecycle owned by start/stop below.
-        #[allow(clippy::arc_with_non_send_sync)]
-        std::sync::Arc::new(std::sync::Mutex::new(Box::new(|| false))),
-        #[allow(clippy::arc_with_non_send_sync)]
-        std::sync::Arc::new(std::sync::Mutex::new(Box::new(
-            move |event: &nostr::event::Event| {
-                if event.pubkey == my_pubkey_clone {
-                    return;
-                }
-                let checked_at = get_checked_at();
-                let event_timestamp = event.created_at.as_secs() as i64;
-                if event_timestamp > checked_at {
-                    log::debug!(
-                        "New notification received: kind={}, from={}, created_at={}",
-                        event.kind,
-                        event.pubkey,
-                        event_timestamp
-                    );
-                    increment_unread_count();
-                }
-            },
-        ))),
-        // Stream-end hook: clear the sub-id so the reconnect logic in the
-        // app shell re-arms the subscription (same contract the raw loop's
-        // exit path had).
-        #[allow(clippy::arc_with_non_send_sync)]
-        std::sync::Arc::new(std::sync::Mutex::new(Box::new(|| {
-            log::warn!(
-                "Notification listener ended - clearing subscription for reconnect"
-            );
-            *SUBSCRIPTION_ID.write() = None;
-            *REALTIME_SUB.write() = None;
-        }))),
-    )
-    .await;
-    match result {
-        Ok(sub) => {
-            SUBSCRIPTION_ID.write().replace(sub.sub_id().clone());
-            log::info!(
-                "Real-time notification subscription started: {:?}",
-                sub.sub_id()
-            );
-            *REALTIME_SUB.write() = Some(sub);
+}
 
-            spawn(async move {
-                spawn_etag_qtag_subscriptions(client_for_etag, my_pubkey).await;
-            });
+/// `since` for a (re-)armed mention subscription: the later of the 7-day
+/// lookback floor and the last-checked pointer ("last sync" — the unread
+/// counter ignores events at or before it anyway, so a re-arm never re-pulls
+/// more history than the initial arm did).
+fn realtime_since(now_secs: u64, checked_at: i64) -> u64 {
+    now_secs
+        .saturating_sub(REALTIME_LOOKBACK_SECS)
+        .max(checked_at.max(0) as u64)
+}
+
+/// True while `generation` is still the live one and no stop was requested.
+fn realtime_generation_is_live(generation: u64) -> bool {
+    !REALTIME_STOPPED.load(Ordering::SeqCst)
+        && REALTIME_GENERATION.load(Ordering::SeqCst) == generation
+}
+
+/// Re-arm decision once a listener has ended or the interval elapsed: only
+/// a still-signed-in session that was neither stopped on purpose nor
+/// superseded by a newer arm gets a fresh subscription.
+fn should_rearm(
+    stopped_deliberately: bool,
+    authenticated: bool,
+    generation_changed: bool,
+) -> bool {
+    !stopped_deliberately && authenticated && !generation_changed
+}
+
+/// Clear the published id if it belongs to `id` — never a newer arm's.
+fn clear_published_subscription_id(id: &SubscriptionId) {
+    let is_mine = SUBSCRIPTION_ID.read().as_ref() == Some(id);
+    if is_mine {
+        *SUBSCRIPTION_ID.write() = None;
+    }
+}
+
+/// Take the live mention subscription when `generation` owns it — or whoever
+/// owns it when `None` (`stop`). Synchronous: no await may follow inside.
+fn take_realtime_sub(generation: Option<u64>) -> Option<crate::stores::subscription_manager::SpawnedSubscription> {
+    let mut slot = REALTIME_SUB.write();
+    let owned = match slot.as_ref() {
+        Some((owner, _)) => generation.is_none_or(|gen| gen == *owner),
+        None => false,
+    };
+    if owned {
+        slot.take().map(|(_, sub)| sub)
+    } else {
+        None
+    }
+}
+
+/// Take the e/q-tag helpers owned by `generation` — all of them when `None`.
+fn take_etag_qtag_subscriptions(
+    generation: Option<u64>,
+) -> Vec<crate::stores::subscription_manager::SpawnedSubscription> {
+    let mut slot = ETAG_QTAG_SUBS.write();
+    let mut taken = Vec::new();
+    let mut kept = Vec::new();
+    for (owner, sub) in slot.drain(..) {
+        if generation.is_none_or(|gen| gen == owner) {
+            taken.push(sub);
+        } else {
+            kept.push((owner, sub));
         }
-        Err(e) => {
-            log::error!("Failed to start notification subscription: {}", e);
+    }
+    *slot = kept;
+    taken
+}
+
+/// Close the live mention subscription and the e/q-tag helpers owned by
+/// `generation` (every one when `None`). Both slots are emptied
+/// synchronously before the first await, so a re-entrant
+/// `start_realtime_subscription` during the shutdown awaits never observes
+/// a stale id.
+async fn retire_realtime_subscriptions(generation: Option<u64>) {
+    let sub = take_realtime_sub(generation);
+    let helpers = take_etag_qtag_subscriptions(generation);
+    if let Some(sub) = &sub {
+        clear_published_subscription_id(sub.sub_id());
+    }
+    if let Some(sub) = sub {
+        sub.shutdown().await;
+    }
+    for helper in helpers {
+        helper.shutdown().await;
+    }
+}
+
+/// Re-arm loop for the realtime mention subscription. Owns it end to end:
+/// issue, wait for the stream to end OR the re-arm interval, close, decide,
+/// repeat with `since` = last sync.
+///
+/// Previously the REQ auto-closed 600 s after EOSE and nothing re-issued it
+/// (the end hook only cleared ids), so live notifications silently stopped
+/// after ten minutes until restart. The REQ is long-lived now: this loop
+/// closes it itself, which the SDK only honours for non-auto-closing REQs.
+async fn run_realtime_rearm_loop(my_pubkey: PublicKey, generation: u64) {
+    use futures::FutureExt;
+    let interval = std::time::Duration::from_secs(REALTIME_REARM_INTERVAL_SECS);
+    loop {
+        if !realtime_generation_is_live(generation) || !auth_store::is_authenticated() {
+            log::debug!("Notification re-arm loop {generation}: standing down");
+            return;
+        }
+        // Resolved per arm: a client rebuild must not leave us on a dead client.
+        let client = match nostr_client::get_client() {
+            Some(c) => c,
+            None => {
+                log::warn!(
+                    "Notification re-arm loop {generation}: no client yet, retrying in {:?}",
+                    REALTIME_RETRY_DELAY
+                );
+                crate::platform::timer::sleep(REALTIME_RETRY_DELAY).await;
+                if realtime_generation_is_live(generation) {
+                    continue;
+                }
+                return;
+            }
+        };
+        nostr_client::ensure_relays_ready(&client).await;
+        if !realtime_generation_is_live(generation) {
+            return;
+        }
+        let since_secs = realtime_since(crate::platform::timestamp::now_secs(), get_checked_at());
+        let filter = Filter::new()
+            .kinds(vec![
+                Kind::TextNote,
+                Kind::Repost,
+                Kind::Reaction,
+                Kind::ZapReceipt,
+            ])
+            .pubkey(my_pubkey)
+            .since(nostr::types::time::Timestamp::from(since_secs))
+            .limit(20);
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel::<()>();
+        // The end hook is `Fn()` and may be invoked more than once; the
+        // one-shot sender can only be taken once, so it lives behind a mutex.
+        let end_tx = std::sync::Mutex::new(Some(end_tx));
+        let my_pubkey_clone = my_pubkey;
+        let armed = subscription_manager::spawn_subscription_forever_with_end(
+            client.clone(),
+            subscription_manager::SubTarget::Auto(filter),
+            // Long-lived: this loop closes and re-issues the REQ itself.
+            None,
+            // Stand down as soon as a newer generation (or a stop) lands.
+            #[allow(clippy::arc_with_non_send_sync)]
+            std::sync::Arc::new(std::sync::Mutex::new(Box::new(move || {
+                REALTIME_GENERATION.load(Ordering::SeqCst) != generation
+            }))),
+            #[allow(clippy::arc_with_non_send_sync)]
+            std::sync::Arc::new(std::sync::Mutex::new(Box::new(
+                move |event: &nostr::event::Event| {
+                    if event.pubkey == my_pubkey_clone {
+                        return;
+                    }
+                    let checked_at = get_checked_at();
+                    let event_timestamp = event.created_at.as_secs() as i64;
+                    if event_timestamp > checked_at {
+                        log::debug!(
+                            "New notification received: kind={}, from={}, created_at={}",
+                            event.kind,
+                            event.pubkey,
+                            event_timestamp
+                        );
+                        increment_unread_count();
+                    }
+                },
+            ))),
+            // Stream-end hook: wake the loop (dispatcher drain on a client
+            // rebuild, raw stream end, …). The re-arm decision is the
+            // loop's, not the hook's.
+            #[allow(clippy::arc_with_non_send_sync)]
+            std::sync::Arc::new(std::sync::Mutex::new(Box::new(move || {
+                let taken = end_tx.lock().ok().and_then(|mut guard| guard.take());
+                let _ = taken.map(|tx| tx.send(()));
+            }))),
+        )
+        .await;
+        let sub = match armed {
+            Ok(sub) => sub,
+            Err(e) => {
+                log::error!(
+                    "Failed to start notification subscription: {e}; retrying in {:?}",
+                    REALTIME_RETRY_DELAY
+                );
+                crate::platform::timer::sleep(REALTIME_RETRY_DELAY).await;
+                if should_rearm(
+                    REALTIME_STOPPED.load(Ordering::SeqCst),
+                    auth_store::is_authenticated(),
+                    REALTIME_GENERATION.load(Ordering::SeqCst) != generation,
+                ) {
+                    continue;
+                }
+                return;
+            }
+        };
+
+        log::info!(
+            "Real-time notification subscription armed (generation {generation}): {:?}",
+            sub.sub_id()
+        );
+        *SUBSCRIPTION_ID.write() = Some(sub.sub_id().clone());
+        *REALTIME_SUB.write() = Some((generation, sub));
+
+        let client_for_etag = client.clone();
+        spawn(async move {
+            spawn_etag_qtag_subscriptions(client_for_etag, my_pubkey, generation).await;
+        });
+
+        // Stopped/superseded while the awaits above were in flight: the stop
+        // could not see this arm yet — close it ourselves.
+        if !realtime_generation_is_live(generation) {
+            retire_realtime_subscriptions(Some(generation)).await;
+            return;
+        }
+
+        // Wait for the stream to end OR the re-arm interval, whichever first.
+        let deadline = crate::platform::timer::sleep(interval).fuse();
+        let ended = end_rx.fuse();
+        futures::pin_mut!(deadline, ended);
+        futures::select! {
+            _ = ended => log::info!(
+                "Notification listener ended (generation {generation})"
+            ),
+            _ = deadline => log::debug!(
+                "Notification re-arm interval elapsed (generation {generation})"
+            ),
+        };
+
+        retire_realtime_subscriptions(Some(generation)).await;
+        if !should_rearm(
+            REALTIME_STOPPED.load(Ordering::SeqCst),
+            auth_store::is_authenticated(),
+            REALTIME_GENERATION.load(Ordering::SeqCst) != generation,
+        ) {
+            log::info!("Notification subscription not re-armed (stopped, logged out or superseded)");
+            return;
         }
     }
 }
+
 /// Stop real-time notification subscription
+///
+/// Invalidates the live subscription synchronously — before any await — so
+/// a re-entrant `start_realtime_subscription` during the shutdown awaits
+/// below never sees a stale id (it used to be cleared only after them).
 pub async fn stop_realtime_subscription() {
-    // Guard dropped at the semicolon (see start_realtime_subscription).
-    let sub = REALTIME_SUB.write().take();
-    if let Some(sub) = sub {
-        log::info!("Stopping real-time notification subscription");
-        sub.shutdown().await;
-    }
+    REALTIME_STOPPED.store(true, Ordering::SeqCst);
+    REALTIME_GENERATION.fetch_add(1, Ordering::SeqCst);
+    *SUBSCRIPTION_ID.write() = None;
     let guard = OBSERVE_BADGE_GUARD.write().take();
+    retire_realtime_subscriptions(None).await;
     if let Some(guard) = guard {
         log::info!("Stopping observe-based notification badge");
         guard.shutdown().await;
     }
-    *SUBSCRIPTION_ID.write() = None;
 }
 
-async fn spawn_etag_qtag_subscriptions(client: std::sync::Arc<nostr_sdk::client::Client>, my_pubkey: PublicKey) {
+/// Split own note ids into at most [`ETAG_QTAG_MAX_SUBSCRIPTIONS`] chunks of
+/// at least [`ETAG_QTAG_IDS_PER_FILTER`] ids each — more ids make for wider
+/// filters, never for more REQs.
+fn etag_qtag_chunks(ids: &[EventId]) -> Vec<&[EventId]> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let chunk_size = ids
+        .len()
+        .div_ceil(ETAG_QTAG_MAX_SUBSCRIPTIONS)
+        .max(ETAG_QTAG_IDS_PER_FILTER);
+    ids.chunks(chunk_size).collect()
+}
+
+/// The OR'd filter pair for one e/q-tag REQ: replies (`#e`) and quotes (`#q`)
+/// to `ids` since `since`. Two filters, because NIP-01 ANDs the fields of a
+/// single filter — one filter with both tags would only match notes that
+/// are a reply AND a quote of the same set.
+fn etag_qtag_filters(ids: &[EventId], since: nostr::types::time::Timestamp) -> Vec<Filter> {
+    vec![
+        Filter::new()
+            .kind(Kind::TextNote)
+            .events(ids.iter().copied())
+            .since(since)
+            .limit(ETAG_QTAG_FILTER_LIMIT),
+        Filter::new()
+            .kind(Kind::TextNote)
+            .custom_tags(
+                SingleLetterTag::LOWERCASE_Q,
+                ids.iter().map(|id| id.to_hex()),
+            )
+            .since(since)
+            .limit(ETAG_QTAG_FILTER_LIMIT),
+    ]
+}
+
+/// Issue the e/q-tag helper subscriptions for replies to and quotes of
+/// `my_pubkey`'s recent notes, tracked under `generation`.
+///
+/// Consolidated: replies and quotes are OR'd as two filters of ONE REQ, and
+/// own ids are packed into at most [`ETAG_QTAG_MAX_SUBSCRIPTIONS`] tracked
+/// REQs that `stop`/the next re-arm close. Previously this issued up to 20
+/// untracked, auto-closing REQs (ids chunked by 50, one per tag kind) that
+/// nothing could unsubscribe.
+async fn spawn_etag_qtag_subscriptions(
+    client: std::sync::Arc<nostr_sdk::client::Client>,
+    my_pubkey: PublicKey,
+    generation: u64,
+) {
     let my_event_ids: Vec<EventId> = {
         let filter = Filter::new()
             .author(my_pubkey)
@@ -453,38 +708,211 @@ async fn spawn_etag_qtag_subscriptions(client: std::sync::Arc<nostr_sdk::client:
     if my_event_ids.is_empty() {
         return;
     }
+    // Stopped/superseded while the lookup was in flight.
+    if !realtime_generation_is_live(generation) {
+        return;
+    }
 
-    let since = get_checked_at();
-    let since_ts = nostr::types::time::Timestamp::from(since as u64);
-
-    for chunk in my_event_ids.chunks(50) {
-        let reply_filter = Filter::new()
-            .kind(Kind::TextNote)
-            .events(chunk.to_vec())
-            .since(since_ts)
-            .limit(100);
-        if let Err(e) = subscription_manager::subscribe_realtime(&client, reply_filter, Some(600))
-            .await
+    let since = nostr::types::time::Timestamp::from(realtime_since(
+        crate::platform::timestamp::now_secs(),
+        get_checked_at(),
+    ));
+    let chunks = etag_qtag_chunks(&my_event_ids);
+    let mut issued = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        match subscription_manager::subscribe_tracked(
+            client.clone(),
+            etag_qtag_filters(chunk, since),
+            None,
+        )
+        .await
         {
-            log::debug!("Failed to subscribe for e-tag replies: {}", e);
-        }
-
-        let quote_filter = Filter::new()
-            .kind(Kind::TextNote)
-            .custom_tags(
-                SingleLetterTag::from_char('q').unwrap(),
-                chunk.iter().map(|id| id.to_hex()),
-            )
-            .since(since_ts)
-            .limit(100);
-        if let Err(e) = subscription_manager::subscribe_realtime(&client, quote_filter, Some(600))
-            .await
-        {
-            log::debug!("Failed to subscribe for q-tag quotes: {}", e);
+            Ok(guard) => issued.push(guard),
+            Err(e) => log::debug!("Failed to subscribe for e-tag/q-tag events: {}", e),
         }
     }
+
+    // The stop/supersede may have landed during the REQs above, before the
+    // guards were published: close them again rather than leak them.
+    if !realtime_generation_is_live(generation) {
+        for guard in issued {
+            guard.shutdown().await;
+        }
+        return;
+    }
+
+    let count = issued.len();
+    ETAG_QTAG_SUBS
+        .write()
+        .extend(issued.into_iter().map(|guard| (generation, guard)));
     log::info!(
-        "Started e-tag/q-tag subscriptions for {} own events",
+        "Started {count} e/q-tag subscription(s) for {} own events",
         my_event_ids.len()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[allow(unused_imports)] // used by the runtime-backed tests only
+    use dioxus::prelude::*;
+    use dioxus::signals::ReadableExt;
+
+    fn ids(n: usize) -> Vec<EventId> {
+        (0..n)
+            .map(|i| EventId::from_hex(&format!("{i:064x}")).expect("64 hex chars"))
+            .collect()
+    }
+
+    #[test]
+    fn rearm_only_for_a_live_signed_in_session() {
+        assert!(
+            should_rearm(false, true, false),
+            "interval elapsed on a live session"
+        );
+        assert!(!should_rearm(true, true, false), "a deliberate stop wins");
+        assert!(!should_rearm(false, false, false), "logged out");
+        assert!(
+            !should_rearm(false, true, true),
+            "superseded: the newer arm owns the REQ"
+        );
+        assert!(!should_rearm(true, false, true));
+    }
+
+    #[test]
+    fn since_never_repulls_more_than_the_initial_arm() {
+        const DAY: u64 = 86400;
+        // Fresh install (never checked): the 7-day lookback floor.
+        assert_eq!(realtime_since(100 * DAY, 0), 93 * DAY);
+        // Checked recently: the pointer wins over the floor.
+        assert_eq!(realtime_since(100 * DAY, (99 * DAY) as i64), 99 * DAY);
+        // Checked long ago: the floor wins (bounded backfill).
+        assert_eq!(realtime_since(100 * DAY, (10 * DAY) as i64), 93 * DAY);
+        // A corrupt negative pointer is treated as 0.
+        assert_eq!(realtime_since(100 * DAY, -5), 93 * DAY);
+        // Clock earlier than the lookback: no underflow.
+        assert_eq!(realtime_since(DAY, 0), 0);
+    }
+
+    #[test]
+    fn etag_qtag_reqs_are_capped_at_five_and_pack_ids() {
+        // 500 own ids (the lookup cap): exactly 5 REQs of 100 ids — the old
+        // scheme issued 20 for the same list.
+        let five_hundred = ids(500);
+        let chunks = etag_qtag_chunks(&five_hundred);
+        assert_eq!(chunks.len(), 5);
+        assert!(chunks.iter().all(|c| c.len() == 100));
+        // A handful of notes: a single REQ.
+        let seven = ids(7);
+        let chunks = etag_qtag_chunks(&seven);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len(), 7);
+        // Over the cap: wider filters, still never more than 5 REQs.
+        let over_cap = ids(1001);
+        let chunks = etag_qtag_chunks(&over_cap);
+        assert_eq!(chunks.len(), 5);
+        // Every id is covered, in 5 REQs of ~201 (the last is the remainder).
+        assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), 1001);
+        assert!(chunks.iter().all(|c| c.len() <= 201));
+        // Nothing to watch: no REQ at all.
+        assert!(etag_qtag_chunks(&[]).is_empty());
+    }
+
+    #[test]
+    fn etag_qtag_filters_or_replies_and_quotes_instead_of_anding() {
+        let ids = ids(3);
+        let since = nostr::types::time::Timestamp::from(1_700_000_000_u64);
+        let filters = etag_qtag_filters(&ids, since);
+        assert_eq!(filters.len(), 2, "replies OR quotes = two OR'd filters in one REQ");
+
+        // Replies: the `#e` set carries the ids and there is no `#q` constraint.
+        let replies = &filters[0];
+        let e = replies
+            .generic_tags
+            .get(&SingleLetterTag::LOWERCASE_E)
+            .expect("#e");
+        assert_eq!(e.len(), 3);
+        assert!(e.contains(&ids[0].to_hex()));
+        assert!(!replies.generic_tags.contains_key(&SingleLetterTag::LOWERCASE_Q));
+
+        // Quotes: the `#q` set carries the ids and there is no `#e` constraint.
+        let quotes = &filters[1];
+        let q = quotes
+            .generic_tags
+            .get(&SingleLetterTag::LOWERCASE_Q)
+            .expect("#q");
+        assert_eq!(q.len(), 3);
+        assert!(q.contains(&ids[2].to_hex()));
+        assert!(!quotes.generic_tags.contains_key(&SingleLetterTag::LOWERCASE_E));
+
+        for f in &filters {
+            assert_eq!(f.kinds.as_ref().map(|k| k.contains(&Kind::TextNote)), Some(true));
+            assert_eq!(f.since, Some(since));
+            assert_eq!(f.limit, Some(ETAG_QTAG_FILTER_LIMIT));
+        }
+    }
+
+    /// Generation-tagged ownership: a superseded loop only ever takes its
+    /// own helpers; `stop` (None) takes all of them. Dropping the guards
+    /// spawns their cleanup tasks, which needs a Dioxus runtime AND a live
+    /// scope on this thread (same harness as `stores/social/dms.rs`).
+    #[test]
+    fn helpers_are_taken_only_by_their_owner_or_a_stop() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        vdom.runtime().in_scope(dioxus_core::ScopeId::ROOT, || {
+            let client = Arc::new(nostr_sdk::client::Client::default());
+            let guard = |name: &str| {
+                crate::stores::subscription_manager::SpawnedSubscription::track(
+                    client.clone(),
+                    SubscriptionId::new(name),
+                )
+            };
+            ETAG_QTAG_SUBS.write().clear();
+            ETAG_QTAG_SUBS
+                .write()
+                .extend([(1, guard("a")), (1, guard("b")), (2, guard("c"))]);
+
+            let taken = take_etag_qtag_subscriptions(Some(1));
+            assert_eq!(taken.len(), 2);
+            assert_eq!(taken[0].sub_id(), &SubscriptionId::new("a"));
+            assert_eq!(taken[1].sub_id(), &SubscriptionId::new("b"));
+            {
+                let kept = ETAG_QTAG_SUBS.read();
+                assert_eq!(kept.len(), 1);
+                assert_eq!(kept[0].0, 2);
+            }
+            assert!(take_etag_qtag_subscriptions(Some(3)).is_empty());
+            assert_eq!(take_etag_qtag_subscriptions(None).len(), 1);
+            assert!(ETAG_QTAG_SUBS.read().is_empty());
+        });
+    }
+
+    /// The live-subscription slot follows the same ownership rule, and the
+    /// published id is only cleared by the arm that published it.
+    #[test]
+    fn live_slot_and_published_id_follow_ownership() {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        vdom.runtime().in_scope(dioxus_core::ScopeId::ROOT, || {
+            let client = Arc::new(nostr_sdk::client::Client::default());
+            let sub = crate::stores::subscription_manager::SpawnedSubscription::track(
+                client,
+                SubscriptionId::new("live"),
+            );
+            *REALTIME_SUB.write() = Some((7, sub));
+            *SUBSCRIPTION_ID.write() = Some(SubscriptionId::new("live"));
+
+            // Another generation's cleanup leaves both alone.
+            assert!(take_realtime_sub(Some(6)).is_none());
+            assert!(REALTIME_SUB.read().is_some());
+            clear_published_subscription_id(&SubscriptionId::new("other"));
+            assert_eq!(*SUBSCRIPTION_ID.read(), Some(SubscriptionId::new("live")));
+
+            // The owner's cleanup takes the slot and clears its own id.
+            let taken = take_realtime_sub(Some(7)).expect("owner takes its own");
+            assert_eq!(taken.sub_id(), &SubscriptionId::new("live"));
+            assert!(REALTIME_SUB.read().is_none());
+            clear_published_subscription_id(taken.sub_id());
+            assert_eq!(*SUBSCRIPTION_ID.read(), None);
+        });
+    }
 }

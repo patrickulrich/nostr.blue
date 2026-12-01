@@ -51,7 +51,7 @@ use nostr_ndb::NdbDatabase;
 use nostr_sdk::prelude::*;
 use nostr_sdk::client::Client;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 mod articles;
 mod contacts;
@@ -158,6 +158,49 @@ pub use workouts::{publish_workout, publish_workout_tracked};
 pub use compat::{db_contact_profiles, db_contacts_public_keys, db_metadata, fetch_metadata};
 pub use eose::{fetch_quorum_threshold, realtime_liveness_threshold};
 /// Cross-platform async sleep helper (Dioxus pattern: compile-time cfg)
+/// Client generation: bumped inside `rebuild_client`'s client-swap critical
+/// section. App-lifetime consumer loops (dispatcher, EOSE tracker, coverage
+/// provenance, health) capture it when they attach to a client and compare
+/// it after their stream ends, so a loop that ended because of a rebuild it
+/// already observed re-attaches immediately instead of sleeping first.
+pub static CLIENT_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CLIENT_REBUILT: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+/// Re-attach watchdog: a consumer that missed its notification (it was not
+/// yet waiting when the rebuild happened, and the generation check raced)
+/// still re-attaches after this long instead of hanging.
+const CLIENT_REBUILD_WATCHDOG_MS: u64 = 30_000;
+
+/// The current client generation.
+pub fn client_generation() -> u64 {
+    CLIENT_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Wait until the client has been rebuilt since `seen`, or the watchdog
+/// fires. Returns immediately when a rebuild already happened.
+pub async fn wait_for_client_rebuild(seen: u64) {
+    use futures::FutureExt;
+    // Register interest BEFORE checking, so a rebuild that lands between
+    // the check and the wait still wakes this future.
+    let notified = CLIENT_REBUILT.notified();
+    tokio::pin!(notified);
+    if notified.as_mut().enable() {
+        // A notification was already pending.
+        return;
+    }
+    if client_generation() != seen {
+        return;
+    }
+    let watchdog = platform_sleep_ms(CLIENT_REBUILD_WATCHDOG_MS);
+    let mut notified = notified.as_mut().fuse();
+    futures::select! {
+        _ = notified => {}
+        _ = watchdog.fuse() => {
+            log::debug!("client rebuild wait hit the watchdog; re-attaching anyway");
+        }
+    }
+}
+
 pub async fn platform_sleep_ms(ms: u64) {
     #[cfg(target_arch = "wasm32")]
     gloo_timers::future::TimeoutFuture::new(ms as u32).await;
@@ -893,6 +936,10 @@ async fn rebuild_client(
     new_client.connect().await;
     let old = NOSTR_CLIENT.read().clone();
     set_nostr_client(Some(new_client.clone()));
+    // Inside the swap's critical section: consumers compare this generation
+    // and wake on the notify instead of polling.
+    CLIENT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    CLIENT_REBUILT.notify_waiters();
     if let Some(old_client) = old {
         // Give re-readers a moment to observe the new signal, then stop the
         // old pool. Streams end, stale tasks wind down.
@@ -1029,6 +1076,9 @@ pub fn get_signer() -> Option<SignerType> {
 /// NIP-42 authenticator built from the signer (shared database + gossip
 /// store survive the rebuild).
 pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
+    // A new session: relay refusals from the previous one do not apply, and
+    // auth-required refusals must wait for the SDK's NIP-42 handshake.
+    crate::stores::relay::refusal::reset_for_session(true);
     log::info!("Setting signer: {}", signer.backend_name());
     get_client().ok_or("Client not initialized")?;
     let nostr_signer = signer.as_nostr_signer();
@@ -1056,6 +1106,7 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
 /// Switch to read-only mode (removes signer)
 pub async fn set_read_only() -> std::result::Result<(), String> {
     log::info!("Switching to read-only mode");
+    crate::stores::relay::refusal::reset_for_session(false);
     get_client().ok_or("Client not initialized")?;
     // Deliver the publish queue while the signer's relay pool still exists:
     // the queued events are already signed, but the client rebuilt below has
