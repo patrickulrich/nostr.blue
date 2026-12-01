@@ -2575,22 +2575,43 @@ pub fn Home(list: String) -> Element {
                     Some(c) => c,
                     None => return,
                 };
-                for url in &urls {
-                    let relay_url = match nostr::types::url::RelayUrl::parse(url) {
-                        Ok(u) => u,
-                        Err(_) => continue,
-                    };
-                    let relays = client.relays().await;
-                    if !relays.contains_key(&relay_url) {
-                        drop(relays);
-                        let _ = client.add_relay(url).capabilities(nostr_sdk::relay::RelayCapabilities::READ).await;
+                // The feed's relays are subscription targets, not relays the
+                // user publishes to: add them GOSSIP-only (reachable by the
+                // targeted subscribe below; invisible to auto-fanout REQs and
+                // to the default `relays()` snapshot) and track ONLY the URLs
+                // this call inserted — `add_relay` returns `Ok(true)` only for
+                // a new insertion and `Ok(false)` for a pre-existing member
+                // (the user's own relays, indexers, another view's targets) or
+                // an admission-policy rejection. The feed-switch/unmount
+                // cleanup force-removes everything tracked, so a pre-existing
+                // member recorded here would be torn down on the next feed
+                // switch. Membership is diffed against the FULL pool
+                // (`.all()`): the default snapshot hides GOSSIP-only and
+                // DISCOVERY-only members, which turned every feed switch into
+                // a redundant `add_relay` stamping GOSSIP onto them.
+                let members: std::collections::HashSet<nostr::types::url::RelayUrl> =
+                    client.relays().all().await.into_keys().collect();
+                let diff = crate::stores::relay::room_relays::diff_pool_membership(&urls, &members);
+                let mut newly_added: Vec<String> = Vec::with_capacity(diff.to_add.len());
+                for relay_url in &diff.to_add {
+                    match client
+                        .add_relay(relay_url.clone())
+                        .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
+                        .await
+                    {
+                        Ok(true) => newly_added.push(relay_url.to_string()),
+                        // Lost the race to a concurrent adder, or rejected by
+                        // the admission policy: not ours to remove.
+                        Ok(false) => {}
+                        Err(e) => {
+                            log::warn!("Could not add relay feed relay {}: {}", relay_url, e)
+                        }
                     }
-                    let _ = client.connect_relay(url).await;
                 }
-                let parsed_urls: Vec<nostr::types::url::RelayUrl> = urls
-                    .iter()
-                    .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
-                    .collect();
+                for relay_url in &diff.targets {
+                    let _ = client.connect_relay(relay_url.clone()).await;
+                }
+                let parsed_urls = diff.targets;
                 let filter = Filter::new().kinds(feed_kinds()).since(since_timestamp);
                 let sub_targets: Vec<_> = parsed_urls
                     .into_iter()
@@ -2666,12 +2687,21 @@ pub fn Home(list: String) -> Element {
                             sub.sub_id()
                         );
                         relay_feed_sub_id.set(Some(sub.sub_id().clone()));
-                        relay_feed_ephemeral_urls.write().extend(urls.iter().cloned());
+                        // Only the URLs this view inserted (see the add loop
+                        // above) — pre-existing pool members are never tracked.
+                        relay_feed_ephemeral_urls
+                            .write()
+                            .extend(newly_added.iter().cloned());
                         subscription_ids.write().push(sub.sub_id().clone());
                         realtime_guards.write().push(sub);
                     }
                     Err(e) => {
                         log::error!("Failed to subscribe to relay feed: {}", e);
+                        // Untracked and unused: remove what this view inserted
+                        // instead of leaving it dormant for the gossip sweep.
+                        for url in &newly_added {
+                            let _ = client.remove_relay(url.as_str()).force().await;
+                        }
                     }
                 }
                 return;
@@ -3197,7 +3227,7 @@ pub fn Home(list: String) -> Element {
 
         let ids = subscription_ids.peek().clone();
         if !ids.is_empty() {
-            spawn(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("home_unmount", async move {
                 if let Some(client) = nostr_client::get_client() {
                     log::info!(
                         "Cleaning up {} real-time subscriptions on unmount",
@@ -3209,7 +3239,7 @@ pub fn Home(list: String) -> Element {
         }
         #[cfg(feature = "native")]
         {
-            spawn(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("home_unmount", async move {
                 let _ = crate::stores::ndb::subscriptions::unsubscribe(
                     crate::stores::ndb::subscriptions::SubKey::FollowingFeed,
                 )
@@ -3217,14 +3247,14 @@ pub fn Home(list: String) -> Element {
             });
         }
         if let Some(handle) = interaction_stream_handle.peek().clone() {
-            spawn(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("home_unmount", async move {
                 log::info!("Cleaning up interaction stream on unmount");
                 handle.unsubscribe().await;
             });
         }
         if let Some(sub_id) = relay_feed_sub_id.peek().clone() {
             let ephemeral_urls = relay_feed_ephemeral_urls.peek().clone();
-            spawn(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("home_unmount", async move {
                 if let Some(client) = nostr_client::get_client() {
                     let _ = client.unsubscribe(&sub_id).await;
                     for url in &ephemeral_urls {

@@ -468,10 +468,14 @@ pub struct EphemeralResult {
 pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> EphemeralResult {
     use futures::stream::{self, StreamExt};
 
-    // Default `relays()` snapshot (READ|WRITE members) — same filter as 0.44.
-    // GOSSIP-only ephemeral members are invisible here by design; the
-    // EPHEMERAL_IN_USE set below is what dedups concurrent callers.
-    let relays = client.relays().await;
+    // Every pool member, whatever its capabilities: membership is what
+    // matters here (a member must never be claimed and later force-removed),
+    // and the default READ|WRITE snapshot hides GOSSIP-only members.
+    let relays = client.relays().all().await;
+    let members: std::collections::HashSet<String> = relays
+        .keys()
+        .map(|u| crate::utils::relay::normalize_known_relay_url(u.as_str()))
+        .collect();
     let mut already_connected: Vec<String> = Vec::new();
     let mut to_add: Vec<nostr::types::url::Url> = Vec::new();
 
@@ -491,16 +495,21 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
             if parsed.host_str().is_some_and(|host| host.ends_with(".onion")) {
                 continue;
             }
-            let is_connected = relays
-                .iter()
-                .any(|(u, r)| u.as_str() == url && r.status().is_connected());
+            // Status-agnostic membership: a pool member that is currently
+            // reconnecting or sleeping is still a member. The old test
+            // required a *connected* relay and compared raw strings, so a
+            // member that was mid-reconnect (or spelled without its trailing
+            // slash) was treated as absent, claimed here, and then
+            // force-removed by the failed-connect reclaim below — evicting the
+            // user's own persistent relays.
             // insert() returns false if already present = atomic check-and-claim.
             // Normalize so insert/remove/lookup all use the same string form —
             // Url::parse adds a trailing "/" to bare host URLs (e.g. "wss://nos.lol"
             // → "wss://nos.lol/"), matching the normalized strings produced by
             // url.to_string() in newly_connected and pool RelayUrl::as_str().
             let normalized = crate::utils::relay::normalize_known_relay_url(&url);
-            if is_connected || !in_use.insert(normalized) {
+            let in_pool = members.contains(&normalized);
+            if in_pool || !in_use.insert(normalized) {
                 already_connected.push(url);
             } else {
                 to_add.push(parsed);
@@ -540,12 +549,20 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
         .sleep_when_idle(SleepWhenIdle::Enabled {
             timeout: Duration::from_secs(300),
         });
+    // `Ok(true)` means this call added the relay; `Ok(false)` means it was
+    // already a member. Only relays this call added may be force-removed
+    // again — a pre-existing member's connection failure is its own business.
+    let mut added_by_us: Vec<bool> = Vec::with_capacity(to_add.len());
     for url in &to_add {
-        let _ = client
-            .add_relay(url.as_str())
-            .capabilities(RelayCapabilities::GOSSIP)
-            .opts(opts.clone())
-            .await;
+        let added = matches!(
+            client
+                .add_relay(url.as_str())
+                .capabilities(RelayCapabilities::GOSSIP)
+                .opts(opts.clone())
+                .await,
+            Ok(true)
+        );
+        added_by_us.push(added);
     }
 
     const MAX_CONCURRENT: usize = 5;
@@ -575,11 +592,18 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
     // and lingers in the pool as a dormant entry, silently breaking all
     // future connect attempts to that URL.
     let newly_set: std::collections::HashSet<&String> = newly_connected.iter().collect();
-    for url in &to_add {
+    for (url, added_by_us) in to_add.iter().zip(added_by_us.iter()) {
         let url_str = url.to_string();
         if !newly_set.contains(&url_str) {
-            EPHEMERAL_IN_USE.lock().unwrap().remove(&url_str);
-            let _ = client.remove_relay(url.as_str()).force().await;
+            let normalized = crate::utils::relay::normalize_known_relay_url(&url_str);
+            EPHEMERAL_IN_USE.lock().unwrap().remove(&normalized);
+            if *added_by_us {
+                let _ = client.remove_relay(url.as_str()).force().await;
+            } else {
+                log::debug!(
+                    "connect_ephemeral_relays: {url_str} is a pre-existing member; left in the pool"
+                );
+            }
         }
     }
 
@@ -609,24 +633,43 @@ pub fn is_ephemeral_relay(url: &str) -> bool {
     EPHEMERAL_IN_USE.lock().unwrap().contains(&normalized)
 }
 
-/// Remove gossip-only relays from the pool.
+/// Whether a GOSSIP-only pool member is dormant and may be swept.
 ///
-/// Preserves user-configured relays (which have READ/WRITE capabilities) and
-/// discovery relays (which have the DISCOVERY capability). Only removes
-/// relays that have the GOSSIP capability with no READ, WRITE, or DISCOVERY
-/// capabilities.
+/// GOSSIP-only is the shape of every subscription-target relay (feed
+/// authors' relays, marketplace relays, ephemeral fetch targets). A relay
+/// that is connected or connecting is in use by a view and is kept — only
+/// one that has gone dormant (sleeping after its idle timeout, never
+/// connected, or dropped) is removed — and never while an ephemeral fetch or
+/// an active Nest room still lists it.
+fn is_dormant_gossip_relay(caps: RelayCapabilities, status: RelayStatus, in_use: bool) -> bool {
+    let dormant = matches!(
+        status,
+        RelayStatus::Sleeping | RelayStatus::Initialized | RelayStatus::Disconnected | RelayStatus::Terminated
+    );
+    super::room_relays::is_gossip_only(&caps) && dormant && !in_use
+}
+
+/// Remove dormant gossip-only relays from the pool.
+///
+/// Preserves user-configured relays (which have READ/WRITE capabilities),
+/// discovery relays (which have the DISCOVERY capability) and any GOSSIP-only
+/// relay a view is still using (connected, or listed by an ephemeral fetch or
+/// an active Nest room). Only a dormant relay with the GOSSIP capability and
+/// no READ, WRITE, or DISCOVERY capability is removed.
 ///
 /// Returns the number of relays removed.
 pub async fn cleanup_gossip_relays(client: &Client) -> usize {
     let all = client.relays().all().await;
+    // Relays a subscription or an active Nest room is still using are not
+    // dormant: removing them mid-use fails every targeted call that
+    // snapshotted them.
+    let active_rooms = super::room_relays::active_room_relay_urls();
     let mut removed = 0;
     for (url, relay) in all {
         let caps = relay.capabilities();
-        if caps.has_gossip()
-            && !caps.has_read()
-            && !caps.has_write()
-            && !caps.has_discovery()
-        {
+        let normalized = crate::utils::relay::normalize_known_relay_url(url.as_str());
+        let in_use = is_ephemeral_relay(&normalized) || active_rooms.contains(&normalized);
+        if is_dormant_gossip_relay(caps.load(), relay.status(), in_use) {
             let _ = client.remove_relay(url.as_str()).force().await;
             removed += 1;
         }
@@ -655,7 +698,8 @@ pub fn start_provenance_recorder(_client: Arc<Client>) {
                 nostr_client::platform_sleep_ms(1000).await;
                 continue;
             };
-            let mut notifications = client.notifications();
+            let generation = nostr_client::client_generation();
+let mut notifications = client.notifications();
             loop {
                 match notifications.next().await {
                     Some(ClientNotification::Event {
@@ -682,9 +726,7 @@ pub fn start_provenance_recorder(_client: Arc<Client>) {
                     Some(_) => {}
                 }
             }
-            // Brief backoff so a shut-down-but-still-present client
-            // (empty stream) can't hot-spin this loop.
-            nostr_client::platform_sleep_ms(1000).await;
+            nostr_client::wait_for_client_rebuild(generation).await;
         }
     });
 }
@@ -958,5 +1000,28 @@ mod tests {
                 "wss://r4".to_string(),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod gossip_sweep_tests {
+    use super::*;
+
+    #[test]
+    fn only_dormant_gossip_only_relays_are_swept() {
+        let gossip = RelayCapabilities::GOSSIP;
+        let read_write = RelayCapabilities::READ | RelayCapabilities::WRITE;
+        for status in [
+            RelayStatus::Initialized,
+            RelayStatus::Disconnected,
+            RelayStatus::Terminated,
+        ] {
+            assert!(is_dormant_gossip_relay(gossip, status, false), "{status:?}");
+        }
+        for status in [RelayStatus::Connected, RelayStatus::Connecting, RelayStatus::Pending] {
+            assert!(!is_dormant_gossip_relay(gossip, status, false), "{status:?} is in use");
+        }
+        assert!(!is_dormant_gossip_relay(read_write, RelayStatus::Disconnected, false));
+        assert!(!is_dormant_gossip_relay(gossip, RelayStatus::Disconnected, true), "in use");
     }
 }

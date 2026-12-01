@@ -1253,25 +1253,24 @@ pub async fn load_relay_feed(
         Some(c) => c,
         None => return Err(NostrBlueError::Other("Client not initialized".to_string())),
     };
-    for url in &relay_urls {
-        let relay_url = match nostr::types::url::RelayUrl::parse(url) {
-            Ok(u) => u,
-            Err(_) => continue,
-        };
-        let relays = client.relays().await;
-        if !relays.contains_key(&relay_url) {
-            drop(relays);
-            if let Err(e) = client
-                .add_relay(url)
-                .capabilities(nostr_sdk::relay::RelayCapabilities::READ)
-                .await
-            {
-                log::warn!("Failed to add read relay {}: {}", url, e);
-                continue;
-            }
+    // Subscription targets, GOSSIP-only: a READ member inherits every
+    // pool-wide subscription, and the default READ|WRITE membership check
+    // used here missed GOSSIP-only members (re-adding READ on top of them).
+    let members: std::collections::HashSet<nostr::types::url::RelayUrl> =
+        client.relays().all().await.into_keys().collect();
+    let diff = crate::stores::relay::room_relays::diff_pool_membership(&relay_urls, &members);
+    for relay_url in &diff.to_add {
+        if let Err(e) = client
+            .add_relay(relay_url.clone())
+            .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
+            .await
+        {
+            log::warn!("Failed to add relay feed relay {}: {}", relay_url, e);
         }
-        if let Err(e) = client.connect_relay(url).await {
-            log::warn!("Failed to connect relay {}: {}", url, e);
+    }
+    for relay_url in &diff.targets {
+        if let Err(e) = client.connect_relay(relay_url.clone()).await {
+            log::warn!("Failed to connect relay {}: {}", relay_url, e);
         }
     }
     let mut filter = Filter::new().kinds(feed_kinds()).limit(RELAY_FEED_LIMIT);

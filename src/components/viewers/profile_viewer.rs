@@ -218,17 +218,19 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                 let all = client.relays().all().await;
                 let to_remove: Vec<String> = all
                     .iter()
-                    .filter(|(_, r)| {
-                        let caps = r.capabilities();
-                        caps.has_read() && caps.has_write() && !caps.has_discovery()
-                    })
-                    .filter_map(|(url, _)| {
-                        // Only remove ephemeral relays (tracked in EPHEMERAL_IN_USE)
-                        if crate::stores::relay::coverage::is_ephemeral_relay(url.as_str()) {
-                            Some(url.to_string())
-                        } else {
-                            None
-                        }
+                    .filter_map(|(url, r)| {
+                        // Only ephemeral subscription-target relays: the
+                        // GOSSIP-without-DISCOVERY shape `connect_ephemeral_relays`
+                        // creates, and still claimed in EPHEMERAL_IN_USE. Other
+                        // GOSSIP-only members (feed, room, outbox routing) are
+                        // owned elsewhere and left alone.
+                        let in_use =
+                            crate::stores::relay::coverage::is_ephemeral_relay(url.as_str());
+                        crate::stores::relay::is_ephemeral_subscription_relay(
+                            &r.capabilities().load(),
+                            in_use,
+                        )
+                        .then(|| url.to_string())
                     })
                     .collect();
                 if !to_remove.is_empty() {
