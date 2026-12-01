@@ -23,6 +23,20 @@ pub fn js_string_literal(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+/// Build the WebView eval script that reads `selectionStart` from the
+/// element with id `textarea_id`.
+///
+/// `js_string_literal` already yields a complete JS string literal (quotes
+/// included), so it is interpolated bare. Wrapping it in extra quotes made
+/// the lookup target an id that literally contained quote characters, so the
+/// element was never found and the caret fell back to end-of-text.
+pub fn caret_position_script(textarea_id: &str) -> String {
+    format!(
+        "return document.getElementById({})?.selectionStart ?? -1",
+        js_string_literal(textarea_id)
+    )
+}
+
 /// Read the current caret (selection start) as a UTF-8 byte index into `text`.
 ///
 /// Returns `None` when the element cannot be found or the platform cannot read
@@ -53,10 +67,7 @@ pub async fn read_caret(textarea_id: &str, text: &str, fallback: usize) -> usize
     }
     #[cfg(not(feature = "web"))]
     {
-        let script = format!(
-            "return document.getElementById('{}')?.selectionStart ?? -1",
-            js_string_literal(textarea_id),
-        );
+        let script = caret_position_script(textarea_id);
         match dioxus::prelude::document::eval(&script).await {
             Ok(v) => {
                 let pos = v.as_f64().filter(|&p| p >= 0.0).map(|p| p as usize);
@@ -113,6 +124,30 @@ mod tests {
         assert_eq!(js_string_literal("a\"b"), "\"a\\\"b\"");
         assert_eq!(js_string_literal("line1\nline2"), "\"line1\\nline2\"");
         assert_eq!(js_string_literal("back\\slash"), "\"back\\\\slash\"");
+    }
+
+    #[test]
+    fn caret_position_script_looks_up_the_bare_id() {
+        // The id must appear as exactly one JS string literal — no extra
+        // quotes around it (the old form looked up `"id"` including quotes).
+        assert_eq!(
+            caret_position_script("id"),
+            r#"return document.getElementById("id")?.selectionStart ?? -1"#
+        );
+        assert_eq!(
+            caret_position_script("composer"),
+            r#"return document.getElementById("composer")?.selectionStart ?? -1"#
+        );
+    }
+
+    #[test]
+    fn caret_position_script_escapes_the_id() {
+        let script = caret_position_script("a\"b");
+        assert!(
+            script.contains(r#"getElementById("a\"b")"#),
+            "quote in id must stay escaped: {script}"
+        );
+        assert!(!script.contains("getElementById('"), "no extra quoting: {script}");
     }
 
     #[test]
