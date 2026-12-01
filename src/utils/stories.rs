@@ -279,6 +279,19 @@ pub fn is_story_event(event: &nostr::event::Event) -> bool {
     (kind == KIND_PICTURE || kind == KIND_SHORT_VIDEO) && has_story_label(&event.tags)
 }
 
+/// Remove every story from `events`, in place; returns how many went.
+///
+/// The one exclusion the grids and feeds use. The rail includes what
+/// [`is_story_event`] matches and this removes the same events, so the two
+/// cannot disagree. `expiration` is a freshness rule, never identity: a
+/// labelled kind 20/22 event is a story whichever client wrote the label,
+/// and a kind 20 event that merely expires is a photo.
+pub fn without_stories(events: &mut Vec<nostr::event::Event>) -> usize {
+    let before = events.len();
+    events.retain(|event| !is_story_event(event));
+    before - events.len()
+}
+
 /// The text stickers of a story event, at most [`STORY_TEXT_MAX_COUNT`].
 /// Events that are not stories carry none.
 pub fn overlays(event: &nostr::event::Event) -> Vec<StoryText> {
@@ -468,6 +481,45 @@ mod tests {
         // Wrong kind or no label: not a story.
         assert!(!is_story_event(&signed_event(1, label_tags())));
         assert!(!is_story_event(&signed_event(KIND_PICTURE, vec![])));
+    }
+
+    #[test]
+    fn without_stories_removes_labelled_media_and_keeps_everything_else() {
+        let future = (chrono::Utc::now().timestamp() + 3600) as u64;
+        let expiration = Tag::expiration(nostr::types::Timestamp::from(future));
+        // A story is a story without an expiration tag: grids drop it, the
+        // rail's own predicate admits it.
+        let labelled_no_expiry = signed_event(KIND_PICTURE, label_tags());
+        // A kind 20 that merely expires is a photo: grids keep it, the rail
+        // does not want it.
+        let expiring_photo = signed_event(KIND_PICTURE, vec![expiration.clone()]);
+        // An expiring text note is a note.
+        let expiring_note = signed_event(1, vec![expiration.clone()]);
+        // A short video with the shared label is a story.
+        let labelled_video = signed_event(KIND_SHORT_VIDEO, vec![Tag::custom("L", vec![STORY_LABEL_SHARED])]);
+        // A plain photo.
+        let photo = signed_event(KIND_PICTURE, vec![Tag::custom("imeta", vec!["url https://cdn.example/x.jpg"])]);
+
+        // The rail's predicate agrees on every one of them (checked before
+        // the grid comparison moves the events).
+        assert!(is_story_event(&labelled_no_expiry));
+        assert!(is_story_event(&labelled_video));
+        assert!(!is_story_event(&expiring_photo));
+        assert!(!is_story_event(&expiring_note));
+
+        let mut grid = vec![
+            labelled_no_expiry.clone(),
+            expiring_photo.clone(),
+            expiring_note.clone(),
+            labelled_video.clone(),
+            photo.clone(),
+        ];
+        let removed = without_stories(&mut grid);
+        assert_eq!(removed, 2, "the two labelled media events");
+        assert_eq!(grid, vec![expiring_photo, expiring_note, photo]);
+
+        let mut empty: Vec<nostr::event::Event> = Vec::new();
+        assert_eq!(without_stories(&mut empty), 0);
     }
 
     #[test]

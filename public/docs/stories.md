@@ -80,6 +80,10 @@ tappable; those hashtags are also published as `t` tags.
   ignored.
 - Load media over `https` only: a story whose media URL is not `https`, or
   whose host is not a public address, is dropped.
+- A story with a NIP-36 `content-warning` tag is shown blurred and does not
+  play until the viewer reveals it, and is not marked watched before that.
+- A story appears in the stories rail and in search results, never in the
+  photo grids or video feeds; feeds page past it.
 
 ## Standards source
 

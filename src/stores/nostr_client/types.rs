@@ -255,8 +255,7 @@ pub fn detect_mime_type(url: &str) -> Option<String> {
     }
 }
 /// Detect video MIME type from URL file extension
-#[allow(dead_code)]
-pub(crate) fn detect_video_mime_type(url: &str) -> Option<String> {
+pub fn detect_video_mime_type(url: &str) -> Option<String> {
     let url_lower = url.to_lowercase();
     let path = url_lower.split('?').next()?.split('#').next()?;
     let extension = path.split('.').next_back()?;

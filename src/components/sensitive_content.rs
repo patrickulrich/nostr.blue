@@ -6,30 +6,54 @@ use dioxus::prelude::*;
 pub struct SensitiveContentProps {
     pub reason: Option<String>,
     pub children: Element,
+    /// Controlled reveal state. When `Some`, the component reads and writes
+    /// that signal instead of its own, so a caller can drive other behavior
+    /// (playback, watched state) off the same flag. With neither prop,
+    /// behavior is unchanged.
+    #[props(default)]
+    pub revealed: Option<Signal<bool>>,
+    /// Called on every reveal change, controlled or not.
+    #[props(default)]
+    pub on_change: Option<EventHandler<bool>>,
 }
 
 #[component]
 pub fn SensitiveContent(props: SensitiveContentProps) -> Element {
-    let mut revealed = use_signal(|| false);
+    let internal = use_signal(|| false);
     let show_all = settings_store::SETTINGS.read().show_sensitive_content;
 
     if show_all {
         return rsx! { {props.children} };
     }
 
+    // The caller's signal when controlled, else our own. Reading it here
+    // subscribes this component to external changes too.
+    let revealed: Signal<bool> = props.revealed.unwrap_or(internal);
+    let is_revealed = *revealed.read();
+    let on_change = props.on_change;
+    // `Copy` and `Fn`: writes through a fresh copy of the (Copy) signal
+    // handle, so every reveal control can own one.
+    let set_revealed = move |value: bool| {
+        let mut signal = revealed;
+        signal.set(value);
+        if let Some(handler) = on_change {
+            handler.call(value);
+        }
+    };
+
     rsx! {
         div { class: "relative overflow-hidden rounded-lg",
             div {
-                filter: if !revealed() { "blur(20px)" } else { "none" },
+                filter: if !is_revealed { "blur(20px)" } else { "none" },
                 class: "transition-[filter] duration-300",
                 {props.children}
             }
-            if !revealed() {
+            if !is_revealed {
                 div {
                     class: "absolute inset-0 bg-black/40 flex flex-col items-center justify-center gap-2 cursor-pointer z-10",
                     onclick: move |evt| {
                         evt.stop_propagation();
-                        revealed.set(true);
+                        set_revealed(true);
                     },
                     EyeOffIcon { class: "w-6 h-6 text-white".to_string() }
                     p { class: "text-white text-sm font-medium",
@@ -42,12 +66,12 @@ pub fn SensitiveContent(props: SensitiveContentProps) -> Element {
                     span { class: "text-white/70 text-xs", "Click to reveal" }
                 }
             }
-            if revealed() {
+            if is_revealed {
                 button {
                     class: "absolute bottom-1 right-1 text-xs text-muted-foreground hover:text-foreground px-2 py-0.5 bg-background/80 rounded z-10",
                     onclick: move |evt| {
                         evt.stop_propagation();
-                        revealed.set(false);
+                        set_revealed(false);
                     },
                     EyeIcon { class: "w-3 h-3 inline".to_string() }
                     " Hide"

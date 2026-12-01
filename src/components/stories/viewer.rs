@@ -4,11 +4,16 @@
 //!
 //! Photos play for five seconds; videos play to their end. Text stickers
 //! render over the exact media rectangle and their `#hashtags` are tappable
-//! (opening the hashtag page leaves the viewer behind).
+//! (opening the hashtag page leaves the viewer behind). A story with a
+//! NIP-36 `content-warning` is blurred and does not play until revealed,
+//! and is not marked watched before that.
 
+use crate::components::sensitive_content::SensitiveContent;
 use crate::components::stories::avatar::{StoryAvatar, StoryAuthorName};
+use crate::components::stories::media_measure::measure_media;
 use crate::components::stories::text_overlay::{StoryStageFrame, StoryTextSticker};
 use crate::stores::stories_store::{seen, StoryGroup, STORIES_TICK};
+use crate::stores::ui::settings_store;
 use crate::utils::format::format_relative_time_or;
 use dioxus::prelude::*;
 
@@ -16,6 +21,12 @@ const PHOTO_DURATION_MS: f64 = 5000.0;
 const TICK_MS: u32 = 50;
 /// A press longer than this is a pause, not a tap.
 const HOLD_THRESHOLD_MS: u64 = 250;
+
+/// The DOM id of a story's media element (what `measure_media` reads).
+fn media_element_id(story_id: &str, is_video: bool) -> String {
+    let prefix = if is_video { "story-video-" } else { "story-media-" };
+    format!("{prefix}{}", &story_id[..story_id.len().min(16)])
+}
 
 #[component]
 pub fn StoryViewer(
@@ -41,11 +52,19 @@ pub fn StoryViewer(
     let mut generation = use_signal(|| 0u64);
     // Re-runs the story effect to replay the very first story.
     let mut run = use_signal(|| 0u64);
+    // Whether the current story's media may show and play: false only for
+    // a content-warned story the viewer has not revealed yet. Reset from
+    // the global setting on every story change.
+    let mut revealed = use_signal(|| settings_store::SETTINGS.read().show_sensitive_content);
+    // The media's aspect ratio when the event carried no `dim`: measured
+    // from the loaded element on each story change.
+    let mut measured_aspect = use_signal(|| None::<f64>);
 
     let _ = *STORIES_TICK.read(); // expiry re-render key
 
     let groups_nav = groups.clone();
     let groups_timer = groups.clone();
+    let groups_reset = groups.clone();
     let groups_back = groups.clone();
     let forward: EventHandler<()> = EventHandler::new(move |(): ()| {
         let g = (*group_idx.read()).min(groups_nav.len() - 1);
@@ -75,21 +94,55 @@ pub fn StoryViewer(
         }
     });
 
-    // Story lifecycle: mark watched, reset progress, start the photo timer.
-    let forward_for_timer = forward;
     let g_dep = *group_idx.read();
     let s_dep = *story_idx.read();
     let run_dep = *run.read();
+
+    // Per-story reset: the reveal state goes back to the setting, and an
+    // unknown aspect ratio is measured from the media element once it has
+    // loaded. Declared before the lifecycle effect so that effect sees the
+    // reset in the same pass.
     use_effect(use_reactive(
         (&g_dep, &s_dep, &run_dep),
         move |(g, s, _run): (usize, usize, u64)| {
+            let Some(story) = groups_reset.get(g).and_then(|grp| grp.stories.get(s)) else {
+                return;
+            };
+            let show_all = settings_store::SETTINGS.read().show_sensitive_content;
+            revealed.set(story.content_warning.is_none() || show_all);
+            measured_aspect.set(None);
+            if story.media.aspect().is_none() {
+                let id = media_element_id(&story.id, story.media.is_video);
+                spawn(async move {
+                    if let Some((w, h)) = measure_media(&id).await {
+                        measured_aspect.set(Some(f64::from(w) / f64::from(h)));
+                    }
+                });
+            }
+        },
+    ));
+
+    // Story lifecycle: mark watched, reset progress, start the photo timer.
+    // Runs only while the story may play; a blurred story has no timer and
+    // is not watched until revealed. Always bumps the generation so an
+    // in-flight timer from the previous story dies here.
+    let forward_for_timer = forward;
+    let revealed_dep = *revealed.read();
+    use_effect(use_reactive(
+        (&g_dep, &s_dep, &run_dep, &revealed_dep),
+        move |(g, s, _run, _may_play): (usize, usize, u64, bool)| {
+            let this_generation = *generation.read() + 1;
+            generation.set(this_generation);
+            progress.set(0.0);
+            // Read the current value, not the render-time dependency: the
+            // reset effect above may have just changed it.
+            if !*revealed.read() {
+                return;
+            }
             let Some(story) = groups_timer.get(g).and_then(|grp| grp.stories.get(s)) else {
                 return;
             };
             seen::mark_seen(&story.id);
-            progress.set(0.0);
-            let this_generation = *generation.read() + 1;
-            generation.set(this_generation);
             if !story.media.is_video {
                 spawn(async move {
                     let mut elapsed = 0.0f64;
@@ -119,18 +172,22 @@ pub fn StoryViewer(
     let story = &group.stories[s];
 
     // Press-and-hold pauses; the video element is told the same.
-    let video_element_id = format!("story-video-{}", &story.id[..story.id.len().min(16)]);
+    let video_element_id = media_element_id(&story.id, true);
+    let image_element_id = media_element_id(&story.id, false);
     let is_video = story.media.is_video;
+    let is_sensitive = story.content_warning.is_some();
+    let may_play = *revealed.read();
+    let frame_aspect = story.media.aspect().or(*measured_aspect.read());
     let video_id_for_pause = video_element_id.clone();
     let paused_dep = *paused.read();
     use_effect(use_reactive(
-        (&paused_dep, &g_dep, &s_dep),
-        move |(is_paused, _g, _s): (bool, usize, usize)| {
+        (&paused_dep, &g_dep, &s_dep, &revealed_dep),
+        move |(is_paused, _g, _s, _may_play): (bool, usize, usize, bool)| {
             if !is_video {
                 return;
             }
             let id = video_id_for_pause.clone();
-            let action = if is_paused { "pause" } else { "play" };
+            let action = if is_paused || !*revealed.read() { "pause" } else { "play" };
             spawn(async move {
                 let script = format!(
                     "const v=document.getElementById({id});if(v){{try{{v.{action}()}}catch(_){{}}}}",
@@ -163,6 +220,48 @@ pub fn StoryViewer(
     let forward_for_edge = forward;
     let back_for_edge = back;
     let forward_for_ended = forward;
+    let on_reveal: EventHandler<bool> = EventHandler::new(move |value: bool| revealed.set(value));
+
+    let media_element = rsx! {
+        if is_video {
+            video {
+                id: "{video_element_id}",
+                class: "w-full h-full object-contain",
+                src: "{story.media.url}",
+                autoplay: may_play,
+                "playsinline": "true",
+                poster: story.media.preview.clone().unwrap_or_default(),
+                onended: move |_| forward_for_ended.call(()),
+                ontimeupdate: {
+                    let video_element_id = video_element_id.clone();
+                    let mut progress = progress;
+                    move |_| {
+                        let id = video_element_id.clone();
+                        spawn(async move {
+                            let script = format!(
+                                "const v=document.getElementById({id});\
+                                 if(v&&v.duration>0){{return v.currentTime/v.duration;}}\
+                                 return 0;",
+                                id = serde_json::to_string(&id).unwrap_or_default(),
+                            );
+                            if let Ok(value) = document::eval(&script).await {
+                                if let Some(ratio) = value.as_f64() {
+                                    progress.set(ratio.clamp(0.0, 1.0));
+                                }
+                            }
+                        });
+                    }
+                },
+            }
+        } else {
+            img {
+                id: "{image_element_id}",
+                class: "w-full h-full object-contain",
+                src: "{story.media.url}",
+                alt: "Story",
+            }
+        }
+    };
 
     rsx! {
         div {
@@ -234,45 +333,48 @@ pub fn StoryViewer(
                 }
             }
 
+            // Edge taps: back on the left, forward on the right. The middle
+            // stays free for hashtag taps. Declared before the stage so that
+            // the stage's reveal overlay (same z) sits above them: a tap on
+            // a blurred story reveals it instead of navigating.
+            div {
+                class: "absolute left-0 top-0 bottom-0 w-1/4 z-10 cursor-pointer",
+                onclick: move |evt| {
+                    evt.stop_propagation();
+                    // Releasing a long press (a pause) here is not a tap.
+                    if *hold_ms.read() > HOLD_THRESHOLD_MS {
+                        return;
+                    }
+                    back_for_edge.call(());
+                },
+            }
+            div {
+                class: "absolute right-0 top-0 bottom-0 w-1/4 z-10 cursor-pointer",
+                onclick: move |evt| {
+                    evt.stop_propagation();
+                    if *hold_ms.read() > HOLD_THRESHOLD_MS {
+                        return;
+                    }
+                    forward_for_edge.call(());
+                },
+            }
+
             // Media with its text stickers, in the exact media rectangle.
-            div { class: "absolute inset-0 flex items-center justify-center overflow-hidden",
-                StoryStageFrame { aspect: story.media.aspect(),
-                    if is_video {
-                        video {
-                            id: "{video_element_id}",
-                            class: "w-full h-full object-contain",
-                            src: "{story.media.url}",
-                            autoplay: true,
-                            "playsinline": "true",
-                            poster: story.media.preview.clone().unwrap_or_default(),
-                            onended: move |_| forward_for_ended.call(()),
-                            ontimeupdate: {
-                                let video_element_id = video_element_id.clone();
-                                let mut progress = progress;
-                                move |_| {
-                                    let id = video_element_id.clone();
-                                    spawn(async move {
-                                        let script = format!(
-                                            "const v=document.getElementById({id});\
-                                             if(v&&v.duration>0){{return v.currentTime/v.duration;}}\
-                                             return 0;",
-                                            id = serde_json::to_string(&id).unwrap_or_default(),
-                                        );
-                                        if let Ok(value) = document::eval(&script).await {
-                                            if let Some(ratio) = value.as_f64() {
-                                                progress.set(ratio.clamp(0.0, 1.0));
-                                            }
-                                        }
-                                    });
-                                }
-                            },
+            // `container-type: size` lets the frame derive both dimensions
+            // from the media's aspect (`cqh`).
+            div {
+                class: "absolute inset-0 flex items-center justify-center overflow-hidden",
+                style: "container-type: size;",
+                StoryStageFrame { aspect: frame_aspect,
+                    if is_sensitive {
+                        SensitiveContent {
+                            reason: story.content_warning.clone().flatten(),
+                            revealed: Some(revealed),
+                            on_change: Some(on_reveal),
+                            {media_element}
                         }
                     } else {
-                        img {
-                            class: "w-full h-full object-contain",
-                            src: "{story.media.url}",
-                            alt: "Story",
-                        }
+                        {media_element}
                     }
                     for (i, overlay) in story.overlays.iter().enumerate() {
                         StoryTextSticker {
@@ -282,23 +384,6 @@ pub fn StoryViewer(
                         }
                     }
                 }
-            }
-
-            // Edge taps: back on the left, forward on the right. The middle
-            // stays free for hashtag taps.
-            div {
-                class: "absolute left-0 top-0 bottom-0 w-1/4 z-10 cursor-pointer",
-                onclick: move |evt| {
-                    evt.stop_propagation();
-                    back_for_edge.call(());
-                },
-            }
-            div {
-                class: "absolute right-0 top-0 bottom-0 w-1/4 z-10 cursor-pointer",
-                onclick: move |evt| {
-                    evt.stop_propagation();
-                    forward_for_edge.call(());
-                },
             }
 
             // Caption, when the story has one.
@@ -327,8 +412,13 @@ fn Caption(caption: String, on_hashtag: EventHandler<String>) -> Element {
                         key: "{i}",
                         class: "font-bold underline cursor-pointer",
                         onclick: {
+                            // A hashtag tap opens the tag; it must not also
+                            // advance the story.
                             let tag = chunk.trim_start_matches('#').to_string();
-                            move |_| on_hashtag.call(tag.clone())
+                            move |evt| {
+                                evt.stop_propagation();
+                                on_hashtag.call(tag.clone())
+                            }
                         },
                         "{chunk}"
                     }

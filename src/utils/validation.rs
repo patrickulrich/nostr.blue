@@ -270,6 +270,41 @@ pub fn validate_blossom_server_url(input: &str) -> Result<String, String> {
     if host.is_empty() {
         return Err("URL must have a host".to_string());
     }
+    if !is_public_host(&url) {
+        return Err("Private/local addresses not allowed".to_string());
+    }
+    let mut normalized = format!("{}://{}", url.scheme(), host);
+    if let Some(port) = url.port() {
+        normalized.push_str(&format!(":{}", port));
+    }
+    Ok(normalized)
+}
+
+/// Whether a media URL may be loaded: `https` only, no embedded
+/// credentials, and a public host. The reader rule for story media, so a
+/// story can never point the client at the user's own network.
+pub fn is_public_media_url(input: &str) -> bool {
+    let Ok(url) = url::Url::parse(input) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    is_public_host(&url)
+}
+
+/// The host rules behind [`validate_blossom_server_url`] and
+/// [`is_public_media_url`]: rejects loopback, unspecified, private,
+/// shared-address (CGNAT) and link-local hosts of both families, including
+/// IPv4-mapped IPv6 addresses. Hostnames are checked by their literal
+/// prefix; numeric hosts by address.
+fn is_public_host(url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
     let host_lower = host.to_lowercase();
     if host_lower == "localhost"
         || host_lower.starts_with("127.")
@@ -278,27 +313,30 @@ pub fn validate_blossom_server_url(input: &str) -> Result<String, String> {
         || host_lower.starts_with("192.168.")
         || host_lower.starts_with("169.254.")
     {
-        return Err("Private/local addresses not allowed".to_string());
+        return false;
     }
     if let Some(url::Host::Ipv4(addr)) = url.host() {
         let octets = addr.octets();
+        if addr.is_loopback() || addr.is_unspecified() {
+            return false;
+        }
         if octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31 {
-            return Err("Private/local addresses not allowed".to_string());
+            return false;
         }
         if octets[0] == 100 && (octets[1] & 0xc0) == 64 {
-            return Err("Private/local addresses not allowed".to_string());
+            return false;
         }
     }
     if let Some(url::Host::Ipv6(addr)) = url.host() {
-        if addr.is_loopback() {
-            return Err("Private/local addresses not allowed".to_string());
+        if addr.is_loopback() || addr.is_unspecified() {
+            return false;
         }
         let segments = addr.segments();
         if (segments[0] & 0xffc0) == 0xfe80 {
-            return Err("Private/local addresses not allowed".to_string());
+            return false;
         }
         if (segments[0] & 0xfe00) == 0xfc00 {
-            return Err("Private/local addresses not allowed".to_string());
+            return false;
         }
         if segments[0] == 0 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0
             && segments[4] == 0 && segments[5] == 0xffff
@@ -307,16 +345,15 @@ pub fn validate_blossom_server_url(input: &str) -> Result<String, String> {
             if v4_octets.0 == 127 || v4_octets.0 == 10
                 || (v4_octets.0 == 172 && v4_octets.1 >= 16 && v4_octets.1 <= 31)
                 || (v4_octets.0 == 192 && v4_octets.1 == 168)
+                || (v4_octets.0 == 0 && v4_octets.1 == 0 && v4_octets.2 == 0 && v4_octets.3 == 0)
+                || (v4_octets.0 == 169 && v4_octets.1 == 254)
+                || (v4_octets.0 == 100 && (v4_octets.1 & 0xc0) == 64)
             {
-                return Err("Private/local addresses not allowed".to_string());
+                return false;
             }
         }
     }
-    let mut normalized = format!("{}://{}", url.scheme(), host);
-    if let Some(port) = url.port() {
-        normalized.push_str(&format!(":{}", port));
-    }
-    Ok(normalized)
+    true
 }
 
 static CSS_DIMENSION_PATTERN: Lazy<Regex> = Lazy::new(|| {
@@ -435,5 +472,86 @@ mod tests {
         // Undecodable / non-offer inputs.
         assert_eq!(classify_bolt12_amount("lno1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"), Undecodable);
         assert_eq!(classify_bolt12_amount("lnbcrt100u1p…"), Undecodable);
+    }
+
+    #[test]
+    fn media_urls_require_https_and_a_public_host() {
+        assert!(is_public_media_url("https://cdn.example/abc.jpg"));
+        assert!(is_public_media_url("https://cdn.example:8443/abc?x=1"));
+        assert!(is_public_media_url("https://[2606:4700::6810:84e5]/abc.jpg"));
+        assert!(is_public_media_url("https://93.184.216.34/abc.jpg"));
+
+        // Scheme.
+        assert!(!is_public_media_url("http://cdn.example/abc.jpg"));
+        assert!(!is_public_media_url("ws://cdn.example/abc.jpg"));
+        // Credentials.
+        assert!(!is_public_media_url("https://user:pw@cdn.example/abc.jpg"));
+        // Garbage.
+        assert!(!is_public_media_url("not a url"));
+        assert!(!is_public_media_url(""));
+    }
+
+    #[test]
+    fn media_urls_reject_loopback_unspecified_private_shared_and_link_local_hosts() {
+        let rejected = [
+            "https://localhost/abc.jpg",
+            "https://LOCALHOST/abc.jpg",
+            "https://127.0.0.1/abc.jpg",
+            "https://127.8.8.8/abc.jpg",
+            "https://[::1]/abc.jpg",
+            "https://0.0.0.0/abc.jpg",
+            "https://[::]/abc.jpg",
+            "https://10.1.2.3/abc.jpg",
+            "https://172.16.0.1/abc.jpg",
+            "https://172.31.255.255/abc.jpg",
+            "https://192.168.1.1/abc.jpg",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/abc.jpg",
+            "https://100.127.255.254/abc.jpg",
+            "https://[fe80::1]/abc.jpg",
+            "https://[fc00::1]/abc.jpg",
+            "https://[fd12:3456:789a::1]/abc.jpg",
+            // IPv4-mapped IPv6 forms of the above.
+            "https://[::ffff:127.0.0.1]/abc.jpg",
+            "https://[::ffff:10.0.0.1]/abc.jpg",
+            "https://[::ffff:192.168.0.1]/abc.jpg",
+            "https://[::ffff:169.254.1.1]/abc.jpg",
+            "https://[::ffff:100.64.1.1]/abc.jpg",
+            "https://[::ffff:0.0.0.0]/abc.jpg",
+        ];
+        for url in rejected {
+            assert!(!is_public_media_url(url), "{url} must be rejected");
+        }
+        // Just outside each private range is public.
+        assert!(is_public_media_url("https://172.15.0.1/abc.jpg"));
+        assert!(is_public_media_url("https://172.32.0.1/abc.jpg"));
+        assert!(is_public_media_url("https://100.63.0.1/abc.jpg"));
+        assert!(is_public_media_url("https://100.128.0.1/abc.jpg"));
+        assert!(is_public_media_url("https://11.0.0.1/abc.jpg"));
+    }
+
+    #[test]
+    fn blossom_server_validation_keeps_its_messages_and_gains_the_unspecified_v6_rule() {
+        assert_eq!(
+            validate_blossom_server_url("https://media.example.com"),
+            Ok("https://media.example.com".to_string())
+        );
+        assert_eq!(
+            validate_blossom_server_url("http://media.example.com"),
+            Err("Blossom servers must use HTTPS".to_string())
+        );
+        assert_eq!(
+            validate_blossom_server_url("https://127.0.0.1"),
+            Err("Private/local addresses not allowed".to_string())
+        );
+        // The rule the previous implementation missed.
+        assert_eq!(
+            validate_blossom_server_url("https://[::]"),
+            Err("Private/local addresses not allowed".to_string())
+        );
+        assert_eq!(
+            validate_blossom_server_url("https://0.0.0.0"),
+            Err("Private/local addresses not allowed".to_string())
+        );
     }
 }

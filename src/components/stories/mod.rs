@@ -5,6 +5,7 @@
 pub use rail::StoriesRail;
 
 pub mod avatar;
+pub mod media_measure;
 pub mod ring;
 pub mod rail;
 pub mod text_overlay;

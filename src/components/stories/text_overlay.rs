@@ -9,18 +9,36 @@
 //! device regardless of the user's font-size setting — the same rule the
 //! composer edits by.
 
+use super::media_measure;
 use crate::utils::stories as wire;
 use dioxus::prelude::*;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
 /// The frame: the exact rectangle the media occupies inside a
-/// `w-full h-full` parent (`object-fit: contain`, letterbox-aware), with
-/// `container-type: inline-size` so stickers can size themselves in `cqw`.
-/// With no known aspect ratio the frame fills the parent.
+/// `w-full h-full` parent, with `container-type: inline-size` so stickers
+/// can size themselves in `cqw`.
+///
+/// When the aspect is known and the engine supports container query units,
+/// both dimensions derive from it — `width: min(100%, 100cqh × a)` against
+/// a parent that is a size container, `height` from `aspect-ratio` — so the
+/// frame is the picture, never a letterbox around it, and stickers (placed
+/// in percent of the frame) land on the picture. Otherwise the frame keeps
+/// the clamping layout, which letterboxes for some aspect ratios. With no
+/// known aspect the frame fills the parent.
 #[component]
 pub fn StoryStageFrame(aspect: Option<f64>, children: Element) -> Element {
+    // Detect container query support once, at first frame render.
+    use_effect(|| {
+        spawn(async {
+            let _ = media_measure::supports_container_queries().await;
+        });
+    });
     let geometry = match aspect {
+        Some(a) if media_measure::container_queries_supported() => format!(
+            "aspect-ratio:{a:.5}; width:min(100%, calc(100cqh * {a:.5})); height:auto; \
+             max-width:none; max-height:none; container-type:inline-size;"
+        ),
         Some(a) if a >= 1.0 => format!(
             "aspect-ratio:{a:.5}; width:100%; height:auto; max-height:100%; \
              container-type:inline-size;"

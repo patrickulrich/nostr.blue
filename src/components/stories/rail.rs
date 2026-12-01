@@ -27,20 +27,33 @@ pub fn StoriesRail() -> Element {
     let mut open = use_signal(|| None::<usize>);
     let mut ticker_spawned = use_signal(|| false);
 
-    // Reactive keys: readiness gates, the follow set, and the minute tick
-    // that makes expired rings vanish on their own.
+    // Reactive keys: the client gate, the signer/relay readiness gates, the
+    // follow set, and the minute tick that makes expired rings vanish on
+    // their own.
+    let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
     let has_signer = *nostr_client::HAS_SIGNER.read();
     let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
     let contacts_version = *nostr_client::CONTACTS_VERSION.read();
     let _tick = *stories_store::STORIES_TICK.read();
 
     use_effect(use_reactive(
-        (&has_signer, &relays_applied, &contacts_version),
-        move |(_has_signer, _relays_applied, _contacts_version)| {
+        (
+            &client_initialized,
+            &has_signer,
+            &relays_applied,
+            &contacts_version,
+        ),
+        move |(client_initialized, has_signer, relays_applied, _contacts_version)| {
             seen::ensure_loaded();
             if !*ticker_spawned.read() {
                 ticker_spawned.set(true);
                 spawn(seen::expiry_ticker());
+            }
+            // On a cold start the first run precedes the client (same gate as
+            // the photos feed below); the effect re-runs when it initializes.
+            // Authenticated users also wait for their NIP-65 relays.
+            if !client_initialized || (has_signer && !relays_applied) {
+                return;
             }
             spawn(loader::refresh_stories());
         },

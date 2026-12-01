@@ -6,6 +6,7 @@
 //! same rendering code the viewer uses, so what you compose is what is
 //! published.
 
+use crate::components::stories::media_measure;
 use crate::components::stories::text_overlay::{StoryStageFrame, StoryTextSticker};
 use crate::components::MediaUploader;
 use crate::stores::{auth_store, nostr_client, stories_store};
@@ -14,6 +15,18 @@ use dioxus::prelude::*;
 
 const STAGE_BOX_ID: &str = "story-stage-box";
 const PREVIEW_MEDIA_ID: &str = "story-preview-media";
+
+/// Read the preview's intrinsic size into `aspect` (the stage) and
+/// `media_size` (the story's `dim`). Intrinsic size only — a box is the
+/// layout, not the media, and a wrong `dim` is worse than none.
+fn measure_preview(mut aspect: Signal<Option<f64>>, mut media_size: Signal<Option<(u32, u32)>>) {
+    spawn(async move {
+        if let Some((w, h)) = media_measure::measure_media(PREVIEW_MEDIA_ID).await {
+            media_size.set(Some((w, h)));
+            aspect.set(Some(f64::from(w) / f64::from(h)));
+        }
+    });
+}
 
 /// Colours offered for sticker letters.
 const PALETTE: [u32; 10] = [
@@ -42,6 +55,8 @@ pub fn StoryNew() -> Element {
     let mut drag = use_signal(|| None::<(usize, f64, f64, f64, f64)>);
     let mut stage_size = use_signal(|| None::<(f64, f64)>);
     let mut aspect = use_signal(|| None::<f64>);
+    // The media's intrinsic pixel size, when known: published as `dim`.
+    let mut media_size = use_signal(|| None::<(u32, u32)>);
     let mut publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
 
@@ -59,41 +74,20 @@ pub fn StoryNew() -> Element {
         };
     }
 
-    // Measure the media's intrinsic aspect (for the stage) and the stage's
-    // pixel size (to turn drag deltas into fractions).
+    // Measure the media's intrinsic size (for the stage and `dim`) and the
+    // stage's pixel size (to turn drag deltas into fractions). The media has
+    // usually not loaded when the URL changes, so the preview element's
+    // `onload`/`onloadedmetadata` re-run the measurement once it has.
     let url_for_measure = media_url.read().clone();
     use_effect(use_reactive(&url_for_measure, move |url: String| {
         if url.is_empty() {
             aspect.set(None);
             stage_size.set(None);
+            media_size.set(None);
             return;
         }
-        spawn(async move {
-            let script = format!(
-                "const img=document.getElementById({id});\
-                 if(img){{\
-                   const w=img.naturalWidth||img.videoWidth,h=img.naturalHeight||img.videoHeight;\
-                   if(w>0&&h>0)return [w,h];\
-                 }}\
-                 const el=document.getElementById({box_id});\
-                 if(el){{const r=el.getBoundingClientRect();return [r.width,r.height];}}\
-                 return null;",
-                id = serde_json::to_string(PREVIEW_MEDIA_ID).unwrap_or_default(),
-                box_id = serde_json::to_string(STAGE_BOX_ID).unwrap_or_default(),
-            );
-            if let Ok(value) = document::eval(&script).await {
-                if let Some(dims) = value.as_array() {
-                    let w = dims.first().and_then(|v| v.as_f64());
-                    let h = dims.get(1).and_then(|v| v.as_f64());
-                    if let (Some(w), Some(h)) = (w, h) {
-                        if w > 0.0 && h > 0.0 {
-                            aspect.set(Some(w / h));
-                        }
-                    }
-                }
-            }
-            measure_stage(stage_size);
-        });
+        measure_preview(aspect, media_size);
+        measure_stage(stage_size);
     }));
 
     let has_media = !media_url.read().is_empty();
@@ -132,8 +126,9 @@ pub fn StoryNew() -> Element {
         let url = media_url.read().clone();
         let is_video = *is_video.read();
         let overlays = overlays.read().clone();
+        let dim = *media_size.read();
         spawn(async move {
-            match nostr_client::publish_story_tracked(caption, url, None, is_video, overlays)
+            match nostr_client::publish_story_tracked(caption, url, is_video, dim, overlays)
                 .await
             {
                 Ok(result) => {
@@ -250,8 +245,11 @@ pub fn StoryNew() -> Element {
                     div {
                         class: "relative w-full max-w-md mx-auto aspect-9/16 bg-black \
                                 rounded-xl overflow-hidden",
+                        // `container-type: size` lets the frame derive both of
+                        // its dimensions from the media's aspect (`cqh`).
                         div {
                             class: "absolute inset-0 flex items-center justify-center",
+                            style: "container-type: size;",
                             StoryStageFrame {
                                 aspect: *aspect.read(),
                                 div {
@@ -282,6 +280,9 @@ pub fn StoryNew() -> Element {
                                             src: "{preview_src}",
                                             controls: true,
                                             "playsinline": "true",
+                                            onloadedmetadata: move |_evt| {
+                                                measure_preview(aspect, media_size);
+                                            },
                                         }
                                     } else {
                                         img {
@@ -289,6 +290,9 @@ pub fn StoryNew() -> Element {
                                             class: "w-full h-full object-contain",
                                             src: "{preview_src}",
                                             alt: "Story preview",
+                                            onload: move |_| {
+                                                measure_preview(aspect, media_size);
+                                            },
                                         }
                                     }
                                     for (i, placement, sticker) in stickers.into_iter() {

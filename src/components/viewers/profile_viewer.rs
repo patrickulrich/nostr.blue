@@ -1181,7 +1181,13 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         // mirrored by `BackwardPageCursor::fold_page`): a page
                         // that appended nothing new is the bottom — stop
                         // instead of re-requesting the same window forever.
-                        let has_more_val = appended > 0;
+                        // Tabs that exclude events from their pages report
+                        // the raw page's end instead, so an all-story page
+                        // keeps the tab loading.
+                        let has_more_val = outcome
+                            .reached_end
+                            .map(|ended| !ended)
+                            .unwrap_or(appended > 0);
                         data.has_more = has_more_val;
                         if tab == ProfileTab::Posts {
                             post_count_clone.set(data.events.len());

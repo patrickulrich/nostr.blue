@@ -47,6 +47,13 @@ impl StoryMedia {
             Lazy::new(|| Regex::new(r"(?i)\.(mp4|mov|webm|m4v|mkv)([?#]|$)").unwrap());
         VIDEO_EXT.is_match(url)
     }
+
+    /// The reader's video rule: the event kind first (a kind 22 is a video
+    /// whatever its URL looks like — Blossom URLs carry no extension), else
+    /// the MIME type, else the URL extension.
+    fn is_video(kind: u16, url: &str, mime: Option<&str>) -> bool {
+        kind == wire::KIND_SHORT_VIDEO || Self::looks_like_video(url, mime)
+    }
 }
 
 /// A single story, parsed from a kind 20/22 event.
@@ -59,6 +66,9 @@ pub struct StoryPost {
     pub caption: String,
     pub overlays: Vec<wire::StoryText>,
     pub expires_at: Option<u64>,
+    /// NIP-36: `None` = no tag, `Some(None)` = tag without a reason,
+    /// `Some(Some(r))` = tag with reason `r`.
+    pub content_warning: Option<Option<String>>,
 }
 
 impl StoryPost {
@@ -71,7 +81,17 @@ impl StoryPost {
         if !wire::is_story_event(event) {
             return None;
         }
+        let now = now_secs();
+        // Reader rule: a story older than 24 hours is gone even if a relay
+        // still stores it (NIP-40 expiry is only advisory on the relay).
+        if event.created_at.as_secs().saturating_add(wire::STORY_WINDOW_SECS) <= now {
+            return None;
+        }
         let media = parse_media(event)?;
+        // Reader rule: media loads over https from a public host only.
+        if !crate::utils::validation::is_public_media_url(&media.url) {
+            return None;
+        }
         let expires_at = event
             .tags
             .iter()
@@ -86,8 +106,9 @@ impl StoryPost {
             caption: event.content.clone(),
             overlays: wire::overlays(event),
             expires_at,
+            content_warning: crate::utils::nips::nip36::get_content_warning(&event.tags),
         };
-        if post.is_expired(now_secs()) {
+        if post.is_expired(now) {
             return None;
         }
         Some(post)
@@ -97,11 +118,12 @@ impl StoryPost {
 /// The media of a media event: the first usable `imeta`, else the first
 /// `url` tag, else the first media URL in the content.
 fn parse_media(event: &Event) -> Option<StoryMedia> {
+    let kind = event.kind.as_u16();
     if let Some(media) = event
         .tags
         .iter()
         .filter(|t| t.kind() == "imeta")
-        .find_map(parse_imeta)
+        .find_map(|tag| parse_imeta(tag, kind))
     {
         return Some(media);
     }
@@ -118,27 +140,25 @@ fn parse_media(event: &Event) -> Option<StoryMedia> {
             width: None,
             height: None,
             preview: None,
-            is_video: StoryMedia::looks_like_video(url, None),
+            is_video: StoryMedia::is_video(kind, url, None),
         });
     }
     static CONTENT_URL: Lazy<Regex> = Lazy::new(|| {
         Regex::new(r"(?i)https?://\S+\.(jpe?g|png|gif|webp|avif|mp4|mov|webm)").unwrap()
     });
-    CONTENT_URL
-        .find(&event.content)
-        .map(|m| StoryMedia {
-            url: m.as_str().to_string(),
-            mime: None,
-            width: None,
-            height: None,
-            preview: None,
-            is_video: StoryMedia::looks_like_video(m.as_str(), None),
-        })
+    CONTENT_URL.find(&event.content).map(|m| StoryMedia {
+        url: m.as_str().to_string(),
+        mime: None,
+        width: None,
+        height: None,
+        preview: None,
+        is_video: StoryMedia::is_video(kind, m.as_str(), None),
+    })
 }
 
 /// Key/value fields of one `imeta` tag (NIP-92), reduced to what a story
 /// renders. Returns `None` when the tag has no usable `url`.
-fn parse_imeta(tag: &nostr::event::Tag) -> Option<StoryMedia> {
+fn parse_imeta(tag: &nostr::event::Tag, kind: u16) -> Option<StoryMedia> {
     let mut url = None;
     let mut mime = None;
     let mut width = None;
@@ -170,7 +190,7 @@ fn parse_imeta(tag: &nostr::event::Tag) -> Option<StoryMedia> {
         }
     }
     let url = url.filter(|u| u.starts_with("http"))?;
-    let is_video = StoryMedia::looks_like_video(&url, mime.as_deref());
+    let is_video = StoryMedia::is_video(kind, &url, mime.as_deref());
     // A photo's poster is meaningless; a video without one is still fine.
     let preview = if is_video { preview } else { None };
     Some(StoryMedia {
@@ -337,7 +357,34 @@ mod tests {
             caption: String::new(),
             overlays: Vec::new(),
             expires_at: Some(created_at + wire::STORY_WINDOW_SECS),
+            content_warning: None,
         }
+    }
+
+    /// A signed story event with the given kind, media `imeta` fields and
+    /// extra tags, created `age_secs` ago and expiring in an hour.
+    fn story_event(
+        kind: u16,
+        imeta: Vec<String>,
+        extra: Vec<nostr::event::Tag>,
+        age_secs: u64,
+    ) -> Event {
+        use nostr::event::{EventBuilder, FinalizeEvent};
+        let keys = nostr::prelude::Keys::generate();
+        let now = now_secs();
+        let mut tags = vec![nostr::event::Tag::custom("L", vec![wire::STORY_LABEL])];
+        if !imeta.is_empty() {
+            tags.push(nostr::event::Tag::custom("imeta", imeta));
+        }
+        tags.extend(extra);
+        tags.push(nostr::event::Tag::expiration(nostr::types::Timestamp::from(
+            now + 3600,
+        )));
+        EventBuilder::new(nostr::event::Kind::Custom(kind), "cap")
+            .tags(tags)
+            .custom_created_at(nostr::types::Timestamp::from(now - age_secs))
+            .finalize(&keys)
+            .expect("sign")
     }
 
     fn seen_none(_: &str) -> bool {
@@ -424,6 +471,123 @@ mod tests {
         assert_eq!(post.media.preview.as_deref(), Some("https://cdn.example/p.jpg"));
         assert_eq!(post.overlays, vec![overlay]);
         assert_eq!(post.caption, "cap");
+        assert_eq!(post.content_warning, None);
+    }
+
+    #[test]
+    fn a_kind_22_is_a_video_whatever_its_url_looks_like() {
+        // Extension-less Blossom URL, no MIME: the kind decides.
+        let event = story_event(
+            wire::KIND_SHORT_VIDEO,
+            vec!["url https://cdn.example/abc123".to_string()],
+            vec![],
+            60,
+        );
+        let post = StoryPost::parse(&event).expect("parses");
+        assert!(post.media.is_video);
+
+        // A kind 20 with the same URL is a picture.
+        let event = story_event(
+            wire::KIND_PICTURE,
+            vec!["url https://cdn.example/abc123".to_string()],
+            vec![],
+            60,
+        );
+        assert!(!StoryPost::parse(&event).expect("parses").media.is_video);
+
+        // A kind 20 whose MIME or extension says video still is one.
+        let event = story_event(
+            wire::KIND_PICTURE,
+            vec!["url https://cdn.example/x".to_string(), "m video/mp4".to_string()],
+            vec![],
+            60,
+        );
+        assert!(StoryPost::parse(&event).expect("parses").media.is_video);
+        let event = story_event(
+            wire::KIND_PICTURE,
+            vec!["url https://cdn.example/x.webm".to_string()],
+            vec![],
+            60,
+        );
+        assert!(StoryPost::parse(&event).expect("parses").media.is_video);
+
+        // The bare-`url` fallback follows the same rule.
+        let event = story_event(
+            wire::KIND_SHORT_VIDEO,
+            vec![],
+            vec![nostr::event::Tag::custom("url", vec!["https://cdn.example/abc123"])],
+            60,
+        );
+        assert!(StoryPost::parse(&event).expect("parses").media.is_video);
+    }
+
+    #[test]
+    fn stories_older_than_a_day_are_dropped_even_with_a_future_expiration() {
+        let imeta = vec!["url https://cdn.example/x.jpg".to_string()];
+        // 23 hours old: kept.
+        assert!(StoryPost::parse(&story_event(wire::KIND_PICTURE, imeta.clone(), vec![], 23 * 3600)).is_some());
+        // Exactly 24 hours old (and a second more): dropped.
+        assert!(StoryPost::parse(&story_event(wire::KIND_PICTURE, imeta.clone(), vec![], wire::STORY_WINDOW_SECS)).is_none());
+        assert!(StoryPost::parse(&story_event(wire::KIND_PICTURE, imeta, vec![], wire::STORY_WINDOW_SECS + 1)).is_none());
+    }
+
+    #[test]
+    fn stories_whose_media_is_not_a_public_https_url_are_dropped() {
+        for url in [
+            "http://cdn.example/x.jpg",
+            "https://localhost/x.jpg",
+            "https://127.0.0.1/x.jpg",
+            "https://10.0.0.5/x.jpg",
+            "https://192.168.1.2/x.jpg",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/x.jpg",
+            "https://[::]/x.jpg",
+            "https://user:pw@cdn.example/x.jpg",
+        ] {
+            let event = story_event(
+                wire::KIND_PICTURE,
+                vec![format!("url {url}")],
+                vec![],
+                60,
+            );
+            assert!(StoryPost::parse(&event).is_none(), "{url} must be dropped");
+        }
+        // The bare-`url` fallback is gated the same way.
+        let event = story_event(
+            wire::KIND_PICTURE,
+            vec![],
+            vec![nostr::event::Tag::custom("url", vec!["http://cdn.example/x.jpg"])],
+            60,
+        );
+        assert!(StoryPost::parse(&event).is_none());
+    }
+
+    #[test]
+    fn content_warnings_are_carried_with_their_three_shapes() {
+        use nostr::event::Tag;
+        let imeta = vec!["url https://cdn.example/x.jpg".to_string()];
+        // No tag.
+        let post = StoryPost::parse(&story_event(wire::KIND_PICTURE, imeta.clone(), vec![], 60))
+            .expect("parses");
+        assert_eq!(post.content_warning, None);
+        // Tag without a reason.
+        let post = StoryPost::parse(&story_event(
+            wire::KIND_PICTURE,
+            imeta.clone(),
+            vec![Tag::custom("content-warning", Vec::<String>::new())],
+            60,
+        ))
+        .expect("parses");
+        assert_eq!(post.content_warning, Some(None));
+        // Tag with a reason.
+        let post = StoryPost::parse(&story_event(
+            wire::KIND_PICTURE,
+            imeta,
+            vec![Tag::custom("content-warning", vec!["sensitive content"])],
+            60,
+        ))
+        .expect("parses");
+        assert_eq!(post.content_warning, Some(Some("sensitive content".to_string())));
     }
 
     #[test]

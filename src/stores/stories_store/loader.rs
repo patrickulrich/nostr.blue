@@ -20,7 +20,11 @@ const AUTHORS_PER_FILTER: usize = 80;
 const LIMIT_PER_FILTER: usize = 100;
 const GUEST_LIMIT: usize = 200;
 
-static FETCHING: AtomicBool = AtomicBool::new(false);
+/// Serializes refreshes: whoever holds it runs the fetch.
+static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Set by a caller that arrives while a refresh is in flight, so the running
+/// refresh performs one trailing pass.
+static REFRESH_DIRTY: AtomicBool = AtomicBool::new(false);
 
 /// The authors whose stories belong in the rail: whoever you follow, plus
 /// you. `None` for guests — they see everyone's.
@@ -76,15 +80,30 @@ fn story_filters(authors: &Option<Vec<String>>, since: u64) -> Vec<Filter> {
 }
 
 /// Fetches the last 24 hours of stories and replaces the store's groups.
-/// Re-entrant calls while one fetch is in flight are ignored.
+///
+/// Single-flight with a trailing dirty flag: a caller that arrives while a
+/// refresh is in flight only flags one more pass and returns. Callers
+/// coalesce, none is dropped, and at most one trailing refresh is queued.
 pub async fn refresh_stories() {
-    if FETCHING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let result = do_refresh().await;
-    FETCHING.store(false, Ordering::SeqCst);
-    if let Err(e) = result {
-        log::warn!("Stories refresh failed: {e}");
+    loop {
+        let Ok(_guard) = REFRESH_LOCK.try_lock() else {
+            REFRESH_DIRTY.store(true, Ordering::Release);
+            return;
+        };
+        let mut run = true;
+        while run {
+            REFRESH_DIRTY.store(false, Ordering::Release);
+            if let Err(e) = do_refresh().await {
+                log::warn!("Stories refresh failed: {e}");
+            }
+            run = REFRESH_DIRTY.load(Ordering::Acquire);
+        }
+        drop(_guard);
+        // A request may have landed between the last check and the drop;
+        // honor it by taking the lock again (whoever gets it runs the pass).
+        if !REFRESH_DIRTY.load(Ordering::Acquire) {
+            return;
+        }
     }
 }
 
@@ -98,10 +117,12 @@ async fn do_refresh() -> Result<(), String> {
     let allowed: Option<std::collections::HashSet<String>> =
         authors.map(|a| a.into_iter().collect());
     // The facade gates on signer/relay readiness, dedups across relays and
-    // re-validates every event against these filters.
+    // re-validates every event against these filters. `Discovery`: stories
+    // are sparse, and a fast-EOSE relay with none must not satisfy the
+    // quorum before the relays that hold them finish streaming.
     let events = crate::stores::nostr_client::fetch(
         filters,
-        crate::stores::nostr_client::FetchProfile::Fast,
+        crate::stores::nostr_client::FetchProfile::Discovery,
     )
     .await
     .map_err(|e| e.to_string())?;

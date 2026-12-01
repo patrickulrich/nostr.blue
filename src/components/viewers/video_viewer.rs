@@ -10,7 +10,7 @@ use crate::stores::{auth_store, nostr_client};
 use crate::utils::build_thread_tree;
 use crate::utils::format::{format_relative_time_or, truncate_pubkey};
 use crate::utils::format_sats_compact;
-use crate::utils::pagination::{is_likely_future, safe_cursor_from_timestamps};
+use crate::utils::pagination::{is_likely_future, is_likely_future_secs, safe_cursor_from_timestamps};
 use crate::utils::video_kinds::{all_video_kinds, is_vertical_video, vertical_kinds};
 use crate::utils::FeedItem;
 use dioxus::prelude::*;
@@ -24,11 +24,27 @@ pub(crate) enum FeedType {
     Global,
 }
 
+/// One window of the verts feed: the kept events and the raw page's
+/// timestamps (before story exclusion), from which the gap-aware cursor
+/// and the "more may exist" verdict are taken.
+struct VertsWindow {
+    events: Vec<Event>,
+    raw_timestamps: Vec<u64>,
+}
+
 enum VertsLoadResult {
-    Ready(Vec<Event>),
+    Ready(VertsWindow),
     Empty(String),
     Error(String),
 }
+
+/// Events requested per window; a full raw window may have more behind it.
+const VERTS_WINDOW_LIMIT: usize = 50;
+/// A full raw window keeping fewer verts than this (stories excluded) is
+/// followed by the next window at once.
+const VERTS_SPARSE_KEEP_MIN: usize = 10;
+/// Follow-up windows per load.
+const VERTS_FOLLOW_UP_ROUNDS: usize = 3;
 #[component]
 pub fn VideoViewer(video_id: String) -> Element {
     let (clean_video_id, feed_type) = parse_video_id_and_feed(&video_id);
@@ -466,7 +482,7 @@ pub(crate) fn VertsPlayer(
                     let cached_events: Vec<Event> = cached
                         .iter()
                         .map(|i| i.event().clone())
-                        .filter(|e| is_vertical_video(e.kind.as_u16()))
+                        .filter(|e| is_vertical_video(e.kind.as_u16()) && !crate::utils::stories::is_story_event(e))
                         .collect();
                         if !cached_events.is_empty() {
                         log::info!("Loaded {} verts from cache", cached_events.len());
@@ -494,11 +510,11 @@ pub(crate) fn VertsPlayer(
                 let mut evts_signal = events;
                 let mut loading_signal = loading;
 
-                let result = stream_verts_feed(
+                let result = stream_verts_feed_deep(
                     current_feed_type,
                     None,
                     fallback_to_global_on_empty,
-                    move |batch: Vec<Event>| {
+                    &mut move |batch: Vec<Event>| {
                         if *request_gen.peek() != current_request {
                             return;
                         }
@@ -526,7 +542,10 @@ pub(crate) fn VertsPlayer(
                 }
 
                 match result {
-                    VertsLoadResult::Ready(mut video_events) => {
+                    VertsLoadResult::Ready(VertsWindow {
+                        events: mut video_events,
+                        raw_timestamps,
+                    }) => {
                         video_events.retain(|e| !is_likely_future(e.created_at));
                         if let Some(evt) = initial_evt {
                             video_events.retain(|e| e.id != evt.id);
@@ -536,11 +555,15 @@ pub(crate) fn VertsPlayer(
                                 video_events.len()
                             );
                         }
-                        {
-                            let ts: Vec<u64> = video_events.iter().map(|e| e.created_at.as_secs()).collect();
-                            oldest_timestamp.set(safe_cursor_from_timestamps(&ts));
-                        }
-                        has_more.set(video_events.len() >= 50);
+                        // Cursor and "more" from the raw window, not from how
+                        // many verts survived story exclusion.
+                        let ts: Vec<u64> = raw_timestamps
+                            .iter()
+                            .copied()
+                            .filter(|t| !is_likely_future_secs(*t))
+                            .collect();
+                        oldest_timestamp.set(safe_cursor_from_timestamps(&ts));
+                        has_more.set(raw_timestamps.len() >= VERTS_WINDOW_LIMIT);
                         let initial_index = if has_initial {
                             0
                         } else {
@@ -593,7 +616,7 @@ pub(crate) fn VertsPlayer(
             load_error.set(None);
             empty_message.set(None);
             spawn(async move {
-                let result = stream_verts_feed(feed_type, until, fallback_to_global_on_empty, |_| {}).await;
+                let result = stream_verts_feed_deep(feed_type, until, fallback_to_global_on_empty, &mut |_| {}).await;
                 if *request_generation.peek() != current_request {
                     log::debug!(
                         "Discarding stale verts pagination request {} after feed switch",
@@ -602,7 +625,10 @@ pub(crate) fn VertsPlayer(
                     return;
                 }
                 match result {
-                    VertsLoadResult::Ready(new_events) => {
+                    VertsLoadResult::Ready(VertsWindow {
+                        events: new_events,
+                        raw_timestamps,
+                    }) => {
                         let existing_ids: std::collections::HashSet<_> = {
                             let current = events.read();
                             current.iter().map(|e| e.id).collect()
@@ -612,16 +638,25 @@ pub(crate) fn VertsPlayer(
                             .filter(|e| !is_likely_future(e.created_at))
                             .filter(|e| !existing_ids.contains(&e.id))
                             .collect();
+                        // Cursor and "more" from the raw window: a page whose
+                        // events were all stories still advanced the feed.
+                        let ts: Vec<u64> = raw_timestamps
+                            .iter()
+                            .copied()
+                            .filter(|t| !is_likely_future_secs(*t))
+                            .collect();
+                        let cursor = safe_cursor_from_timestamps(&ts);
+                        let more = raw_timestamps.len() >= VERTS_WINDOW_LIMIT && cursor.is_some();
+                        if let Some(cursor) = cursor {
+                            oldest_timestamp.set(Some(cursor));
+                        }
+                        has_more.set(more);
                         if unique_events.is_empty() {
-                            has_more.set(false);
-                            loading.set(false);
-                            log::info!("No new unique verts found, stopping pagination");
-                        } else {
-                            {
-                                let ts: Vec<u64> = unique_events.iter().map(|e| e.created_at.as_secs()).collect();
-                                oldest_timestamp.set(safe_cursor_from_timestamps(&ts));
+                            if !more {
+                                log::info!("No new unique verts found, stopping pagination");
                             }
-                            has_more.set(unique_events.len() >= 50);
+                            loading.set(false);
+                        } else {
                             let current_idx = *current_video_index.read();
                             let mut current = events.read().clone();
                             current.extend(unique_events);
@@ -1618,7 +1653,7 @@ async fn stream_verts_feed<F: FnMut(Vec<Event>)>(
     feed_type: FeedType,
     until: Option<u64>,
     fallback_to_global_on_empty: bool,
-    on_batch: F,
+    on_batch: &mut F,
 ) -> VertsLoadResult {
     match feed_type {
         FeedType::Following => {
@@ -1628,14 +1663,68 @@ async fn stream_verts_feed<F: FnMut(Vec<Event>)>(
     }
 }
 
+/// One load of the verts feed: the first window plus follow-ups. Stories
+/// are excluded from every window; a full raw window that keeps fewer than
+/// [`VERTS_SPARSE_KEEP_MIN`] verts is followed by the next window at once,
+/// at most [`VERTS_FOLLOW_UP_ROUNDS`] times, so a story-heavy author never
+/// makes the feed look exhausted. The merged result carries the last
+/// window's raw timestamps (the deepest cursor).
+async fn stream_verts_feed_deep<F: FnMut(Vec<Event>)>(
+    feed_type: FeedType,
+    until: Option<u64>,
+    fallback_to_global_on_empty: bool,
+    on_batch: &mut F,
+) -> VertsLoadResult {
+    let mut kept_all: Vec<Event> = Vec::new();
+    let mut last_raw_timestamps: Vec<u64> = Vec::new();
+    let mut until = until;
+    for round in 0..=VERTS_FOLLOW_UP_ROUNDS {
+        let result = stream_verts_feed(feed_type, until, fallback_to_global_on_empty, on_batch).await;
+        // Nothing kept at all: the verdict is the stream's own.
+        if kept_all.is_empty() && !matches!(result, VertsLoadResult::Ready(_)) {
+            return result;
+        }
+        match result {
+            VertsLoadResult::Ready(window) => {
+                let VertsWindow {
+                    events,
+                    raw_timestamps,
+                } = window;
+                let raw_len = raw_timestamps.len();
+                let kept_this = events.len();
+                let cursor = safe_cursor_from_timestamps(&raw_timestamps);
+                kept_all.extend(events);
+                last_raw_timestamps = raw_timestamps;
+                let more_may_exist = raw_len >= VERTS_WINDOW_LIMIT && cursor.is_some();
+                if more_may_exist && kept_this < VERTS_SPARSE_KEEP_MIN && round < VERTS_FOLLOW_UP_ROUNDS
+                {
+                    log::info!(
+                        "Verts: a full window kept only {kept_this} non-stories; fetching the next window"
+                    );
+                    until = cursor;
+                    continue;
+                }
+            }
+            // A follow-up window failed after earlier ones kept verts: hand
+            // back what we have; the next load_more retries from the cursor.
+            VertsLoadResult::Empty(_) | VertsLoadResult::Error(_) => {}
+        }
+        break;
+    }
+    VertsLoadResult::Ready(VertsWindow {
+        events: kept_all,
+        raw_timestamps: last_raw_timestamps,
+    })
+}
+
 async fn stream_verts_following<F: FnMut(Vec<Event>)>(
     until: Option<u64>,
     fallback_to_global_on_empty: bool,
-    mut on_batch: F,
+    on_batch: &mut F,
 ) -> VertsLoadResult {
     let Some(pubkey_str) = auth_store::get_pubkey() else {
         return if fallback_to_global_on_empty {
-            stream_verts_global(until, |_| {}).await
+            stream_verts_global(until, &mut |_| {}).await
         } else {
             VertsLoadResult::Empty(
                 "Sign in to browse vertical videos from people you follow.".to_string(),
@@ -1647,7 +1736,7 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
         Err(e) => {
             log::warn!("Failed to fetch contacts for following verts: {}", e);
             return if fallback_to_global_on_empty {
-                stream_verts_global(until, |_| {}).await
+                stream_verts_global(until, &mut |_| {}).await
             } else {
                 VertsLoadResult::Error(
                     "Failed to load people you follow for vertical videos.".to_string(),
@@ -1657,7 +1746,7 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
     };
     if contacts.is_empty() {
         return if fallback_to_global_on_empty {
-            stream_verts_global(until, |_| {}).await
+            stream_verts_global(until, &mut |_| {}).await
         } else {
             VertsLoadResult::Empty(
                 "Follow some accounts to see their vertical videos here.".to_string(),
@@ -1672,7 +1761,7 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
     }
     if authors.is_empty() {
         return if fallback_to_global_on_empty {
-            stream_verts_global(until, |_| {}).await
+            stream_verts_global(until, &mut |_| {}).await
         } else {
             VertsLoadResult::Empty(
                 "Your follow list does not include any valid authors yet.".to_string(),
@@ -1687,11 +1776,17 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
         filter = filter.until(Timestamp::from(until_ts));
     }
     let mut all_events = Vec::new();
+    // The raw page's timestamps, taken before stories are excluded: the
+    // cursor and the "more may exist" verdict come from them.
+    let mut raw_timestamps: Vec<u64> = Vec::new();
     let count = match nostr_client::stream_video_events_from_connected_relays_batched(
         filter,
         Duration::from_secs(10),
         10,
         |batch| {
+            raw_timestamps.extend(batch.iter().map(|e| e.created_at.as_secs()));
+            let mut batch = batch;
+            crate::utils::stories::without_stories(&mut batch);
             all_events.extend(batch.clone());
             on_batch(batch);
         },
@@ -1702,7 +1797,7 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
         Err(e) => {
             log::error!("Failed to stream following verts: {}", e);
             return if fallback_to_global_on_empty {
-                stream_verts_global(until, |_| {}).await
+                stream_verts_global(until, &mut |_| {}).await
             } else {
                 VertsLoadResult::Error(
                     "Failed to load vertical videos from people you follow.".to_string(),
@@ -1712,7 +1807,7 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
     };
     if all_events.is_empty() {
         return if fallback_to_global_on_empty {
-            stream_verts_global(until, |_| {}).await
+            stream_verts_global(until, &mut |_| {}).await
         } else {
             VertsLoadResult::Empty(
                 "No vertical videos from people you follow right now.".to_string(),
@@ -1725,23 +1820,30 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
         all_events.len(),
         count
     );
-    VertsLoadResult::Ready(all_events)
+    VertsLoadResult::Ready(VertsWindow {
+        events: all_events,
+        raw_timestamps,
+    })
 }
 
 async fn stream_verts_global<F: FnMut(Vec<Event>)>(
     until: Option<u64>,
-    mut on_batch: F,
+    on_batch: &mut F,
 ) -> VertsLoadResult {
     let mut filter = Filter::new().kinds(vertical_kinds()).limit(50);
     if let Some(until_ts) = until {
         filter = filter.until(Timestamp::from(until_ts));
     }
     let mut all_events = Vec::new();
+    let mut raw_timestamps: Vec<u64> = Vec::new();
     let count = match nostr_client::stream_video_events_from_connected_relays_batched(
         filter,
         Duration::from_secs(10),
         10,
         |batch| {
+            raw_timestamps.extend(batch.iter().map(|e| e.created_at.as_secs()));
+            let mut batch = batch;
+            crate::utils::stories::without_stories(&mut batch);
             all_events.extend(batch.clone());
             on_batch(batch);
         },
@@ -1763,5 +1865,8 @@ async fn stream_verts_global<F: FnMut(Vec<Event>)>(
         all_events.len(),
         count
     );
-    VertsLoadResult::Ready(all_events)
+    VertsLoadResult::Ready(VertsWindow {
+        events: all_events,
+        raw_timestamps,
+    })
 }
