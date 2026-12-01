@@ -903,6 +903,65 @@ pub fn toggle_play() {
     }
     mark_queue_dirty();
 }
+
+/// Transport commands from desktop media keys / MPRIS.
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportCommand {
+    /// Start playback; a no-op while already playing.
+    Play,
+    /// Pause playback; a no-op while already paused.
+    Pause,
+    /// Flip between playing and paused.
+    Toggle,
+}
+
+/// Map a transport command onto the single `is_playing` flag: `Play` and
+/// `Pause` only flip when the player is in the opposite state; `Toggle`
+/// always flips.
+///
+/// All three MPRIS commands used to collapse into `toggle_play`, so a `Play`
+/// while already playing paused the player.
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+pub fn transport_flips_playback(command: TransportCommand, is_playing: bool) -> bool {
+    match command {
+        TransportCommand::Play => !is_playing,
+        TransportCommand::Pause => is_playing,
+        TransportCommand::Toggle => true,
+    }
+}
+
+/// Apply a transport command to the player (see `transport_flips_playback`).
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+pub fn apply_transport_command(command: TransportCommand) {
+    let flip = transport_flips_playback(command, MUSIC_PLAYER.read().is_playing);
+    if flip {
+        toggle_play();
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "desktop"))]
+mod transport_command_tests {
+    use super::*;
+
+    #[test]
+    fn play_is_idempotent() {
+        assert!(transport_flips_playback(TransportCommand::Play, false));
+        assert!(!transport_flips_playback(TransportCommand::Play, true));
+    }
+
+    #[test]
+    fn pause_is_idempotent() {
+        assert!(transport_flips_playback(TransportCommand::Pause, true));
+        assert!(!transport_flips_playback(TransportCommand::Pause, false));
+    }
+
+    #[test]
+    fn toggle_always_flips() {
+        assert!(transport_flips_playback(TransportCommand::Toggle, false));
+        assert!(transport_flips_playback(TransportCommand::Toggle, true));
+    }
+}
 /// Play next track in playlist
 pub fn next_track() {
     let mut state = MUSIC_PLAYER.write();

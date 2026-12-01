@@ -129,22 +129,23 @@ pub fn PersistentMusicPlayer() -> Element {
         use_future(move || async move {
             loop {
                 if let Some(event) = crate::platform::mpris::poll_event() {
-                    match event {
-                        crate::platform::mpris::MediaEvent::Play => {
-                            music_player::toggle_play();
-                        }
-                        crate::platform::mpris::MediaEvent::Pause => {
-                            music_player::toggle_play();
-                        }
-                        crate::platform::mpris::MediaEvent::Toggle => {
-                            music_player::toggle_play();
-                        }
+                    use music_player::TransportCommand;
+                    let command = match event {
+                        crate::platform::mpris::MediaEvent::Play => Some(TransportCommand::Play),
+                        crate::platform::mpris::MediaEvent::Pause => Some(TransportCommand::Pause),
+                        crate::platform::mpris::MediaEvent::Toggle => Some(TransportCommand::Toggle),
                         crate::platform::mpris::MediaEvent::Next => {
                             music_player::next_track();
+                            None
                         }
                         crate::platform::mpris::MediaEvent::Prev => {
                             music_player::previous_track();
+                            None
                         }
+                    };
+                    // `Play`/`Pause` are idempotent — no longer a blind toggle.
+                    if let Some(command) = command {
+                        music_player::apply_transport_command(command);
                     }
                 }
                 let pos = *store.current_time().read();
