@@ -365,7 +365,7 @@ fn parse_order_message_from_rumor(rumor: &nostr::event::UnsignedEvent) -> Option
 /// Creates NIP-17 gift wraps for both the recipient and sender (for their records),
 /// then sends both events. Returns (receiver_event_id, sender_event_id).
 async fn send_gift_wrapped_rumor(
-    _client: &nostr_sdk::client::Client,
+    client: &nostr_sdk::client::Client,
     signer: &crate::stores::signer::SignerType,
     recipient_pk: PublicKey,
     sender_pk: PublicKey,
@@ -373,6 +373,26 @@ async fn send_gift_wrapped_rumor(
     _log_context: &str,
 ) -> Result<(String, String)> {
     let signer_arc = signer.as_nostr_signer();
+    // NIP-17: each gift wrap goes only to its addressee's inbox relays —
+    // never broadcast, which would tell every write relay who is trading
+    // with whom. A recipient without an inbox list cannot receive private
+    // messages (NIP-17), so the send fails instead of widening.
+    let receiver_urls = inbox_relay_urls(client, recipient_pk).await;
+    if receiver_urls.is_empty() {
+        return Err(
+            "Recipient has no inbox relays (NIP-17 kind 10050); the order message \
+             was not sent anywhere else."
+                .to_string(),
+        );
+    }
+    let sender_urls = inbox_relay_urls(client, sender_pk).await;
+    if sender_urls.is_empty() {
+        return Err(
+            "You have no inbox relays (NIP-17 kind 10050); set them in Settings → \
+             Relays so your copy of the order can be stored."
+                .to_string(),
+        );
+    }
     let receiver_gift_wrap = crate::stores::signer::gift_wrap(&*signer_arc, recipient_pk, rumor.clone())
         .await
         .map_err(|e| format!("Failed to create receiver gift wrap: {}", e))?;
@@ -380,20 +400,44 @@ async fn send_gift_wrapped_rumor(
         .await
         .map_err(|e| format!("Failed to create sender gift wrap: {}", e))?;
     let receiver_event_id = receiver_gift_wrap.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         receiver_gift_wrap,
         crate::stores::publish_queue::types::QueueEventType::DirectMessage,
-        None,
+        receiver_urls,
         std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Could not queue the order message: {e}"))?;
     let sender_event_id = sender_gift_wrap.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         sender_gift_wrap,
         crate::stores::publish_queue::types::QueueEventType::DirectMessage,
-        None,
+        sender_urls,
         std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Could not queue your copy of the order message: {e}"))?;
     Ok((receiver_event_id, sender_event_id))
+}
+
+/// The NIP-17 inbox relay URLs of `pk` (kind 10050), as strings.
+async fn inbox_relay_urls(
+    client: &nostr_sdk::client::Client,
+    pk: PublicKey,
+) -> Vec<String> {
+    crate::stores::social::dms::inbox_relay_urls_for(client, pk)
+        .await
+        .iter()
+        .map(|url| url.as_str().to_string())
+        .collect()
+}
+
+/// Whether `sender` may send a merchant-side update for `order`: a payment
+/// confirmation, status or shipping update is only trusted from the merchant
+/// the order was placed with — anything else is a third party (or the buyer)
+/// forging the order's state.
+pub fn sender_is_merchant(merchant_pubkey: &str, sender: Option<&str>) -> bool {
+    sender.is_some_and(|sender| sender.eq_ignore_ascii_case(merchant_pubkey))
 }
 
 /// Send an encrypted order message to a recipient via NIP-17 gift wrap
@@ -582,6 +626,32 @@ pub async fn create_shop_order(
     payment_method: &str,
     payment_proof: &str,
 ) -> Result<String> {
+    create_shop_order_with_proofs(
+        items,
+        shipping_address,
+        shipping_option,
+        payment_method,
+        payment_proof,
+        HashMap::new(),
+    )
+    .await
+}
+
+/// Like [`create_shop_order`], with one payment proof per merchant.
+///
+/// A multi-merchant checkout pays each merchant separately; the proof
+/// (Lightning preimage) of one merchant's payment is a secret that must not
+/// be handed to the others. `merchant_proofs` maps merchant pubkey → proof;
+/// a merchant missing from it gets `payment_proof` (the single-merchant
+/// case). Each merchant's receipt names that merchant's own subtotal.
+pub async fn create_shop_order_with_proofs(
+    items: Vec<CartItem>,
+    shipping_address: Option<String>,
+    shipping_option: Option<String>,
+    payment_method: &str,
+    payment_proof: &str,
+    merchant_proofs: HashMap<String, String>,
+) -> Result<String> {
     let buyer_pubkey = nostr_client::get_cached_pubkey()
         .map(|pk| pk.to_hex())
         .map_err(|_| "Cannot checkout - not authenticated".to_string())?;
@@ -656,16 +726,21 @@ pub async fn create_shop_order(
             shipping_option.clone(),
         );
         send_order_message(merchant_pubkey, order_msg).await?;
+        // Only this merchant's own proof and subtotal leave the client.
+        let merchant_proof = merchant_proofs
+            .get(merchant_pubkey)
+            .cloned()
+            .unwrap_or_else(|| payment_proof.to_string());
         let payment_msg =
-            OrderMessageContent::new_payment(&order_id, payment_method, payment_proof);
+            OrderMessageContent::new_payment(&order_id, payment_method, &merchant_proof);
         send_order_message(merchant_pubkey, payment_msg).await?;
         if let Err(e) = send_payment_receipt(
             merchant_pubkey,
             &order_id,
-            total_sats,
+            *subtotal,
             payment_method,
             &medium_reference,
-            payment_proof,
+            &merchant_proof,
         )
         .await
         {
@@ -737,6 +812,27 @@ pub async fn process_order_message(
     sender_pubkey: Option<&str>,
 ) -> Result<()> {
     let order_id = &msg.order_id;
+    // Payment confirmations, status and shipping updates speak for the
+    // merchant; only the merchant may send them.
+    if matches!(
+        msg.get_type(),
+        Some(OrderMessageType::PaymentRequest)
+            | Some(OrderMessageType::StatusUpdate)
+            | Some(OrderMessageType::ShippingUpdate)
+    ) {
+        if let Some(order) = BUYER_ORDERS.read().iter().find(|o| o.order_id == *order_id) {
+            if !sender_is_merchant(&order.merchant_pubkey, sender_pubkey) {
+                log::warn!(
+                    "Ignoring {:?} for order {} from {} (not the merchant {})",
+                    msg.get_type(),
+                    order_id,
+                    sender_pubkey.unwrap_or("<unknown>"),
+                    order.merchant_pubkey
+                );
+                return Ok(());
+            }
+        }
+    }
     let updated_order: Option<ShopOrder> = match msg.get_type() {
         Some(OrderMessageType::OrderCreation) => {
             log::info!("Received new order: {}", order_id);
@@ -939,6 +1035,14 @@ pub async fn listen_for_order_updates() -> Result<()> {
                 let rumor = unwrapped.rumor;
                 let kind_num = rumor.kind.as_u16();
                 if kind_num == KIND_ORDER_MESSAGE || kind_num == KIND_PAYMENT_RECEIPT {
+                    // Our own copy of a message we sent: the addressee's
+                    // copy is processed on its own; applying ours too
+                    // showed our own orders as a seller's orders.
+                    if nostr_client::get_cached_pubkey().is_ok_and(|me| rumor.pubkey == me) {
+                        log::debug!("Skipping self-addressed order message copy");
+                        PROCESSED_ORDER_EVENTS.write().put(event_id, ());
+                        continue;
+                    }
                     let sender_pubkey = rumor.pubkey.to_hex();
                     // Prefer our JSON-content format; fall back to market-spec tags for
                     // messages from other clients (e.g. Conduit) that use tags + content.
@@ -1051,4 +1155,20 @@ pub async fn add_buyer_order(order: ShopOrder) {
         log::warn!("Failed to persist buyer order to IndexedDB: {}", e);
     }
     BUYER_ORDERS.write().push(order);
+}
+
+#[cfg(test)]
+mod merchant_check_tests {
+    use super::*;
+
+    const MERCHANT: &str = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a";
+
+    #[test]
+    fn only_the_order_merchant_may_send_merchant_side_updates() {
+        assert!(sender_is_merchant(MERCHANT, Some(MERCHANT)));
+        assert!(sender_is_merchant(MERCHANT, Some(&MERCHANT.to_uppercase())));
+        assert!(!sender_is_merchant(MERCHANT, Some(&"00".repeat(32))), "a third party");
+        assert!(!sender_is_merchant(MERCHANT, None), "an unknown sender");
+        assert!(!sender_is_merchant("", Some(MERCHANT)), "an order without a merchant");
+    }
 }

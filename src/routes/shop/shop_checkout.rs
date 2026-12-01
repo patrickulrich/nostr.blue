@@ -5,8 +5,7 @@ use crate::stores::nwc_store;
 use crate::stores::profiles;
 use crate::stores::shop_store::{
     clear_cart, create_shop_order, fetch_shipping_options, get_cart_count, set_cart_item_shipping,
-    CART_ITEMS, CART_TOTAL_SATS,
-};
+    CART_ITEMS, CART_TOTAL_SATS, create_shop_order_with_proofs};
 use crate::utils::format::{format_sats_with_separator, truncate_pubkey};
 use crate::utils::nip99::{CartItem, ShippingOption};
 use dioxus::prelude::*;
@@ -36,6 +35,20 @@ struct MerchantPayment {
     paid: bool,
     preimage: Option<String>,
 }
+/// One payment proof per merchant, keyed by merchant pubkey. A preimage is a
+/// payment secret: a multi-merchant checkout must hand each merchant only
+/// the proof of that merchant's own payment.
+fn proofs_by_merchant(payments: &[MerchantPayment]) -> std::collections::HashMap<String, String> {
+    payments
+        .iter()
+        .filter_map(|p| {
+            p.preimage
+                .clone()
+                .map(|preimage| (p.pubkey.clone(), preimage))
+        })
+        .collect()
+}
+
 /// Group cart items by merchant and calculate subtotals
 fn group_items_by_merchant(items: &[CartItem]) -> Vec<(String, Vec<CartItem>, u64)> {
     let mut groups: HashMap<String, (Vec<CartItem>, u64)> = HashMap::new();
@@ -406,8 +419,9 @@ pub fn ShopCheckout() -> Element {
                                                                 .filter_map(|p| p.preimage.clone())
                                                                 .collect();
                                                             let proof = all_preimages.join(",");
+                                                            let merchant_proofs = proofs_by_merchant(&updated);
                                                             spawn(async move {
-                                                                match create_shop_order(items, shipping, None, "lightning", &proof).await
+                                                                match create_shop_order_with_proofs(items, shipping, None, "lightning", &proof, merchant_proofs).await
                                                                 {
                                                                     Ok(id) => {
                                                                         order_id.set(Some(id));
@@ -659,13 +673,8 @@ pub fn ShopCheckout() -> Element {
                                                                                                                             .filter_map(|p| p.preimage.clone())
                                                                                                                             .collect();
                                                                                                                         let proof = all_preimages.join(",");
-                                                                                                                        match create_shop_order(
-                                                                                                                                items,
-                                                                                                                                shipping,
-                                                                                                                                None,
-                                                                                                                                "lightning",
-                                                                                                                                &proof,
-                                                                                                                            )
+                                                                                                                        let merchant_proofs = proofs_by_merchant(&upd);
+                                                                                                                        match create_shop_order_with_proofs(items, shipping, None, "lightning", &proof, merchant_proofs)
                                                                                                                             .await
                                                                                                                         {
                                                                                                                             Ok(id) => {
@@ -730,18 +739,13 @@ pub fn ShopCheckout() -> Element {
                                                                                                 .filter_map(|p| p.preimage.clone())
                                                                                                 .collect();
                                                                                             let proof = all_preimages.join(",");
+                                                                                            let merchant_proofs = proofs_by_merchant(&merchant_payments.read());
                                                                                             let shipping = if address.is_empty() {
                                                                                                 None
                                                                                             } else {
                                                                                                 Some(address.clone())
                                                                                             };
-                                                                                            match create_shop_order(
-                                                                                                    items,
-                                                                                                    shipping,
-                                                                                                    None,
-                                                                                                    "lightning",
-                                                                                                    &proof,
-                                                                                                )
+                                                                                            match create_shop_order_with_proofs(items, shipping, None, "lightning", &proof, merchant_proofs)
                                                                                                 .await
                                                                                             {
                                                                                                 Ok(id) => {

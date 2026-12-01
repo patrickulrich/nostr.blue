@@ -219,6 +219,43 @@ pub async fn enqueue(
     queue_id
 }
 
+/// Metadata key marking a queued event whose delivery is STRICT-TARGET:
+/// it is sent to exactly `target_relays` (after connecting any that are not
+/// in the pool) and to nothing else. There is no WRITE-relay fallback and no
+/// broadcast, so a failure to reach a target is reported, never papered over
+/// by disclosing the event elsewhere.
+pub const STRICT_TARGET: &str = "strict_target";
+
+/// Enqueue `event` for delivery to exactly `relays` and nothing else.
+///
+/// For events whose audience must be bounded: a NIP-59 gift wrap names its
+/// recipient in its `p` tag, so broadcasting it to every write relay tells
+/// every one of them who is talking to whom. Delivery connects relays that
+/// are not in the pool yet. An empty `relays` is refused: a strict send with
+/// no target has nowhere to go, and silently widening it is exactly what
+/// this function exists to prevent.
+pub async fn enqueue_targeted(
+    event: nostr::event::Event,
+    event_type: QueueEventType,
+    relays: Vec<String>,
+    mut metadata: HashMap<String, String>,
+) -> StdResult<String, String> {
+    let relays: Vec<String> = relays
+        .into_iter()
+        .filter(|url| !url.trim().is_empty())
+        .collect();
+    if relays.is_empty() {
+        return Err("No relay to deliver this event to".to_string());
+    }
+    metadata.insert(STRICT_TARGET.to_string(), "1".to_string());
+    let outcome = enqueue_inner(event, event_type, Some(relays), metadata).await;
+    let queue_id = match outcome {
+        EnqueueOutcome::Queued(id) | EnqueueOutcome::Superseded(id) => id,
+    };
+    kick_processor();
+    Ok(queue_id)
+}
+
 /// Enqueue `event` and return the `EventId` that will be published: the
 /// event's own id, or — when a newer version of the same replaceable event
 /// is already queued — that version's id.

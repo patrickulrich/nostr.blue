@@ -122,13 +122,45 @@ async fn recipient_inbox_relays_from_indexers(
     }
 }
 
-/// Whether the recipient has published a DM inbox list (NIP-17 kind 10050).
-async fn recipient_has_inbox_relays(
+/// The NIP-17 inbox relays of `pk`, for callers outside this module that
+/// need to target a gift wrap (marketplace orders).
+pub async fn inbox_relay_urls_for(
     client: &nostr_sdk::client::Client,
-    recipient_pk: PublicKey,
-) -> bool {
-    !recipient_inbox_relays(client, recipient_pk).await.is_empty()
+    pk: nostr::key::PublicKey,
+) -> Vec<nostr::types::url::RelayUrl> {
+    recipient_inbox_relays(client, pk).await
 }
+
+/// Relay URLs as strings, for `publish_queue::enqueue_targeted`.
+fn relay_urls(relays: &[nostr::types::url::RelayUrl]) -> Vec<String> {
+    relays.iter().map(|url| url.as_str().to_string()).collect()
+}
+
+/// The signed-in user's own inbox relays (their NIP-17 kind-10050 list),
+/// falling back to their NIP-65 write relays when they publish no inbox
+/// list — the sender's copy of a private message still needs a home.
+async fn own_inbox_relay_urls(client: &nostr_sdk::client::Client) -> Vec<String> {
+    let Ok(me) = nostr_client::get_cached_pubkey() else {
+        return Vec::new();
+    };
+    let inbox = recipient_inbox_relays(client, me).await;
+    if !inbox.is_empty() {
+        return relay_urls(&inbox);
+    }
+    crate::stores::relay::nip65::USER_RELAY_METADATA
+        .peek()
+        .as_ref()
+        .map(|metadata| {
+            metadata
+                .relays
+                .iter()
+                .filter(|relay| relay.write)
+                .map(|relay| relay.url.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Clear DM caches (called on logout/account switch)
 pub fn clear_caches() {
     CONVERSATIONS.read().data().write().clear();
@@ -610,12 +642,23 @@ pub async fn send_dm(recipient_pubkey: String, content: String) -> Result<Publis
         recipient_pubkey
     );
     nostr_client::ensure_relays_ready(&client).await;
-    let has_inbox_relays = recipient_has_inbox_relays(&client, recipient_pk).await;
-    if !has_inbox_relays {
+    // NIP-17: a gift wrap goes ONLY to the recipient's inbox relays and the
+    // sender's own — never broadcast, which would tell every write relay
+    // who is talking to whom.
+    let receiver_urls = relay_urls(&recipient_inbox_relays(&client, recipient_pk).await);
+    if receiver_urls.is_empty() {
         return Err(
             "Recipient has no inbox relays configured (NIP-17 kind 10050). \
                    They may not be able to receive private messages. \
                    Ask them to set up inbox relays in their Nostr client."
+                .to_string(),
+        );
+    }
+    let own_urls = own_inbox_relay_urls(&client).await;
+    if own_urls.is_empty() {
+        return Err(
+            "You have no inbox relays configured (NIP-17 kind 10050), so your copy of \
+             the message cannot be stored. Set inbox relays in Settings → Relays."
                 .to_string(),
         );
     }
@@ -640,19 +683,23 @@ pub async fn send_dm(recipient_pubkey: String, content: String) -> Result<Publis
         .await
         .map_err(|e| format!("Failed to create sender gift wrap: {}", e))?;
     let receiver_event_id = receiver_gift_wrap.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         receiver_gift_wrap,
         crate::stores::publish_queue::types::QueueEventType::DirectMessage,
-        None,
+        receiver_urls,
         std::collections::HashMap::new(),
-    ).await;
-    crate::stores::publish_queue::enqueue(
+    )
+    .await
+    .map_err(|e| format!("Could not queue the message for the recipient: {e}"))?;
+    crate::stores::publish_queue::enqueue_targeted(
         sender_gift_wrap,
         crate::stores::publish_queue::types::QueueEventType::DirectMessage,
-        None,
+        own_urls,
         std::collections::HashMap::new(),
-    ).await;
-    log::info!("DM enqueued: {}", receiver_event_id);
+    )
+    .await
+    .map_err(|e| format!("Could not queue your copy of the message: {e}"))?;
+    log::info!("DM enqueued to inbox relays: {}", receiver_event_id);
     if let Err(e) = init_dms().await {
         log::error!(
             "Failed to refresh DM conversations after sending message: {}",
@@ -688,8 +735,8 @@ pub async fn send_dm_with_temporary_keys(
         .map_err(|e| format!("Invalid recipient pubkey: {}", e))?;
 
     nostr_client::ensure_relays_ready(&client).await;
-    let has_inbox_relays = recipient_has_inbox_relays(&client, recipient_pk).await;
-    if !has_inbox_relays {
+    let receiver_urls = relay_urls(&recipient_inbox_relays(&client, recipient_pk).await);
+    if receiver_urls.is_empty() {
         return Err(
             "Recipient has no inbox relays configured (NIP-17 kind 10050). \
                    They may not be able to receive private messages."
@@ -726,13 +773,15 @@ pub async fn send_dm_with_temporary_keys(
     };
 
     let receiver_event_id = receiver_gift_wrap.id.to_hex();
-    crate::stores::publish_queue::enqueue(
+    crate::stores::publish_queue::enqueue_targeted(
         receiver_gift_wrap,
         crate::stores::publish_queue::types::QueueEventType::DirectMessage,
-        None,
+        receiver_urls,
         std::collections::HashMap::new(),
-    ).await;
-    log::info!("Temporary-key DM enqueued: {}", receiver_event_id);
+    )
+    .await
+    .map_err(|e| format!("Could not queue the message: {e}"))?;
+    log::info!("Temporary-key DM enqueued to inbox relays: {}", receiver_event_id);
     Ok(PublishResult {
         event_id: receiver_event_id,
         queue_id: None,

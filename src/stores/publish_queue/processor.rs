@@ -40,6 +40,25 @@ async fn send_routed(
     skip_local_save: bool,
     send_timeout: std::time::Duration,
 ) -> std::result::Result<nostr_sdk::client::SendEventOutput, String> {
+    // Strict-target: exactly the queued relays, connecting any that are not
+    // in the pool yet. No WRITE fallback, no broadcast. A strict event with
+    // no parsable target is refused before anything is sent.
+    let strict_targets: Option<Vec<nostr::types::url::RelayUrl>> =
+        if event.metadata.get(super::STRICT_TARGET).map(String::as_str) == Some("1") {
+            let targets: Vec<nostr::types::url::RelayUrl> = event
+                .target_relays
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+                .collect();
+            if targets.is_empty() {
+                return Err("Strict-target event has no valid target relay".to_string());
+            }
+            Some(targets)
+        } else {
+            None
+        };
     let inner = async {
         let current_write: Vec<nostr::types::url::RelayUrl> = client
             .relays()
@@ -49,7 +68,19 @@ async fn send_routed(
             .cloned()
             .collect();
         let mut sender = client.send_event(event_obj);
-        if let Some(ref urls) = event.target_relays {
+        if let Some(targets) = &strict_targets {
+            crate::stores::relay::coverage::connect_ephemeral_relays(
+                client,
+                &targets.iter().map(|t| t.as_str().to_string()).collect::<Vec<_>>(),
+            )
+            .await;
+            log::info!(
+                "[PQ] Strict-target send of {} to {} relays",
+                event.event_id,
+                targets.len()
+            );
+            sender = sender.to(targets.clone());
+        } else if let Some(ref urls) = event.target_relays {
             let pool_urls: Vec<nostr::types::url::RelayUrl> = urls
                 .iter()
                 .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
@@ -312,6 +343,23 @@ pub async fn process_once() -> Result<(), String> {
                 continue;
             }
         };
+
+        // A gift wrap names its recipient in its `p` tag. One queued without
+        // explicit target relays would be broadcast to every write relay,
+        // telling each of them who is talking to whom. It is never sent:
+        // callers resolve the recipient's inbox relays and target them
+        // (`enqueue_targeted`).
+        if event_obj.kind == nostr::event::Kind::GiftWrap && event.target_relays.is_none() {
+            let msg = "Gift wrap queued without target relays; not broadcast (recipient                        inbox relays could not be resolved)"
+                .to_string();
+            log::error!("[PQ] {} ({})", msg, event.event_id);
+            set_status(&event.id, QueueEventStatus::Failed { error: msg.clone() }).await;
+            super::push_notice(super::PublishNotice::Failed {
+                label: "Private message".to_string(),
+                error: msg,
+            });
+            continue;
+        }
 
         // First attempt with the SDK defaults (event saved into the local
         // DB before broadcasting). Corruption-class failures escalate below.
