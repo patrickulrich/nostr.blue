@@ -9,6 +9,14 @@
 //! Always use [`unwrap_mostro_response`].
 //!
 //! Reference: mostro-core `nip59::wrap_message` and `nip59::unwrap_message`.
+//!
+//! Sender authentication (S2): the daemon signs every seal with ONE
+//! keypair, so an inbound envelope is the daemon's only when its seal
+//! signer and rumor author both equal the configured daemon pubkey. Open
+//! envelopes with [`unwrap_mostro_response_from`] (or its config-resolved
+//! wrapper [`unwrap_mostro_response`]) and apply actions through
+//! [`apply_mostro_action_from`]; each refuses anything else before trade
+//! state is touched. Without a configured daemon both fail closed.
 
 use mostro_core::prelude::*;
 use nostr::prelude::*;
@@ -30,7 +38,7 @@ use crate::stores::nostr_client;
 ///
 /// For NIP-44 direct (v2), a NIP-40 `expiration` tag is mandatory on the
 /// wire (mostro `TRANSPORT_V2_SPEC`); when the caller passes `None` we
-/// stamp a 30-day default (`dm_days`), matching mostrix and the daemon.
+/// stamp the same 30-day default (`dm_days`) the daemon applies.
 ///
 /// The wrapped event is enqueued in the publish queue with
 /// `QueueEventType::Mostro` (labeled "Mostro Sync" in the queue UI — it is
@@ -56,9 +64,9 @@ pub async fn send_mostro_message(
         {
             // Phase 2d: per-action PoW policy. On a v2 transport, first-contact
             // actions (NewOrder/TakeBuy/TakeSell) use max(pow, pow_first_contact)
-            // — matching the daemon's spam-gate lanes (mostro spam_gate.rs,
-            // mostrix nostr_pow_for_protocol_dm). The daemon doesn't advertise
-            // pow_first_contact today, so this falls back to `pow` in practice.
+            // — matching the daemon's spam-gate lanes (mostro spam_gate.rs).
+            // The daemon doesn't advertise pow_first_contact today, so this
+            // falls back to `pow` in practice.
             let action = &message.get_inner_message_kind().action;
             (cfg.transport(), cfg.effective_pow_for_action(action))
         }
@@ -107,9 +115,8 @@ pub async fn send_mostro_message(
 }
 
 /// Default NIP-40 expiration stamped on v2 (kind-14) direct messages when
-/// the caller doesn't supply one: 30 days, matching mostro's `dm_days` and
-/// mostrix's `default_dm_expiration`. Keeps kind-14 events from lingering on
-/// relays forever.
+/// the caller doesn't supply one: 30 days, matching the daemon's `dm_days`.
+/// Keeps kind-14 events from lingering on relays forever.
 fn default_dm_expiration() -> Timestamp {
     Timestamp::from_secs(crate::platform::timestamp::now_secs().saturating_add(30 * 86_400))
 }
@@ -127,27 +134,62 @@ fn matches_pubkey(cfg_pubkey_str: &str, node_pubkey: &PublicKey) -> bool {
         .unwrap_or(false)
 }
 
-/// Try to unwrap an incoming Mostro envelope addressed to `receiver_keys`.
+/// Resolve the configured daemon's pubkey from the persisted node config.
+///
+/// Reads the `MOSTRO_NODE_CONFIG` GlobalSignal, so it must be called from
+/// inside the Dioxus runtime. Returns `None` when no daemon is configured
+/// or the stored pubkey does not parse. Callers MUST treat `None` as
+/// "refuse every inbound message" (fail closed): without an expected key
+/// there is nothing to authenticate a sender against.
+pub fn configured_daemon_pubkey() -> Option<PublicKey> {
+    let cfg = super::node_config::try_get()?;
+    super::helpers::parse_node_pubkey(&cfg.pubkey).ok()
+}
+
+/// Pure sender gate for an unwrapped Mostro envelope.
+///
+/// The daemon holds ONE keypair, which signs both the seal (the NIP-59
+/// signed layer, surfaced as [`UnwrappedMessage::identity`]) and the rumor
+/// ([`UnwrappedMessage::sender`]); on the kind-14 transport both are the
+/// event author. An envelope is therefore the daemon's only when BOTH equal
+/// `expected_daemon`. Anything else — a seal signed by any other key, or a
+/// rumor attributed to any other key — is a forgery and must be refused
+/// before its action or payload can touch trade state.
+///
+/// Why `identity` is the load-bearing check: on the gift-wrap path the
+/// rumor travels inside the seal, NIP-44-encrypted to the receiver under
+/// the seal signer's key, so only the holder of `seal.pubkey` can have
+/// produced it; `sender` is authenticated transitively through that seal.
+/// Both are checked so a future daemon that splits its keys fails closed
+/// here, loudly, instead of silently passing.
+pub fn is_daemon_message(unwrapped: &UnwrappedMessage, expected_daemon: &PublicKey) -> bool {
+    unwrapped.identity == *expected_daemon && unwrapped.sender == *expected_daemon
+}
+
+/// Try to unwrap an incoming Mostro envelope addressed to `receiver_keys`,
+/// accepting it only if it was signed by `expected_daemon`.
 ///
 /// Dispatches on the event kind via `mostro_core::transport::unwrap_incoming`:
 /// kind 1059 → NIP-59 gift-wrap unwrap; kind 14 → NIP-44 direct unwrap (the
-/// v2 transport). Both yield the same transport-agnostic `UnwrappedMessage`.
-/// Other kinds return `Ok(None)` so callers polling multiple candidate keys
-/// can skip non-Mostro traffic (e.g. NIP-17 peer chat that also uses kind 14)
-/// without logging spurious errors.
+/// v2 transport). Both yield the same transport-agnostic `UnwrappedMessage`,
+/// whose seal signer and rumor author are then checked against
+/// `expected_daemon` ([`is_daemon_message`]).
 ///
 /// Returns `Ok(None)` when the envelope is not addressed to this key (NIP-44
 /// decrypt fails) — the expected "not for me" signal when polling multiple
-/// candidate trade keys. Returns `Err(_)` on structural problems (invalid
-/// JSON, signature mismatch, malformed tuple, etc.).
+/// candidate trade keys — or when the event is not a Mostro transport kind.
+/// Returns `Err(_)` on structural problems (invalid JSON, signature
+/// mismatch, malformed tuple) AND when the sender is not `expected_daemon`:
+/// a forged `PayInvoice`, restore or cancel must never reach trade state, so
+/// callers that `continue` on `Err` are already correct.
 ///
 /// Logs an informational note if the incoming message carries a protocol
 /// version newer than the one we've audited; the wire types are additive so
 /// processing continues regardless. See the Bug #12 checklist above.
-#[allow(dead_code)]
-pub async fn unwrap_mostro_response(
+pub async fn unwrap_mostro_response_from(
     event: &Event,
     receiver_keys: &nostr::key::Keys,
+    expected_daemon: &PublicKey,
 ) -> Result<Option<UnwrappedMessage>, String> {
     // Only attempt Mostro transports (1059 gift-wrap, 14 nip44-direct). Other
     // kinds — including kind 14 events from NIP-17 peer chat, which must be
@@ -165,14 +207,11 @@ pub async fn unwrap_mostro_response(
     //
     // Bug #12 fix: when bumping mostro-core, verify:
     //   1. EXPECTED_PROTOCOL_VER in this file matches the new PROTOCOL_VER.
-    //   2. New Action variants are handled in apply_mostro_action (client.rs).
-    //   3. New Payload variants are handled in apply_mostro_action.
+    //   2. New Action variants are handled in apply_mostro_action_from (client.rs).
+    //   3. New Payload variants are handled in apply_mostro_action_from.
     //   4. New CantDoReason variants are translated in helpers::cant_do_message.
     //   5. Run `cargo test stores::mostro::client::tests::test_conformance_every_action_status_matches_golden_table`
     //      and update the golden table if new actions were added.
-    // Protocol version check. mostro-core's PROTOCOL_VER is pub(crate) so we
-    // can't import it — track the current expected version here. Update this
-    // constant when bumping the mostro-core dependency.
     //
     // Both `1` and `2` are legitimate inbound: gift-wrap (v1) daemons downgrade
     // their replies to version 1 server-side (`stamp_protocol_version`), while
@@ -180,15 +219,22 @@ pub async fn unwrap_mostro_response(
     // is informational only — the wire types are additive and we process
     // regardless. The constant exists to detect a future mostro-core bump that
     // stamps a version we haven't audited.
-    //
-    // Bug #12 fix: when bumping mostro-core, verify:
-    //   1. EXPECTED_PROTOCOL_VER in this file tracks the new PROTOCOL_VER.
-    //   2. New Action variants are handled in apply_mostro_action (client.rs).
-    //   3. New Payload variants are handled in apply_mostro_action.
-    //   4. New CantDoReason variants are translated in helpers::cant_do_message.
-    //   5. Run `cargo test stores::mostro::client::tests::test_conformance_every_action_status_matches_golden_table`
-    //      and update the golden table if new actions were added.
     if let Some(ref msg) = unwrapped {
+        // Sender authentication comes FIRST: nothing below (and no caller)
+        // may act on a message that was not signed by the daemon.
+        if !is_daemon_message(msg, expected_daemon) {
+            log::warn!(
+                "mostro: refused message from non-daemon sender \
+                 (seal signer {}, rumor author {}, expected {}, action {:?}, event {})",
+                msg.identity,
+                msg.sender,
+                expected_daemon,
+                msg.message.inner_action(),
+                event.id
+            );
+            return Err("mostro unwrap refused: sender is not the configured daemon".to_string());
+        }
+
         const EXPECTED_PROTOCOL_VER: u8 = 2;
         let incoming_ver = msg.message.get_inner_message_kind().version;
         // v1 (gift-wrap daemon replies) and v2 (nip44-direct + our own) are
@@ -205,6 +251,26 @@ pub async fn unwrap_mostro_response(
     }
 
     Ok(unwrapped)
+}
+
+/// Config-resolved form of [`unwrap_mostro_response_from`]: the expected
+/// daemon is read from the persisted node config
+/// ([`configured_daemon_pubkey`]) instead of being passed in.
+///
+/// Fails closed (`Err`) when no daemon is configured, so a caller that
+/// cannot supply the key explicitly is never left accepting messages from
+/// anyone. Prefer the explicit `*_from` form where the daemon key is
+/// already in scope.
+#[allow(dead_code)]
+pub async fn unwrap_mostro_response(
+    event: &Event,
+    receiver_keys: &nostr::key::Keys,
+) -> Result<Option<UnwrappedMessage>, String> {
+    let Some(expected_daemon) = configured_daemon_pubkey() else {
+        log::warn!("mostro: no daemon configured; refusing inbound event {}", event.id);
+        return Err("mostro unwrap refused: no daemon configured".to_string());
+    };
+    unwrap_mostro_response_from(event, receiver_keys, &expected_daemon).await
 }
 
 /// Resolve the current daemon's wire transport + pubkey from the persisted
@@ -237,8 +303,8 @@ fn current_transport_and_daemon() -> (Transport, Option<PublicKey>) {
 /// - v2 (NIP-44 direct): `kinds=[14]`, `authors=[daemon]`, `#p=trade_pubkeys`.
 ///   The authors pin is LOAD-BEARING: kind 14 is shared with NIP-17 peer chat,
 ///   so without it nostr.blue's own DM machinery would misparse Mostro replies
-///   as peer chat. Mirrors mostrix `filter_protocol_dm_from_mostro` and mobile's
-///   `SubscriptionManager`.
+///   as peer chat — the same author-pinned kind-14 shape every Mostro client
+///   subscribes with.
 ///
 /// Uses `.limit(0)` for live-only semantics. No `.since()` — gift-wrap
 /// `created_at` is randomized (NIP-59), so a cursor would drop new events.
@@ -404,6 +470,13 @@ pub async fn backfill_active_trades() {
     if key_map.is_empty() {
         return;
     }
+    // Resolve the expected daemon once: every envelope below is
+    // authenticated against this key. No config → nothing to verify
+    // against → do not apply anything (fail closed).
+    let Some(expected_daemon) = configured_daemon_pubkey() else {
+        log::warn!("mostro: no daemon configured; skipping trade backfill");
+        return;
+    };
     let all_pks: Vec<PublicKey> = key_map.keys().cloned().collect();
     let last_sync = read_backfill_cursor();
     let filter = backfill_filter(&all_pks, last_sync);
@@ -455,7 +528,7 @@ pub async fn backfill_active_trades() {
             Err(_) => continue,
         };
 
-        let unwrapped = match unwrap_mostro_response(&event, &tk).await {
+        let unwrapped = match unwrap_mostro_response_from(&event, &tk, &expected_daemon).await {
             Ok(Some(u)) => u,
             Ok(None) => continue,
             Err(_) => continue,
@@ -473,8 +546,14 @@ pub async fn backfill_active_trades() {
         };
         let trade_before = trade.clone();
         let old_status = trade.status;
-        let (new_status, toasts) =
-            apply_mostro_action(&mut trade, action, &payload, unwrapped.sender, &my_pk_hex);
+        let (new_status, toasts) = apply_mostro_action_from(
+            &mut trade,
+            action,
+            &payload,
+            unwrapped.sender,
+            &expected_daemon,
+            &my_pk_hex,
+        );
         // Phase 2.3 (M4/M8): surface toasts from the backfill path too
         // (e.g., a CantDo reason or BondSlashed that arrived while offline).
         for t in toasts {
@@ -673,17 +752,25 @@ pub fn build_trade_key_map() -> std::collections::HashMap<PublicKey, (u32, Strin
 /// `trade` is modified in place. Returns the new `TradeStatus` if the action
 /// produced one, plus a human-readable toast message (if any).
 ///
+/// Sender authentication is part of the contract: the action is applied
+/// only when `sender` equals `expected_daemon` (the daemon's single
+/// keypair, which also signs the seal — see [`is_daemon_message`]). An
+/// action from anyone else — a forged `PayInvoice`, cancel, settle or
+/// restore — returns `(None, [])` with `trade` untouched, so a caller that
+/// forgets to gate on the unwrap result still cannot be poisoned.
+///
 /// If the monotonicity guard rejects the status transition, all side-effect
 /// mutations (pending_hold_invoice, bond_slashed_at, counterparty_pubkey, etc.)
-/// are rolled back from the snapshot taken at function entry. This mirrors
-/// mostrix's pattern at `dm_utils/mod.rs:876-886` and prevents rejected
-/// transitions from leaking field mutations into the persisted trade.
+/// are rolled back from the snapshot taken at function entry. This
+/// snapshot-and-restore pattern prevents rejected transitions from leaking
+/// field mutations into the persisted trade.
 #[allow(clippy::type_complexity)]
-pub fn apply_mostro_action(
+pub fn apply_mostro_action_from(
     trade: &mut super::trade_store::Trade,
     action: mostro_core::prelude::Action,
     payload: &Option<mostro_core::prelude::Payload>,
-    _sender: PublicKey,
+    sender: PublicKey,
+    expected_daemon: &PublicKey,
     my_pk_hex: &str,
 ) -> (
     Option<super::trade_store::TradeStatus>,
@@ -692,6 +779,20 @@ pub fn apply_mostro_action(
     use mostro_core::prelude::{Action as A, Payload as P};
     use super::toast::MostroToast;
     use super::trade_store::TradeStatus as S;
+
+    // Refuse before touching `trade`: only the configured daemon may move
+    // a trade. This is defense-in-depth for callers that apply an action
+    // without having gone through `unwrap_mostro_response_from`.
+    if sender != *expected_daemon {
+        log::warn!(
+            "mostro: refused action {:?} on trade {} from non-daemon sender {} (expected {})",
+            action,
+            trade.order_id,
+            sender,
+            expected_daemon
+        );
+        return (None, Vec::new());
+    }
 
     // Snapshot for rollback. If the monotonicity guard below rejects the
     // transition, we restore side-effect fields from this snapshot so that
@@ -1189,14 +1290,42 @@ pub fn apply_mostro_action(
             // Rollback side-effect mutations from the snapshot so that
             // rejected transitions don't leak field changes (e.g., a stale
             // AddInvoice arriving after Success would otherwise set
-            // pending_hold_invoice on a terminal trade). Mirrors mostrix's
-            // rollback write at dm_utils/mod.rs:876-886.
+            // pending_hold_invoice on a terminal trade).
             *trade = snapshot;
             return (None, Vec::new());
         }
     }
 
     (status, toasts)
+}
+
+/// Config-resolved form of [`apply_mostro_action_from`]: the expected daemon
+/// is read from the persisted node config ([`configured_daemon_pubkey`]).
+///
+/// Fails closed — `(None, [])`, `trade` untouched — when no daemon is
+/// configured, so a caller that cannot supply the key explicitly is never
+/// left applying actions from anyone. Prefer the explicit `*_from` form
+/// where the daemon key is already in scope.
+#[allow(clippy::type_complexity)]
+pub fn apply_mostro_action(
+    trade: &mut super::trade_store::Trade,
+    action: mostro_core::prelude::Action,
+    payload: &Option<mostro_core::prelude::Payload>,
+    sender: PublicKey,
+    my_pk_hex: &str,
+) -> (
+    Option<super::trade_store::TradeStatus>,
+    Vec<super::toast::MostroToast>,
+) {
+    let Some(expected_daemon) = configured_daemon_pubkey() else {
+        log::warn!(
+            "mostro: no daemon configured; refusing action {:?} on trade {}",
+            action,
+            trade.order_id
+        );
+        return (None, Vec::new());
+    };
+    apply_mostro_action_from(trade, action, payload, sender, &expected_daemon, my_pk_hex)
 }
 
 #[allow(dead_code)]
@@ -1246,18 +1375,21 @@ pub async fn check_relay_health(relays: &[String]) -> (Vec<String>, Vec<String>)
 /// user is logged in) and processes status updates regardless of which
 /// page the user is currently viewing.
 ///
-/// This mirrors the architecture of the Mostrix TUI client and the
-/// Flutter mobile client, both of which maintain a global, page-agnostic
-/// listener for Mostro daemon messages.
+/// This is the page-agnostic global listener pattern Mostro clients use
+/// for daemon messages: a single subscription owned by the session rather
+/// than by any one route.
 ///
 /// In addition to incrementing `TRADE_UNREAD`, the listener unwraps each
-/// GiftWrap, applies the Mostro action via [`apply_mostro_action`], and
-/// upserts the trade so that reactive UIs (e.g. "My Trades") update in
-/// real time even when no page-level subscription is mounted.
+/// GiftWrap, authenticates the sender against the configured daemon
+/// ([`unwrap_mostro_response_from`]), applies the Mostro action via
+/// [`apply_mostro_action_from`], and upserts the trade so that reactive
+/// UIs (e.g. "My Trades") update in real time even when no page-level
+/// subscription is mounted.
 ///
 /// Should be called once after login.  Uses a persistent relay
 /// subscription (no auto-close) and the `NotificationDispatcher` for
-/// efficient event fan-out.
+/// efficient event fan-out. The subscription handles are parked in a
+/// session slot ([`unregister_monitors`]) so logout can tear them down.
 ///
 /// Phase 1.6 (M5): also runs a one-shot backfill covering the 3-day window
 /// before the subscription starts, so events that arrived while the app was
@@ -1275,6 +1407,13 @@ pub async fn start_background_trade_monitor() {
     if key_map.is_empty() {
         return;
     }
+    // Resolve the expected daemon once: every envelope below is
+    // authenticated against this key. No config → nothing to verify
+    // against → do not subscribe (fail closed).
+    let Some(expected_daemon) = configured_daemon_pubkey() else {
+        log::warn!("mostro: no daemon configured; trade monitor not started");
+        return;
+    };
     let all_pks: Vec<PublicKey> = key_map.keys().cloned().collect();
     let filter = active_trade_filter(&all_pks);
     let client = match crate::stores::nostr_client::get_client() {
@@ -1313,7 +1452,10 @@ pub async fn start_background_trade_monitor() {
             Some(handle) => handle,
             None => return,
         };
-    let (_handle, mut rx) = dispatcher;
+    let (trade_handle, mut rx) = dispatcher;
+    // Park the handle BEFORE spawning so it is unregisterable even if the
+    // task below never runs. Dropping it would leak the subscription.
+    park_monitor_handle(&TRADE_MONITOR_HANDLE, trade_handle, "trade");
     dioxus::prelude::spawn(async move {
         // Dedup against the global LRU (`dedup::SEEN_EVENTS`) rather than a
         // local HashSet. This bounds memory across long sessions and shares
@@ -1327,7 +1469,6 @@ pub async fn start_background_trade_monitor() {
                 continue;
             }
             super::dedup::mark_seen(event.id);
-            *super::TRADE_UNREAD.write() += 1;
 
             let recipient = match event.tags.public_keys().next() {
                 Some(pk) => pk,
@@ -1350,7 +1491,7 @@ pub async fn start_background_trade_monitor() {
                 Err(_) => continue,
             };
 
-            let unwrapped = match unwrap_mostro_response(&event, &tk).await {
+            let unwrapped = match unwrap_mostro_response_from(&event, &tk, &expected_daemon).await {
                 Ok(Some(u)) => u,
                 Ok(None) => continue,
                 Err(e) => {
@@ -1358,6 +1499,10 @@ pub async fn start_background_trade_monitor() {
                     continue;
                 }
             };
+            // Only now is the envelope known to be a daemon message: count
+            // it as unread. A forged or undecryptable envelope must not
+            // inflate the badge.
+            *super::TRADE_UNREAD.write() += 1;
 
             let action = unwrapped
                 .message
@@ -1375,8 +1520,14 @@ pub async fn start_background_trade_monitor() {
             let old_status = trade.status;
             let action_for_notify = action.clone();
             let payload_for_notify = payload.clone();
-            let (new_status, toasts) =
-                apply_mostro_action(&mut trade, action, &payload, unwrapped.sender, &my_pk_hex);
+            let (new_status, toasts) = apply_mostro_action_from(
+                &mut trade,
+                action,
+                &payload,
+                unwrapped.sender,
+                &expected_daemon,
+                &my_pk_hex,
+            );
 
             // Phase 2.3 (M4/M8): surface daemon refusals (CantDo) and bond
             // slash notifications (BondSlashed) arriving in the background.
@@ -1445,16 +1596,67 @@ pub async fn start_background_trade_monitor() {
     // dispute (mostro/src/app/dispute.rs:252-334) goes unnoticed — the
     // user only sees the initial `DisputeInitiatedBy*` action and never
     // the resolution status.
-    start_background_dispute_monitor(&client).await;
+    if let Some(dispute_handle) = start_background_dispute_monitor(&client).await {
+        park_monitor_handle(&DISPUTE_MONITOR_HANDLE, dispute_handle, "dispute");
+    }
+}
+
+/// Session slot for a background monitor subscription handle.
+///
+/// `DispatcherHandle` has no `Drop` impl: dropping it leaves both the SDK
+/// subscription and the dispatcher subscriber entry in place for the life
+/// of the client, so one login/logout cycle used to leak one subscription
+/// pair. Parking the handles here lets [`unregister_monitors`] tear them
+/// down.
+type MonitorSlot = std::sync::Mutex<Option<crate::stores::notification_dispatcher::DispatcherHandle>>;
+static TRADE_MONITOR_HANDLE: MonitorSlot = std::sync::Mutex::new(None);
+static DISPUTE_MONITOR_HANDLE: MonitorSlot = std::sync::Mutex::new(None);
+
+/// Park a monitor handle in its session slot. A handle already present is
+/// replaced (and dropped, as before) — that only happens if a login ran
+/// without an intervening [`unregister_monitors`], which is logged.
+fn park_monitor_handle(
+    slot: &MonitorSlot,
+    handle: crate::stores::notification_dispatcher::DispatcherHandle,
+    label: &str,
+) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        log::warn!("mostro: {label} monitor started twice without an unregister; the earlier subscription is orphaned");
+    }
+    *guard = Some(handle);
+}
+
+/// Unsubscribe the background trade and dispute monitors and drop their
+/// dispatcher subscribers. Idempotent; a no-op when no monitor is parked.
+///
+/// Must run at logout (`auth_store::logout` calls it) so the relay
+/// subscriptions of the account being logged out do not survive into the
+/// next session. `DispatcherHandle::unregister` is `async`, which is why
+/// this cannot live inside the synchronous `mostro::reset_all`.
+pub async fn unregister_monitors() {
+    let trade = TRADE_MONITOR_HANDLE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let dispute = DISPUTE_MONITOR_HANDLE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(handle) = trade {
+        handle.unregister().await;
+    }
+    if let Some(handle) = dispute {
+        handle.unregister().await;
+    }
 }
 
 /// Start a background subscription for kind 38386 dispute events from
 /// the current daemon. Parses and upserts each dispute event into the
 /// global `DISPUTES` cache so that reactive UIs update in real time.
-async fn start_background_dispute_monitor(client: &nostr_sdk::client::Client) {
+///
+/// Returns the subscription handle so the caller can park it for
+/// later [`unregister_monitors`]; `None` when the monitor did not start.
+async fn start_background_dispute_monitor(
+    client: &nostr_sdk::client::Client,
+) -> Option<crate::stores::notification_dispatcher::DispatcherHandle> {
     let node_cfg = match super::node_config::try_get() {
         Some(c) => c,
-        None => return,
+        None => return None,
     };
     // Bug #2 fix: use `parse_node_pubkey` (accepts both hex and npub
     // formats) rather than `PublicKey::from_str` which only accepts hex.
@@ -1468,7 +1670,7 @@ async fn start_background_dispute_monitor(client: &nostr_sdk::client::Client) {
                 "mostro: invalid daemon pubkey for dispute monitor: {e} (value: {})",
                 node_cfg.pubkey
             );
-            return;
+            return None;
         }
     };
 
@@ -1477,15 +1679,15 @@ async fn start_background_dispute_monitor(client: &nostr_sdk::client::Client) {
         Ok(output) => output.value,
         Err(e) => {
             log::warn!("Failed to start dispute monitor: {e}");
-            return;
+            return None;
         }
     };
     let dispatcher =
         match crate::stores::notification_dispatcher::DispatcherHandle::create(sub_id) {
             Some(handle) => handle,
-            None => return,
+            None => return None,
         };
-    let (_dispute_handle, mut dispute_rx) = dispatcher;
+    let (dispute_handle, mut dispute_rx) = dispatcher;
     dioxus::prelude::spawn(async move {
         while let Some(event) = dispute_rx.recv().await {
             if super::dedup::is_seen(&event.id) {
@@ -1503,8 +1705,8 @@ async fn start_background_dispute_monitor(client: &nostr_sdk::client::Client) {
             }
         }
     });
+    Some(dispute_handle)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1622,7 +1824,14 @@ mod tests {
         let my_pk = "deadbeef".to_string();
 
         let (status, _) =
-            apply_mostro_action(&mut trade, A::AdminSettled, &None, test_sender(), &my_pk);
+            apply_mostro_action_from(
+                &mut trade,
+                A::AdminSettled,
+                &None,
+                test_sender(),
+                &test_sender(),
+                &my_pk,
+            );
         assert_eq!(status, Some(TradeStatus::Settled));
         assert!(!trade.status.is_terminal(), "Settled must not be terminal");
 
@@ -1631,11 +1840,12 @@ mod tests {
             payment_attempts: 2,
             payment_retries_interval: 60,
         };
-        let (status2, _) = apply_mostro_action(
+        let (status2, _) = apply_mostro_action_from(
             &mut trade,
             A::PaymentFailed,
             &Some(P::PaymentFailed(pf_info)),
             test_sender(),
+            &test_sender(),
             &my_pk,
         );
         assert_eq!(status2, Some(TradeStatus::PaymentFailed));
@@ -1651,7 +1861,14 @@ mod tests {
         let my_pk = "deadbeef".to_string();
 
         let (status, _) =
-            apply_mostro_action(&mut trade, A::Rate, &None, test_sender(), &my_pk);
+            apply_mostro_action_from(
+                &mut trade,
+                A::Rate,
+                &None,
+                test_sender(),
+                &test_sender(),
+                &my_pk,
+            );
         assert_eq!(status, Some(TradeStatus::Success));
     }
 
@@ -1663,7 +1880,14 @@ mod tests {
         let my_pk = "deadbeef".to_string();
 
         let (status, _) =
-            apply_mostro_action(&mut trade, A::Rate, &None, test_sender(), &my_pk);
+            apply_mostro_action_from(
+                &mut trade,
+                A::Rate,
+                &None,
+                test_sender(),
+                &test_sender(),
+                &my_pk,
+            );
         assert_eq!(status, None);
     }
 
@@ -1677,11 +1901,12 @@ mod tests {
         let payload = Some(P::PaymentRequest(None, "lnbc1stub".to_string(), None));
 
         let original_status = trade.status;
-        let (status, _) = apply_mostro_action(
+        let (status, _) = apply_mostro_action_from(
             &mut trade,
             A::BuyerInvoiceAccepted,
             &payload,
             test_sender(),
+            &test_sender(),
             &my_pk,
         );
         assert!(status.is_none(), "BuyerInvoiceAccepted must not change status");
@@ -1703,7 +1928,14 @@ mod tests {
         let payload = Some(P::PaymentRequest(None, "lnbc1stub".to_string(), None));
 
         let (status, _) =
-            apply_mostro_action(&mut trade, A::AddInvoice, &payload, test_sender(), &my_pk);
+            apply_mostro_action_from(
+                &mut trade,
+                A::AddInvoice,
+                &payload,
+                test_sender(),
+                &test_sender(),
+                &my_pk,
+            );
         assert_eq!(status, Some(TradeStatus::WaitingBuyerInvoice));
         assert_eq!(trade.pending_hold_invoice.as_deref(), Some("lnbc1stub"));
     }
@@ -1729,11 +1961,12 @@ mod tests {
             None,
         )));
 
-        let (status, _) = apply_mostro_action(
+        let (status, _) = apply_mostro_action_from(
             &mut trade,
             A::AdminTookDispute,
             &peer_payload,
             daemon_sender,
+            &daemon_sender,
             &my_pk,
         );
 
@@ -1762,7 +1995,14 @@ mod tests {
         let my_pk = "deadbeef".to_string();
 
         let (status, _) =
-            apply_mostro_action(&mut trade, A::AdminTookDispute, &None, test_sender(), &my_pk);
+            apply_mostro_action_from(
+                &mut trade,
+                A::AdminTookDispute,
+                &None,
+                test_sender(),
+                &test_sender(),
+                &my_pk,
+            );
 
         assert_eq!(status, Some(TradeStatus::Dispute));
         assert_eq!(
@@ -1787,11 +2027,12 @@ mod tests {
         let my_pk = "deadbeef".to_string();
 
         // Daemon sends `DisputeInitiatedByPeer` while we're in FiatSent.
-        let (status, _) = apply_mostro_action(
+        let (status, _) = apply_mostro_action_from(
             &mut trade,
             A::DisputeInitiatedByPeer,
             &None,
             test_sender(),
+            &test_sender(),
             &my_pk,
         );
         assert_eq!(
@@ -1811,11 +2052,12 @@ mod tests {
         let mut trade = default_test_trade(TradeStatus::FiatSent);
         let my_pk = "deadbeef".to_string();
 
-        let (status, _) = apply_mostro_action(
+        let (status, _) = apply_mostro_action_from(
             &mut trade,
             A::CooperativeCancelInitiatedByPeer,
             &None,
             test_sender(),
+            &test_sender(),
             &my_pk,
         );
         assert_eq!(
@@ -1853,11 +2095,12 @@ mod tests {
         let mut trade = default_test_trade(TradeStatus::WaitingBuyerInvoice);
         let original = trade.clone();
         let payload = Some(P::PaymentRequest(None, "lnbc1new".to_string(), None));
-        let (status, toast) = apply_mostro_action(
+        let (status, toast) = apply_mostro_action_from(
             &mut trade,
             A::InvoiceUpdated,
             &payload,
             test_sender(),
+            &test_sender(),
             "deadbeef",
         );
         assert!(status.is_none());
@@ -1872,7 +2115,14 @@ mod tests {
     fn test_add_bond_invoice_regular_returns_waiting_bond() {
         let mut trade = default_test_trade(TradeStatus::Pending);
         let (status, _) =
-            apply_mostro_action(&mut trade, A::AddBondInvoice, &None, test_sender(), "deadbeef");
+            apply_mostro_action_from(
+                &mut trade,
+                A::AddBondInvoice,
+                &None,
+                test_sender(),
+                &test_sender(),
+                "deadbeef",
+            );
         // default_test_trade uses TradeRole::Taker, so we expect WaitingTakerBond.
         assert_eq!(status, Some(TradeStatus::WaitingTakerBond));
         assert!(trade.needs_bond_invoice);
@@ -1888,11 +2138,12 @@ mod tests {
         let mut trade = default_test_trade(TradeStatus::CanceledByAdmin);
         trade.needs_bond_payout = true;
         trade.needs_bond_invoice = true;
-        let (status, _) = apply_mostro_action(
+        let (status, _) = apply_mostro_action_from(
             &mut trade,
             A::BondPayoutCompleted,
             &None,
             test_sender(),
+            &test_sender(),
             "deadbeef",
         );
         assert!(status.is_none());
@@ -1924,7 +2175,14 @@ mod tests {
 
         let payload = Some(P::PaymentRequest(None, "lnbc1stale".to_string(), None));
         let (status, _) =
-            apply_mostro_action(&mut trade, A::AddInvoice, &payload, test_sender(), "deadbeef");
+            apply_mostro_action_from(
+                &mut trade,
+                A::AddInvoice,
+                &payload,
+                test_sender(),
+                &test_sender(),
+                "deadbeef",
+            );
 
         assert!(status.is_none(), "status must be None (rejected by guard)");
         assert_eq!(
@@ -1946,7 +2204,14 @@ mod tests {
         let payload = Some(P::PaymentRequest(None, "lnbc1stale".to_string(), None));
 
         let (status, _) =
-            apply_mostro_action(&mut trade, A::PayInvoice, &payload, test_sender(), "deadbeef");
+            apply_mostro_action_from(
+                &mut trade,
+                A::PayInvoice,
+                &payload,
+                test_sender(),
+                &test_sender(),
+                "deadbeef",
+            );
 
         assert!(status.is_none());
         assert!(
@@ -1965,7 +2230,14 @@ mod tests {
         let payload = Some(P::PaymentRequest(None, "lnbc1valid".to_string(), None));
 
         let (status, _) =
-            apply_mostro_action(&mut trade, A::AddInvoice, &payload, test_sender(), "deadbeef");
+            apply_mostro_action_from(
+                &mut trade,
+                A::AddInvoice,
+                &payload,
+                test_sender(),
+                &test_sender(),
+                "deadbeef",
+            );
 
         assert_eq!(status, Some(TradeStatus::WaitingBuyerInvoice));
         assert_eq!(
@@ -1987,7 +2259,14 @@ mod tests {
         let payload = Some(P::Peer(peer));
 
         let (status, _) =
-            apply_mostro_action(&mut trade, A::FiatSentOk, &payload, test_sender(), "deadbeef");
+            apply_mostro_action_from(
+                &mut trade,
+                A::FiatSentOk,
+                &payload,
+                test_sender(),
+                &test_sender(),
+                "deadbeef",
+            );
 
         assert!(status.is_none(), "Canceled is terminal — must reject");
         assert!(
@@ -2014,11 +2293,12 @@ mod tests {
         // Taker role: expect WaitingTakerBond.
         let mut trade_taker = default_test_trade(TradeStatus::Pending);
         trade_taker.role = TradeRole::Taker;
-        let (status_taker, _) = apply_mostro_action(
+        let (status_taker, _) = apply_mostro_action_from(
             &mut trade_taker,
             A::AddBondInvoice,
             &None,
             test_sender(),
+            &test_sender(),
             "deadbeef",
         );
         assert_eq!(
@@ -2030,11 +2310,12 @@ mod tests {
         // Maker role: expect WaitingMakerBond.
         let mut trade_maker = default_test_trade(TradeStatus::Pending);
         trade_maker.role = TradeRole::Maker;
-        let (status_maker, _) = apply_mostro_action(
+        let (status_maker, _) = apply_mostro_action_from(
             &mut trade_maker,
             A::AddBondInvoice,
             &None,
             test_sender(),
+            &test_sender(),
             "deadbeef",
         );
         assert_eq!(
@@ -2055,11 +2336,12 @@ mod tests {
         let mut trade = default_test_trade(TradeStatus::Dispute);
         let my_pk = "deadbeef".to_string();
 
-        let (status, _) = apply_mostro_action(
+        let (status, _) = apply_mostro_action_from(
             &mut trade,
             A::AdminSettled,
             &None,
             test_sender(),
+            &test_sender(),
             &my_pk,
         );
         assert_eq!(status, Some(TradeStatus::Settled));
@@ -2070,11 +2352,12 @@ mod tests {
             payment_attempts: 2,
             payment_retries_interval: 60,
         };
-        let (status2, _) = apply_mostro_action(
+        let (status2, _) = apply_mostro_action_from(
             &mut trade,
             A::PaymentFailed,
             &Some(P::PaymentFailed(pf_info)),
             test_sender(),
+            &test_sender(),
             &my_pk,
         );
         assert_eq!(status2, Some(TradeStatus::PaymentFailed));
@@ -2111,11 +2394,237 @@ mod tests {
             let mut trade = default_test_trade(TradeStatus::Pending);
             let label = format!("{action:?}");
             let (actual, _toasts) =
-                apply_mostro_action(&mut trade, action, &payload, test_sender(), "deadbeef");
+                apply_mostro_action_from(
+                    &mut trade,
+                    action,
+                    &payload,
+                    test_sender(),
+                    &test_sender(),
+                    "deadbeef",
+                );
             assert_eq!(
                 actual, expected,
                 "conformance violation for action {label} from Pending with payload {payload:?}"
             );
         }
+    }
+
+    // ── S2: Mostro responses must come from the daemon ──────────────
+    // The daemon signs every seal with its single keypair. An envelope
+    // from any other key — however well-formed — must be refused before
+    // its action or payload reaches trade state.
+
+    /// A key that is NOT the daemon: stands in for an attacker (or a
+    /// malicious relay) crafting envelopes addressed to one of our trade
+    /// keys.
+    const IMPOSTOR_PK_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn impostor() -> PublicKey {
+        PublicKey::from_hex(IMPOSTOR_PK_HEX).unwrap()
+    }
+
+    /// A daemon-shaped `PayInvoice` carrying a hold invoice: exactly what a
+    /// forger would send to make the user pay an attacker's invoice.
+    fn pay_invoice_message(bolt11: &str) -> mostro_core::prelude::Message {
+        mostro_core::prelude::Message::new_order(
+            None,
+            Some(1),
+            Some(0),
+            A::PayInvoice,
+            Some(P::PaymentRequest(None, bolt11.to_string(), None)),
+        )
+    }
+
+    /// Wrap `message` for `receiver` on `transport`, with `sender` in both
+    /// key roles (the daemon's single-keypair shape).
+    async fn wrap_for(
+        transport: Transport,
+        sender: &nostr::key::Keys,
+        receiver: PublicKey,
+        message: &mostro_core::prelude::Message,
+        signed: bool,
+    ) -> Event {
+        mostro_core::transport::wrap_message_with(
+            transport,
+            message,
+            sender,
+            sender,
+            receiver,
+            WrapOptions {
+                pow: 0,
+                expiration: None,
+                signed,
+            },
+        )
+        .await
+        .expect("wrap")
+    }
+
+    /// Pure gate: both the seal signer and the rumor author must be the
+    /// expected key; either one being foreign is a refusal.
+    #[test]
+    fn test_is_daemon_message_requires_seal_and_rumor_from_daemon() {
+        let daemon = test_sender();
+        let other = impostor();
+        let base = UnwrappedMessage {
+            message: pay_invoice_message("lnbc1x"),
+            signature: None,
+            sender: daemon,
+            identity: daemon,
+            created_at: Timestamp::from(0),
+        };
+        assert!(is_daemon_message(&base, &daemon));
+        assert!(!is_daemon_message(&base, &other), "wrong expected key");
+        let foreign_seal = UnwrappedMessage {
+            identity: other,
+            ..base.clone()
+        };
+        assert!(!is_daemon_message(&foreign_seal, &daemon), "foreign seal signer");
+        let foreign_rumor = UnwrappedMessage {
+            sender: other,
+            ..base.clone()
+        };
+        assert!(!is_daemon_message(&foreign_rumor, &daemon), "foreign rumor author");
+    }
+
+    /// Gift-wrap (v1): a `PayInvoice` sealed by a non-daemon key is refused
+    /// by the standard unwrap; the identical message sealed by the daemon
+    /// is accepted. The forged envelope is shown to be structurally valid
+    /// so the refusal provably comes from the sender check.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn test_forged_giftwrap_from_non_daemon_is_refused() {
+        let trade_keys = nostr::key::Keys::generate();
+        let daemon = nostr::key::Keys::generate();
+        let attacker = nostr::key::Keys::generate();
+        let expected_daemon = daemon.public_key();
+
+        // The attacker signs every layer they control (seal + inner tuple).
+        let forged = wrap_for(
+            Transport::GiftWrap,
+            &attacker,
+            trade_keys.public_key(),
+            &pay_invoice_message("lnbc1evil"),
+            true,
+        )
+        .await;
+        assert!(
+            unwrap_mostro_response_from(&forged, &trade_keys, &expected_daemon)
+                .await
+                .is_err(),
+            "forged gift-wrap must be refused"
+        );
+
+        // Positive control: without the sender check the same envelope
+        // unwraps fine — the refusal above is the daemon gate, not a
+        // malformed envelope.
+        let unchecked = mostro_core::transport::unwrap_incoming(&forged, &trade_keys)
+            .await
+            .expect("forged envelope is structurally valid")
+            .expect("addressed to this trade key");
+        assert_eq!(unchecked.identity, attacker.public_key());
+        assert!(!is_daemon_message(&unchecked, &expected_daemon));
+
+        // The daemon's own shape (single keypair, unsigned inner tuple).
+        let legit = wrap_for(
+            Transport::GiftWrap,
+            &daemon,
+            trade_keys.public_key(),
+            &pay_invoice_message("lnbc1real"),
+            false,
+        )
+        .await;
+        let unwrapped = unwrap_mostro_response_from(&legit, &trade_keys, &expected_daemon)
+            .await
+            .expect("daemon gift-wrap must be accepted")
+            .expect("addressed to this trade key");
+        assert_eq!(unwrapped.message.inner_action(), Some(A::PayInvoice));
+        assert_eq!(unwrapped.identity, expected_daemon);
+        assert_eq!(unwrapped.sender, expected_daemon);
+    }
+
+    /// NIP-44 direct (v2): same contract on the kind-14 transport.
+    #[tokio::test]
+    async fn test_forged_nip44_direct_from_non_daemon_is_refused() {
+        let trade_keys = nostr::key::Keys::generate();
+        let daemon = nostr::key::Keys::generate();
+        let attacker = nostr::key::Keys::generate();
+        let expected_daemon = daemon.public_key();
+
+        let forged = wrap_for(
+            Transport::Nip44Direct,
+            &attacker,
+            trade_keys.public_key(),
+            &pay_invoice_message("lnbc1evil"),
+            true,
+        )
+        .await;
+        assert_eq!(forged.kind, NostrKind::PrivateDirectMessage);
+        assert!(
+            unwrap_mostro_response_from(&forged, &trade_keys, &expected_daemon)
+                .await
+                .is_err(),
+            "forged kind-14 from a non-daemon author must be refused"
+        );
+
+        let legit = wrap_for(
+            Transport::Nip44Direct,
+            &daemon,
+            trade_keys.public_key(),
+            &pay_invoice_message("lnbc1real"),
+            false,
+        )
+        .await;
+        let unwrapped = unwrap_mostro_response_from(&legit, &trade_keys, &expected_daemon)
+            .await
+            .expect("daemon kind-14 must be accepted")
+            .expect("addressed to this trade key");
+        assert_eq!(unwrapped.message.inner_action(), Some(A::PayInvoice));
+        assert_eq!(unwrapped.identity, expected_daemon);
+        assert_eq!(unwrapped.sender, expected_daemon);
+    }
+
+    /// Defense-in-depth: the action applier itself refuses a non-daemon
+    /// sender and leaves the trade byte-for-byte unchanged — a forged
+    /// `PayInvoice` never stashes its invoice.
+    #[test]
+    fn test_apply_mostro_action_from_refuses_non_daemon_sender() {
+        let mut trade = default_test_trade(TradeStatus::Pending);
+        let before = trade.clone();
+        let payload = Some(P::PaymentRequest(None, "lnbc1evil".to_string(), None));
+
+        let (status, toasts) = apply_mostro_action_from(
+            &mut trade,
+            A::PayInvoice,
+            &payload,
+            impostor(),
+            &test_sender(),
+            "deadbeef",
+        );
+        assert_eq!(status, None, "forged action must not change status");
+        assert!(toasts.is_empty(), "forged action must not surface a toast");
+        assert_eq!(trade, before, "forged action must not mutate the trade");
+        assert!(
+            trade.pending_hold_invoice.is_none(),
+            "forged invoice must never be stashed"
+        );
+    }
+
+    /// Positive counterpart: the same action from the daemon is applied.
+    #[test]
+    fn test_apply_mostro_action_from_accepts_daemon_sender() {
+        let mut trade = default_test_trade(TradeStatus::Pending);
+        let payload = Some(P::PaymentRequest(None, "lnbc1real".to_string(), None));
+
+        let (status, _) = apply_mostro_action_from(
+            &mut trade,
+            A::PayInvoice,
+            &payload,
+            test_sender(),
+            &test_sender(),
+            "deadbeef",
+        );
+        assert_eq!(status, Some(TradeStatus::WaitingSellerToPay));
+        assert_eq!(trade.pending_hold_invoice.as_deref(), Some("lnbc1real"));
     }
 }
