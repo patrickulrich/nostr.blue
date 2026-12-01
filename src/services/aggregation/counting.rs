@@ -2,7 +2,9 @@ use super::*;
 
 use crate::stores::nostr_client::{fetch_events_from_connected_relays_with_client, get_client};
 use crate::stores::signer::SIGNER_INFO;
-use crate::utils::bolt11::parse_bolt11_amount;
+use crate::services::payments::lnurl::{self, LnurlPubkeyLookup};
+use crate::utils::nips::nip57_verify::{self, VerifiedZap, ZapError, ZapExpectation};
+use futures::FutureExt;
 use dioxus::prelude::ReadableExt;
 use futures::join;
 use instant::{Duration, Instant};
@@ -593,6 +595,7 @@ async fn fetch_zap_receipt_counts(
         None,
     )
     .await?;
+    prime_zap_recipient_keys(&events).await;
     let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
         .read()
         .as_ref()
@@ -600,15 +603,12 @@ async fn fetch_zap_receipt_counts(
     let mut counts = InteractionCounts::default();
 
     for event in events {
-        counts.zaps += 1;
-        if let Some(amount) = extract_zap_amount(&event) {
-            counts.zap_amount_sats += amount;
-        }
-        if let Some(sender) = extract_zap_sender(&event) {
-            if current_user_pk
-                .map(|pk| sender == pk.to_hex())
-                .unwrap_or(false)
-            {
+        // Only receipts whose zap request references this note count.
+        // Only receipts whose zap request references this note count.
+        if let Some(zap) = verified_zap(&event, Some(event_id)) {
+            counts.zaps += 1;
+            counts.zap_amount_sats += zap.amount_sats();
+            if current_user_pk == zap.sender {
                 counts.user_zapped = Some(true);
             }
         }
@@ -983,6 +983,9 @@ async fn fetch_interaction_counts_batch_with_limits(
         "Processing {} total interaction events (DB + relay, deduplicated)",
         events.len()
     );
+    // Zap receipts can only be verified once their recipients' LNURL
+    // provider keys are known: resolve them before counting.
+    prime_zap_recipient_keys(&events).await;
     let edit_events: Vec<Event> = events
         .iter()
         .filter(|e| e.kind.as_u16() == 1010)
@@ -1445,106 +1448,95 @@ fn apply_count_for_reference(
         }
         Kind::ZapReceipt => {
             counts.zaps += 1;
-            if let Some(amount) = extract_zap_amount(event) {
-                counts.zap_amount_sats += amount;
-            }
-            if extract_zap_sender(event).is_some_and(|sender| {
-                current_user_pk.is_some_and(|pk| sender == pk.to_hex())
-            }) {
-                counts.user_zapped = Some(true);
+            // The receipt's zap request must reference the note being counted.
+            let target = EventId::parse(event_key).ok();
+            if let Some(zap) = verified_zap(event, target.as_ref()) {
+                counts.zap_amount_sats += zap.amount_sats();
+                if zap.sender.is_some_and(|sender| current_user_pk == Some(sender)) {
+                    counts.user_zapped = Some(true);
+                }
+            } else {
+                // Still warm the recipient's provider key so the next
+                // evaluation can count this receipt.
+                if let Some(recipient) = nip57_verify::zap_receipt_recipient(event) {
+                    lnurl::request_lnurl_pubkey_resolution(&recipient);
+                }
             }
         }
         _ => {}
     }
 }
 
-/// Extract the zap sender's pubkey from a zap receipt event (kind 9735)
+/// Verify a kind-9735 zap receipt and return its bound data, or `None` when
+/// it does not verify (see `utils::nips::nip57_verify`).
 ///
-/// Checks uppercase `P` tag first (standard), then falls back to
-/// parsing the `description` tag JSON for the `pubkey` field.
-pub(super) fn extract_zap_sender(event: &Event) -> Option<String> {
-    // Try uppercase P tag first (zap sender)
-    if let Some(sender) = event.tags.iter().find_map(|tag| {
-        let slice = tag.as_slice();
-        if slice.len() >= 2 && slice.first()?.as_str() == "P" {
-            Some(slice.get(1)?.as_str().to_string())
-        } else {
+/// The shared entry point for every synchronous consumer of zap receipts
+/// (counting, notifications, zap goals, pin boards, search engagement):
+/// receipt data is remote input, and the amount and the zapper are only
+/// taken from a receipt whose invoice matches its zap request and which is
+/// signed by the recipient's LNURL provider. When `target` is given the
+/// request must reference that note.
+///
+/// A receipt whose recipient is not resolved yet is rejected and the
+/// provider key is looked up in the background so the next evaluation can
+/// accept it; reactive callers should read
+/// [`crate::services::payments::lnurl::LNURL_PUBKEY_VERSION`] to re-run when
+/// a key becomes known. A receipt is never accepted unverified.
+pub fn verified_zap(event: &Event, target: Option<&EventId>) -> Option<VerifiedZap> {
+    let expected = ZapExpectation {
+        target_event: target,
+        target_pubkey: None,
+    };
+    match nip57_verify::verify_zap_receipt(event, &expected) {
+        Ok(zap) => Some(zap),
+        Err(ZapError::UnboundSigner) => {
+            if let Some(recipient) = nip57_verify::zap_receipt_recipient(event) {
+                lnurl::request_lnurl_pubkey_resolution(&recipient);
+            }
             None
         }
-    }) {
-        return Some(sender);
+        Err(_) => None,
     }
-    // Fall back to description tag JSON pubkey
-    event.tags.iter().find_map(|tag| {
-        let slice = tag.as_slice();
-        if slice.first()?.as_str() == "description" {
-            let zap_request_json = slice.get(1)?.as_str();
-            if let Ok(zap_request) = serde_json::from_str::<serde_json::Value>(zap_request_json) {
-                return zap_request
-                    .get("pubkey")
-                    .and_then(|p| p.as_str())
-                    .map(|s| s.to_string());
-            }
-        }
-        None
-    })
 }
 
-/// Extract zap amount in satoshis from a zap event (kind 9735)
+/// The zap amount in whole satoshis from a verified kind-9735 receipt.
+///
+/// `None` when the receipt does not verify. The bolt11 invoice is the only
+/// source of the amount; the former fallback that read `amount` out of the
+/// receipt's `description` JSON let a forged receipt inflate any total.
 pub fn extract_zap_amount(event: &Event) -> Option<u64> {
-    if let Some(bolt11_tag) = event.tags.iter().find(|tag| {
-        tag.as_slice()
-            .first()
-            .map(|k| k.as_str() == "bolt11")
-            .unwrap_or(false)
-    }) {
-        if let Some(bolt11) = bolt11_tag.as_slice().get(1) {
-            if let Some(amount) = parse_bolt11_amount(bolt11.as_str()) {
-                return Some(amount);
-            }
-        }
-    }
-    if let Some(description_tag) = event.tags.iter().find(|tag| {
-        tag.as_slice()
-            .first()
-            .map(|k| k.as_str() == "description")
-            .unwrap_or(false)
-    }) {
-        if let Some(desc) = description_tag.as_slice().get(1) {
-            return parse_amount_from_description(desc.as_str());
-        }
-    }
-    None
+    verified_zap(event, None).map(|zap| zap.amount_sats())
 }
 
-/// Parse amount from zap request description
-pub(super) fn parse_amount_from_description(description: &str) -> Option<u64> {
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(description) {
-        if let Some(tags) = json.get("tags").and_then(|t| t.as_array()) {
-            for tag in tags {
-                if let Some(tag_vals) = tag.as_array() {
-                    if tag_vals.first().and_then(|v| v.as_str()) == Some("amount") {
-                        if let Some(amount_str) = tag_vals.get(1).and_then(|v| v.as_str()) {
-                            if let Ok(millisats) = amount_str.parse::<u64>() {
-                                return Some(millisats / 1000);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(amount) = json.get("amount") {
-            if let Some(amount_str) = amount.as_str() {
-                if let Ok(millisats) = amount_str.parse::<u64>() {
-                    return Some(millisats / 1000);
-                }
-            } else if let Some(amount_num) = amount.as_u64() {
-                return Some(amount_num / 1000);
-            }
-        }
+/// Resolve the LNURL provider keys of every zap recipient in `events` before
+/// the receipts are counted, so they can be verified in this pass. Bounded:
+/// the wait ends after `LNURL_KEY_PRIME_BUDGET` regardless of how many
+/// recipients remain unresolved (their receipts then stay uncounted until
+/// the keys are cached, and the lookup continues in the background).
+pub async fn prime_zap_recipient_keys(events: &[Event]) {
+    let mut recipients: Vec<nostr::key::PublicKey> = events
+        .iter()
+        .filter(|event| event.kind == Kind::ZapReceipt)
+        .filter_map(nip57_verify::zap_receipt_recipient)
+        .collect();
+    recipients.sort();
+    recipients.dedup();
+    let pending: Vec<nostr::key::PublicKey> = recipients
+        .into_iter()
+        .filter(|recipient| !matches!(lnurl::cached_lnurl_pubkey(recipient), LnurlPubkeyLookup::Known(_)))
+        .collect();
+    if pending.is_empty() {
+        return;
     }
-    None
+    let lookups = futures::future::join_all(pending.iter().map(lnurl::resolve_lnurl_pubkey)).fuse();
+    tokio::pin!(lookups);
+    let budget = crate::platform::timer::sleep(LNURL_KEY_PRIME_BUDGET).fuse();
+    tokio::pin!(budget);
+    futures::future::select(lookups, budget).await;
 }
+
+/// How long a count fetch waits for provider-key lookups before counting.
+const LNURL_KEY_PRIME_BUDGET: Duration = Duration::from_secs(3);
 
 /// Fetch interaction counts for a time range (useful for trending/popular feeds)
 ///
@@ -1631,6 +1623,7 @@ pub async fn fetch_local_db_counts(
     let quote_events: Vec<Event> = quotes
         .map(|e| e.into_iter().collect())
         .unwrap_or_default();
+    prime_zap_recipient_keys(&events).await;
 
     let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
         .read()
@@ -1727,6 +1720,7 @@ pub async fn fetch_trending_interactions(
     )
     .await
     .map_err(|e| format!("Failed to fetch trending interactions: {}", e))?;
+    prime_zap_recipient_keys(&events).await;
     let mut counts_map: HashMap<String, InteractionCounts> = HashMap::new();
     let empty_filter = std::collections::HashSet::new();
     for event in events {
@@ -1743,9 +1737,13 @@ pub async fn fetch_trending_interactions(
             }
             Kind::Repost | Kind::GenericRepost => counts.reposts += 1,
             Kind::ZapReceipt => {
-                counts.zaps += 1;
-                if let Some(amount) = extract_zap_amount(&event) {
-                    counts.zap_amount_sats += amount;
+                // Only receipts whose zap request references this note count.
+                match verified_zap(&event, Some(&referenced_event_id)) {
+                    Some(zap) => {
+                        counts.zaps += 1;
+                        counts.zap_amount_sats += zap.amount_sats();
+                    }
+                    None => continue,
                 }
             }
             _ => {}

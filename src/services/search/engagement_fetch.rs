@@ -1,5 +1,5 @@
 use crate::stores::nostr_client::NOSTR_CLIENT;
-use crate::utils::bolt11::parse_bolt11_amount;
+use crate::services::aggregation::{prime_zap_recipient_keys, verified_zap};
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
 use std::collections::HashMap;
@@ -54,6 +54,9 @@ pub async fn fetch_engagement(
         .await
         {
             Ok(events) => {
+                // Zap receipts can only be verified once their recipients'
+                // LNURL provider keys are known: resolve them before counting.
+                prime_zap_recipient_keys(&events).await;
                 for event in events {
                     let target_id = extract_e_tag_event_id(&event);
                     if let Some(target_id) = target_id {
@@ -61,8 +64,12 @@ pub async fn fetch_engagement(
                             match event.kind.as_u16() {
                                 7 => data.reaction_count += 1,
                                 6 => data.repost_count += 1,
+                                // Only a verified receipt whose zap request
+                                // references this note contributes to the total.
                                 9735 => {
-                                    data.zap_total_msat += extract_zap_amount(&event);
+                                    if let Some(zap) = verified_zap(&event, Some(&target_id)) {
+                                        data.zap_total_msat += zap.amount_msats;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -99,22 +106,3 @@ fn extract_e_tag_event_id(event: &Event) -> Option<EventId> {
     None
 }
 
-fn extract_zap_amount(event: &Event) -> u64 {
-    for tag in event.tags.iter() {
-        if tag.kind() == "bolt11" {
-            if let Some(invoice) = tag.content() {
-                return parse_bolt11_amount(invoice)
-                    .and_then(|sats| sats.checked_mul(1000))
-                    .unwrap_or(0);
-            }
-        }
-        if tag.kind() == "amount" {
-            if let Some(amount_str) = tag.content() {
-                if let Ok(msat) = amount_str.parse::<u64>() {
-                    return msat;
-                }
-            }
-        }
-    }
-    0
-}

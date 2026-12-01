@@ -20,11 +20,6 @@ pub fn parse_bolt11(invoice: &str) -> Result<ParsedBolt11, String> {
     })
 }
 
-pub fn parse_bolt11_amount(bolt11: &str) -> Option<u64> {
-    let parsed: Bolt11Invoice = bolt11.parse().ok()?;
-    parsed.amount_milli_satoshis().map(|msats| msats.div_ceil(1000))
-}
-
 pub fn parse_bolt11_amount_msats(bolt11: &str) -> Option<u64> {
     let parsed: Bolt11Invoice = bolt11.parse().ok()?;
     parsed.amount_milli_satoshis()

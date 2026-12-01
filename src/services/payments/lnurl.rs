@@ -3,6 +3,7 @@ use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip57::ZapRequestData;
 use nostr_sdk::prelude::{Event, EventBuilder, EventId, IntoEventBuilder, PublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use url::Url;
 /// LNURL Pay Response
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -383,6 +384,195 @@ pub async fn check_lud16_reachable(lud16: &str) -> Result<(), String> {
     fetch_lnurl_pay_info_simple(&url).await.map_err(|e| e.to_string())?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// LNURL provider keys for zap-receipt verification (NIP-57)
+// ---------------------------------------------------------------------------
+//
+// A kind-9735 zap receipt is only trustworthy when it is signed by the
+// zapped profile's LNURL provider (`nostrPubkey` in that provider's pay
+// metadata). The verifier in `utils::nips::nip57_verify` runs synchronously
+// inside relay-stream tasks and render paths, so it reads this plain
+// process-wide cache; the cache is filled asynchronously because resolving a
+// key needs the recipient's kind-0 `lud16`/`lud06` plus one HTTP round trip.
+
+/// Positive and definitive-negative resolutions are kept as long as the
+/// NIP-05 status cache.
+const LNURL_PUBKEY_TTL: std::time::Duration = std::time::Duration::from_secs(8 * 60 * 60);
+/// A failed resolution (profile not cached yet, transport error) is retried
+/// sooner so receipts start counting as soon as the data is available.
+const LNURL_PUBKEY_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LnurlPubkeyState {
+    /// Resolved from the provider's pay metadata. `None` means the recipient
+    /// has no LNURL or their provider publishes no `nostrPubkey`: no receipt
+    /// can then be valid for this recipient.
+    Provider(Option<PublicKey>),
+    /// Resolution attempted and failed; eligible for another attempt after
+    /// [`LNURL_PUBKEY_RETRY`].
+    Unresolved,
+}
+
+struct LnurlNostrPubkeyEntry {
+    state: LnurlPubkeyState,
+    checked_at: std::time::Instant,
+}
+
+/// Outcome of a provider-key lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LnurlPubkeyLookup {
+    /// Resolved: `Some(key)` when the provider publishes a `nostrPubkey`,
+    /// `None` when it does not.
+    Known(Option<PublicKey>),
+    /// Not resolved yet.
+    Unknown,
+}
+
+static LNURL_PUBKEY_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<PublicKey, LnurlNostrPubkeyEntry>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// Recipients with a resolution attempt in flight (deduplicates callers).
+static LNURL_PUBKEY_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<HashSet<PublicKey>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn entry_is_fresh(entry: &LnurlNostrPubkeyEntry) -> bool {
+    let ttl = match entry.state {
+        LnurlPubkeyState::Provider(_) => LNURL_PUBKEY_TTL,
+        LnurlPubkeyState::Unresolved => LNURL_PUBKEY_RETRY,
+    };
+    entry.checked_at.elapsed() < ttl
+}
+
+/// Synchronous lookup used by the zap-receipt verifier.
+pub fn cached_lnurl_pubkey(recipient: &PublicKey) -> LnurlPubkeyLookup {
+    match lock(&LNURL_PUBKEY_CACHE).get(recipient) {
+        Some(entry) if entry_is_fresh(entry) => match entry.state {
+            LnurlPubkeyState::Provider(key) => LnurlPubkeyLookup::Known(key),
+            LnurlPubkeyState::Unresolved => LnurlPubkeyLookup::Unknown,
+        },
+        _ => LnurlPubkeyLookup::Unknown,
+    }
+}
+
+/// True when `recipient` has no fresh resolution and no attempt in flight.
+fn resolution_due(recipient: &PublicKey) -> bool {
+    if lock(&LNURL_PUBKEY_IN_FLIGHT).contains(recipient) {
+        return false;
+    }
+    match lock(&LNURL_PUBKEY_CACHE).get(recipient) {
+        Some(entry) => !entry_is_fresh(entry),
+        None => true,
+    }
+}
+
+fn begin_resolution(recipient: &PublicKey) -> bool {
+    lock(&LNURL_PUBKEY_IN_FLIGHT).insert(*recipient)
+}
+
+fn finish_resolution(recipient: &PublicKey, state: LnurlPubkeyState) {
+    lock(&LNURL_PUBKEY_CACHE).insert(
+        *recipient,
+        LnurlNostrPubkeyEntry {
+            state,
+            checked_at: std::time::Instant::now(),
+        },
+    );
+    lock(&LNURL_PUBKEY_IN_FLIGHT).remove(recipient);
+}
+
+/// One fetch attempt for `recipient`'s provider key.
+async fn fetch_provider_key(recipient: &PublicKey) -> LnurlPubkeyState {
+    let hex = recipient.to_hex();
+    let metadata = match crate::stores::profiles::get_profile(&hex) {
+        Some(metadata) => metadata,
+        None => {
+            // Ask the profile pipeline for the kind-0 so the next attempt
+            // (triggered by the next receipt for this recipient) can succeed.
+            crate::stores::profiles::queue_profile_request(hex);
+            return LnurlPubkeyState::Unresolved;
+        }
+    };
+    let lud16 = metadata.lud16.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let lud06 = metadata.lud06.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if lud16.is_none() && lud06.is_none() {
+        // No LNURL at all: nothing can issue a valid receipt for this profile.
+        return LnurlPubkeyState::Provider(None);
+    }
+    match get_lnurl_pay_info(lud16, lud06).await {
+        Ok(info) => LnurlPubkeyState::Provider(
+            info.nostr_pubkey
+                .as_deref()
+                .and_then(|key| PublicKey::parse(key).ok()),
+        ),
+        Err(e) => {
+            log::debug!("LNURL provider key lookup failed for {hex}: {e}");
+            LnurlPubkeyState::Unresolved
+        }
+    }
+}
+
+/// Resolve `recipient`'s provider key unless it is already cached. At most
+/// one attempt is made per call; concurrent callers for the same recipient
+/// collapse into the first attempt.
+pub async fn resolve_lnurl_pubkey(recipient: &PublicKey) -> LnurlPubkeyLookup {
+    if let known @ LnurlPubkeyLookup::Known(_) = cached_lnurl_pubkey(recipient) {
+        return known;
+    }
+    if begin_resolution(recipient) {
+        let state = fetch_provider_key(recipient).await;
+        finish_resolution(recipient, state);
+    }
+    cached_lnurl_pubkey(recipient)
+}
+
+/// Schedule a background resolution for synchronous callers (the live
+/// relay stream and display paths). Deduplicated and rate-limited by
+/// [`LNURL_PUBKEY_RETRY`]; bumps [`LNURL_PUBKEY_VERSION`] when a key
+/// becomes known so reactive display paths can re-evaluate their receipts.
+pub fn request_lnurl_pubkey_resolution(recipient: &PublicKey) {
+    if !resolution_due(recipient) {
+        return;
+    }
+    let recipient = *recipient;
+    crate::platform::spawn::spawn_forever_catch_unwind("lnurl_pubkey_resolution", async move {
+        let before = cached_lnurl_pubkey(&recipient);
+        let after = resolve_lnurl_pubkey(&recipient).await;
+        if before != after {
+            *LNURL_PUBKEY_VERSION.write() += 1;
+        }
+    });
+}
+
+/// Seed the cache with a known provider key (or a definitive `None`).
+/// Test-only: production code fills the cache through
+/// [`resolve_lnurl_pubkey`].
+#[cfg(test)]
+pub(crate) fn remember_lnurl_pubkey_for_tests(recipient: PublicKey, key: Option<PublicKey>) {
+    lock(&LNURL_PUBKEY_CACHE).insert(
+        recipient,
+        LnurlNostrPubkeyEntry {
+            state: LnurlPubkeyState::Provider(key),
+            checked_at: std::time::Instant::now(),
+        },
+    );
+}
+
+/// Drop a recipient's cache entry. Test-only.
+#[cfg(test)]
+pub(crate) fn forget_lnurl_pubkey_for_tests(recipient: &PublicKey) {
+    lock(&LNURL_PUBKEY_CACHE).remove(recipient);
+}
+
+/// Bumped whenever a provider key becomes known. Display paths that verify
+/// receipts synchronously read this so a receipt that was pending resolution
+/// is re-evaluated once its recipient's key is cached.
+pub static LNURL_PUBKEY_VERSION: dioxus::prelude::GlobalSignal<u64> =
+    dioxus::prelude::Signal::global(|| 0);
 
 #[cfg(test)]
 mod callback_url_tests {

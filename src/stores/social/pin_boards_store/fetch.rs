@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::aggregation::{prime_zap_recipient_keys, verified_zap};
 
 /// Determine the accurate content type for a pin by fetching the referenced event.
 /// This is needed because Kind 30023 can be either an article or a recipe (identified by `nostrcooking` tag).
@@ -435,14 +436,19 @@ pub async fn fetch_pinboard_zaps(a_tag: &str) -> std::result::Result<Vec<BoardZa
     )
     .await
     .map_err(|e| format!("Failed to fetch zaps: {}", e))?;
+    // Zap receipts are remote input: only receipts that verify (invoice
+    // matches the zap request, signed by the recipient's LNURL provider) are
+    // shown, which needs the recipients' provider keys first.
+    prime_zap_recipient_keys(&events).await;
     let zaps: Vec<BoardZap> = events
         .iter()
         .filter_map(|event| {
-            let amount_msats = extract_zap_amount(event);
+            let verified = verified_zap(event, None)?;
+            let amount_msats = verified.amount_msats;
             if amount_msats == 0 {
                 return None;
             }
-            let sender_pubkey = extract_zap_sender(event);
+            let sender_pubkey = verified.sender.map(|sender| sender.to_hex());
             let comment = extract_zap_comment(event);
             Some(BoardZap {
                 event_id: event.id.to_hex(),
@@ -487,45 +493,6 @@ pub async fn has_user_reacted_to_pinboard(a_tag: &str) -> std::result::Result<bo
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
     let reactions = fetch_pinboard_reactions(a_tag).await?;
     Ok(reactions.iter().any(|r| r.pubkey == current_pubkey))
-}
-
-/// Extract zap amount from a zap receipt event
-fn extract_zap_amount(event: &NostrEvent) -> u64 {
-    for tag in event.tags.iter() {
-        if tag.kind() == "bolt11" {
-            if let Some(bolt11) = tag.content() {
-                if let Some(amount) = crate::utils::bolt11::parse_bolt11_amount_msats(bolt11) {
-                    return amount;
-                }
-            }
-        }
-        if tag.kind() == "description" {
-            if let Some(desc) = tag.content() {
-                if let Ok(zap_request) = serde_json::from_str::<serde_json::Value>(desc) {
-                    if let Some(amount) = zap_request.get("amount").and_then(|a| a.as_u64()) {
-                        return amount;
-                    }
-                }
-            }
-        }
-    }
-    0
-}
-
-/// Extract sender pubkey from zap receipt
-fn extract_zap_sender(event: &NostrEvent) -> Option<String> {
-    for tag in event.tags.iter() {
-        if tag.kind() == "description" {
-            if let Some(desc) = tag.content() {
-                if let Ok(zap_request) = serde_json::from_str::<serde_json::Value>(desc) {
-                    if let Some(pubkey) = zap_request.get("pubkey").and_then(|p| p.as_str()) {
-                        return Some(pubkey.to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Extract comment from zap receipt

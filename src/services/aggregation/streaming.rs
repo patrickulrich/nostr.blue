@@ -371,13 +371,26 @@ pub async fn stream_interaction_counts_since(
                     if referenced_ids.is_empty() {
                         continue;
                     }
+                    // Zap receipts are remote input: only a receipt whose zap
+                    // request references this note, whose invoice matches the
+                    // request and which is signed by the recipient's LNURL
+                    // provider is counted (see `utils::nips::nip57_verify`).
+                    let verified_zap = if event.kind == Kind::ZapReceipt {
+                        let target = referenced_ids
+                            .first()
+                            .and_then(|(id, _)| nostr::event::EventId::from_hex(id).ok());
+                        super::counting::verified_zap(&event, target.as_ref())
+                    } else {
+                        None
+                    };
+                    if event.kind == Kind::ZapReceipt && verified_zap.is_none() {
+                        continue;
+                    }
                     let is_current_user = if event.kind == Kind::ZapReceipt {
-                        super::counting::extract_zap_sender(&event)
-                            .map(|sender| {
-                                current_user_pk
-                                    .map(|pk| sender == pk.to_hex())
-                                    .unwrap_or(false)
-                            })
+                        verified_zap
+                            .as_ref()
+                            .and_then(|zap| zap.sender)
+                            .map(|sender| current_user_pk == Some(sender))
                             .unwrap_or(false)
                     } else {
                         current_user_pk
@@ -385,7 +398,7 @@ pub async fn stream_interaction_counts_since(
                             .unwrap_or(false)
                     };
                     let zap_amount = if event.kind == Kind::ZapReceipt {
-                        super::counting::extract_zap_amount(&event)
+                        verified_zap.as_ref().map(|zap| zap.amount_sats())
                     } else {
                         None
                     };

@@ -1,5 +1,8 @@
 use crate::stores::nostr_client::{self, PublishResult};
 use crate::stores::profiles;
+use crate::services::aggregation::prime_zap_recipient_keys;
+use crate::services::payments::lnurl;
+use crate::utils::nips::nip57_verify::{self, VerifiedZap, ZapError, ZapExpectation};
 use ::url::Url;
 use chrono::{DateTime, Utc};
 use nostr_sdk::prelude::*;
@@ -399,65 +402,8 @@ fn parse_description_json(event: &Event) -> Option<Value> {
     })
 }
 
-fn extract_zap_amount_sats(event: &Event) -> Option<u64> {
-    if event.verify().is_err() {
-        return None;
-    }
-    if let Some(bolt11_tag) = event.tags.iter().find(|tag| {
-        tag.as_slice()
-            .first()
-            .map(|value| value.as_str() == "bolt11")
-            .unwrap_or(false)
-    }) {
-        if let Some(bolt11) = bolt11_tag.as_slice().get(1) {
-            if let Some(amount) = crate::utils::bolt11::parse_bolt11_amount(bolt11.as_str()) {
-                return Some(amount);
-            }
-        }
-    }
-
-    let json = parse_description_json(event)?;
-    if let Some(tags) = json.get("tags").and_then(|value| value.as_array()) {
-        for tag in tags {
-            if let Some(tag_values) = tag.as_array() {
-                if tag_values.first().and_then(|value| value.as_str()) == Some("amount") {
-                    if let Some(msats) = tag_values.get(1).and_then(|value| value.as_str()) {
-                        if let Ok(parsed) = msats.parse::<u64>() {
-                            return msats_to_sats(parsed);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    json.get("amount")
-        .and_then(|value| value.as_str()?.parse::<u64>().ok())
-        .and_then(msats_to_sats)
-}
-
 fn msats_to_sats(amount_msats: u64) -> Option<u64> {
     (amount_msats > 0 && amount_msats.is_multiple_of(1000)).then_some(amount_msats / 1000)
-}
-
-fn extract_zap_sender(event: &Event) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find_map(|tag| {
-            let slice = tag.as_slice();
-            if slice.len() >= 2 && slice.first()?.as_str() == "P" {
-                Some(slice.get(1)?.as_str().to_string())
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            parse_description_json(event)?
-                .get("pubkey")
-                .and_then(|value| value.as_str())
-                .map(ToString::to_string)
-        })
 }
 
 fn extract_zap_comment(event: &Event) -> Option<String> {
@@ -474,30 +420,41 @@ fn extract_zap_comment(event: &Event) -> Option<String> {
         })
 }
 
-fn receipt_targets_goal(receipt: &Event, goal: &ZapGoal, goal_event_id: EventId) -> bool {
-    let matches_recipient = receipt.tags.iter().any(|tag| {
-        matches!(
-            Nip01Tag::try_from(tag),
-            Ok(Nip01Tag::PublicKey { public_key, .. })
-                if public_key.to_hex() == goal.author_pubkey
-        )
-    });
-    if !matches_recipient {
-        return false;
+/// Verify a zap receipt against the goal it claims to fund.
+///
+/// The receipt's own `p`/`e` tags are not trusted: the *zap request* embedded
+/// in the receipt must reference `goal_event_id` and `goal_author`, and the
+/// receipt must verify end to end (invoice matches the request, signed by the
+/// recipient's LNURL provider — see `utils::nips::nip57_verify`). A receipt
+/// whose recipient is not resolved yet schedules the provider-key lookup so
+/// the next progress fetch can accept it.
+fn verify_goal_receipt(
+    receipt: &Event,
+    goal_event_id: &EventId,
+    goal_author: &PublicKey,
+) -> Result<VerifiedZap, ZapError> {
+    let expectation = ZapExpectation {
+        target_event: Some(goal_event_id),
+        target_pubkey: Some(goal_author),
+    };
+    let result = nip57_verify::verify_zap_receipt(receipt, &expectation);
+    if let Err(ZapError::UnboundSigner) = &result {
+        if let Some(recipient) = nip57_verify::zap_receipt_recipient(receipt) {
+            lnurl::request_lnurl_pubkey_resolution(&recipient);
+        }
     }
-
-    receipt.tags.iter().any(|tag| {
-        matches!(
-            Nip10Tag::try_from(tag),
-            Ok(Nip10Tag::Event { id, .. }) if id == goal_event_id
-        )
-    })
+    result
 }
 
 pub async fn fetch_goal_progress(goal: &ZapGoal) -> Result<ZapGoalProgress, String> {
     let goal_event_id = EventId::parse(&goal.event_id)
         .map_err(|e| format!("Invalid goal event id {}: {e}", goal.event_id))?;
     let receipts = fetch_zap_receipts_paginated(goal_event_id).await?;
+    // Receipts can only be verified once their recipients' LNURL provider
+    // keys are known: resolve them before counting.
+    prime_zap_recipient_keys(&receipts).await;
+    let goal_author = PublicKey::parse(&goal.author_pubkey)
+        .map_err(|e| format!("Invalid goal author {}: {e}", goal.author_pubkey))?;
 
     let mut total_sats = 0u64;
     let mut contributors: HashMap<String, ZapGoalContributor> = HashMap::new();
@@ -511,11 +468,12 @@ pub async fn fetch_goal_progress(goal: &ZapGoal) -> Result<ZapGoalProgress, Stri
         {
             continue;
         }
-        if !receipt_targets_goal(&receipt, goal, goal_event_id) {
+        // Only a receipt whose verified zap request references this goal and
+        // its author counts; the amount comes from the verified invoice.
+        let Ok(verified) = verify_goal_receipt(&receipt, &goal_event_id, &goal_author) else {
             continue;
-        }
-
-        let amount_sats = match extract_zap_amount_sats(&receipt) {
+        };
+        let amount_sats = match msats_to_sats(verified.amount_msats) {
             Some(amount) if amount > 0 => amount,
             _ => continue,
         };
@@ -525,7 +483,7 @@ pub async fn fetch_goal_progress(goal: &ZapGoal) -> Result<ZapGoalProgress, Stri
         }
         total_sats = total_sats.saturating_add(amount_sats);
 
-        if let Some(pubkey) = extract_zap_sender(&receipt) {
+        if let Some(pubkey) = verified.sender.map(|sender| sender.to_hex()) {
             let comment = extract_zap_comment(&receipt);
             contributors
                 .entry(pubkey.clone())
@@ -701,19 +659,10 @@ pub fn format_goal_date(timestamp: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        extract_zap_amount_sats, normalize_relays, parse_goal_event,
-        receipt_targets_goal,
-    };
+    use super::{normalize_relays, parse_goal_event, verify_goal_receipt};
+    use crate::utils::nips::nip57_verify::ZapError;
+    use nostr_sdk::prelude::EventId;
     use nostr::prelude::{EventBuilder, Keys, Kind, Tag, FinalizeEvent};
-
-    #[test]
-    fn parse_bolt11_rejects_invalid_strings() {
-        assert_eq!(crate::utils::bolt11::parse_bolt11_amount("lnbc1"), None);
-        assert_eq!(crate::utils::bolt11::parse_bolt11_amount("lnbc1qpayload"), None);
-        assert_eq!(crate::utils::bolt11::parse_bolt11_amount("not_an_invoice"), None);
-        assert_eq!(crate::utils::bolt11::parse_bolt11_amount(""), None);
-    }
 
     #[test]
     fn normalize_relays_trims_filters_and_dedupes() {
@@ -763,8 +712,12 @@ mod tests {
     }
 
     #[test]
-    fn extract_zap_amount_sats_rejects_fractional_description_amounts() {
+    fn receipt_without_a_verifiable_invoice_is_rejected() {
+        // A description-only "receipt" (no bolt11) used to be counted from
+        // its description `amount`; it must not verify.
         let keys = Keys::generate();
+        let author = Keys::generate().public_key();
+        let goal_id = EventId::from_slice(&[0x51; 32]).unwrap();
         let receipt = EventBuilder::new(Kind::ZapReceipt, "")
             .tags(vec![Tag::parse([
                 "description",
@@ -773,65 +726,9 @@ mod tests {
             .unwrap()])
             .finalize(&keys)
             .unwrap();
-
-        assert_eq!(extract_zap_amount_sats(&receipt), None);
-    }
-
-    #[test]
-    fn receipt_targets_goal_requires_matching_event_and_author() {
-        let goal_keys = Keys::generate();
-        let provider_keys = Keys::generate();
-        let other_keys = Keys::generate();
-        let goal_event = EventBuilder::new(Kind::Custom(super::KIND_ZAP_GOAL), "goal")
-            .tags(vec![
-                Tag::parse(["amount", "21000"]).unwrap(),
-                Tag::parse(["relays", "wss://relay.one"]).unwrap(),
-            ])
-            .finalize(&goal_keys)
-            .unwrap();
-        let goal = parse_goal_event(&goal_event).unwrap();
-
-        let matching_receipt = EventBuilder::new(Kind::ZapReceipt, "")
-            .tags(vec![
-                Tag::event(goal_event.id),
-                Tag::public_key(goal_event.pubkey),
-            ])
-            .finalize(&provider_keys)
-            .unwrap();
-        let wrong_author_receipt = EventBuilder::new(Kind::ZapReceipt, "")
-            .tags(vec![
-                Tag::event(goal_event.id),
-                Tag::public_key(other_keys.public_key()),
-            ])
-            .finalize(&provider_keys)
-            .unwrap();
-        let wrong_event_receipt = EventBuilder::new(Kind::ZapReceipt, "")
-            .tags(vec![
-                Tag::event(
-                    EventBuilder::new(Kind::TextNote, "other")
-                        .finalize(&other_keys)
-                        .unwrap()
-                        .id,
-                ),
-                Tag::public_key(goal_event.pubkey),
-            ])
-            .finalize(&provider_keys)
-            .unwrap();
-
-        assert!(receipt_targets_goal(
-            &matching_receipt,
-            &goal,
-            goal_event.id
-        ));
-        assert!(!receipt_targets_goal(
-            &wrong_author_receipt,
-            &goal,
-            goal_event.id
-        ));
-        assert!(!receipt_targets_goal(
-            &wrong_event_receipt,
-            &goal,
-            goal_event.id
-        ));
+        assert_eq!(
+            verify_goal_receipt(&receipt, &goal_id, &author).unwrap_err(),
+            ZapError::InvalidZapRequest
+        );
     }
 }
