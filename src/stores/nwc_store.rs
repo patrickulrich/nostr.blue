@@ -27,20 +27,23 @@ pub static NWC_STATUS: GlobalSignal<ConnectionStatus> =
 /// Cached wallet balance in millisatoshis
 pub static NWC_BALANCE: GlobalSignal<Option<u64>> = Signal::global(|| None);
 /// Save NWC URI to secure storage (file with restricted permissions on native, web storage on web)
+///
+/// On unix the file is created owner-only (`0o600`) from its first byte via
+/// [`crate::platform::storage::write_private_file`]. The previous write-then-chmod
+/// left the URI — which embeds the wallet's spending secret — world-readable
+/// for the window between the two calls. A pre-existing file (possibly with
+/// looser permissions from an older build) is recreated rather than
+/// truncated. Any failure removes the file so no partially-written or
+/// wrongly-permissioned secret is left behind.
 #[cfg(feature = "native")]
 pub(crate) fn save_nwc_uri_secure(uri: &str) -> std::result::Result<(), String> {
     use std::fs;
     let dir = crate::platform::storage::data_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create storage directory: {}", e))?;
     let path = dir.join("nwc_uri.secure");
-    fs::write(&path, uri).map_err(|e| format!("Failed to write secure file: {}", e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
-            let _ = fs::remove_file(&path);
-            return Err(format!("Failed to set permissions on {:?}: {}", path, e));
-        }
+    if let Err(e) = crate::platform::storage::write_private_file(&path, uri.as_bytes()) {
+        let _ = fs::remove_file(&path);
+        return Err(format!("Failed to write secure file: {e}"));
     }
     #[cfg(windows)]
     {

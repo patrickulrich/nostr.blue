@@ -208,6 +208,31 @@ pub fn init_auth() {
     }
 }
 /// Restore session asynchronously (call this after app initialization)
+/// Ask for the password of a stored encrypted session.
+///
+/// A session restored from an encrypted Google Drive backup is encrypted
+/// with a generated password the user never sees, and that password is no
+/// longer stored next to the ciphertext (keeping it there made the
+/// encryption at rest meaningless). For such a session there is nothing to
+/// answer: it is cleared so the login page — and its Google sign-in, which
+/// re-fetches the key — is shown instead of a prompt that can only be
+/// cancelled.
+fn prompt_for_password(ncryptsec: String) {
+    if crate::platform::storage::get::<String>(STORAGE_KEY_GOOGLE_BACKUP_USER).is_ok() {
+        log::info!(
+            "Stored session came from a Google Drive backup; sign in with Google to restore it"
+        );
+        clear_auth();
+        return;
+    }
+    *PASSWORD_PROMPT.write() = PasswordPromptState {
+        required: true,
+        ncryptsec: Some(ncryptsec),
+        error: None,
+        loading: false,
+    };
+}
+
 pub async fn restore_session_async() {
     log::info!("Restoring session...");
     if let Ok(method_str) = crate::platform::storage::get::<String>(STORAGE_KEY_METHOD) {
@@ -242,21 +267,11 @@ pub async fn restore_session_async() {
                                     log::warn!(
                                         "Auto-password decryption failed, prompting user"
                                     );
-                                    *PASSWORD_PROMPT.write() = PasswordPromptState {
-                                        required: true,
-                                        ncryptsec: Some(ncryptsec),
-                                        error: None,
-                                        loading: false,
-                                    };
+                                    prompt_for_password(ncryptsec);
                                 }
                             }
                         } else {
-                            *PASSWORD_PROMPT.write() = PasswordPromptState {
-                                required: true,
-                                ncryptsec: Some(ncryptsec),
-                                error: None,
-                                loading: false,
-                            };
+                            prompt_for_password(ncryptsec);
                             log::info!("Password required to restore encrypted session");
                         }
                     } else {
@@ -667,7 +682,12 @@ async fn store_key_from_google_restore(
 
     let pubkey_str = keys.public_key().to_string();
     crate::platform::storage::set(STORAGE_KEY_NCRYPTSEC, &ncryptsec)?;
-    crate::platform::storage::set(STORAGE_KEY_AUTO_PASSWORD, &auto_password)?;
+    // S8: the auto password is deliberately NOT persisted. Stored beside
+    // its ncryptsec it decrypts the key without the user — the key is then
+    // effectively plaintext at rest. It lives only in this call frame: the
+    // session runs on `KEYS` below, and the next boot sends a Google-backup
+    // user back through "Sign in with Google" (the unlock prompt's Cancel
+    // returns to the login page) instead of silently resuming.
     crate::platform::storage::set(STORAGE_KEY_GOOGLE_BACKUP_USER, "true")?;
     crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_str)?;
     crate::platform::storage::set(STORAGE_KEY_METHOD, "private_key")?;
@@ -1571,10 +1591,20 @@ pub async fn logout() -> Result<(), String> {
     spawn(async move {
         crate::services::search_relays::invalidate_search_relay_cache().await;
     });
-    // Clear per-pubkey Cashu terms cache before we lose the pubkey reference.
+    // Clear per-pubkey caches before we lose the pubkey reference.
     if let Some(ref pk) = AUTH_STATE.read().pubkey {
         let cashu_cache_key = format!("cashu_terms_accepted/{pk}");
         let _ = crate::platform::storage::delete(&cashu_cache_key);
+        // S8: the per-account unified-blob caches (decrypted NIP-78
+        // preferences and the Mostro sidecar) must not survive the account
+        // that owns them — the next login would briefly render them, and
+        // the sidecar's `carry_forward_archive_cursor` reads this cache.
+        for prefix in [
+            crate::stores::user_prefs::PREFS_CACHE_PREFIX,
+            crate::stores::user_prefs::MOSTRO_PREFS_CACHE_PREFIX,
+        ] {
+            let _ = crate::platform::storage::delete(&format!("{prefix}{pk}"));
+        }
     }
     nostr_client::set_read_only()
         .await
@@ -1598,12 +1628,14 @@ pub async fn logout() -> Result<(), String> {
     // show the previous user's sidebar/reactions/settings. These keys are
     // global (not per-account); proper per-account namespacing arrives with
     // the unified prefs blob refactor (Phase 0).
+    // (The AI-provider credentials cache is cleared separately by
+    // `ai_provider_store::clear_local_credentials`, which also reaches the
+    // web IndexedDB record this key-value delete never covered.)
     for nip78_cache_key in [
         "nostr_blue_settings",
         "nostr_blue_sidebar_prefs",
         "nostr_blue_reaction_prefs",
         "nostr_blue_p2p_settings",
-        "nostr_blue_ai_provider_state",
         "nostr_blue_blossom_servers",
     ] {
         let _ = crate::platform::storage::delete(nip78_cache_key);
@@ -1628,7 +1660,15 @@ pub async fn logout() -> Result<(), String> {
     // preference-blob save or list decrypt could still prompt / sign with
     // the previous account.
     crate::stores::signer::clear_signer();
+    // S8: account-scoped state that used to survive logout. The Mostro
+    // admin (solver) key sat in storage for the next account to find, the
+    // background trade/dispute monitor subscriptions outlived their owner,
+    // and the AI-provider API keys lived on in the key-value cache and the
+    // web IndexedDB record.
+    crate::stores::mostro::admin_keys::clear();
+    crate::stores::mostro::client::unregister_monitors().await;
     crate::stores::mostro::reset_all();
+    crate::stores::ui::ai_provider_store::clear_local_credentials().await;
     #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
     {
         *GOOGLE_BACKUP_STATE.write() = crate::services::cloud_backup::GoogleBackupState::Idle;
@@ -1728,6 +1768,13 @@ pub fn cancel_password_prompt() {
     }
     if let Err(e) = crate::platform::storage::delete(STORAGE_KEY_METHOD) {
         log::error!("Failed to delete method: {}", e);
+    }
+    // S8: an auto password stored beside its ncryptsec decrypts it without
+    // the user, so it is a credential in its own right and must not
+    // outlive the prompt it was stored for (e.g. a legacy build that
+    // persisted one, or a restore that did).
+    if let Err(e) = crate::platform::storage::delete(STORAGE_KEY_AUTO_PASSWORD) {
+        log::error!("Failed to delete auto password: {}", e);
     }
 }
 /// Sign a message with current keys
