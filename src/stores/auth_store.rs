@@ -762,7 +762,17 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     log::info!("Logging in with public key (read-only)...");
     let pubkey = PublicKey::parse(npub).map_err(|e| format!("Invalid public key: {}", e))?;
     let pubkey_str = pubkey.to_string();
+    // Switching sessions (e.g. from a signed-in account to read-only):
+    // invalidate any in-flight post-login pipeline, save the previous
+    // session's pending preference snapshots while its signer is still
+    // attached (no-op when nothing is pending), then drop that signer and
+    // its persisted `signer_info`, so nothing can keep signing / decrypting
+    // as the old account while read-only.
+    supersede_session();
+    crate::stores::user_prefs::sidecar::flush_all().await;
+    crate::stores::signer::clear_signer();
     nostr_client::set_read_only().await?;
+    crate::stores::user_prefs::save::discard_pending();
     write_auth_state(AuthState {
         pubkey: Some(pubkey_str.clone()),
         is_authenticated: false,
@@ -893,15 +903,83 @@ async fn restore_nostr_connect(
         .map_err(|e| format!("Remote signer not responding: {}", e))?;
     Ok((nostr_connect, public_key))
 }
+/// Monotonic session counter. `run_post_login_init` captures a generation
+/// at the start of its pipeline and re-checks it after every `.await`;
+/// `logout` and `login_with_npub` bump it so a logout or a second login
+/// during the pipeline cannot let the stale pipeline write state.
+static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `generation` is still the current session.
+pub(crate) fn session_current(generation: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    SESSION_GENERATION.load(Ordering::SeqCst) == generation
+}
+
+/// The current session generation, to be re-checked with
+/// [`session_current`] after an `.await` that must not outlive its session.
+pub(crate) fn session_generation() -> u64 {
+    use std::sync::atomic::Ordering;
+    SESSION_GENERATION.load(Ordering::SeqCst)
+}
+
+/// Invalidate any in-flight post-login pipeline (logout / session switch).
+fn supersede_session() {
+    use std::sync::atomic::Ordering;
+    SESSION_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod session_generation_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// A logout / second login bumps the counter, so a pipeline that
+    /// captured the previous generation observes itself superseded and
+    /// bails at its next checkpoint instead of writing state.
+    #[test]
+    fn superseding_invalidates_the_captured_generation() {
+        let captured = SESSION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(session_current(captured));
+        supersede_session();
+        assert!(
+            !session_current(captured),
+            "the stale pipeline must see itself superseded"
+        );
+        assert!(session_current(
+            SESSION_GENERATION.load(Ordering::SeqCst)
+        ));
+    }
+}
+
 /// Run post-login initialization steps (notifications, subscriptions, emoji fetch)
 /// This should be called after any successful login or session restoration
+///
+/// Every step is followed by a session-generation check: if a logout or a
+/// newer login superseded this pipeline, the task exits instead of letting
+/// a stale pipeline write auth-scoped state (relay lists, preference blobs,
+/// Mostro settings) under the new session.
 fn run_post_login_init() {
+    use std::sync::atomic::Ordering;
+    // Each call is a new generation: the most recent login wins, and every
+    // older pipeline that is still running sees itself superseded.
+    let generation = SESSION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     dioxus_core::spawn_forever(async move {
         log::info!("Running post-login initialization...");
         crate::stores::notifications::load_checked_at();
 
         let Some(pubkey_str) = get_pubkey() else { return; };
         let Ok(pk) = PublicKey::from_hex(&pubkey_str) else { return; };
+
+        // Bail out (with a log) as soon as the session this pipeline
+        // belongs to is no longer the current one.
+        macro_rules! superseded {
+            () => {
+                if !session_current(generation) {
+                    log::info!("post-login init superseded");
+                    return;
+                }
+            };
+        }
 
         // Track A (profile warming — Phase 1: DB-only, instant paint):
         // `warmup_profiles_from_db` reads contacts + metadata from the SDK
@@ -925,6 +1003,7 @@ fn run_post_login_init() {
             }
         };
         crate::stores::relay::apply_local_relays_to_client(client.clone()).await;
+        superseded!();
 
         // SEED relay lists from disk (localStorage mirror + SDK DB) BEFORE the
         // first connect(). This eliminates the USER_RELAYS_APPLIED race (the
@@ -941,6 +1020,7 @@ fn run_post_login_init() {
             crate::stores::relay::persistence::collect_relay_lists_from_disk(&client, pk).await;
         crate::stores::relay::persistence::apply_seeded_relays_to_pool(client.clone(), &seeded)
             .await;
+        superseded!();
 
         // Add indexer relays as early as possible — before the first connect()
         // — so they connect in the FIRST wave (in parallel with the default
@@ -951,6 +1031,7 @@ fn run_post_login_init() {
         // within ~1-3s on a cold start instead of after the NIP-65 fetch, and
         // widens the relay set the connect-poll below can succeed on.
         crate::stores::relay::nip65::add_indexer_relays_to_client(client.clone()).await;
+        superseded!();
 
         // Write seeded relay lists to signals synchronously (no awaits between
         // writes — Dioxus WritableRef must not be held across a yield point).
@@ -962,6 +1043,7 @@ fn run_post_login_init() {
         // start. This poll loop keeps checking every 200ms for up to 15s.
         // (Also connects the indexer relays added above.)
         client.connect().await;
+        superseded!();
         let connect_start = instant::Instant::now();
         loop {
             let relays = client.relays().await;
@@ -980,6 +1062,7 @@ fn run_post_login_init() {
                 break;
             }
             crate::stores::nostr_client::platform_sleep_ms(200).await;
+            superseded!();
         }
 
         // Flip the readiness gate synchronously when the disk seed provided the
@@ -1003,6 +1086,7 @@ fn run_post_login_init() {
                 "post_login_init/early-flip",
             )
             .await;
+            superseded!();
             *crate::stores::relay::USER_RELAYS_APPLIED.write() = true;
             log::info!(
                 "User relays seeded from disk — USER_RELAYS_APPLIED flipped early ({} user read relays connected)",
@@ -1024,9 +1108,11 @@ fn run_post_login_init() {
                 log::warn!("Failed to load user relay lists (skipping mirror persist): {}", e);
             }
         }
+        superseded!();
 
         // Connect the user's NIP-65 relays that were just added.
         client.connect().await;
+        superseded!();
 
         if !*crate::stores::relay::USER_RELAYS_APPLIED.peek() {
             // connect() is non-blocking: the NIP-65 relays above are in the
@@ -1043,6 +1129,7 @@ fn run_post_login_init() {
                 "post_login_init/late-flip",
             )
             .await;
+            superseded!();
             *crate::stores::relay::USER_RELAYS_APPLIED.write() = true;
             log::info!(
                 "User relays applied and connected ({} user read relays live), feed fetching unblocked",
@@ -1105,7 +1192,18 @@ fn run_post_login_init() {
                     log::warn!("Failed to check Mostro terms: {}", e);
                 }
             },
+            // Unified NIP-78 blobs + Cashu auto-load, CHAINED (they used to
+            // be three parallel arms of this `join!`):
+            //   `nostr.blue/prefs` → `nostr.blue/p2p` → Cashu auto-load.
+            // The main blob carries the Mostro mnemonic backup, which
+            // `apply_blob_to_signals` restores BEFORE the p2p blob needs the
+            // Mostro identity key to decrypt; and it carries
+            // `cashu_terms_accepted`, which the auto-load consults. In
+            // parallel, the p2p blob and the wallet could run against a
+            // missing identity / un-accepted terms.
             async {
+                let _ = crate::stores::user_prefs::load::load_user_prefs().await;
+                let _ = crate::stores::user_prefs::load::load_mostro_prefs().await;
                 #[cfg(feature = "cashu")]
                 {
                     let settings = crate::stores::settings_store::SETTINGS.read().clone();
@@ -1133,12 +1231,6 @@ fn run_post_login_init() {
                     // Cashu feature disabled at compile time; nothing to do.
                 }
             },
-            async {
-                let _ = crate::stores::user_prefs::load::load_user_prefs().await;
-            },
-            async {
-                let _ = crate::stores::user_prefs::load::load_mostro_prefs().await;
-            },
             // Radio favorites (kind 30078 WaveFunc list): load detached from
             // component scopes here (root-scoped task — component spawns are
             // cancelled on unmount and used to strand the favorites
@@ -1150,6 +1242,7 @@ fn run_post_login_init() {
                 }
             },
         );
+        superseded!();
 
         // Post-relay-setup init (was previously in set_signer's spawn_forever).
         // Unified NIP-51 relay-list load: one REQ for kinds
@@ -1162,17 +1255,24 @@ fn run_post_login_init() {
             log::warn!("Failed to load own NIP-51 relay lists (keeping seeded values): {}", e);
             crate::stores::relay::persistence::persist_public_relay_lists();
         }
+        superseded!();
         // Make the user's kind 10086 indexer list authoritative in the pool
         // (adds custom indexers, removes stale defaults — see
         // `reconcile_indexer_pool`).
         crate::stores::relay::nip65::reconcile_indexer_pool(client.clone()).await;
+        superseded!();
         crate::stores::relay::pool::remove_blocked_relays_from_pool(&client).await;
+        superseded!();
         crate::stores::relay::nip65::fetch_own_lists_from_indexers(client.clone()).await;
+        superseded!();
 
         crate::stores::notifications::start_realtime_subscription().await;
+        superseded!();
         crate::stores::relay::start_relay_list_subscription().await;
+        superseded!();
         crate::stores::emoji_store::init_emoji_fetch();
         crate::stores::mostro::client::start_background_trade_monitor().await;
+        superseded!();
         // E6 invariant: `mostro::init_node_config_from_cache()` and
         // `mostro::init()` both run synchronously in `main.rs:66-67`
         // (well before this function), so the monitor can rely on
@@ -1196,6 +1296,31 @@ fn run_post_login_init() {
         // arrive while the app is closed. Best-effort — silently fails
         // if the push server is unreachable.
         crate::services::mostro_push::register_all_active_trades().await;
+        superseded!();
+
+        // Live cross-device sync for the unified preference blobs, now that
+        // the initial load has completed. Restart (stop → start) rather than
+        // rely on the "already running" guards: a re-login over a live
+        // session leaves the previous subscription bound to the client that
+        // `set_signer` just replaced. `stop_subscriptions` is idempotent.
+        crate::stores::user_prefs::sidecar::stop_subscriptions().await;
+        superseded!();
+        crate::stores::user_prefs::sidecar::start_subscriptions().await;
+        // List changes made offline were applied to a local copy; now that
+        // the relays are reachable, check they survived (see
+        // `replaceable_publish`).
+        crate::platform::spawn::spawn_forever_catch_unwind("rebase_reconcile", async move {
+            // Inside the task: a superseded session just ends the task.
+            if !session_current(generation) {
+                return;
+            }
+            let conflicts = crate::stores::replaceable_publish::reconcile_rebased_mutations().await;
+            if !conflicts.is_empty() {
+                crate::stores::publish_queue::push_notice(
+                    crate::stores::publish_queue::PublishNotice::Rebased { count: conflicts.len() },
+                );
+            }
+        });
     });
 }
 
@@ -1419,8 +1544,17 @@ pub async fn logout() -> Result<(), String> {
     crate::stores::ai_chat_store::clear_chat_state(&ai_chat_account_key)
         .await
         .map_err(|e| format!("Failed to clear AI chat history during logout: {}", e))?;
+    // Invalidate any in-flight post-login pipeline first, so a load that is
+    // mid-fetch cannot apply the previous account's state after this point.
+    // (After the fallible step above: a failed clear keeps the user signed
+    // in, and that session's pipeline must keep running.)
+    supersede_session();
     crate::stores::notifications::stop_realtime_subscription().await;
     crate::stores::relay::stop_relay_list_subscription().await;
+    // Live cross-device sync for the unified preference blobs: stop before
+    // the flush so a remote blob cannot land mid-flush, and before the
+    // client is rebuilt without a signer. Idempotent.
+    crate::stores::user_prefs::sidecar::stop_subscriptions().await;
     crate::stores::audio::radio_favorites::reset();
     // Stories are per account: the rail, and the view-receipt lists.
     if let Some(pk) = get_pubkey() {
@@ -1428,8 +1562,12 @@ pub async fn logout() -> Result<(), String> {
     }
     crate::stores::stories_store::STORIES.with_mut(|groups| groups.clear());
     crate::stores::stories_store::STORIES_LOADED.with_mut(|loaded| *loaded = false);
-    // Flush any pending unified blob saves before clearing auth state.
+    // Flush any pending unified blob save before clearing auth state (also
+    // resets the queues' in_flight flags), then drop anything that slipped
+    // in behind the flush: it belongs to the account being logged out and
+    // must not be published under the next account's key.
     crate::stores::user_prefs::sidecar::flush_all().await;
+    crate::stores::user_prefs::save::discard_pending();
     #[cfg(feature = "cashu")]
     crate::stores::cashu_cdk_bridge::clear_multi_wallet();
     crate::stores::shop_store::clear_caches();
@@ -1498,6 +1636,13 @@ pub async fn logout() -> Result<(), String> {
     *crate::stores::ui::p2p_settings::MOSTRO_SETTINGS_STATE.write() =
         crate::stores::ui::sidebar_store::Nip78LoadState::default();
     clear_auth();
+    // Drop the app-level signer (`signer::CURRENT_SIGNER` / `SIGNER_INFO`)
+    // and its persisted `signer_info`. `set_read_only` above only cleared
+    // the nostr-sdk copy; until now the stale signer stayed reachable via
+    // `signer::get_signer()` for the whole logged-out window, so a
+    // preference-blob save or list decrypt could still prompt / sign with
+    // the previous account.
+    crate::stores::signer::clear_signer();
     crate::stores::mostro::reset_all();
     #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
     {

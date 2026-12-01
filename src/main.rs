@@ -161,6 +161,73 @@ fn persist_panic_to_local_storage(info: &std::panic::PanicHookInfo<'_>) {
     }
 }
 
+/// How long the post-restore watcher waits for the unified preference blob
+/// loads to settle before giving up (the post-login pipeline can legitimately
+/// take ~45s on a cold start: relay connect poll + NIP-65 fetch + two
+/// quorum-EOSE fetches).
+const PREFS_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Bounded second chance for the unified preference blobs after a session
+/// restore.
+///
+/// `run_post_login_init` loads `nostr.blue/prefs` and `nostr.blue/p2p` once.
+/// If either ends in `Failed` (relays not applied yet, fetch error), the
+/// app-shell retry effect in `App` only covers the *legacy* NIP-78 loaders,
+/// so the unified blobs stayed unloaded for the whole session — and the
+/// version watchers stay disabled (`Loaded` gate). This polls both load
+/// states for up to [`PREFS_RETRY_WINDOW`] and re-runs a failed load
+/// exactly once per blob. Only the session restored at boot is covered; a
+/// later interactive login gets a fresh `run_post_login_init`.
+fn spawn_unified_prefs_load_retry() {
+    use crate::stores::ui::sidebar_store::Nip78LoadState;
+    use crate::stores::user_prefs::{MOSTRO_PREFS_LOAD_STATE, USER_PREFS_STATE};
+    crate::platform::spawn::spawn_forever_catch_unwind("prefs_load_retry", async move {
+        const POLL_MS: u32 = 500;
+        let started = instant::Instant::now();
+        let (mut retried_main, mut retried_mostro) = (false, false);
+        loop {
+            // Read-only / logged-out restore: `load_*` are no-ops there.
+            if !auth_store::is_authenticated() {
+                return;
+            }
+            // Main first, then p2p: the main blob may restore the Mostro
+            // identity the p2p blob is encrypted with.
+            if !retried_main && USER_PREFS_STATE.peek().is_failed() {
+                retried_main = true;
+                log::info!("Retrying failed unified prefs load (nostr.blue/prefs, once)");
+                let _ = crate::stores::user_prefs::load::load_user_prefs().await;
+            }
+            if !retried_mostro && MOSTRO_PREFS_LOAD_STATE.peek().is_failed() {
+                retried_mostro = true;
+                log::info!("Retrying failed unified prefs load (nostr.blue/p2p, once)");
+                let _ = crate::stores::user_prefs::load::load_mostro_prefs().await;
+            }
+            let main_done = retried_main
+                || !matches!(
+                    &*USER_PREFS_STATE.peek(),
+                    Nip78LoadState::Pending | Nip78LoadState::Loading
+                );
+            let mostro_done = retried_mostro
+                || !matches!(
+                    &*MOSTRO_PREFS_LOAD_STATE.peek(),
+                    Nip78LoadState::Pending | Nip78LoadState::Loading
+                );
+            if main_done && mostro_done {
+                return;
+            }
+            if started.elapsed() > PREFS_RETRY_WINDOW {
+                let main_state = USER_PREFS_STATE.peek().clone();
+                let p2p_state = MOSTRO_PREFS_LOAD_STATE.peek().clone();
+                log::info!(
+                    "Unified prefs load retry: window elapsed (main={main_state:?}, p2p={p2p_state:?}), giving up"
+                );
+                return;
+            }
+            crate::platform::timer::sleep_ms(POLL_MS).await;
+        }
+    });
+}
+
 #[component]
 fn App() -> Element {
     services::scheduler::use_background_scheduler();
@@ -256,6 +323,12 @@ fn App() -> Element {
                         relay::coverage::start_provenance_recorder(client);
                     }
                     auth_store::restore_session_async().await;
+                    // The boot-time restore has returned on every path
+                    // (signer attached, password prompt raised, or restore
+                    // failed): pre-signer waits may now conclude "no
+                    // signer" without racing the restore.
+                    *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
+                    spawn_unified_prefs_load_retry();
                     // Mostro + Cashu terms checks moved into `run_post_login_init`
                     // (after `wait_for_user_relays`) so the kind 30078 fetches hit
                     // the user's NIP-65 outbox relays. Running them here raced the
@@ -278,6 +351,9 @@ fn App() -> Element {
                 Err(e) => {
                     log::error!("Failed to initialize client: {}", e);
                     *nostr_client::CLIENT_INITIALIZED.write() = true;
+                    // No session can be restored without a client: release
+                    // the boot-time pre-signer waiters.
+                    *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
                 }
             }
         });

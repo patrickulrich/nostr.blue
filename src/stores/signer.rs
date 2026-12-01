@@ -78,6 +78,18 @@ where
 /// the upstream `UnwrappedGift::from_gift_wrap` logic: check the event kind,
 /// verify the outer event, decrypt + verify the seal, decrypt the rumor and
 /// ensure the rumor author matches the seal author.
+///
+/// TODO(N8/S4): this unwrap path mirrors the pinned nostr 0.45.5
+/// `UnwrappedGift::from_gift_wrap` semantics exactly (kind check, outer
+/// `verify`, seal `verify`, rumor `pubkey == seal.pubkey`). Upstream master
+/// has since hardened the same path with checks that are MISSING here:
+/// (1) the decrypted seal must be `Kind::Seal` and carry NO tags (NIP-59
+/// requires an untagged seal; a tagged seal lets a relay-indexed event be
+/// smuggled through as the "sender"), and (2) `rumor.verify_id()` — the
+/// rumor's embedded `id` must match its recomputed id, so a tampered rumor
+/// body cannot ride inside an otherwise valid seal. Mirror both at the next
+/// nostr bump (or now, if the bump slips) and add negative tests: a seal
+/// with tags, and a rumor whose `id` does not match its content.
 pub async fn unwrap_gift_wrap(
     signer: &dyn BlueSigner,
     gift_wrap: &Event,
@@ -322,7 +334,6 @@ pub async fn set_signer(signer: SignerType) -> Result<(), String> {
     set_signer_with_pubkey(signer, public_key).await
 }
 /// Clear the current signer and remove persisted session
-#[allow(dead_code)]
 pub fn clear_signer() {
     let _ = crate::platform::storage::delete("signer_info");
     *SIGNER_INFO.write() = None;

@@ -47,6 +47,20 @@ pub fn PublishNoticeDrainer() -> Element {
                             .duration(Duration::from_secs(8)),
                     );
                 }
+                PublishNotice::Rebased { count } => {
+                    toast.warning(
+                        format!(
+                            "{count} offline change{} did not stick",
+                            if count == 1 { "" } else { "s" }
+                        ),
+                        ToastOptions::new()
+                            .description(
+                                "A newer version of that list was published from another \
+                                 device; please make the change again.",
+                            )
+                            .duration(Duration::from_secs(8)),
+                    );
+                }
                 PublishNotice::Undelivered { count } => {
                     toast.warning(
                         format!("{count} unsent item{} kept", if count == 1 { "" } else { "s" }),

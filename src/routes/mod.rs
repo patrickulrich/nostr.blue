@@ -1067,17 +1067,29 @@ fn Layout() -> Element {
     // Mostro restore (which can complete pre-login via the local Mostro key)
     // doesn't enqueue a main-signer publish that would fail with
     // "No signer available" (see sidecar::wait_for_signer_before_publish).
+    // ALSO gated on the p2p blob load having completed (`Loaded`): a bump
+    // that lands before/during the load used to snapshot the EMPTY pre-load
+    // signals and overwrite the user's remote ledger with nothing.
     {
         let ledger_version =
             *crate::stores::mostro::creation_ledger::CREATION_LEDGER_VERSION.read();
         use_effect(use_reactive(
             &ledger_version,
-            move |_| {
+            move |version| {
                 spawn(async move {
-                    if crate::stores::auth_store::is_authenticated() {
-                        let _ =
-                            crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
+                    let state = crate::stores::user_prefs::MOSTRO_PREFS_LOAD_STATE
+                        .read()
+                        .clone();
+                    if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
+                        version,
+                        crate::stores::auth_store::is_authenticated(),
+                        &state,
+                        "creation ledger → p2p blob",
+                    ) {
+                        return;
                     }
+                    let _ =
+                        crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
                 });
             },
         ));
@@ -1087,17 +1099,26 @@ fn Layout() -> Element {
     // settings import, or restore-from-blob. Lives in the app shell (not
     // stores/mostro/) to avoid a circular mostro↔user_prefs dependency.
     // Gated on authenticated so the boot-time `init()` bump (pre-login, no
-    // signer) doesn't fire a pointless publish.
+    // signer) doesn't fire a pointless publish, and on the main blob being
+    // `Loaded` for the same pre-load-overwrite reason as the ledger effect.
     {
         let keys_version = *crate::stores::mostro::keys::MOSTRO_KEYS_VERSION.read();
         use_effect(use_reactive(
             &keys_version,
-            move |_| {
+            move |version| {
                 spawn(async move {
-                    if crate::stores::auth_store::is_authenticated() {
-                        let _ =
-                            crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+                    let state =
+                        crate::stores::user_prefs::USER_PREFS_STATE.read().clone();
+                    if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
+                        version,
+                        crate::stores::auth_store::is_authenticated(),
+                        &state,
+                        "Mostro keys → main blob",
+                    ) {
+                        return;
                     }
+                    let _ =
+                        crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
                 });
             },
         ));

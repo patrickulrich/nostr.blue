@@ -288,9 +288,12 @@ pub async fn save_settings(settings: &AppSettings) -> Result<(), String> {
         std::collections::HashMap::new(),
     ).await;
     cache_settings(&settings_to_save);
-    // Sidecar: also enqueue a unified blob save (Phase 2 write migration).
-    crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+    // Write the signal FIRST, then enqueue the unified-blob sidecar
+    // (Phase 2 write migration): `snapshot_main_blob` reads `SETTINGS`, so
+    // enqueueing before the write let the debounced snapshot pick up the
+    // previous settings.
     SETTINGS.write().clone_from(&settings_to_save);
+    crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
     Ok(())
 }
 /// Update theme and save to Nostr

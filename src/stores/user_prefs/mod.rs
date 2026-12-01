@@ -71,8 +71,15 @@ pub const MOSTRO_PREFS_D_TAG: &str = "nostr.blue/p2p";
 /// d-tag for archival trade spillover (overflow beyond the bounded 50).
 pub const TRADES_ARCHIVE_D_TAG: &str = "nostr.blue/p2p/trades-archive";
 /// Maximum number of trades kept in the active Mostro blob. Older trades
-/// spill to [`TRADES_ARCHIVE_D_TAG`].
+/// spill to [`TRADES_ARCHIVE_D_TAG`]. This is the UI-visible cap on the
+/// synced trade history (`sidecar::snapshot_mostro_blob` bounds with it).
 pub const MAX_RECENT_TRADES: usize = 50;
+
+/// Sidebar schema version written into new blobs. Matches
+/// `SidebarPreferencesData::default()` / `migrate_to_v2` (the v2 format
+/// lists every sidebar item); the snapshot previously copied the unrelated
+/// app-settings version here.
+pub const SIDEBAR_SCHEMA_VERSION: u32 = 2;
 
 /// localStorage key prefix (namespaced with pubkey at runtime).
 pub const PREFS_CACHE_PREFIX: &str = "nostr.blue/prefs/";
@@ -98,3 +105,19 @@ pub static LAST_PUBLISHED_MOSTRO_EVENT_ID: GlobalSignal<Option<nostr::event::Eve
     Signal::global(|| None);
 pub static MOSTRO_PREFS_LOAD_STATE: GlobalSignal<Nip78LoadState> =
     Signal::global(Nip78LoadState::default);
+
+/// True from process start until `restore_session_async` has returned
+/// (`main.rs` flips it on both the success and failure paths).
+///
+/// `auth_store::get_pubkey()` is populated from localStorage synchronously
+/// at boot, so "has a pubkey" says nothing about whether a signer will
+/// attach: that is only known once the session restore finished (or the
+/// client failed to initialise). Components that gate on a signer should
+/// wait for `!auth_restoring()` before concluding "no signer" and falling
+/// back to logged-out behaviour during the boot window.
+pub static AUTH_RESTORING: GlobalSignal<bool> = Signal::global(|| true);
+
+/// Whether the boot-time session restore is still running.
+pub fn auth_restoring() -> bool {
+    *AUTH_RESTORING.peek()
+}

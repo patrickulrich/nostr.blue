@@ -29,6 +29,9 @@ pub enum PublishNotice {
     /// (logout or shutdown). They stay queued for that account and are sent
     /// at the next login.
     Undelivered { count: usize },
+    /// Changes made to a list while offline did not survive: another device
+    /// published a newer version without them.
+    Rebased { count: usize },
     /// Local SQLite cache corruption was detected, but the automatic
     /// rebuild + reload has failed too many times (cache-file deletion is
     /// blocked — e.g. OPFS quota or another tab holding the pool
