@@ -83,6 +83,4 @@ tappable; those hashtags are also published as `t` tags.
 
 ## Standards source
 
-The shared label value `mialuna.story`, the `story-text` format and the
-24-hour convention follow the origin client's compatibility document:
-<https://github.com/Lwb89dev/mialuna/blob/main/docs/nostr-compatibility.md>.
+The shared label value `mialuna.story`, the `story-text` format and the 24-hour convention follow the origin client's compatibility document: <https://github.com/Lwb89dev/mialuna/blob/main/docs/nostr-compatibility.md>.
