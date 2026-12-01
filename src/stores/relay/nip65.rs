@@ -288,12 +288,19 @@ pub fn parse_relay_list_event(event: &nostr::event::Event) -> Vec<RelayConfig> {
 }
 /// Parse DM relay list from kind 10050 event
 /// NIP-17 tag format: ["relay", "wss://relay.url"]
+///
+/// Events published by older clients may carry the NIP-65-style
+/// `["r", "wss://relay.url"]` instead; both names are accepted (deduplicated,
+/// in tag order) so an inbox is never missed because of the tag name.
 pub fn parse_dm_relay_list(event: &nostr::event::Event) -> Vec<String> {
-    let mut dm_relays = Vec::new();
+    let mut dm_relays: Vec<String> = Vec::new();
     for tag in event.tags.iter() {
-        if tag.kind() == "relay" {
+        if tag.kind() == "relay" || tag.kind() == "r" {
             if let Some(content) = tag.content() {
-                dm_relays.push(crate::utils::relay::upgrade_to_secure_relay_url(content));
+                let url = crate::utils::relay::upgrade_to_secure_relay_url(content);
+                if !dm_relays.contains(&url) {
+                    dm_relays.push(url);
+                }
             }
         }
     }
@@ -1218,17 +1225,10 @@ pub async fn fetch_own_lists_from_indexers(client: Arc<Client>) {
             }
             10050 if !found_inbox => {
                 found_inbox = true;
-                let dm_relays: Vec<String> = event
-                    .tags
-                    .iter()
-                    .filter_map(|tag| {
-                        if tag.kind() == "r" {
-                            tag.content().map(crate::utils::relay::upgrade_to_secure_relay_url)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
+                // Same parser as the primary path: NIP-17 `relay` tags plus
+                // legacy `r` tags. The backup previously filtered on `"r"`
+                // only, so every current-format inbox list was skipped here.
+                let dm_relays = parse_dm_relay_list(event);
                 if !dm_relays.is_empty() {
                     let current_dm = get_dm_relays_10050_only();
                     if current_dm.is_empty() {
@@ -1740,5 +1740,60 @@ mod defaults_if_unseeded_tests {
         // Reset globals for other tests in the process.
         *SEARCH_RELAYS.write() = Vec::new();
         *FAVORITE_RELAYS.write() = Vec::new();
+    }
+}
+
+#[cfg(test)]
+mod dm_relay_list_parser_tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    fn inbox_event(tags: &[&[&str]]) -> nostr::event::Event {
+        let keys = nostr::key::Keys::generate();
+        let tags: Vec<nostr::event::Tag> = tags
+            .iter()
+            .map(|t| nostr::event::Tag::parse(t.iter().copied()).unwrap())
+            .collect();
+        nostr::event::EventBuilder::new(Kind::InboxRelays, "")
+            .tags(tags)
+            .finalize(&keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn parse_dm_relay_list_accepts_nip17_relay_tags() {
+        let event = inbox_event(&[&["relay", "wss://inbox.example"], &["relay", "wss://second.example"]]);
+        assert_eq!(
+            parse_dm_relay_list(&event),
+            vec!["wss://inbox.example".to_string(), "wss://second.example".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_dm_relay_list_accepts_legacy_r_tags() {
+        // Older clients published the NIP-65-style tag name in kind 10050.
+        let event = inbox_event(&[&["r", "wss://legacy.example"]]);
+        assert_eq!(parse_dm_relay_list(&event), vec!["wss://legacy.example".to_string()]);
+    }
+
+    #[test]
+    fn parse_dm_relay_list_merges_and_deduplicates_both_names() {
+        let event = inbox_event(&[
+            &["relay", "wss://inbox.example"],
+            &["r", "wss://inbox.example"],
+            &["r", "ws://plain.example"],
+            &["p", "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a"],
+        ]);
+        // Unrelated tags are ignored; `ws://` is upgraded; the duplicate is dropped.
+        assert_eq!(
+            parse_dm_relay_list(&event),
+            vec!["wss://inbox.example".to_string(), "wss://plain.example".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_dm_relay_list_ignores_other_kinds_content() {
+        let event = inbox_event(&[]);
+        assert!(parse_dm_relay_list(&event).is_empty());
     }
 }
