@@ -45,6 +45,17 @@ fn get_seed_cache() -> &'static Mutex<Option<ZeroizedSeed>> {
     CACHED_SEED.get_or_init(|| Mutex::new(None))
 }
 
+/// Seed the cache with a seed persisted in the wallet event, so the local
+/// database key and the backup phrase derive from it instead of a
+/// per-session challenge (see `init::WalletEvent`).
+pub(crate) fn remember_wallet_seed(seed: &[u8; 64]) {
+    let mut guard = get_seed_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().map(|cached| cached.0 != *seed).unwrap_or(true) {
+        log::info!("Using wallet seed persisted in the wallet event");
+    }
+    *guard = Some(ZeroizedSeed(*seed));
+}
+
 pub fn clear_seed_cache() {
     let cache = get_seed_cache();
     let mut guard = cache
