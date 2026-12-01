@@ -1057,6 +1057,19 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
 pub async fn set_read_only() -> std::result::Result<(), String> {
     log::info!("Switching to read-only mode");
     get_client().ok_or("Client not initialized")?;
+    // Deliver the publish queue while the signer's relay pool still exists:
+    // the queued events are already signed, but the client rebuilt below has
+    // neither the signer's write relays nor a signer for NIP-42 AUTH. The
+    // drain is bounded; whatever remains stays queued (per account) and is
+    // retried at the next login.
+    let undelivered =
+        crate::stores::publish_queue::drain_before_shutdown(std::time::Duration::from_secs(8)).await;
+    if undelivered > 0 {
+        log::warn!("{undelivered} queued events could not be delivered before sign-out");
+        crate::stores::publish_queue::push_notice(
+            crate::stores::publish_queue::PublishNotice::Undelivered { count: undelivered },
+        );
+    }
     rebuild_client(None).await?;
     *HAS_SIGNER.write() = false;
     *CURRENT_SIGNER.write() = None;
@@ -1064,10 +1077,6 @@ pub async fn set_read_only() -> std::result::Result<(), String> {
     if let Some(client) = get_client() {
         relay::pool::reset_pool_to_defaults(&client).await;
     }
-    if let Err(e) = crate::stores::publish_queue::processor::process_once_guarded().await {
-        log::warn!("Flush before read-only failed: {}", e);
-    }
-    crate::stores::publish_queue::stop_processor();
     log::info!("Switched to read-only mode");
     Ok(())
 }

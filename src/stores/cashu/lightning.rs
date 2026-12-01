@@ -2,8 +2,7 @@
 //!
 //! Functions for mint/melt operations (lightning topup and withdrawal).
 use super::events::{
-    publish_quote_event, queue_event_for_retry,
-    queue_token_event_for_retry_with_history, sign_event_builder, sign_event_builder_with_signer,
+    publish_quote_event, queue_event_for_retry, sign_event_builder, sign_event_builder_with_signer,
 };
 use super::internal::{
     cleanup_spent_proofs_internal, create_ephemeral_wallet, is_token_spent_error_string,
@@ -33,17 +32,26 @@ use nostr_sdk::client::Client;
 use nostr::prelude::{EventId, Kind, PublicKey};
 use std::collections::HashMap;
 
+/// Queue a signed Cashu event for publishing and return the `EventId` that
+/// will be published.
+///
+/// The publish queue owns delivery and retries. An earlier version returned
+/// a fabricated SDK `Output` whose success map was always empty, so every
+/// caller fell into its "no relay accepted" branch, re-signed the builder
+/// (a new `created_at`, hence a new event id) and enqueued it a second time —
+/// two token events for one mint, and a placeholder id stored in place of the
+/// real one.
 async fn send_signed_builder(
     _client: &Client,
     event: &nostr::event::Event,
-) -> Result<nostr_sdk::client::Output<EventId>, String> {
-    crate::stores::publish_queue::enqueue(
+) -> Result<EventId, String> {
+    Ok(crate::stores::publish_queue::enqueue_and_return_id(
         event.clone(),
         crate::stores::publish_queue::types::QueueEventType::Cashu,
         None,
         std::collections::HashMap::new(),
-    ).await;
-    Ok(nostr_sdk::client::Output::new(event.id))
+    )
+    .await)
 }
 /// Create a mint quote (request lightning invoice to receive sats)
 pub async fn create_mint_quote(
@@ -189,61 +197,29 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
     let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
     let signed_event = sign_event_builder_with_signer(builder.clone(), signer_type).await?;
-    let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
+    // Delivery and retries belong to the publish queue; the event id it
+    // returns is the one that reaches relays, so history and token records
+    // link to the real event instead of a placeholder.
     let published_event_id = match nostr_client::NOSTR_CLIENT.read().as_ref().cloned() {
         Some(client) => match send_signed_builder(&client, &signed_event).await {
-            Ok(event_output) if !event_output.success.is_empty() => {
-                let event_id = event_output.id().to_hex();
-                log::info!("Published token event: {}", event_id);
-                Some(event_id)
-            }
-            Ok(event_output) => {
-                log::warn!(
-                    "No relays accepted minted token event, queuing for retry (failed_relays={})",
-                    event_output.failed.len()
-                );
-                queue_token_event_for_retry_with_history(
-                    builder.clone(),
-                    pending_id.clone(),
-                    mint_url.clone(),
-                    amount_minted,
-                    "lightning_mint".to_string(),
-                )
-                .await?;
-                None
+            Ok(event_id) => {
+                log::info!("Queued minted token event: {}", event_id);
+                Some(event_id.to_hex())
             }
             Err(error) => {
-                log::warn!(
-                    "Failed to publish minted token event, queuing for retry: {}",
-                    error
-                );
-                queue_token_event_for_retry_with_history(
-                    builder.clone(),
-                    pending_id.clone(),
-                    mint_url.clone(),
-                    amount_minted,
-                    "lightning_mint".to_string(),
-                )
-                .await?;
+                log::warn!("Failed to queue minted token event: {}", error);
                 None
             }
         },
         None => {
-            log::warn!("Client not initialized during mint finalization, queuing token event");
-            queue_token_event_for_retry_with_history(
-                builder.clone(),
-                pending_id.clone(),
-                mint_url.clone(),
-                amount_minted,
-                "lightning_mint".to_string(),
-            )
-            .await?;
+            log::warn!("Client not initialized during mint finalization; token event not queued");
             None
         }
     };
-    let stored_event_id = published_event_id
-        .clone()
-        .unwrap_or_else(|| pending_id.clone());
+    let stored_event_id = published_event_id.clone().unwrap_or_else(|| {
+        log::warn!("Token event for mint at {} was not queued; storing a placeholder id", mint_url);
+        format!("pending_{}", uuid::Uuid::new_v4())
+    });
     {
         let store = WALLET_TOKENS.read();
         let mut data = store.data();
@@ -754,50 +730,24 @@ async fn publish_melt_events(
             .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
         let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
         let signed_event =
-            sign_event_builder_with_signer(builder.clone(), signer_type.clone()).await?;
-        if let Some(client) = client.as_ref() {
-            match send_signed_builder(client, &signed_event).await {
-                Ok(event_output) if !event_output.success.is_empty() => {
-                    let real_id = event_output.id().to_hex();
-                    log::info!("Published new token event: {}", real_id);
-                    new_event_id = Some(real_id);
-                }
-                Ok(_) => {
-                    log::warn!("No relays accepted token event, queuing for retry");
-                    let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-                    queue_event_for_retry(
-                        builder,
-                        PendingEventType::TokenEvent,
-                        Some(pending_id.clone()),
-                        Some(mint_url.to_string()),
-                    )
-                    .await?;
-                    new_event_id = Some(pending_id);
+            sign_event_builder_with_signer(builder, signer_type.clone()).await?;
+        // The publish queue owns delivery and retries; its id is the one
+        // that reaches relays (see `send_signed_builder`).
+        match client.as_ref() {
+            Some(client) => match send_signed_builder(client, &signed_event).await {
+                Ok(event_id) => {
+                    log::info!("Queued melt-change token event: {}", event_id);
+                    new_event_id = Some(event_id.to_hex());
                 }
                 Err(e) => {
-                    log::warn!("Failed to publish token event, queuing for retry: {}", e);
-                    let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-                    queue_event_for_retry(
-                        builder,
-                        PendingEventType::TokenEvent,
-                        Some(pending_id.clone()),
-                        Some(mint_url.to_string()),
-                    )
-                    .await?;
-                    new_event_id = Some(pending_id);
+                    log::warn!("Failed to queue melt-change token event: {}", e);
+                    new_event_id = Some(format!("pending_{}", uuid::Uuid::new_v4()));
                 }
+            },
+            None => {
+                log::warn!("Client not initialized; melt-change token event not queued");
+                new_event_id = Some(format!("pending_{}", uuid::Uuid::new_v4()));
             }
-        } else {
-            log::warn!("Client not initialized, queuing token event for retry");
-            let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-            queue_event_for_retry(
-                builder,
-                PendingEventType::TokenEvent,
-                Some(pending_id.clone()),
-                Some(mint_url.to_string()),
-            )
-            .await?;
-            new_event_id = Some(pending_id);
         }
     }
     if !event_ids_to_delete.is_empty() {
@@ -922,30 +872,15 @@ pub async fn create_history_event_with_type(
         .await
         .map_err(|e| format!("Failed to encrypt: {}", e))?;
     let builder = nostr::event::EventBuilder::new(Kind::CashuWalletSpendingHistory, encrypted);
-    let signed_event = sign_event_builder_with_signer(builder.clone(), signer_type).await?;
-    if let Some(client) = nostr_client::NOSTR_CLIENT.read().as_ref().cloned() {
-        match send_signed_builder(&client, &signed_event).await {
-            Ok(event_output) if !event_output.success.is_empty() => {
-                log::info!("Published history event: {}", event_output.id().to_hex());
-            }
-            Ok(event_output) => {
-                log::warn!(
-                    "No relays accepted history event {}, queuing for retry",
-                    event_output.id().to_hex()
-                );
-                queue_event_for_retry(builder, PendingEventType::HistoryEvent, None, None).await?;
-            }
-            Err(error) => {
-                log::warn!(
-                    "Failed to publish history event, queuing for retry: {}",
-                    error
-                );
-                queue_event_for_retry(builder, PendingEventType::HistoryEvent, None, None).await?;
-            }
-        }
-    } else {
-        log::warn!("Client not initialized, queuing history event for retry");
-        queue_event_for_retry(builder, PendingEventType::HistoryEvent, None, None).await?;
+    let signed_event = sign_event_builder_with_signer(builder, signer_type).await?;
+    // The publish queue owns delivery and retries: a history event is
+    // queued exactly once (see `send_signed_builder`).
+    match nostr_client::NOSTR_CLIENT.read().as_ref().cloned() {
+        Some(client) => match send_signed_builder(&client, &signed_event).await {
+            Ok(event_id) => log::info!("Queued history event: {}", event_id),
+            Err(error) => log::warn!("Failed to queue history event: {}", error),
+        },
+        None => log::warn!("Client not initialized; history event not queued"),
     }
     Ok(())
 }

@@ -47,6 +47,16 @@ pub fn PublishNoticeDrainer() -> Element {
                             .duration(Duration::from_secs(8)),
                     );
                 }
+                PublishNotice::Undelivered { count } => {
+                    toast.warning(
+                        format!("{count} unsent item{} kept", if count == 1 { "" } else { "s" }),
+                        ToastOptions::new()
+                            .description(
+                                "They could not be delivered before you signed out and will be                                  sent next time you're online.",
+                            )
+                            .duration(Duration::from_secs(6)),
+                    );
+                }
                 PublishNotice::CacheRecovery { error } => {
                     // The reload only happens on wasm (`processor.rs` sets
                     // the flag + reloads there); native builds surface the
