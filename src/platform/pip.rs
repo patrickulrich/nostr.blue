@@ -20,7 +20,7 @@ fn call_pip_method(method: &str, arg: Option<&str>) -> Result<String, String> {
     let ctx = ndk_context::android_context();
     let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
     let class = crate::platform::mobile::find_app_class(
-        &mut env, &context, "dev/dioxus/main/MainActivity",
+        &mut env, &context, "dev.dioxus.main.MainActivity",
     ).ok_or("Failed to find MainActivity class")?;
     match arg {
         None => {

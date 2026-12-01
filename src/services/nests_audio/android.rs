@@ -12,11 +12,8 @@ fn call_nest_method(method: &str, arg: Option<&str>) -> Result<String, String> {
     let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
 
     let class = crate::platform::mobile::find_app_class(
-        &mut env,
-        &context,
-        "dev/dioxus/main/MainActivity",
-    )
-    .ok_or("Failed to find MainActivity class for nest notification")?;
+        &mut env, &context, "dev.dioxus.main.MainActivity",
+    ).ok_or("Failed to find MainActivity class for nest notification")?;
 
     match arg {
         None => {

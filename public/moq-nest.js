@@ -5,7 +5,7 @@
 // past the production relay's ~40 streams/sec per-subscriber forward ceiling,
 // which stops forwarding to a listener entirely after 6-14s of sustained
 // speech. Batching to 50 frames/group = 1 stream/sec (late-join gap <= 1s).
-// Mirrors Amethyst's `NestMoqLiteBroadcaster` (production framesPerGroup=50).
+// Mirrors the reference broadcaster's production framesPerGroup=50.
 const FRAMES_PER_GROUP = 50;
 
 // Shared AudioEncoder configuration (used at publish setup and re-applied
@@ -36,7 +36,7 @@ function writeBatchedFrame(conn, track, frame) {
 
 // FIN any open batch groups (mute edge, track close, disconnect) so listeners
 // see a clean group boundary instead of a half-delivered group that never
-// completes — Amethyst's web watchers render a "stalled" indicator on the
+// completes — reference web watchers render a "stalled" indicator on the
 // latter.
 function closeOpenGroups(conn) {
     for (const state of conn.publisherGroupState.values()) {
@@ -55,7 +55,11 @@ window.nestAudioManager = window.nestAudioManager || {
         if (this._moqLoading) return this._moqLoading;
         this._moqLoading = (async () => {
             try {
-                this._moqModule = await import('https://esm.sh/@moq/net@0.1.2');
+                // Vendored `@moq/net` 0.1.2 (public/vendor/moq-net.esm.js, built
+                // by `npm run moq:build`) rather than a CDN import, so the page
+                // loads scripts from this origin only. The specifier resolves
+                // relative to this script's own URL.
+                this._moqModule = await import('./vendor/moq-net.esm.js');
                 return this._moqModule;
             } catch (e) {
                 this._moqLoading = null;
@@ -83,7 +87,10 @@ window.nestAudioManager = window.nestAudioManager || {
             subscribers: new Map(),
             audioEncoder: null,
             mediaStream: null,
-            micMuted: false,
+            // A publisher starts muted: nothing from the microphone is encoded
+            // or sent until the user unmutes. A promotion or a session
+            // recycle therefore never opens a live mic on its own.
+            micMuted: true,
             micLevel: 0.0,
             error: null,
             participantTracks: [],
@@ -249,7 +256,7 @@ window.nestAudioManager = window.nestAudioManager || {
 
             // Phase 1.5: Reusable buffer for peak amplitude computation.
             // We compute the mic level from each raw PCM frame before encoding,
-            // matching Amethyst's `peakAmplitude` approach.
+            // matching the reference `peakAmplitude` approach.
             let peakBuffer = new Float32Array(480); // small reuse buffer
 
             (async () => {
@@ -356,7 +363,7 @@ window.nestAudioManager = window.nestAudioManager || {
                         const buffer = new Float32Array(numFrames * numChannels);
                         audioData.copyTo(buffer, { planeIndex: 0 });
                         // Phase 3.7: compute peak amplitude for remote speaking
-                        // detection. Matches Amethyst's `peakAmplitude` and
+                        // detection. Matches the reference `peakAmplitude` and
                         // the local mic level computation in publishAudio.
                         let peak = 0.0;
                         for (let i = 0; i < buffer.length; i++) {

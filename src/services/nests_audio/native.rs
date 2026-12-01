@@ -174,6 +174,28 @@ impl GroupPacer {
     }
 }
 
+/// Whether the native engine may open the microphone right now. Pure, so
+/// the mute rule is unit-testable without cpal.
+///
+/// The rule is fail-closed: the input device is never opened while muted —
+/// a muted speaker does not merely drop the frames, the microphone is not
+/// touched at all — and it is opened only for an armed publisher (`StartPublishing`
+/// was accepted), at most once. A speaker who starts muted gets their input
+/// stream from the first unmute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MicDecision {
+    OpenInput,
+    KeepClosed,
+}
+
+fn decide_open_input(is_muted: bool, armed: bool, input_stream_open: bool) -> MicDecision {
+    if is_muted || !armed || input_stream_open {
+        MicDecision::KeepClosed
+    } else {
+        MicDecision::OpenInput
+    }
+}
+
 enum NativeCmd {
     Connect {
         relay_url: String,
@@ -243,7 +265,11 @@ impl NativeBridge {
             participant_levels: participant_levels.clone(),
         }));
         let shared_clone = shared.clone();
-        let is_muted = Arc::new(AtomicBool::new(false));
+        // The microphone starts muted. This flag outlives individual
+        // publish sessions on the bridge, so a session that begins without
+        // an explicit unmute (a speaker promotion, a session recycle) must
+        // never inherit an open mic from whatever came before.
+        let is_muted = Arc::new(AtomicBool::new(true));
         let is_muted_clone = is_muted.clone();
         let encoding_shutdown = Arc::new(AtomicBool::new(false));
         let encoding_shutdown_clone = encoding_shutdown.clone();
@@ -274,6 +300,7 @@ impl NativeBridge {
                     encoding_shutdown: encoding_shutdown_clone,
                     mic_level: mic_level_clone,
                     participant_levels: participant_levels_clone,
+                    publishing_armed: false,
                 };
                 engine.run().await;
             });
@@ -412,6 +439,10 @@ struct Engine {
     subscribers: HashMap<String, SubState>,
     is_muted: Arc<AtomicBool>,
     encoding_shutdown: Arc<AtomicBool>,
+    /// `StartPublishing` was accepted and nothing has stopped it since.
+    /// Together with `is_muted` this decides whether a mute toggle may open
+    /// the input device (see [`decide_open_input`]).
+    publishing_armed: bool,
     /// Shared with the encoding thread and `SharedState.last_mic_level`.
     /// Updated per-frame with the peak amplitude of the PCM input.
     /// Stores `f32::to_bits()` in an `AtomicU32` (std has no `AtomicF32`).
@@ -446,16 +477,35 @@ impl Engine {
                 let _ = reply.send(self.do_connect(&relay_url, &namespace, &jwt, &my_pubkey).await);
             }
             NativeCmd::StartPublishing { reply } => {
+                self.publishing_armed = true;
                 let _ = reply.send(self.do_start_publishing());
             }
             NativeCmd::StopPublishing { reply } => {
+                self.publishing_armed = false;
                 self.encoding_shutdown.store(true, Ordering::Relaxed);
                 self.input_stream = None;
                 let _ = reply.send(Ok(()));
             }
             NativeCmd::SetMuted { muted, reply } => {
                 self.is_muted.store(muted, Ordering::Relaxed);
-                let _ = reply.send(Ok(()));
+                // Unmuting an armed publisher that started muted opens the
+                // input stream here; everything else leaves the device alone.
+                let result =
+                    match decide_open_input(muted, self.publishing_armed, self.input_stream.is_some())
+                    {
+                        MicDecision::OpenInput => match self.open_input_stream() {
+                            Ok(()) => Ok(()),
+                            Err(e) => {
+                                // The microphone could not be opened: stay
+                                // muted so the flag never claims an open
+                                // microphone that does not exist.
+                                self.is_muted.store(true, Ordering::Relaxed);
+                                Err(e)
+                            }
+                        },
+                        MicDecision::KeepClosed => Ok(()),
+                    };
+                let _ = reply.send(result);
             }
             NativeCmd::SubscribeToParticipant { pubkey, reply } => {
                 let _ = reply.send(self.do_subscribe(&pubkey).await);
@@ -544,6 +594,34 @@ impl Engine {
     }
 
     fn do_start_publishing(&mut self) -> Result<(), String> {
+        // A (re)start always builds a fresh stream, so an existing one does
+        // not count as open here. While muted the microphone stays closed:
+        // the first unmute (`SetMuted`) opens it.
+        if decide_open_input(
+            self.is_muted.load(Ordering::Relaxed),
+            self.publishing_armed,
+            /*input_stream_open=*/ false,
+        ) == MicDecision::KeepClosed
+        {
+            log::info!("Nests: publishing armed muted; the microphone stays closed until unmute");
+            return Ok(());
+        }
+        self.open_input_stream()
+    }
+
+    /// Open the capture device and spawn the encoding thread. Only reached
+    /// through [`decide_open_input`] — never while muted.
+    fn open_input_stream(&mut self) -> Result<(), String> {
+        let result = self.open_input_stream_inner();
+        if result.is_err() {
+            // Never leave a capture stream open without its encoding thread.
+            self.encoding_shutdown.store(true, Ordering::Relaxed);
+            self.input_stream = None;
+        }
+        result
+    }
+
+    fn open_input_stream_inner(&mut self) -> Result<(), String> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
         self.encoding_shutdown.store(false, Ordering::Relaxed);
@@ -850,6 +928,7 @@ impl Engine {
 
     fn do_disconnect(&mut self) {
         self.input_stream = None;
+        self.publishing_armed = false;
         self.track = None;
         self.broadcast = None;
         for sub in self.subscribers.values() {
@@ -871,6 +950,55 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mic_is_never_opened_while_muted() {
+        // A publisher that starts muted (the default) arms without touching
+        // the input device — whatever else is true.
+        assert_eq!(
+            decide_open_input(/*is_muted=*/ true, /*armed=*/ true, /*input_stream_open=*/ false),
+            MicDecision::KeepClosed
+        );
+        assert_eq!(decide_open_input(true, false, false), MicDecision::KeepClosed);
+        assert_eq!(decide_open_input(true, true, true), MicDecision::KeepClosed);
+    }
+
+    #[test]
+    fn first_unmute_opens_the_mic_for_an_armed_publisher() {
+        // StartPublishing while muted left `publishing_armed` set with no
+        // stream; the user's unmute is what opens the device.
+        assert_eq!(decide_open_input(false, true, false), MicDecision::OpenInput);
+    }
+
+    #[test]
+    fn unmute_leaves_the_device_alone_for_listeners_and_open_streams() {
+        // Not armed: a listener unmuting, or a publisher after
+        // StopPublishing / Disconnect.
+        assert_eq!(decide_open_input(false, false, false), MicDecision::KeepClosed);
+        // Mid-session mute → unmute: the stream is already open and the
+        // encoding thread resumes on the flag; no second stream.
+        assert_eq!(decide_open_input(false, true, true), MicDecision::KeepClosed);
+    }
+
+    #[test]
+    fn input_opens_exactly_when_unmuted_armed_and_closed() {
+        for is_muted in [false, true] {
+            for armed in [false, true] {
+                for input_stream_open in [false, true] {
+                    let expected = if !is_muted && armed && !input_stream_open {
+                        MicDecision::OpenInput
+                    } else {
+                        MicDecision::KeepClosed
+                    };
+                    assert_eq!(
+                        decide_open_input(is_muted, armed, input_stream_open),
+                        expected,
+                        "is_muted={is_muted} armed={armed} open={input_stream_open}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn quic_varint_encode_known_vectors() {

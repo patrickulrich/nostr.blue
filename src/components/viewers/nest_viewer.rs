@@ -4,6 +4,7 @@ use crate::components::nests::{
     SpeakerQueue, StageGrid,
 };
 use crate::components::ConfirmModal;
+use crate::components::dialog::{DialogContent, DialogDescription, DialogRoot, DialogTitle};
 use crate::hooks::use_relay_subscription_to;
 use crate::routes::Route;
 use crate::stores::auth_store::get_pubkey;
@@ -14,13 +15,101 @@ use crate::stores::relay::effective_room_relays;
 use crate::utils::nip19::parse_naddr;
 
 use crate::utils::nips::nip53::{
-    parse_meeting_space, parse_room_presence, rebuild_meeting_space_tags, should_honor_admin_command,
-    RoomPresence, RoomStatus,
+    is_joinable, parse_meeting_space, parse_room_presence, rebuild_meeting_space_tags,
+    should_honor_admin_command, MeetingSpace, RoomPresence, RoomStatus,
 };
 use dioxus::prelude::*;
 
 #[cfg(feature = "mobile_platform")]
 use crate::platform::pip;
+
+/// Shown when a room's audio service fails [`is_joinable`] — at join time
+/// or when a speaker promotion would connect to it.
+const UNJOINABLE_ROOM_ERROR: &str =
+    "This room's audio service is not a public HTTPS endpoint, so it can't be joined.";
+
+/// The local user's role on the current room event. The event author is the
+/// implicit host; everyone else reads their explicit `p`-tag role.
+fn local_role<'a>(ms: &'a MeetingSpace, my_pk: &str) -> &'a str {
+    ms.providers
+        .iter()
+        .find(|p| p.pubkey == my_pk)
+        .map(|p| p.role.as_deref().unwrap_or("participant"))
+        .unwrap_or_else(|| {
+            if ms.pubkey == my_pk {
+                "host"
+            } else {
+                ""
+            }
+        })
+}
+
+/// Roles that carry the right to publish audio in the room.
+fn is_speak_capable(role: &str) -> bool {
+    matches!(role, "host" | "admin" | "speaker")
+}
+
+/// What the speaker-promotion effect does for the local user's current
+/// state.
+///
+/// Pure, so the consent rule is unit-testable: there is deliberately no
+/// decision that publishes audio. The only route to a publish task is
+/// [`PromotionDecision::Invite`] followed by the user accepting the
+/// invitation dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromotionDecision {
+    /// Nothing to offer: not joined, not speak-capable, already publishing,
+    /// or the user already declined.
+    Skip,
+    /// The user left, or lost the speak-capable role, while an invitation
+    /// was on screen — withdraw it.
+    Withdraw,
+    /// The user holds a speak-capable role on a joinable room: raise the
+    /// invitation dialog and wait for consent. Nothing is published yet.
+    Invite,
+    /// The role is speak-capable but the room's audio service is not
+    /// joinable — refuse to promote and say why.
+    RefuseUnjoinable,
+}
+
+fn promotion_decision(
+    is_joined: bool,
+    speak_capable: bool,
+    is_publishing: bool,
+    declined: bool,
+    invitation_open: bool,
+    joinable: bool,
+) -> PromotionDecision {
+    if invitation_open {
+        return if is_joined && speak_capable {
+            PromotionDecision::Skip
+        } else {
+            PromotionDecision::Withdraw
+        };
+    }
+    if !is_joined || !speak_capable || is_publishing || declined {
+        return PromotionDecision::Skip;
+    }
+    if joinable {
+        PromotionDecision::Invite
+    } else {
+        PromotionDecision::RefuseUnjoinable
+    }
+}
+
+/// Lifecycle of a speaker invitation (the consent gate for publishing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SpeakerInvite {
+    /// No invitation.
+    None,
+    /// The host promoted the local user. The dialog is up and nothing is
+    /// published until they answer.
+    Pending(SpeakerPromotion),
+    /// Accepted; the publish task is running. Blocks the effect from
+    /// re-raising the invitation while the store still reads "not
+    /// publishing".
+    InFlight,
+}
 
 #[component]
 pub fn NestViewer(naddr: String) -> Element {
@@ -452,21 +541,32 @@ pub fn NestViewer(naddr: String) -> Element {
         });
     }
 
-    // Phase 1.4: Auto-promote to speaker when the local user's role on the
-    // 30312 transitions to host/admin/speaker (ecosystem role-transition
-    // auth-listener-fallback (if publish-scoped JWT minting fails, retry as
-    // listener so the user isn't stranded).
+    // Phase 1.4: Offer the speaker slot when the local user's role on the
+    // 30312 transitions to host/admin/speaker. Publishing needs consent:
+    // the effect only raises an invitation dialog — no publish task, no
+    // re-join with publish scope, and no microphone access happen until the
+    // user accepts (`handle_accept_invite`). Declining (or dismissing the
+    // dialog) latches `declined_publish` and publishes the decline.
     //
-    // Triggers when:
-    //   - We're already joined to audio (listener)
+    // Triggers an invitation only when all of these hold:
+    //   - We're joined to audio (listener)
     //   - The local user's role on the parsed 30312 is speak-capable
     //   - We're not currently publishing
-    //   - We haven't been demoted (declined_publish)
+    //   - We haven't declined (`declined_publish`)
+    //   - No invitation is already open (awaiting an answer, or accepted
+    //     and still in flight)
+    //   - The room is joinable (`is_joinable`: https + public host) — the
+    //     same predicate the join button enforces, so a room edit can never
+    //     promote us onto a service we would refuse to join.
+    //
+    // On a failed promotion: auth-listener-fallback (re-join as listener so
+    // the user isn't stranded).
+    let mut speaker_invite: Signal<SpeakerInvite> = use_signal(|| SpeakerInvite::None);
     {
         let my_pk_for_promote = (*my_pubkey.read()).clone();
         let coord_for_promote = room_coordinate.clone();
         use_effect(use_reactive(&*NEST_ROOM.read(), move |_| {
-            let (space, is_joined, is_publishing, declined, pid, muted_now, hand_now) = {
+            let (space, is_joined, is_publishing, declined, pid, hand_now) = {
                 let s = NEST_ROOM.read();
                 (
                     s.space.clone(),
@@ -474,70 +574,53 @@ pub fn NestViewer(naddr: String) -> Element {
                     s.is_publishing,
                     s.declined_publish,
                     s.publisher_id.clone(),
-                    s.is_muted,
                     s.hand_raised,
                 )
             };
             let Some(ms) = space else { return };
-            if !is_joined || is_publishing || declined {
-                return;
-            }
-            // Implicit host = event author; explicit role from p-tag otherwise.
-            let my_role = ms
-                .providers
-                .iter()
-                .find(|p| p.pubkey == my_pk_for_promote)
-                .map(|p| p.role.as_deref().unwrap_or("participant"))
-                .unwrap_or_else(|| {
-                    if ms.pubkey == my_pk_for_promote {
-                        "host"
-                    } else {
-                        ""
-                    }
-                });
-            if !matches!(my_role, "host" | "admin" | "speaker") {
-                return;
-            }
-            // Speak-capable role + joined + not yet publishing → promote.
-            let auth_url = ms.service_url.clone();
-            let relay_url = ms.endpoint_url.clone().unwrap_or_default();
-            let namespace = format!("nests/{}", ms.coordinate);
-            let my_pk = my_pk_for_promote.clone();
-            let coord = coord_for_promote.clone();
-            let promotion = SpeakerPromotion {
-                pid,
-                auth_url,
-                relay_url,
-                namespace,
-                my_pk,
-                coordinate: coord,
-                muted_now,
-                hand_now,
-            };
-            spawn(async move {
-                match promotion.promote().await {
-                    Ok(()) => {
-                        nest_room_store::set_publishing(true);
-                        nest_room_store::set_onstage(true);
-                        log::info!("Promoted to speaker");
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "Speaker promotion failed ({e}); falling back to listener"
-                        );
-                        // Auth-listener-fallback: re-join as listener (publish=false)
-                        // so the user keeps hearing audio even if their publish
-                        // JWT mint failed.
-                        let _ = crate::hooks::use_nest_audio::join_room_with_retry(
-                            &promotion.pid, &promotion.auth_url, &promotion.relay_url,
-                            &promotion.namespace, &promotion.my_pk,
-                            /*publish=*/ false, 3,
-                        )
-                        .await;
-                        nest_room_store::set_declined_publish(true);
+            let invitation_open = !matches!(*speaker_invite.read(), SpeakerInvite::None);
+            let decision = promotion_decision(
+                is_joined,
+                is_speak_capable(local_role(&ms, &my_pk_for_promote)),
+                is_publishing,
+                declined,
+                invitation_open,
+                is_joinable(&ms),
+            );
+            match decision {
+                PromotionDecision::Skip => {}
+                PromotionDecision::Withdraw => {
+                    // Only an unanswered invitation is withdrawn; an accepted
+                    // one is owned by its publish task. (Bind the peek in its
+                    // own statement so its read guard is gone before the set.)
+                    let was_pending = matches!(*speaker_invite.peek(), SpeakerInvite::Pending(_));
+                    if was_pending {
+                        speaker_invite.set(SpeakerInvite::None);
+                        log::info!("Speaker invitation withdrawn: role or join state changed");
                     }
                 }
-            });
+                PromotionDecision::RefuseUnjoinable => {
+                    // Fail closed: stay a listener, say why, and latch so the
+                    // refusal does not repeat on every store tick.
+                    log::warn!(
+                        "Refusing speaker promotion: the room's audio service is not joinable"
+                    );
+                    nest_room_store::set_audio_error(Some(UNJOINABLE_ROOM_ERROR.to_string()));
+                    nest_room_store::set_declined_publish(true);
+                }
+                PromotionDecision::Invite => {
+                    log::info!("Invited to speak; waiting for consent before publishing");
+                    speaker_invite.set(SpeakerInvite::Pending(SpeakerPromotion {
+                        pid,
+                        auth_url: ms.service_url.clone(),
+                        relay_url: ms.endpoint_url.clone().unwrap_or_default(),
+                        namespace: format!("nests/{}", ms.coordinate),
+                        my_pk: my_pk_for_promote.clone(),
+                        coordinate: coord_for_promote.clone(),
+                        hand_now,
+                    }));
+                }
+            }
         }));
     }
 
@@ -690,7 +773,7 @@ pub fn NestViewer(naddr: String) -> Element {
                     if backoff_secs > 0 {
                         crate::platform::timer::sleep_ms((backoff_secs * 1000) as u32).await;
                     }
-                    match crate::services::nests_audio::reconnect::recycle(&pid).await {
+                    match recycle_session(&pid).await {
                         Ok(()) => {
                             consecutive_recycles = consecutive_recycles.saturating_add(1);
                         }
@@ -722,9 +805,7 @@ pub fn NestViewer(naddr: String) -> Element {
                         continue;
                     }
                     log::info!("JWT proactive refresh (540s elapsed)");
-                    if let Err(e) =
-                        crate::services::nests_audio::reconnect::recycle(&pid_for_jwt).await
-                    {
+                    if let Err(e) = recycle_session(&pid_for_jwt).await {
                         log::warn!("JWT refresh recycle failed: {e}");
                     }
                 }
@@ -758,9 +839,7 @@ pub fn NestViewer(naddr: String) -> Element {
                 }
                 spawn(async move {
                     log::info!("Network online, recycling QUIC session");
-                    if let Err(e) =
-                        crate::services::nests_audio::reconnect::recycle(&pid).await
-                    {
+                    if let Err(e) = recycle_session(&pid).await {
                         log::warn!("Network-change recycle failed: {e}");
                     }
                 });
@@ -874,6 +953,13 @@ pub fn NestViewer(naddr: String) -> Element {
             let Some(ms) = ms else {
                 return;
             };
+            // The room event is remote-controlled: never connect to an audio
+            // service that is not https on a public host (the auth request
+            // would otherwise probe the user's own network).
+            if !is_joinable(&ms) {
+                nest_room_store::set_audio_error(Some(UNJOINABLE_ROOM_ERROR.to_string()));
+                return;
+            }
             let auth_url = ms.service_url.clone();
             let relay_url = ms.endpoint_url.clone().unwrap_or_default();
             let coordinate = coord.clone();
@@ -941,6 +1027,76 @@ pub fn NestViewer(naddr: String) -> Element {
                 if result.is_ok() {
                     nest_room_store::set_muted(!currently_muted);
                 }
+            });
+        }
+    };
+
+    // Speaker-invitation consent gate (Phase 1.4). Both handlers act only on
+    // a `Pending` invitation, so a double click or a stale dialog can't
+    // start a second publish task.
+    let handle_accept_invite = {
+        move |_: ()| {
+            let promotion = match speaker_invite.read().clone() {
+                SpeakerInvite::Pending(promotion) => promotion,
+                _ => return,
+            };
+            // Mark in flight first: the effect re-runs on this write and
+            // must not raise a fresh invitation while the store still says
+            // "not publishing".
+            speaker_invite.set(SpeakerInvite::InFlight);
+            spawn(async move {
+                match promotion.promote().await {
+                    Ok(()) => {
+                        nest_room_store::set_publishing(true);
+                        nest_room_store::set_onstage(true);
+                        // `promote` mutes the engine before capture starts;
+                        // keep the UI in step so the first unmute is the
+                        // user's own click.
+                        nest_room_store::set_muted(true);
+                        log::info!("Promoted to speaker (muted)");
+                    }
+                    Err(e) => {
+                        log::warn!("Speaker promotion failed ({e}); falling back to listener");
+                        // Auth-listener-fallback: re-join as listener (publish=false)
+                        // so the user keeps hearing audio even if their publish
+                        // JWT mint failed.
+                        let _ = crate::hooks::use_nest_audio::join_room_with_retry(
+                            &promotion.pid, &promotion.auth_url, &promotion.relay_url,
+                            &promotion.namespace, &promotion.my_pk,
+                            /*publish=*/ false, 3,
+                        )
+                        .await;
+                        nest_room_store::set_declined_publish(true);
+                    }
+                }
+                speaker_invite.set(SpeakerInvite::None);
+            });
+        }
+    };
+
+    let handle_decline_invite = {
+        move |_: ()| {
+            let promotion = match speaker_invite.read().clone() {
+                SpeakerInvite::Pending(promotion) => promotion,
+                _ => return,
+            };
+            speaker_invite.set(SpeakerInvite::None);
+            // Latch the decline so the effect doesn't raise the invitation
+            // again on the next store tick. A decline withdraws the request
+            // to speak, so the hand comes down with it.
+            nest_room_store::set_declined_publish(true);
+            nest_room_store::set_hand_raised(false);
+            let muted = NEST_ROOM.read().is_muted;
+            spawn(async move {
+                // Publish the decline: a presence that still says "listener"
+                // (not publishing, not on stage, hand down), so the host's
+                // queue and stage drop the user now rather than at the next
+                // 60 s heartbeat.
+                let _ = crate::hooks::use_nest_audio::publish_presence(
+                    &promotion.coordinate, muted, false, false, false,
+                )
+                .await;
+                log::info!("Declined speaker invitation");
             });
         }
     };
@@ -1417,6 +1573,17 @@ pub fn NestViewer(naddr: String) -> Element {
                 }
             }
 
+            // Phase 1.4: speaker-invitation consent dialog. Up while the host's
+            // promotion is awaiting an answer; nothing publishes until
+            // "Join stage muted" is clicked, and dismissing the dialog is a
+            // decline.
+            if matches!(*speaker_invite.read(), SpeakerInvite::Pending(_)) {
+                SpeakerInviteDialog {
+                    on_accept: handle_accept_invite,
+                    on_decline: handle_decline_invite,
+                }
+            }
+
             // Phase 3.2: Per-participant host-action sheet. Opens when the
             // user long-presses / right-clicks a stage or audience tile.
             // Host sees Promote/Demote/Kick; non-hosts see profile nav.
@@ -1510,6 +1677,7 @@ pub fn NestViewer(naddr: String) -> Element {
 
 /// Bundles the parameters needed to promote a listener to speaker. Passed as
 /// a single value to stay under clippy's `too many arguments` threshold.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SpeakerPromotion {
     pid: String,
     auth_url: String,
@@ -1517,18 +1685,23 @@ struct SpeakerPromotion {
     namespace: String,
     my_pk: String,
     coordinate: String,
-    muted_now: bool,
     hand_now: bool,
 }
 
 impl SpeakerPromotion {
-    /// Promote the local user from listener to speaker.
+    /// Promote the local user from listener to speaker. Only ever called
+    /// from the invitation dialog's accept handler.
     ///
     /// 1. Tear down the existing listener session.
     /// 2. Re-join with `publish=true` so the JWT carries the `put` claim for our
     ///    pubkey (`moq-auth/src/index.ts:188-197`).
-    /// 3. Start publishing microphone audio.
-    /// 4. Publish a kind 10312 presence with `publishing=1, onstage=1`.
+    /// 3. Mute the engine, THEN start publishing microphone audio. Both
+    ///    engines also start every connection muted, but the mute here is
+    ///    explicit so the order is guaranteed regardless of engine defaults
+    ///    or state left over from an earlier session: no audio frame can
+    ///    leave the device before the user unmutes.
+    /// 4. Publish a kind 10312 presence with `publishing=1, onstage=1,
+    ///    muted=1`.
     async fn promote(&self) -> Result<(), String> {
         let _ = crate::hooks::use_nest_audio::leave_room(&self.pid).await;
         crate::hooks::use_nest_audio::join_room_with_retry(
@@ -1536,11 +1709,272 @@ impl SpeakerPromotion {
             /*publish=*/ true, 3,
         )
         .await?;
+        crate::hooks::use_nest_audio::mute(&self.pid).await?;
         crate::hooks::use_nest_audio::start_publishing(&self.pid).await?;
         let _ = crate::hooks::use_nest_audio::publish_presence(
-            &self.coordinate, self.muted_now, /*publishing=*/ true, self.hand_now, /*onstage=*/ true,
+            &self.coordinate,
+            /*muted=*/ true,
+            /*publishing=*/ true,
+            self.hand_now,
+            /*onstage=*/ true,
         )
         .await;
         Ok(())
+    }
+}
+
+/// Recycle the audio session (cliff, JWT refresh, network change) and then
+/// put the engine back in step with the room's mute state.
+///
+/// Both engines start every *new* connection muted — that is what keeps a
+/// recycled session from reopening a muted microphone. The flip side is that
+/// a speaker the user had deliberately unmuted comes back muted while the UI
+/// still shows them live, so the stored state is re-applied: an unmuted
+/// publisher gets an explicit unmute; a muted one needs nothing (the fresh
+/// engine is already muted).
+async fn recycle_session(pid: &str) -> Result<(), String> {
+    let result = crate::services::nests_audio::reconnect::recycle(pid).await;
+    let (joined, publishing, muted) = {
+        let s = NEST_ROOM.read();
+        (s.is_joined, s.is_publishing, s.is_muted)
+    };
+    if result.is_ok() && joined && publishing && !muted {
+        if let Err(e) = crate::hooks::use_nest_audio::unmute(pid).await {
+            log::warn!("Restoring unmuted state after recycle failed: {e}");
+            // Keep the UI honest: the engine is muted now.
+            nest_room_store::set_muted(true);
+        }
+    }
+    result
+}
+
+/// Speaker-invitation consent dialog (Phase 1.4). Raised when the host
+/// promotes the joined listener to speaker; the microphone is not touched
+/// until "Join stage muted" is clicked, and the publisher it starts is
+/// muted. Any dismissal (Decline, Escape, backdrop) is a decline.
+#[component]
+fn SpeakerInviteDialog(on_accept: EventHandler<()>, on_decline: EventHandler<()>) -> Element {
+    rsx! {
+        DialogRoot {
+            open: true,
+            on_open_change: move |is_open: bool| {
+                if !is_open {
+                    on_decline.call(());
+                }
+            },
+            DialogContent { class: "max-w-md",
+                DialogTitle { class: "text-lg font-bold", "Invited to speak" }
+                DialogDescription { class: "text-muted-foreground text-sm",
+                    "The host invited you to speak in this nest. If you join the stage you start muted — nothing from your microphone is sent until you unmute yourself."
+                }
+                div { class: "mt-6 flex gap-3 justify-end",
+                    button {
+                        class: "px-4 py-2 rounded-lg hover:bg-accent transition",
+                        r#type: "button",
+                        onclick: move |_| on_decline.call(()),
+                        "Decline"
+                    }
+                    button {
+                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                        r#type: "button",
+                        onclick: move |_| on_accept.call(()),
+                        "Join stage muted"
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::nips::nip53::LiveParticipant;
+
+    /// A room whose audio service passes `is_joinable`, with `my_pk`
+    /// listed under `role`.
+    fn joinable_space(my_pk: &str, role: Option<&str>) -> MeetingSpace {
+        MeetingSpace {
+            d_tag: "room-7".into(),
+            event_id: "evt".into(),
+            pubkey: "bb".repeat(32),
+            naddr: "naddr1test".into(),
+            coordinate: format!("30312:{}", "bb".repeat(32)),
+            created_at: 1000,
+            room_name: "Test Nest".into(),
+            summary: None,
+            image: None,
+            status: RoomStatus::Open,
+            service_url: "https://moq-auth.example.com".into(),
+            endpoint_url: Some("https://moq.example.com:4443".into()),
+            recording: None,
+            starts: None,
+            hashtags: vec![],
+            relays: vec![],
+            providers: vec![LiveParticipant {
+                pubkey: my_pk.to_string(),
+                relay_hint: None,
+                role: role.map(str::to_string),
+                proof: None,
+            }],
+        }
+    }
+
+    /// Exhaustive check of the consent rule over every input combination.
+    #[test]
+    fn promotion_never_publishes_without_an_accepted_invitation() {
+        for is_joined in [false, true] {
+            for speak_capable in [false, true] {
+                for is_publishing in [false, true] {
+                    for declined in [false, true] {
+                        for invitation_open in [false, true] {
+                            for joinable in [false, true] {
+                                let d = promotion_decision(
+                                    is_joined,
+                                    speak_capable,
+                                    is_publishing,
+                                    declined,
+                                    invitation_open,
+                                    joinable,
+                                );
+                                // There is no "publish now" decision at all:
+                                // the only forward move is an invitation.
+                                assert!(
+                                    matches!(
+                                        d,
+                                        PromotionDecision::Skip
+                                            | PromotionDecision::Withdraw
+                                            | PromotionDecision::Invite
+                                            | PromotionDecision::RefuseUnjoinable
+                                    ),
+                                    "unexpected decision {d:?}"
+                                );
+                                let should_invite = is_joined
+                                    && speak_capable
+                                    && !is_publishing
+                                    && !declined
+                                    && !invitation_open
+                                    && joinable;
+                                assert_eq!(
+                                    d == PromotionDecision::Invite,
+                                    should_invite,
+                                    "is_joined={is_joined} speak_capable={speak_capable} \
+                                     is_publishing={is_publishing} declined={declined} \
+                                     invitation_open={invitation_open} joinable={joinable}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn speak_capable_listener_on_a_joinable_room_is_invited_not_promoted() {
+        assert_eq!(
+            promotion_decision(true, true, false, false, false, true),
+            PromotionDecision::Invite
+        );
+    }
+
+    #[test]
+    fn open_invitation_is_never_reissued() {
+        // Awaiting an answer, or accepted and still in flight: the effect
+        // must stay quiet so one promotion yields at most one publish task.
+        assert_eq!(
+            promotion_decision(true, true, false, false, true, true),
+            PromotionDecision::Skip
+        );
+        // ...even while the store still reads "not publishing" and the user
+        // has not declined.
+        assert_ne!(
+            promotion_decision(true, true, false, false, true, true),
+            PromotionDecision::Invite
+        );
+    }
+
+    #[test]
+    fn open_invitation_is_withdrawn_when_it_no_longer_applies() {
+        assert_eq!(
+            promotion_decision(false, true, false, false, true, true),
+            PromotionDecision::Withdraw,
+            "leaving the room withdraws the invitation"
+        );
+        assert_eq!(
+            promotion_decision(true, false, false, false, true, true),
+            PromotionDecision::Withdraw,
+            "losing the speak-capable role withdraws the invitation"
+        );
+    }
+
+    #[test]
+    fn declined_or_publishing_or_listener_state_skips() {
+        assert_eq!(
+            promotion_decision(true, true, false, true, false, true),
+            PromotionDecision::Skip,
+            "a decline latches"
+        );
+        assert_eq!(
+            promotion_decision(true, true, true, false, false, true),
+            PromotionDecision::Skip,
+            "already publishing"
+        );
+        assert_eq!(
+            promotion_decision(true, false, false, false, false, true),
+            PromotionDecision::Skip,
+            "listener without a speak-capable role"
+        );
+        assert_eq!(
+            promotion_decision(false, true, false, false, false, true),
+            PromotionDecision::Skip,
+            "not joined to audio"
+        );
+    }
+
+    #[test]
+    fn unjoinable_room_is_refused_rather_than_invited() {
+        // A speak-capable role on a room whose service is not https/public:
+        // no invitation, no publish — fail closed.
+        assert_eq!(
+            promotion_decision(true, true, false, false, false, false),
+            PromotionDecision::RefuseUnjoinable
+        );
+    }
+
+    #[test]
+    fn role_detection_matches_the_room_event() {
+        let me = "cc".repeat(32);
+        // Explicit roles.
+        for role in ["host", "admin", "speaker"] {
+            let ms = joinable_space(&me, Some(role));
+            assert_eq!(local_role(&ms, &me), role);
+            assert!(is_speak_capable(local_role(&ms, &me)), "{role}");
+        }
+        let ms = joinable_space(&me, Some("participant"));
+        assert_eq!(local_role(&ms, &me), "participant");
+        assert!(!is_speak_capable(local_role(&ms, &me)));
+        // Missing role on a listed participant.
+        let ms = joinable_space(&me, None);
+        assert_eq!(local_role(&ms, &me), "participant");
+        assert!(!is_speak_capable(local_role(&ms, &me)));
+        // Implicit host = event author, even without a p-tag.
+        let mut ms = joinable_space(&me, Some("participant"));
+        ms.pubkey = me.clone();
+        ms.providers.clear();
+        assert_eq!(local_role(&ms, &me), "host");
+        assert!(is_speak_capable(local_role(&ms, &me)));
+        // Someone who is neither listed nor the author has no role.
+        let ms = joinable_space(&"dd".repeat(32), Some("host"));
+        assert_eq!(local_role(&ms, &me), "");
+        assert!(!is_speak_capable(local_role(&ms, &me)));
+    }
+
+    #[test]
+    fn joinable_space_fixture_passes_the_join_predicate() {
+        // Guard for the tests above: the fixture must be a room the join
+        // button would accept, so the decision tests exercise `Invite` and
+        // not the refusal arm.
+        assert!(is_joinable(&joinable_space(&"cc".repeat(32), Some("speaker"))));
     }
 }
