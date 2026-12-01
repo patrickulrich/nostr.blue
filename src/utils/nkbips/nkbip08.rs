@@ -201,13 +201,24 @@ pub fn parse_book_wikilink(input: &str) -> Option<BookReference> {
         version,
     })
 }
+/// Upper bound for section expansion: the most sections a single `start-end`
+/// part may cover (both ends included) and the most one wikilink may yield in
+/// total. The range arrives verbatim in remote content, so an unbounded
+/// `1-999999999` would otherwise make the parser allocate without limit.
+const MAX_SECTION_EXPANSION: u32 = 1_001;
 /// Parse section range string into individual sections
 /// "4-9" → ["4", "5", "6", "7", "8", "9"]
 /// "1,3,5" → ["1", "3", "5"]
 /// "1-3,7" → ["1", "2", "3", "7"]
+///
+/// A range wider than [`MAX_SECTION_EXPANSION`] is dropped whole rather than
+/// truncated, and the result never exceeds that many entries.
 fn parse_section_range(input: &str) -> Vec<String> {
     let mut sections = Vec::new();
     for part in input.split(',') {
+        if sections.len() >= MAX_SECTION_EXPANSION as usize {
+            break;
+        }
         let part = part.trim();
         if part.contains('-') {
             let range_parts: Vec<&str> = part.split('-').collect();
@@ -215,8 +226,14 @@ fn parse_section_range(input: &str) -> Vec<String> {
                 if let (Ok(start), Ok(end)) =
                     (range_parts[0].parse::<u32>(), range_parts[1].parse::<u32>())
                 {
-                    for i in start..=end {
-                        sections.push(i.to_string());
+                    // Saturating so a huge span cannot wrap around.
+                    if end.saturating_sub(start) < MAX_SECTION_EXPANSION {
+                        for i in start..=end {
+                            if sections.len() >= MAX_SECTION_EXPANSION as usize {
+                                break;
+                            }
+                            sections.push(i.to_string());
+                        }
                     }
                 }
             }
@@ -403,6 +420,25 @@ mod tests {
         );
         assert_eq!(parse_section_range("1,3,5"), vec!["1", "3", "5"]);
         assert_eq!(parse_section_range("1-3,7"), vec!["1", "2", "3", "7"]);
+    }
+    #[test]
+    fn test_parse_section_range_caps_hostile_spans() {
+        // A range wider than the cap is dropped whole instead of expanded.
+        assert!(parse_section_range("1-5000").is_empty());
+        assert!(parse_section_range("1-4294967295").is_empty());
+        // The widest allowed range still expands, and only up to the cap.
+        assert_eq!(parse_section_range("1-1001").len(), 1001);
+        assert!(parse_section_range("1-1002").is_empty());
+        // Many small parts cannot exceed the total cap either.
+        let many = vec!["1"; 5000].join(",");
+        assert_eq!(parse_section_range(&many).len(), 1001);
+        let many_ranges = vec!["1-1000"; 50].join(",");
+        assert_eq!(parse_section_range(&many_ranges).len(), 1001);
+        // A hostile part is skipped while its neighbours survive.
+        assert_eq!(
+            parse_section_range("4-9,1-5000,12"),
+            vec!["4", "5", "6", "7", "8", "9", "12"]
+        );
     }
     #[test]
     fn test_display_text() {

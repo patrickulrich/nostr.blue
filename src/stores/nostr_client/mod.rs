@@ -1002,6 +1002,9 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
         }
     }
     relay::start_health_poll(client.clone());
+    // The admission policy runs on SDK relay threads: keep its relay mirrors
+    // in sync with the reactive relay configuration.
+    crate::services::admission_policy::spawn_relay_mirror_sync();
     crate::stores::notification_dispatcher::NotificationDispatcher::init(client.clone());
     if let Some(dispatcher) = crate::stores::notification_dispatcher::NotificationDispatcher::instance() {
         dispatcher.start_listener();

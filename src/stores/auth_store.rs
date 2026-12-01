@@ -56,6 +56,11 @@ fn write_auth_state(state: AuthState) {
 
 /// Read the current pubkey from any thread, Dioxus runtime not required.
 /// Mirrors `get_pubkey()` (which is runtime-bound).
+///
+/// Kept as the thread-safe reader for code that runs on SDK relay threads:
+/// the read-side NIP-70 check that used it moved to the publish side, so it
+/// currently has no production caller.
+#[allow(dead_code)]
 pub fn mirrored_pubkey() -> Option<String> {
     pubkey_mirror()
         .read()

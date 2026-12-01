@@ -828,6 +828,23 @@ async fn parse_image_generation_response(
     Ok(ImageGenerationResponse { images })
 }
 
+/// Raster image types a `data:` URL may carry to be rendered as a generated
+/// image. SVG is deliberately absent: it is a document format that can carry
+/// script, so it must never come back from a remote model as an image.
+const ALLOWED_IMAGE_DATA_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// Accepts `data:` URLs whose mime type is exactly one of
+/// [`ALLOWED_IMAGE_DATA_MIMES`] (`data:image/png;base64,…`), rejecting SVG and
+/// every other `data:` payload.
+fn is_allowed_image_data_url(value: &str) -> bool {
+    let Some(metadata) = value.strip_prefix("data:") else {
+        return false;
+    };
+    // The mime type runs until the first parameter (`;base64`) or the payload.
+    let mime_end = metadata.find([';', ',']).unwrap_or(metadata.len());
+    ALLOWED_IMAGE_DATA_MIMES.iter().any(|mime| *mime == &metadata[..mime_end])
+}
+
 fn normalize_generated_image_reference(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -836,7 +853,7 @@ fn normalize_generated_image_reference(value: &str) -> Option<String> {
 
     if trimmed.starts_with("https://")
         || trimmed.starts_with("http://")
-        || trimmed.starts_with("data:image/")
+        || is_allowed_image_data_url(trimmed)
         || trimmed.starts_with("blob:")
     {
         return Some(trimmed.to_string());
@@ -1216,6 +1233,47 @@ mod tests {
         assert_eq!(
             normalize_generated_image_reference(url),
             Some(url.to_string())
+        );
+    }
+
+    #[test]
+    fn image_data_urls_are_limited_to_raster_mimes() {
+        assert!(is_allowed_image_data_url("data:image/png;base64,iVBORw0KGgo="));
+        assert!(is_allowed_image_data_url("data:image/jpeg;base64,/9j/4AAQ"));
+        assert!(is_allowed_image_data_url("data:image/webp;base64,UklGRg=="));
+        assert!(is_allowed_image_data_url("data:image/gif;base64,R0lGODlh"));
+        // Scriptable document types and non-image payloads are rejected.
+        assert!(!is_allowed_image_data_url(
+            "data:image/svg+xml;base64,PHN2Zz4="
+        ));
+        assert!(!is_allowed_image_data_url(
+            "data:image/svg+xml,<svg onload=alert(1)>"
+        ));
+        assert!(!is_allowed_image_data_url("data:text/html;base64,PHNjcmlwdD4="));
+        // A shared prefix is not enough: the mime must match exactly.
+        assert!(!is_allowed_image_data_url("data:image/pngfoo;base64,AAAA"));
+        assert!(!is_allowed_image_data_url("data:image/;base64,AAAA"));
+        assert!(!is_allowed_image_data_url("data:IMAGE/PNG;base64,AAAA"));
+        // Not a data URL at all.
+        assert!(!is_allowed_image_data_url("https://cdn.example/image.svg"));
+        assert!(!is_allowed_image_data_url("blob:https://example.com/id"));
+    }
+
+    #[test]
+    fn normalize_generated_image_reference_rejects_svg_data_urls() {
+        assert_eq!(
+            normalize_generated_image_reference("data:image/svg+xml,<svg onload=alert(1)/>"),
+            None
+        );
+        let png = "data:image/png;base64,iVBORw0KGgo=";
+        assert_eq!(
+            normalize_generated_image_reference(png),
+            Some(png.to_string())
+        );
+        // Locally created object URLs are still passed through.
+        assert_eq!(
+            normalize_generated_image_reference("blob:https://example.com/id"),
+            Some("blob:https://example.com/id".to_string())
         );
     }
 
