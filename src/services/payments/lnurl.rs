@@ -3,6 +3,7 @@ use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip57::ZapRequestData;
 use nostr_sdk::prelude::{Event, EventBuilder, EventId, IntoEventBuilder, PublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
+use url::Url;
 /// LNURL Pay Response
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,6 +228,33 @@ pub fn create_zap_request_unsigned(
     }
     data.into_event_builder()
 }
+/// Build an LNURL callback request URL, appending `params` to whatever
+/// query string the callback already carries.
+///
+/// The callback is remote-controlled (it comes from the payee's LNURL
+/// metadata) and may already contain parameters such as `?k1=`; appending a
+/// second `?` produced a malformed URL that dropped the server's own
+/// parameters. `Url::query_pairs_mut` merges and percent-encodes instead.
+pub fn build_callback_url(
+    callback_url: &str,
+    params: &[(&str, &str)],
+) -> Result<Url, LnUrlError> {
+    let mut url = Url::parse(callback_url)
+        .map_err(|e| LnUrlError::InvalidUrl(format!("Invalid LNURL callback URL: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(LnUrlError::InvalidUrl(format!(
+            "Unsupported LNURL callback scheme: {}",
+            url.scheme()
+        )));
+    }
+    {
+        let mut query = url.query_pairs_mut();
+        for (key, value) in params {
+            query.append_pair(key, value);
+        }
+    }
+    Ok(url)
+}
 /// Request a zap invoice from LNURL callback
 pub async fn request_zap_invoice(
     callback_url: &str,
@@ -236,18 +264,20 @@ pub async fn request_zap_invoice(
 ) -> Result<LnUrlInvoiceResponse, LnUrlError> {
     validate_url(callback_url)?;
     let zap_request_json = zap_request_event.as_json();
-    let nostr_param = urlencoding::encode(&zap_request_json);
-    let mut url = format!(
-        "{}?amount={}&nostr={}",
-        callback_url, amount_msats, nostr_param,
-    );
+    let amount = amount_msats.to_string();
+    // Values are passed raw: `query_pairs_mut` percent-encodes each pair.
+    let mut params: Vec<(&str, &str)> = vec![
+        ("amount", amount.as_str()),
+        ("nostr", zap_request_json.as_str()),
+    ];
     if let Some(lnurl_value) = lnurl {
-        url.push_str(&format!("&lnurl={}", urlencoding::encode(lnurl_value)));
+        params.push(("lnurl", lnurl_value));
     }
+    let url = build_callback_url(callback_url, &params)?;
     let client = http_client()
         .map_err(|e| LnUrlError::FetchError(format!("HTTP client init failed: {}", e)))?;
     let response = client
-        .get(&url)
+        .get(url.as_str())
         .send()
         .await
         .map_err(|e| LnUrlError::FetchError(e.to_string()))?;
@@ -267,7 +297,9 @@ pub async fn prepare_zap(
     if amount_sats == 0 {
         return Err(LnUrlError::InvalidAmount);
     }
-    let amount_msats = amount_sats * 1000;
+    let amount_msats = amount_sats
+        .checked_mul(1000)
+        .ok_or(LnUrlError::InvalidAmount)?;
     let pay_info = get_lnurl_pay_info(lud16, lud06).await?;
     if amount_msats < pay_info.min_sendable || amount_msats > pay_info.max_sendable {
         return Err(LnUrlError::InvalidAmount);
@@ -300,14 +332,16 @@ pub async fn request_simple_invoice(
     comment: Option<&str>,
 ) -> Result<LnUrlInvoiceResponse, LnUrlError> {
     validate_url(callback_url)?;
-    let mut url = format!("{}?amount={}", callback_url, amount_msats);
+    let amount = amount_msats.to_string();
+    let mut params: Vec<(&str, &str)> = vec![("amount", amount.as_str())];
     if let Some(c) = comment {
-        url.push_str(&format!("&comment={}", urlencoding::encode(c)));
+        params.push(("comment", c));
     }
+    let url = build_callback_url(callback_url, &params)?;
     let client = http_client()
         .map_err(|e| LnUrlError::FetchError(format!("HTTP client init failed: {}", e)))?;
     let response = client
-        .get(&url)
+        .get(url.as_str())
         .send()
         .await
         .map_err(|e| LnUrlError::FetchError(e.to_string()))?;
@@ -330,7 +364,9 @@ pub async fn get_invoice_from_lud16(
     }
     let url = lud16_to_url(lud16)?;
     let pay_info = fetch_lnurl_pay_info_simple(&url).await?;
-    let amount_msats = amount_sats * 1000;
+    let amount_msats = amount_sats
+        .checked_mul(1000)
+        .ok_or(LnUrlError::InvalidAmount)?;
     if amount_msats < pay_info.min_sendable || amount_msats > pay_info.max_sendable {
         return Err(LnUrlError::InvalidAmount);
     }
@@ -346,4 +382,60 @@ pub async fn check_lud16_reachable(lud16: &str) -> Result<(), String> {
     let url = lud16_to_url(lud16).map_err(|e| e.to_string())?;
     fetch_lnurl_pay_info_simple(&url).await.map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod callback_url_tests {
+    use super::*;
+
+    fn pairs(url: &Url) -> Vec<(String, String)> {
+        url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect()
+    }
+
+    #[test]
+    fn callback_with_existing_query_keeps_both_parameters() {
+        let url = build_callback_url(
+            "https://lnurl.example/callback?k1=abc123",
+            &[("amount", "21000"), ("nostr", r#"{"kind":9734}"#)],
+        )
+        .unwrap();
+        assert_eq!(url.path(), "/callback");
+        assert_eq!(
+            pairs(&url),
+            vec![
+                ("k1".to_string(), "abc123".to_string()),
+                ("amount".to_string(), "21000".to_string()),
+                ("nostr".to_string(), r#"{"kind":9734}"#.to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn callback_without_query_gets_a_single_question_mark() {
+        let url = build_callback_url("https://lnurl.example/callback", &[("amount", "1000")]).unwrap();
+        assert_eq!(url.as_str(), "https://lnurl.example/callback?amount=1000");
+    }
+
+    #[test]
+    fn values_are_percent_encoded_and_round_trip() {
+        let zap_request = r#"{"content":"zap & \"tip\" é","tags":[["p","abc"]]}"#;
+        let url = build_callback_url(
+            "https://lnurl.example/cb",
+            &[("nostr", zap_request), ("lnurl", "lnurl1dpjk")],
+        )
+        .unwrap();
+        let decoded = pairs(&url);
+        // The `&` inside the content must stay encoded: exactly two pairs.
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0], ("nostr".to_string(), zap_request.to_string()));
+        assert_eq!(decoded[1], ("lnurl".to_string(), "lnurl1dpjk".to_string()));
+    }
+
+    #[test]
+    fn non_http_schemes_and_garbage_are_rejected() {
+        assert!(build_callback_url("ws://relay.example/x", &[("amount", "1")]).is_err());
+        assert!(build_callback_url("javascript:alert(1)", &[("amount", "1")]).is_err());
+        assert!(build_callback_url("not a url", &[("amount", "1")]).is_err());
+        assert!(build_callback_url("http://plain.example/cb", &[("amount", "1")]).is_ok());
+    }
 }
