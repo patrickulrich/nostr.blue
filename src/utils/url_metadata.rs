@@ -28,25 +28,81 @@ pub fn get_cached_url_metadata(url: &str) -> Option<UrlMetadata> {
 pub fn cache_url_metadata(url: &str, meta: &UrlMetadata) {
     URL_METADATA_CACHE.write().put(url.to_string(), meta.clone());
 }
+
+/// Maximum bytes of an HTML document read for metadata extraction.
+///
+/// Open Graph and Twitter tags live in the document head; a body past this
+/// size is a download the remote server is pushing, not a page to parse.
+/// Enforced twice per fetch: once on the server-declared `Content-Length`
+/// before any body is read, and again by a running counter for chunked or
+/// mis-declared responses.
+pub const MAX_METADATA_HTML_BYTES: usize = 1024 * 1024;
+
+/// Whether a server-declared `Content-Length` is acceptable for a metadata
+/// fetch. `None` (no header, e.g. chunked) is acceptable: the running
+/// [`ByteBudget`] bounds the read instead.
+fn declared_length_acceptable(declared: Option<u64>) -> bool {
+    declared.is_none_or(|len| len <= MAX_METADATA_HTML_BYTES as u64)
+}
+
+/// Running byte budget for a streamed body. The counter never advances past
+/// [`MAX_METADATA_HTML_BYTES`]: the first chunk that would cross the cap
+/// pins it there and reports an error, and later chunks change nothing.
+#[derive(Debug, Default)]
+struct ByteBudget {
+    received: usize,
+}
+
+impl ByteBudget {
+    /// Account for a chunk. `Ok` carries the new total; `Err` once the cap
+    /// would be exceeded.
+    fn add(&mut self, chunk_len: usize) -> Result<usize, String> {
+        let next = self.received.saturating_add(chunk_len);
+        if next > MAX_METADATA_HTML_BYTES {
+            self.received = MAX_METADATA_HTML_BYTES;
+            return Err(format!(
+                "Page exceeds the {}-byte metadata limit",
+                MAX_METADATA_HTML_BYTES
+            ));
+        }
+        self.received = next;
+        Ok(self.received)
+    }
+}
+
+/// Resolve the fetch target for a metadata request and apply the public
+/// media rule (`https`, no embedded credentials, public host). The URL
+/// comes from remote content — a note body — so this is what keeps a
+/// crafted link from turning the fetch into a probe of the user's own
+/// network or a plaintext request. Pure.
+fn metadata_target_url(url: &str) -> Result<String, String> {
+    let full_url = if url.starts_with("https://") {
+        url.to_string()
+    } else if let Some(stripped) = url.strip_prefix("http://") {
+        format!("https://{}", stripped)
+    } else {
+        format!("https://{}", url)
+    };
+    if !crate::utils::validation::is_public_media_url(&full_url) {
+        return Err("Refusing to fetch metadata from a non-public or non-HTTPS URL".to_string());
+    }
+    Ok(full_url)
+}
+
 /// Fetch metadata from a URL by parsing HTML meta tags
 ///
 /// This function fetches the HTML content and extracts Open Graph tags,
-/// Twitter Card tags, and standard HTML meta tags.
+/// Twitter Card tags, and standard HTML meta tags. The read is bounded by
+/// [`MAX_METADATA_HTML_BYTES`].
 ///
 /// # Arguments
 /// * `url` - The URL to fetch metadata from (with or without https://)
 ///
 /// # Returns
 /// * `Ok(UrlMetadata)` - Extracted metadata (fields may be None if not found)
-/// * `Err(String)` - Error message if fetch or parse fails
+/// * `Err(String)` - Error message if the target is refused, or fetch/parse fails
 pub async fn fetch_url_metadata(url: String) -> Result<UrlMetadata, String> {
-    let full_url = if url.starts_with("https://") {
-        url.clone()
-    } else if let Some(stripped) = url.strip_prefix("http://") {
-        format!("https://{}", stripped)
-    } else {
-        format!("https://{}", url)
-    };
+    let full_url = metadata_target_url(&url)?;
     log::info!("Fetching metadata for URL: {}", full_url);
     #[cfg(feature = "web")]
     let html = fetch_html_wasm(&full_url).await?;
@@ -68,6 +124,7 @@ pub async fn fetch_url_metadata(url: String) -> Result<UrlMetadata, String> {
     cache_url_metadata(&url, &metadata);
     Ok(metadata)
 }
+
 /// Fetch HTML content (WASM)
 #[cfg(feature = "web")]
 async fn fetch_html_wasm(url: &str) -> Result<String, String> {
@@ -77,22 +134,9 @@ async fn fetch_html_wasm(url: &str) -> Result<String, String> {
         .send()
         .await
         .map_err(|e| format!("Failed to fetch URL: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("HTTP error: {}", response.status()));
-    }
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !content_type.contains("text/html") {
-        return Err(format!("Not an HTML page (content-type: {})", content_type));
-    }
-    response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read response body: {}", e))
+    read_html_bounded(response).await
 }
+
 /// Fetch HTML content using reqwest (native)
 #[cfg(not(feature = "web"))]
 async fn fetch_html_native(url: &str) -> Result<String, String> {
@@ -102,8 +146,26 @@ async fn fetch_html_native(url: &str) -> Result<String, String> {
         .send()
         .await
         .map_err(|e| format!("Failed to fetch URL: {}", e))?;
+    read_html_bounded(response).await
+}
+
+/// Status, redirect-target, content-type and size checks, then a bounded
+/// streamed read. Shared by both platforms (the same `reqwest::Response`
+/// API on wasm and native).
+///
+/// The body is never read whole: the declared length is checked before the
+/// first byte, and every chunk is accounted against a [`ByteBudget`] so a
+/// chunked or mis-declared response is cut off at the cap.
+async fn read_html_bounded(response: reqwest::Response) -> Result<String, String> {
+    use futures::StreamExt;
+
     if !response.status().is_success() {
         return Err(format!("HTTP error: {}", response.status()));
+    }
+    // The browser follows redirects on our behalf; the document actually
+    // landed on must pass the same rule as the request URL.
+    if !crate::utils::validation::is_public_media_url(response.url().as_str()) {
+        return Err("Redirected to a non-public or non-HTTPS URL".to_string());
     }
     let content_type = response
         .headers()
@@ -113,10 +175,26 @@ async fn fetch_html_native(url: &str) -> Result<String, String> {
     if !content_type.contains("text/html") {
         return Err(format!("Not an HTML page (content-type: {})", content_type));
     }
-    response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read response body: {}", e))
+    let declared = response.content_length();
+    if !declared_length_acceptable(declared) {
+        return Err(format!(
+            "Page too large for metadata (declared {} bytes; limit {} bytes)",
+            declared.unwrap_or(0),
+            MAX_METADATA_HTML_BYTES
+        ));
+    }
+
+    let mut stream = response.bytes_stream();
+    let mut body: Vec<u8> = Vec::new();
+    let mut budget = ByteBudget::default();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("Failed to read response body: {}", e))?;
+        budget.add(chunk.len())?;
+        body.extend_from_slice(&chunk);
+    }
+    // Lossy decode (as the previous whole-body `text()` read was): a stray
+    // invalid byte must not fail extraction of the surrounding ASCII tags.
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 /// Parse HTML and extract metadata from meta tags
 fn parse_html_metadata(html: &str, url: String) -> UrlMetadata {
@@ -418,5 +496,96 @@ mod tests {
             Some("https://example.com/image.jpg".to_string())
         );
         assert_eq!(metadata.site_name, Some("Example Site".to_string()));
+    }
+
+    #[test]
+    fn declared_length_is_capped() {
+        // No header (chunked transfer): the running budget bounds the read.
+        assert!(declared_length_acceptable(None));
+        assert!(declared_length_acceptable(Some(0)));
+        assert!(declared_length_acceptable(Some(
+            MAX_METADATA_HTML_BYTES as u64
+        )));
+        assert!(!declared_length_acceptable(Some(
+            MAX_METADATA_HTML_BYTES as u64 + 1
+        )));
+        assert!(!declared_length_acceptable(Some(u64::MAX)));
+    }
+
+    #[test]
+    fn byte_budget_counter_stops_at_the_cap() {
+        let mut budget = ByteBudget::default();
+        let chunk = 100_000usize;
+        let mut last_ok = 0usize;
+        let mut pushes = 0usize;
+        loop {
+            match budget.add(chunk) {
+                Ok(total) => {
+                    assert!(total <= MAX_METADATA_HTML_BYTES);
+                    last_ok = total;
+                }
+                Err(e) => {
+                    assert!(e.contains("metadata limit"), "{e}");
+                    break;
+                }
+            }
+            pushes += 1;
+            assert!(pushes < 100, "budget must be exhaustible");
+        }
+        // Ten full chunks fit (1_000_000); the eleventh (1_100_000) would
+        // cross the 1 MiB cap and is refused.
+        assert_eq!(last_ok, 1_000_000);
+        assert_eq!(pushes, 10);
+        // The counter is pinned at the cap and never moves past it, however
+        // many more chunks arrive — including one that would overflow.
+        assert_eq!(budget.received, MAX_METADATA_HTML_BYTES);
+        assert!(budget.add(1).is_err());
+        assert!(budget.add(usize::MAX).is_err());
+        assert_eq!(budget.received, MAX_METADATA_HTML_BYTES);
+    }
+
+    #[test]
+    fn byte_budget_accepts_exactly_the_cap_then_refuses() {
+        let mut budget = ByteBudget::default();
+        assert_eq!(budget.add(MAX_METADATA_HTML_BYTES), Ok(MAX_METADATA_HTML_BYTES));
+        assert!(budget.add(1).is_err());
+        assert_eq!(budget.received, MAX_METADATA_HTML_BYTES);
+        // Zero-length chunks are a no-op.
+        let mut budget = ByteBudget::default();
+        assert_eq!(budget.add(0), Ok(0));
+        assert_eq!(budget.received, 0);
+    }
+
+    #[test]
+    fn metadata_target_refuses_private_and_plaintext_hosts() {
+        // Plain host names and http:// input are upgraded and must still
+        // land on a public https host.
+        assert_eq!(
+            metadata_target_url("example.com/page"),
+            Ok("https://example.com/page".to_string())
+        );
+        assert_eq!(
+            metadata_target_url("http://example.com/a?b=1"),
+            Ok("https://example.com/a?b=1".to_string())
+        );
+        // Anything that resolves to the user's own network is refused.
+        for url in [
+            "http://127.0.0.1:8080/admin",
+            "http://192.168.1.1/router",
+            "http://10.0.0.1/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://localhost:3000/",
+            "localhost",
+            "http://[::1]/",
+            "http://172.16.0.1/",
+            "http://100.64.0.1/",
+        ] {
+            let err = metadata_target_url(url).expect_err(url);
+            assert!(err.contains("non-public"), "{url}: {err}");
+        }
+        // Embedded credentials and non-http schemes never pass either.
+        assert!(metadata_target_url("https://user:pw@example.com/").is_err());
+        assert!(metadata_target_url("javascript:alert(1)").is_err());
+        assert!(metadata_target_url("").is_err());
     }
 }
