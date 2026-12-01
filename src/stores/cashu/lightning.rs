@@ -118,12 +118,10 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         quote_response.amount,
         quote_response.expiry
     );
-    if is_quote_about_to_expire(Some(quote_response.expiry)) {
-        return Err(format!(
-            "Mint quote {} has expired or is expiring soon. Please create a new quote.",
-            quote_id,
-        ));
-    }
+    // The mint's own word on the quote comes before any client-side expiry
+    // heuristic: a quote the mint reports paid is mintable even when the
+    // invoice's expiry (plus our safety margin) has passed — the payment went
+    // through, and refusing to mint here would strand it.
     match quote_response.state {
         MintQuoteState::Paid => {}
         MintQuoteState::Issued => {
@@ -133,6 +131,12 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
             );
         }
         MintQuoteState::Unpaid => {
+            if is_quote_about_to_expire(Some(quote_response.expiry)) {
+                return Err(format!(
+                    "Mint quote {} has expired or is expiring soon. Please create a new quote.",
+                    quote_id,
+                ));
+            }
             return Err(
                 "Quote has not been paid yet. Please pay the lightning invoice first.".to_string(),
             );
@@ -150,14 +154,36 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         Err(e) => {
             let error_msg = e.to_string();
             log::error!("Mint failed: {}", error_msg);
-            if let Err(cleanup_err) = wallet.localstore.remove_mint_quote(&quote_id).await {
-                log::warn!("Failed to remove mint quote after error: {}", cleanup_err);
+            // Ask the mint what became of the quote before discarding it. A
+            // quote that is paid (the money moved; minting can be retried) or
+            // that cannot be checked right now (transport error) must survive
+            // for the boot recovery path — deleting it on any error used to
+            // strand paid-but-unminted quotes. Only a quote the mint reports
+            // unpaid, or already issued, is dropped.
+            let drop_record = match wallet.check_mint_quote_status(&quote_id).await {
+                Ok(status) => match status.state {
+                    MintQuoteState::Unpaid | MintQuoteState::Issued => true,
+                    MintQuoteState::Paid => false,
+                },
+                Err(check_err) => {
+                    log::warn!(
+                        "Could not re-check mint quote {} after the failure ({}); keeping it for recovery",
+                        quote_id,
+                        check_err
+                    );
+                    false
+                }
+            };
+            if drop_record {
+                if let Err(cleanup_err) = wallet.localstore.remove_mint_quote(&quote_id).await {
+                    log::warn!("Failed to remove mint quote after error: {}", cleanup_err);
+                }
+                PENDING_MINT_QUOTES
+                    .read()
+                    .data()
+                    .write()
+                    .retain(|q| q.quote_id != quote_id);
             }
-            PENDING_MINT_QUOTES
-                .read()
-                .data()
-                .write()
-                .retain(|q| q.quote_id != quote_id);
             if error_msg.contains("missing field `signatures`") {
                 return Err(format!(
                     "Mint returned an error. The quote has been cleaned up. \
@@ -351,7 +377,6 @@ pub async fn create_bolt12_melt_quote(
 }
 /// Check melt quote status
 /// Returns CDK's MeltQuoteState directly for better type safety
-#[allow(dead_code)]
 pub async fn check_melt_quote_status(
     mint_url: String,
     quote_id: String,
@@ -446,12 +471,28 @@ pub async fn melt_tokens(
     {
         Ok(result) => result,
         Err(e) => {
-            remove_in_flight_melt_request(&tx_id);
-            if let Err(persist_err) = persist_in_flight_melt_requests().await {
-                log::warn!(
-                    "Failed to persist in-flight melt cleanup for tx_id={}: {} (state may diverge, recovery will handle on restart)",
-                    tx_id, persist_err
-                );
+            // The in-flight record is what lets recovery finish a melt whose
+            // outcome is unknown (pending at the mint, or the mint
+            // unreachable). It is only removed once the mint confirms the melt
+            // did not happen — or completed, in which case the proof-state
+            // sync above has already marked the inputs spent.
+            match melt_outcome(&mint_url, &quote_id).await {
+                MeltOutcome::Settled | MeltOutcome::Paid => {
+                    remove_in_flight_melt_request(&tx_id);
+                    if let Err(persist_err) = persist_in_flight_melt_requests().await {
+                        log::warn!(
+                            "Failed to persist in-flight melt cleanup for tx_id={}: {} (state may diverge, recovery will handle on restart)",
+                            tx_id, persist_err
+                        );
+                    }
+                }
+                MeltOutcome::Pending | MeltOutcome::Unknown => {
+                    log::warn!(
+                        "Melt {} outcome unknown (tx_id={}); keeping the recovery record",
+                        quote_id,
+                        tx_id
+                    );
+                }
             }
             return Err(e);
         }
@@ -625,6 +666,40 @@ pub async fn preview_melt_fees(
     })
 }
 /// Execute melt with auto-retry on spent proofs
+/// What the mint says became of a melt after a failed attempt. Only
+/// [`MeltOutcome::Settled`] allows the local quote and recovery records to be
+/// discarded: a quote that is still pending may yet complete (and spend the
+/// inputs), and an unreachable mint tells us nothing — both are kept for the
+/// recovery path, which re-checks until the quote settles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeltOutcome {
+    /// `Unpaid` or `Failed`: the melt did not happen.
+    Settled,
+    /// `Paid`: the melt completed; the inputs are spent.
+    Paid,
+    /// Still in flight at the mint.
+    Pending,
+    /// The mint could not be asked.
+    Unknown,
+}
+
+async fn melt_outcome(mint_url: &str, quote_id: &str) -> MeltOutcome {
+    match check_melt_quote_status(mint_url.to_string(), quote_id.to_string()).await {
+        Ok(MeltQuoteState::Unpaid | MeltQuoteState::Failed) => MeltOutcome::Settled,
+        Ok(MeltQuoteState::Paid) => MeltOutcome::Paid,
+        Ok(MeltQuoteState::Pending | MeltQuoteState::Unknown) => MeltOutcome::Pending,
+        Err(e) => {
+            log::warn!(
+                "Could not re-check melt quote {} at {} ({}); treating it as still in flight",
+                quote_id,
+                mint_url,
+                e
+            );
+            MeltOutcome::Unknown
+        }
+    }
+}
+
 async fn execute_melt_with_retry(
     mint_url: &str,
     quote_id: &str,
@@ -682,18 +757,31 @@ async fn execute_melt_with_retry(
                 log::info!("Melt succeeded after cleanup and retry");
                 Ok((finalized, keep_proofs))
             } else {
-                if let Err(cleanup_err) = remove_melt_quote_from_db(quote_id).await {
-                    log::error!("Failed to remove melt quote: {}", cleanup_err);
-                }
-                PENDING_MELT_QUOTES
-                    .read()
-                    .data()
-                    .write()
-                    .retain(|q| q.quote_id != quote_id);
                 *MELT_PROGRESS.write() = Some(MeltProgress::Failed {
                     error: e.to_string(),
                 });
-                Err(format!("Failed to melt: {}. Quote has been cleaned up.", e))
+                // Only a melt the mint reports as not having happened may be
+                // cleaned up here; the quote and the pending record otherwise
+                // stay for the recovery path.
+                match melt_outcome(mint_url, quote_id).await {
+                    MeltOutcome::Settled => {
+                        if let Err(cleanup_err) = remove_melt_quote_from_db(quote_id).await {
+                            log::error!("Failed to remove melt quote: {}", cleanup_err);
+                        }
+                        PENDING_MELT_QUOTES
+                            .read()
+                            .data()
+                            .write()
+                            .retain(|q| q.quote_id != quote_id);
+                        Err(format!("Failed to melt: {}. Quote has been cleaned up.", e))
+                    }
+                    MeltOutcome::Paid => Err(format!(
+                        "Failed to melt: {e}. The mint reports the quote paid; the spent                          proofs will be reconciled and the change recovered on the next sync."
+                    )),
+                    MeltOutcome::Pending | MeltOutcome::Unknown => Err(format!(
+                        "Failed to melt: {e}. The payment may still complete; the quote is                          kept and will be re-checked against the mint."
+                    )),
+                }
             }
         }
     }
