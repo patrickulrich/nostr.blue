@@ -187,13 +187,26 @@ pub async fn check_keyset_collision(new_mint_url: &str) -> Result<Vec<KeysetColl
     }
     Ok(collisions)
 }
+/// Length of a version-1 keyset ID in CDK's string form (`00` + 14 hex chars)
+const KEYSET_ID_STRLEN_V1: usize = 16;
+/// Length of a version-2 keyset ID in CDK's string form (`01` + 64 hex chars)
+const KEYSET_ID_STRLEN_V2: usize = 66;
+/// Check whether `id` is shaped like a CDK keyset ID string.
+///
+/// `cashu::nuts::nut02::Id`'s string form is the two-character version prefix
+/// followed by the hex keyset ID: exactly 16 chars (v1) or 66 chars (v2). Its
+/// `TryFrom<String>` rejects any other length, and `proof_data_to_cdk_proof`
+/// round-trips through that conversion, so an id of any other length can never
+/// identify a spendable proof. The bare 14/64-char hex body without the version
+/// prefix is NOT a valid keyset ID string.
+fn is_valid_keyset_id(id: &str) -> bool {
+    (id.len() == KEYSET_ID_STRLEN_V1 || id.len() == KEYSET_ID_STRLEN_V2)
+        && !id.contains('_')
+        && id.chars().all(|c| c.is_ascii_hexdigit())
+}
 /// Extract keyset ID from a proof's id field
 fn extract_keyset_id_from_proof(proof: &ProofData) -> Option<String> {
-    let len = proof.id.len();
-    if (len == 14 || len == 64)
-        && !proof.id.contains('_')
-        && proof.id.chars().all(|c| c.is_ascii_hexdigit())
-    {
+    if is_valid_keyset_id(&proof.id) {
         return Some(proof.id.clone());
     }
     None
@@ -1480,4 +1493,85 @@ pub async fn discover_mints() -> Result<Vec<DiscoveredMint>, String> {
     mints.sort_by_key(|b| std::cmp::Reverse(b.recommendation_count));
     log::info!("Discovered {} unique mints", mints.len());
     Ok(mints)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal `ProofData` carrying only the keyset id under test.
+    fn proof_with_id(id: &str) -> ProofData {
+        ProofData {
+            id: id.to_string(),
+            amount: 1,
+            secret: "test-secret".to_string(),
+            c: "02".to_string(),
+            witness: None,
+            dleq: None,
+            state: super::super::types::ProofState::Unspent,
+            transaction_id: None,
+            state_set_at: None,
+        }
+    }
+
+    // v1 keyset id as CDK renders it: version byte `00` + 14 hex chars = 16.
+    const KEYSET_ID_V1: &str = "009a1f293253e41e";
+    // v2 keyset id as CDK renders it: version byte `01` + 64 hex chars = 66.
+    const KEYSET_ID_V2: &str = "01adc013fa9d85171586660abab27579888611659d357bc86bc09cb26eee8bc035";
+
+    #[test]
+    fn accepts_keyset_ids_in_cdks_string_form() {
+        assert!(is_valid_keyset_id(KEYSET_ID_V1), "v1 id must be 16 chars");
+        assert!(is_valid_keyset_id(KEYSET_ID_V2), "v2 id must be 66 chars");
+        assert_eq!(
+            extract_keyset_id_from_proof(&proof_with_id(KEYSET_ID_V1)).as_deref(),
+            Some(KEYSET_ID_V1)
+        );
+        assert_eq!(
+            extract_keyset_id_from_proof(&proof_with_id(KEYSET_ID_V2)).as_deref(),
+            Some(KEYSET_ID_V2)
+        );
+        // Mixed case is still hex.
+        assert!(is_valid_keyset_id(&KEYSET_ID_V1.to_uppercase()));
+    }
+
+    #[test]
+    fn rejects_keyset_ids_without_the_version_prefix() {
+        // The bare hex body (14 / 64 chars) is what the old check accepted, but
+        // `cashu::nuts::nut02::Id::from_str` rejects it: no version byte.
+        assert_eq!(KEYSET_ID_V1.len(), 16);
+        assert_eq!(KEYSET_ID_V2.len(), 64 + 2);
+        let v1_body = &KEYSET_ID_V1[2..];
+        let v2_body = &KEYSET_ID_V2[2..];
+        assert_eq!(v1_body.len(), 14);
+        assert_eq!(v2_body.len(), 64);
+        assert!(!is_valid_keyset_id(v1_body));
+        assert!(!is_valid_keyset_id(v2_body));
+        assert!(extract_keyset_id_from_proof(&proof_with_id(v1_body)).is_none());
+        assert!(extract_keyset_id_from_proof(&proof_with_id(v2_body)).is_none());
+    }
+
+    #[test]
+    fn rejects_non_hex_and_wrong_length_keyset_ids() {
+        // Right length, wrong alphabet.
+        assert!(!is_valid_keyset_id("009a1f293253e41z"));
+        assert!(!is_valid_keyset_id("009a1f293253e41_"));
+        // Right length, non-ASCII (must not count as hex digits). `é` is two
+        // bytes, so this is 16 bytes with a multibyte character inside.
+        assert_eq!("009a1f293253e4é".len(), 16);
+        assert!(!is_valid_keyset_id("009a1f293253e4é"));
+        // Off-by-one lengths, hex body.
+        assert!(!is_valid_keyset_id("009a1f293253e4"));
+        assert!(!is_valid_keyset_id("009a1f293253e41ee"));
+        assert!(!is_valid_keyset_id(
+            "01adc013fa9d85171586660abab27579888611659d357bc86bc09cb26eee8bc03"
+        ));
+        assert!(!is_valid_keyset_id(
+            "01adc013fa9d85171586660abab27579888611659d357bc86bc09cb26eee8bc0355"
+        ));
+        // Degenerate inputs.
+        assert!(!is_valid_keyset_id(""));
+        assert!(extract_keyset_id_from_proof(&proof_with_id("")).is_none());
+        assert!(extract_keyset_id_from_proof(&proof_with_id("009a1f293253e41z")).is_none());
+    }
 }

@@ -1440,6 +1440,10 @@ pub async fn logout() -> Result<(), String> {
     {
         crate::stores::cashu::internal::clear_seed_cache();
         crate::stores::cashu::internal::clear_nip44_decrypt_cache();
+        // Reset every wallet signal (tokens, history, locks, pending ops and
+        // the shared localstore) so the next account starts from a clean
+        // wallet instead of the previous one's in-memory state.
+        crate::stores::cashu::signals::reset_wallet_state();
     }
     spawn(async move {
         crate::services::search_relays::invalidate_search_relay_cache().await;

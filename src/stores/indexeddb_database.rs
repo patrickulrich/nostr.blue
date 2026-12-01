@@ -1213,6 +1213,9 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     STORE_KEYSETS,
                     STORE_PROOFS,
                     STORE_MINT_QUOTES,
+                    // Melt quotes are keyed by mint URL too; leaving them out
+                    // kept them under the old URL after a rename.
+                    STORE_MELT_QUOTES,
                     STORE_TRANSACTIONS,
                 ],
                 IdbTransactionMode::Readwrite,
@@ -1381,6 +1384,48 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                 }
             }
             log::debug!("Migrated {} mint quotes", migrated_count);
+        }
+        {
+            // Melt quotes carry the mint URL too; without this pass they
+            // stayed under the old URL and in-flight melts became invisible.
+            let store = tx
+                .object_store(STORE_MELT_QUOTES)
+                .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+            let get_all_request = store
+                .get_all()
+                .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+            let all_values = get_all_request
+                .await
+                .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
+            let get_all_keys_request = store
+                .get_all_keys()
+                .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
+            let all_keys = get_all_keys_request
+                .await
+                .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
+            let mut migrated_count = 0;
+            for (i, value) in all_values.iter().enumerate() {
+                let key = all_keys.get(i as u32);
+                if !key.is_undefined() && !key.is_null() {
+                    let json_str = value
+                        .as_string()
+                        .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
+                    let mut melt_quote: MeltQuote = serde_json::from_str(&json_str).map_err(|e| {
+                        Self::make_error(format!("JSON deserialization error: {}", e))
+                    })?;
+                    if melt_quote.mint_url.as_ref() == Some(&old_mint_url) {
+                        melt_quote.mint_url = Some(new_mint_url.clone());
+                        let json = serde_json::to_string(&melt_quote).map_err(|e| {
+                            Self::make_error(format!("JSON serialization error: {}", e))
+                        })?;
+                        store
+                            .put_key_val(&key, &JsValue::from_str(&json))
+                            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                        migrated_count += 1;
+                    }
+                }
+            }
+            log::debug!("Migrated {} melt quotes", migrated_count);
         }
         {
             let store = tx

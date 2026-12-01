@@ -162,8 +162,13 @@ async fn create_localstore() -> Result<crate::stores::wallet_database::SharedLoc
     #[cfg(feature = "cashu_native")]
     {
         // `data_dir()` is Android-aware (JNI getFilesDir) and falls back to
-        // `dirs::data_dir()` on desktop.
-        let path = crate::platform::storage::data_dir().join("wallet.redb");
+        // `dirs::data_dir()` on desktop. One database per account, so a
+        // shared device never opens one account's wallet under another.
+        let data_dir = crate::platform::storage::data_dir();
+        let pubkey_hex = auth_store::get_pubkey()
+            .and_then(|pubkey| crate::utils::nip19::normalize_pubkey(&pubkey).ok());
+        let path = account_redb_path(&data_dir, pubkey_hex.as_deref());
+        migrate_legacy_redb(&data_dir, &path);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 format!(
@@ -322,6 +327,72 @@ pub(crate) async fn create_ephemeral_wallet(
     }
     Ok(wallet)
 }
+/// The redb file name for the signed-in account: `wallet_<first 16 hex chars
+/// of the pubkey>.redb`. Without a known pubkey the legacy shared name is
+/// kept (the wallet is only opened for a signed-in user).
+#[cfg(feature = "cashu_native")]
+fn account_redb_path(data_dir: &std::path::Path, pubkey_hex: Option<&str>) -> std::path::PathBuf {
+    match pubkey_hex.map(|hex| hex.get(..16).filter(|prefix| prefix.len() == 16)) {
+        Some(Some(prefix)) => data_dir.join(format!("wallet_{prefix}.redb")),
+        _ => data_dir.join(LEGACY_REDB_NAME),
+    }
+}
+
+/// File name of the pre-scoping shared wallet database.
+#[cfg(feature = "cashu_native")]
+const LEGACY_REDB_NAME: &str = "wallet.redb";
+/// Where the legacy shared database is set aside to.
+#[cfg(feature = "cashu_native")]
+const LEGACY_REDB_ASIDE_NAME: &str = "wallet_legacy.redb";
+
+/// Bring a pre-scoping installation onto per-account wallet files.
+///
+/// The legacy shared `wallet.redb` is renamed aside once (`wallet_legacy.redb`,
+/// retained — never deleted by this migration), and the first account to open
+/// its wallet on this device claims its contents by copying the aside file to
+/// the account's own path when that path does not exist yet. Later accounts
+/// start from an empty file and re-derive from mint-side proofs and their
+/// wallet seed, mirroring how the IndexedDB migration attributes legacy data.
+/// Every step is idempotent; a failure leaves the legacy file in place and is
+/// logged (NIP-60 events remain the recovery path).
+#[cfg(feature = "cashu_native")]
+fn migrate_legacy_redb(data_dir: &std::path::Path, account_path: &std::path::Path) {
+    let legacy = data_dir.join(LEGACY_REDB_NAME);
+    let aside = data_dir.join(LEGACY_REDB_ASIDE_NAME);
+    if legacy.exists() && !aside.exists() {
+        if let Err(e) = std::fs::rename(&legacy, &aside) {
+            log::warn!(
+                "Could not set the legacy wallet database aside ({} -> {}): {e}",
+                legacy.display(),
+                aside.display()
+            );
+            return;
+        }
+        log::info!(
+            "Legacy shared wallet database set aside at {}",
+            aside.display()
+        );
+    }
+    if aside.exists() && !account_path.exists() && account_path != aside {
+        if let Some(parent) = account_path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                log::warn!("Could not create wallet data dir {}: {e}", parent.display());
+                return;
+            }
+        }
+        match std::fs::copy(&aside, account_path) {
+            Ok(_) => log::info!(
+                "Claimed the legacy wallet database for this account at {}",
+                account_path.display()
+            ),
+            Err(e) => log::warn!(
+                "Could not copy the legacy wallet database to {}: {e}",
+                account_path.display()
+            ),
+        }
+    }
+}
+
 /// Derive deterministic wallet seed from Nostr private key or signer
 ///
 /// Works on every platform: the nsec branch is pure SHA-256 crypto, and the

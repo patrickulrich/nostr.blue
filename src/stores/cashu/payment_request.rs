@@ -183,6 +183,47 @@ pub fn parse_payment_request(request_string: &str) -> Result<PaymentRequest, Str
     PaymentRequest::from_str(request_string)
         .map_err(|e| format!("Failed to parse payment request: {}", e))
 }
+/// Refusal reason for an HTTP-transport payment target that may not be used.
+///
+/// `transport.target` is attacker-controlled (it is part of the NUT-18 request
+/// the user is paying), and the wallet POSTs ecash proofs to it. It is allowed
+/// only when it is an absolute `http`/`https` URL whose host is public. The
+/// crate-wide `is_public_host` rules reject loopback, unspecified (`0.0.0.0`),
+/// RFC 1918, CGNAT, link-local and unique-local hosts of both families —
+/// including IPv4-mapped IPv6 literals, which a plain string blocklist lets
+/// through — so the wallet cannot be used to probe internal networks (SSRF).
+/// Returns `Some(reason)` when the target must be refused, `None` when allowed.
+fn payment_transport_url_error(target: &str) -> Option<String> {
+    use crate::utils::validation::{is_public_host, parse_http_url};
+    const MAX_ECHO: usize = 100;
+    let Some(parsed) = parse_http_url(target) else {
+        return Some(format!(
+            "Payment transport URL is not allowed: must be an absolute http(s) URL: {}",
+            safe_slice(target, MAX_ECHO)
+        ));
+    };
+    if !is_public_host(&parsed) {
+        return Some(format!(
+            "Payment transport URL is not allowed: private/local addresses are not permitted: {}",
+            safe_slice(parsed.host_str().unwrap_or(target), MAX_ECHO)
+        ));
+    }
+    None
+}
+/// Build the kind-14 rumor that carries the payment payload inside a gift wrap.
+///
+/// NIP-59 requires the rumor to be authored by the *sender*: the receiver
+/// checks `rumor.pubkey == seal.pubkey`, and the seal is signed by the
+/// sender's ephemeral key. `sender` must therefore be exactly the key that
+/// signs the gift wrap; authoring it with the recipient's key makes every
+/// conforming client reject the payment.
+fn build_payment_rumor(payload_json: String, sender: PublicKey) -> nostr::event::UnsignedEvent {
+    use nostr::event::FinalizeUnsignedEvent;
+    let mut rumor = nostr::event::EventBuilder::new(nostr::event::Kind::from_u16(14), payload_json)
+        .finalize_unsigned(sender);
+    rumor.ensure_id();
+    rumor
+}
 /// Pay a payment request
 ///
 /// Parses the request, prepares tokens, and sends via the appropriate transport.
@@ -318,14 +359,10 @@ pub async fn pay_payment_request(
                 .map_err(|e| format!("Failed to init payment transport: {}", e))?;
                 let payload_json = serde_json::to_string(&payload)
                     .map_err(|e| format!("Failed to serialize payload: {}", e))?;
-                let rumor = {
-                    use nostr::event::FinalizeUnsignedEvent;
-                    let mut rumor =
-                        nostr::event::EventBuilder::new(nostr::event::Kind::from_u16(14), payload_json)
-                            .finalize_unsigned(nprofile.public_key);
-                    rumor.ensure_id();
-                    rumor
-                };
+                // NIP-59: the rumor must be authored by the SENDER, which is
+                // the ephemeral key that signs the seal/gift wrap below — never
+                // the recipient.
+                let rumor = build_payment_rumor(payload_json, ephemeral_keys.public_key());
                 let gift_wrap = {
                     use nostr::event::FinalizeEventAsync;
                     nostr::nips::nip59::GiftWrapBuilder::new(nprofile.public_key, rumor)
@@ -350,6 +387,13 @@ pub async fn pay_payment_request(
             }
             TransportType::HttpPost => {
                 log::info!("Sending payment via HTTP transport to {}", transport.target);
+                // `transport.target` comes from the payment request, i.e. from
+                // whoever handed us the request. Refuse to POST ecash to a
+                // private/local address (SSRF) before any request is made.
+                if let Some(reason) = payment_transport_url_error(&transport.target) {
+                    revert_pending_proofs().await;
+                    return Err(reason);
+                }
                 let client = match http_client() {
                     Ok(client) => client,
                     Err(e) => {
@@ -658,4 +702,89 @@ pub fn cancel_payment_request(request_id: &str) {
 /// Alias for API compatibility
 pub fn cancel_payment_request_wait(request_id: &str) {
     cancel_payment_request(request_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_payment_rumor, payment_transport_url_error};
+    use nostr::key::Keys;
+
+    #[test]
+    fn payment_rumor_is_authored_by_the_sender_not_the_recipient() {
+        let sender = Keys::generate();
+        let recipient = Keys::generate();
+        let rumor = build_payment_rumor("{\"id\":\"req\"}".to_string(), sender.public_key());
+        // NIP-59: a receiver accepts the rumor only if `rumor.pubkey` equals the
+        // seal's pubkey, and the seal is signed by the sender's ephemeral key.
+        assert_eq!(rumor.pubkey, sender.public_key());
+        assert_ne!(rumor.pubkey, recipient.public_key());
+        assert_eq!(rumor.kind, nostr::event::Kind::from_u16(14));
+        assert_eq!(rumor.content, "{\"id\":\"req\"}");
+        assert!(
+            rumor.id.is_some(),
+            "rumor id must be computed before wrapping"
+        );
+    }
+
+    #[test]
+    fn http_payment_transport_refuses_private_and_non_http_targets() {
+        let refused = [
+            // Hostnames / IPv4 private & special-purpose ranges.
+            "http://localhost:8080/post",
+            "http://LOCALHOST:8080/post",
+            "http://127.0.0.1:8080/post",
+            "http://0.0.0.0/post",
+            "http://10.0.0.5/post",
+            "http://192.168.1.10/post",
+            "http://172.16.0.1/post",
+            "http://172.31.255.255/post",
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.64.0.1/post",
+            // IPv6 loopback / unspecified / link-local / unique-local.
+            "http://[::1]/post",
+            "http://[::]/post",
+            "http://[fe80::1]/post",
+            "http://[fc00::1]/post",
+            "http://[fd12:3456:789a::1]/post",
+            // IPv4-mapped IPv6: a plain string blocklist misses these.
+            "http://[::ffff:127.0.0.1]/post",
+            "http://[::ffff:10.0.0.1]/post",
+            "http://[::ffff:169.254.1.1]/post",
+            "http://[::ffff:100.64.0.1]/post",
+            // Not an absolute http(s) URL.
+            "ftp://pay.example.com/post",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "not a url",
+            "/relative/post",
+            "",
+        ];
+        for target in refused {
+            let reason = payment_transport_url_error(target)
+                .unwrap_or_else(|| panic!("expected {target} to be refused"));
+            assert!(
+                reason.starts_with("Payment transport URL is not allowed: "),
+                "unexpected reason for {target}: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_payment_transport_allows_public_http_targets() {
+        for target in [
+            "https://pay.example.com/hook",
+            "http://pay.example.com/hook",
+            "https://8.8.8.8/hook",
+            // Just outside the private blocks.
+            "https://172.15.0.1/cb",
+            "https://172.32.0.1/cb",
+            "https://100.128.0.1/cb",
+        ] {
+            assert_eq!(
+                payment_transport_url_error(target),
+                None,
+                "expected {target} to be allowed"
+            );
+        }
+    }
 }
