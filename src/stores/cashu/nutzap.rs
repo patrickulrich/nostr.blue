@@ -259,7 +259,9 @@ pub(crate) fn parse_nutzap_info_event(
         return Err(format!(
             "Invalid P2PK pubkey format for {}: expected 66 hex chars (02-prefixed), got '{}' ({} chars)",
             expected_pubkey,
-            &p2pk_pubkey[..p2pk_pubkey.len().min(16)],
+            // Remote input: truncate on a char boundary (a raw slice here
+            // panicked when the tag held multibyte text).
+            safe_slice(&p2pk_pubkey, 16),
             p2pk_pubkey.len(),
         ));
     }
