@@ -11,9 +11,23 @@ static BARE_BECH32_PATTERN: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)\b(npub1|nprofile1|note1|nevent1|naddr1)[a-zA-Z0-9]+")
         .expect("Failed to compile bare bech32 regex")
 });
-/// Render markdown to safe HTML
-/// Uses pulldown-cmark for parsing and ammonia for sanitization.
-/// Mermaid code blocks are converted to `<div class="mermaid">` for client-side rendering.
+/// Bare http(s) URLs in text nodes, to turn into links at the event level.
+static BARE_URL: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r#"https?://[^\s<>"']+"#).expect("bare url regex")
+});
+
+/// Render markdown to safe HTML.
+///
+/// The pipeline is: markdown → events (bare URLs in text become real link
+/// events) → HTML → mermaid code blocks restyled → sanitized. The sanitizer
+/// is the LAST step and nothing rewrites its output. An earlier version
+/// autolinked bare URLs and converted mermaid blocks with regexes over the
+/// sanitized HTML: the autolinker's placeholder restore could drop a
+/// restored `<a>` inside a freshly written `href="…"` attribute, where the
+/// restored `&quot;` decoded into a real quote and broke out into an
+/// `onmouseover` handler — an HTML injection reachable from any note.
+/// Mermaid blocks are no longer entity-decoded either; the browser decodes
+/// them via `textContent` before mermaid.js sees the text.
 pub fn render_markdown(markdown: &str) -> String {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -22,53 +36,68 @@ pub fn render_markdown(markdown: &str) -> String {
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_HEADING_ATTRIBUTES);
     let parser = Parser::new_ext(markdown, options);
+    let events = autolink_events(parser);
     let mut html_output = String::new();
-    html::push_html(&mut html_output, parser);
-    let sanitized = sanitize_html(&html_output);
-    let linked = auto_link_bare_urls(&sanitized);
-    convert_mermaid_blocks(&linked)
+    html::push_html(&mut html_output, events);
+    // pulldown-cmark writes links as `<a href=…>`; every link in rendered
+    // content opens in a new tab (the sanitizer validates what survives).
+    let html_output = html_output.replace("<a href=", "<a target=\"_blank\" href=");
+    let mermaid = convert_mermaid_blocks(&html_output);
+    sanitize_html(&mermaid)
 }
 
-fn auto_link_bare_urls(html: &str) -> String {
-    static A_TAG: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"<a\s[^>]*>.*?</a>").expect("a tag regex"));
-    static IMG_TAG: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"<img\s[^>]*/?>").expect("img tag regex"));
-    static BARE_URL: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r#"https?://[^\s<>"']+"#).expect("bare url regex"));
-
-    let mut placeholders: Vec<String> = Vec::new();
-    let protected = A_TAG
-        .replace_all(html, |caps: &regex::Captures| {
-            let idx = placeholders.len();
-            placeholders.push(caps[0].to_string());
-            format!("\x00AURL{}\x00", idx)
-        })
-        .to_string();
-    let protected = IMG_TAG
-        .replace_all(&protected, |caps: &regex::Captures| {
-            let idx = placeholders.len();
-            placeholders.push(caps[0].to_string());
-            format!("\x00IURL{}\x00", idx)
-        })
-        .to_string();
-
-    let linked = BARE_URL
-        .replace_all(&protected, |caps: &regex::Captures| {
-            let url = &caps[0];
-            format!(
-                r#"<a href="{}" target="_blank" rel="noopener noreferrer">{}</a>"#,
-                url, url
-            )
-        })
-        .to_string();
-
-    let mut result = linked;
-    for (idx, original) in placeholders.iter().enumerate() {
-        result = result.replace(&format!("\x00AURL{}\x00", idx), original);
-        result = result.replace(&format!("\x00IURL{}\x00", idx), original);
-    }
-    result
+/// Turn bare http(s) URLs in text nodes into link events. Text inside a
+/// link or image is left alone; code is a separate event kind and never
+/// matched.
+fn autolink_events<'a>(
+    parser: Parser<'a>,
+) -> impl Iterator<Item = pulldown_cmark::Event<'a>> + 'a {
+    let mut link_depth: usize = 0;
+    parser.flat_map(move |event| {
+        let mut out: Vec<pulldown_cmark::Event> = Vec::new();
+        match event {
+            pulldown_cmark::Event::Start(tag) => {
+                if matches!(tag, pulldown_cmark::Tag::Link { .. } | pulldown_cmark::Tag::Image { .. }) {
+                    link_depth += 1;
+                }
+                out.push(pulldown_cmark::Event::Start(tag));
+            }
+            pulldown_cmark::Event::End(tag_end) => {
+                if matches!(
+                    tag_end,
+                    pulldown_cmark::TagEnd::Link | pulldown_cmark::TagEnd::Image
+                ) {
+                    link_depth = link_depth.saturating_sub(1);
+                }
+                out.push(pulldown_cmark::Event::End(tag_end));
+            }
+            pulldown_cmark::Event::Text(text) if link_depth == 0 => {
+                let mut rest: &str = &text;
+                while let Some(found) = BARE_URL.find(rest) {
+                    let (before, after) = rest.split_at(found.start());
+                    let (_, after) = after.split_at(found.end() - found.start());
+                    let url = &rest[found.start()..found.end()];
+                    if !before.is_empty() {
+                        out.push(pulldown_cmark::Event::Text(before.to_string().into()));
+                    }
+                    out.push(pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link {
+                        link_type: pulldown_cmark::LinkType::Autolink,
+                        dest_url: url.to_string().into(),
+                        title: "".into(),
+                        id: "".into(),
+                    }));
+                    out.push(pulldown_cmark::Event::Text(url.to_string().into()));
+                    out.push(pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Link));
+                    rest = after;
+                }
+                if !rest.is_empty() {
+                    out.push(pulldown_cmark::Event::Text(rest.to_string().into()));
+                }
+            }
+            other => out.push(other),
+        }
+        out
+    })
 }
 
 pub fn extract_nostr_uris(content: &str) -> (String, Vec<String>) {
@@ -88,36 +117,26 @@ pub fn extract_nostr_uris(content: &str) -> (String, Vec<String>) {
 
 /// Convert mermaid code blocks from `<pre><code class="language-mermaid">...</code></pre>`
 /// into `<div class="mermaid">...</div>` so the mermaid.js library can render them as diagrams.
+///
+/// Runs on the unsanitized markup, before the sanitizer, and decodes nothing:
+/// pulldown-cmark has already escaped the block's text, and the browser
+/// decodes it through `textContent` before mermaid.js reads it. The earlier
+/// version decoded quote entities here AFTER sanitizing, so `&amp;quot;`
+/// became `&quot;` became a raw quote — a second decode no sanitizer saw.
 fn convert_mermaid_blocks(html: &str) -> String {
-    // pulldown-cmark renders fenced ```mermaid blocks as:
-    //   <pre><code class="language-mermaid">...content...</code></pre>
+    const OPEN: &str = "<pre><code class=\"language-mermaid\">";
+    const CLOSE: &str = "</code></pre>";
     let mut result = html.to_string();
-    while let Some(start) = result.find("<pre><code class=\"language-mermaid\">") {
-        let code_start = start + "<pre><code class=\"language-mermaid\">".len();
-        if let Some(end_offset) = result[code_start..].find("</code></pre>") {
-            let code_end = code_start + end_offset;
-            let diagram_content = &result[code_start..code_end];
-            // Decode HTML entities back to plain text for mermaid parsing
-            // Decode safe HTML entities back for mermaid parsing.
-            // Do NOT decode &lt;/&gt; — the browser decodes them via textContent,
-            // and decoding here would re-introduce XSS vectors (e.g. <script> tags).
-            let decoded = diagram_content
-                .replace("&amp;", "&")
-                .replace("&quot;", "\"")
-                .replace("&#x27;", "'")
-                .replace("&#39;", "'")
-                .replace("&#34;", "\"");
-            let replacement = format!("<div class=\"mermaid\">{}</div>", decoded);
-            let block_end = code_end + "</code></pre>".len();
-            result = format!(
-                "{}{}{}",
-                &result[..start],
-                replacement,
-                &result[block_end..]
-            );
-        } else {
+    while let Some(start) = result.find(OPEN) {
+        let code_start = start + OPEN.len();
+        let Some(end_offset) = result[code_start..].find(CLOSE) else {
             break;
-        }
+        };
+        let code_end = code_start + end_offset;
+        let diagram_content = &result[code_start..code_end];
+        let replacement = format!("<div class=\"mermaid\">{}</div>", diagram_content);
+        let block_end = code_end + CLOSE.len();
+        result = format!("{}{}{}", &result[..start], replacement, &result[block_end..]);
     }
     result
 }
@@ -277,17 +296,83 @@ mod tests {
         );
     }
     #[test]
-    fn test_mermaid_block_decodes_entities() {
+    fn test_mermaid_block_keeps_entities_for_the_browser_to_decode() {
+        // pulldown-cmark escapes the block's text; the browser decodes it via
+        // textContent before mermaid.js reads it. Decoding here would be a
+        // mutation the sanitizer never sees.
         let md = "```mermaid\ngraph TD;\n    A-->|\"yes\"|B;\n```";
         let html = render_markdown(md);
-        assert!(html.contains("<div class=\"mermaid\">"));
-        // The &quot; from HTML encoding should be decoded back
-        assert!(
-            html.contains("\"yes\""),
-            "Should decode HTML entities in mermaid content, got: {}",
-            html
-        );
+        // The sanitizer serializes a quote in a text node literally; the
+        // browser hands mermaid.js exactly `"yes"`. No tag carries it.
+        assert!(html.contains("A--&gt;|\"yes\"|B;"), "got: {html}");
+        assert!(!tag_contains(&html, "\" on"), "no quote breaks into a tag: {html}");
     }
+
+    /// Whether any markup tag (text between `<` and `>`) contains `needle`.
+    /// Text nodes may legitimately contain anything; attributes may not.
+    /// A payload that broke out of an attribute value shows up here as an
+    /// unescaped quote followed by a handler name, e.g. `" onmouseover=`.
+    fn tag_contains(html: &str, needle: &str) -> bool {
+        let mut rest = html;
+        while let Some(start) = rest.find('<') {
+            let Some(end) = rest[start..].find('>') else {
+                break;
+            };
+            if rest[start..=start + end].contains(needle) {
+                return true;
+            }
+            rest = &rest[start + end + 1..];
+        }
+        false
+    }
+
+    #[test]
+    fn bare_urls_become_links_without_a_post_sanitize_rewrite() {
+        let html = render_markdown("See https://example.com/page and more");
+        assert!(html.contains("<a target=\"_blank\" href=\"https://example.com/page\""));
+        assert!(html.contains("rel=\"noopener noreferrer\""), "{html}");
+        // A URL inside a real link is not linked twice.
+        let html = render_markdown("[https://example.com](https://example.com)");
+        assert_eq!(html.matches("<a ").count(), 1, "{html}");
+        // Code is never autolinked.
+        let html = render_markdown("`https://example.com`");
+        assert!(!html.contains("<a "), "{html}");
+    }
+
+    #[test]
+    fn placeholder_swallow_payload_cannot_break_out_of_an_href() {
+        // The audited chain: a bare URL followed by inline HTML whose
+        // restored tag used to land inside the freshly written href, where
+        // its `&quot;` decoded into a quote and opened an attribute.
+        let payload = "https://evil.com/<a title=\"&quot; onmouseover=alert(1)\">x</a>";
+        let html = render_markdown(payload);
+        assert!(
+            !tag_contains(&html, "\" onmouseover=") && !tag_contains(&html, "' onmouseover="),
+            "no tag may carry an injected attribute: {html}"
+        );
+        let html = render_markdown("https://evil.com/?a=1&b=\"onmouseover=alert(1)");
+        assert!(!tag_contains(&html, "\" onmouseover="), "{html}");
+    }
+
+    #[test]
+    fn mermaid_double_decode_payload_stays_text() {
+        // `&amp;quot;` used to decode twice into a raw quote after the
+        // sanitizer had run.
+        let payload = "```mermaid\ngraph TD; A[&amp;quot; onmouseover=alert(1) x=&amp;quot;] --> B\n```";
+        let html = render_markdown(payload);
+        assert!(!tag_contains(&html, "\" onmouseover="), "{html}");
+        assert!(!html.contains("<script"), "{html}");
+    }
+
+    #[test]
+    fn sanitizer_is_the_last_step() {
+        // Raw inline HTML the sanitizer strips must not come back through
+        // any later rewrite.
+        let html = render_markdown("<a href=\"javascript:alert(1)\" onclick=\"x\">https://x.example</a>");
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(!tag_contains(&html, " onclick="), "{html}");
+    }
+
     #[test]
     fn test_non_mermaid_code_blocks_unchanged() {
         let md = "```rust\nfn main() {}\n```";
