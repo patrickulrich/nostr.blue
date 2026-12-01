@@ -70,12 +70,12 @@ rschess = { version = "2.0.5", features = ["pgn"] }
 # on web), which sets `dispatcher::has_been_set()` and permanently disables
 # tracing's log bridge — every nostr-sdk `tracing::` diagnostic would then
 # bypass the `log` facade (and `platform::logging`'s demotion table) and
-# print unfiltered to the console. Verified against dioxus-0.7.9 launch.rs:299
+# print unfiltered to the console. Verified against dioxus-0.7.10 launch.rs:299
 # and tracing-0.1.44 macros.rs `if_log_enabled!`.
 # (dioxus-primitives re-enables the feature transitively via its own default
 # features, which is why platform::logging also pre-installs a forwarding
 # subscriber before launch — see init_tracing_bridge.)
-dioxus = { version = "=0.7.9", default-features = false, features = ["router", "launch", "lib"] }
+dioxus = { version = "=0.7.10", default-features = false, features = ["router", "launch", "lib"] }
 # tracing → `log` facade forwarding (src/platform/logging.rs). The dioxus
 # "logger" feature is re-enabled transitively by dioxus-primitives' default
 # features; installing our own subscriber before `dioxus::launch` makes
@@ -83,7 +83,7 @@ dioxus = { version = "=0.7.9", default-features = false, features = ["router", "
 # the filtered log facade. Both crates are MIT and already in the graph.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
-dioxus-stores = "=0.7.9"
+dioxus-stores = "=0.7.10"
 dioxus-motion = { version = "0.3.5", default-features = false, optional = true }
 
 # Nostr protocol
@@ -327,7 +327,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 pulldown-cmark = "0.13"
 ammonia = "4.0"
 maplit = "1.0"
-dioxus-primitives = { git = "https://github.com/DioxusLabs/components", version = "0.0.1", default-features = false }
+dioxus-primitives = { git = "https://github.com/DioxusLabs/components", branch = "v0.7", version = "0.0.1", default-features = false }
 
 # RSS feed parsing and podcast support
 quick-xml = "0.39"
