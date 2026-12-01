@@ -83,6 +83,7 @@ pub mod signer;
 pub mod notification_dispatcher;
 pub mod notification_event_cache;
 pub mod publish_queue;
+pub mod replaceable_publish;
 pub mod subscription_manager;
 #[cfg(feature = "cashu")]
 pub mod wallet_database;

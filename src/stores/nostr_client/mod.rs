@@ -4,7 +4,7 @@
 //! It is organized into submodules for different concerns:
 //!
 //! - `error` - Error types for client operations
-//! - `types` - Shared types (PublishResult, MuteListTags)
+//! - `types` - Shared types (PublishResult, tag conversion)
 //! - `signals` - Reactive state signals (GlobalSignal definitions)
 //! - `fetching` - Event fetching strategies
 //! - `streaming` - Progressive event streaming
