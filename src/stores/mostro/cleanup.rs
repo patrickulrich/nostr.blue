@@ -45,14 +45,33 @@ const DEFAULT_MAX_AGE_SECS: u64 = 720 * 3600;
 const INTERVAL_SECS: u64 = 30 * 60;
 
 /// Phase 7.5: returns the effective `MAX_AGE_SECS` — either from the
-/// user's settings (0 = never expire) or the 30-day default.
-fn effective_max_age_secs() -> u64 {
-    let days = crate::stores::ui::p2p_settings::trade_history_expiration_days();
+/// user's settings (0 = never expire) or the configured number of days.
+fn effective_max_age_secs() -> Option<u64> {
+    max_age_for_days(crate::stores::ui::p2p_settings::trade_history_expiration_days())
+}
+
+/// Map the `trade_history_expiration_days` setting onto a retention window
+/// in seconds. `0` means "never expire" (`None`).
+///
+/// "Never expire" must be carried as `None`, not as a sentinel: the old
+/// `u64::MAX` sentinel wrapped to `-1` when cast to `i64` for the age
+/// comparison, so `age >= -1` held for every trade and the "never expire"
+/// setting expired the whole history.
+fn max_age_for_days(days: u32) -> Option<u64> {
     if days == 0 {
-        // Never expire — use a very large value so the age check never passes.
-        u64::MAX
+        None
     } else {
-        days as u64 * 86_400
+        Some(u64::from(days).saturating_mul(86_400))
+    }
+}
+
+/// True once `age_secs` has outgrown the retention window. `None` never
+/// expires. The window is clamped into `i64` before comparing so an
+/// out-of-range setting can never wrap negative.
+fn is_past_history_window(age_secs: i64, max_age_secs: Option<u64>) -> bool {
+    match max_age_secs {
+        None => false,
+        Some(max) => age_secs >= i64::try_from(max).unwrap_or(i64::MAX),
     }
 }
 
@@ -183,7 +202,7 @@ fn cleanup_expired() -> usize {
             }
 
             // Default: keep terminal trades for the user-configured history window.
-            age >= effective_max_age_secs() as i64
+            is_past_history_window(age, effective_max_age_secs())
         })
         .map(|t| t.order_id.clone())
         .collect();
@@ -319,6 +338,39 @@ mod tests {
     #[test]
     fn test_interval_is_30_minutes() {
         assert_eq!(INTERVAL_SECS, 30 * 60);
+    }
+
+    #[test]
+    fn test_history_window_zero_days_never_expires() {
+        // `days == 0` is "never expire": no age, however large, is expired.
+        // Regression guard for the `u64::MAX as i64 == -1` wrap that expired
+        // the whole history under this setting.
+        let window = max_age_for_days(0);
+        assert_eq!(window, None);
+        assert!(!is_past_history_window(0, window));
+        assert!(!is_past_history_window(30 * 86_400, window));
+        assert!(!is_past_history_window(i64::MAX, window));
+    }
+
+    #[test]
+    fn test_history_window_thirty_days_expires_old_trades_only() {
+        let window = max_age_for_days(30);
+        assert_eq!(window, Some(30 * 86_400));
+        assert!(!is_past_history_window(29 * 86_400, window));
+        assert!(!is_past_history_window(30 * 86_400 - 1, window));
+        assert!(is_past_history_window(30 * 86_400, window));
+        assert!(is_past_history_window(365 * 86_400, window));
+    }
+
+    #[test]
+    fn test_history_window_out_of_range_setting_does_not_wrap() {
+        // A setting too large for i64 clamps instead of wrapping negative:
+        // under the old `as i64` cast this became `-1` and expired trades of
+        // every age, including brand-new ones.
+        let window = Some(u64::MAX);
+        assert!(!is_past_history_window(0, window));
+        assert!(!is_past_history_window(30 * 86_400, window));
+        assert!(!is_past_history_window(i64::MAX - 1, window));
     }
 
     #[test]
