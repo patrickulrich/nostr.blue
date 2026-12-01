@@ -523,7 +523,7 @@ pub enum SubscriptionDiff {
 
 /// Skip-when-unchanged tracker for one subscription's per-relay filter map.
 ///
-/// The per-relay granularity Amethyst gets from owning its transport is not
+/// The per-relay granularity a client gets from owning its transport is not
 /// exposed by nostr-sdk 0.45 (duplicate sub ids per relay error; unsubscribe
 /// is all-relays), so the diff here is used to SKIP the churn, not to send
 /// per-relay deltas.

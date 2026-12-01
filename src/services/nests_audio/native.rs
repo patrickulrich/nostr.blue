@@ -20,12 +20,12 @@ const FRAME_DURATION_US: u64 = 20_000;
 /// The nostrnests production relay's per-subscriber forward pipeline
 /// sustains ≈ 40 streams/sec; at one frame per group (50 streams/sec) it
 /// stops forwarding to a subscriber entirely after 6–14 s of sustained
-/// speech. Amethyst's two-phone field tests on the same relay
-/// (`claude/fix-nests-audio-receiver-HCgOY`) additionally showed smaller
-/// batches (5/10) hitting a separate listener-side cliff after ~13-16 s,
-/// while 50 has headroom; their production build ships 50. Their
-/// cross-stack interop harness against a local `moq-relay 0.10.25` needed
-/// ≤5 — a regime this app does not target by default. Trade-off: a late
+/// speech. Two-phone field tests on the same relay additionally showed
+/// smaller batches (5/10) hitting a separate listener-side cliff after
+/// ~13-16 s, while 50 has headroom; the reference listener's production
+/// build ships 50. Its cross-stack interop harness against a local
+/// `moq-relay 0.10.25` needed ≤5 — a regime this app does not target by
+/// default. Trade-off: a late
 /// joiner waits ≤ 1 group boundary (1 s) for their first frame, and a
 /// stream RST loses ≤ 1 s of audio.
 const FRAMES_PER_GROUP: usize = 50;
@@ -37,7 +37,7 @@ const FRAMES_PER_GROUP: usize = 50;
 /// the kixelated/moq `hang` "legacy" container layout is
 /// `varint(timestamp_us) ++ raw_opus_packet` per frame
 /// (`rs/hang/src/container/frame.rs`). Every speaker in the ecosystem
-/// (Amethyst, NestsUI web, nostr.blue web) emits it; listeners (including
+/// (nostr.blue web among them) emits it; listeners (including
 /// WebCodecs-based web watchers, which schedule playback off the
 /// timestamp) depend on it being present.
 fn encode_quic_varint(v: u64) -> Vec<u8> {
@@ -67,8 +67,8 @@ fn encode_quic_varint(v: u64) -> Vec<u8> {
 }
 
 /// Strip the leading RFC 9000 §16 varint from a nest audio frame, returning
-/// the bare Opus payload. Mirrors Amethyst's
-/// `MoqLiteNestsListener.stripLegacyTimestampPrefix`: the varint length is
+/// the bare Opus payload, following the reference listener's
+/// legacy-prefix stripper: the varint length is
 /// encoded in the top 2 bits of the first byte (`00`→1, `01`→2, `10`→4,
 /// `11`→8 bytes). Returns the frame unchanged when the varint header would
 /// overrun the payload (malformed frame — surface upstream rather than
@@ -618,12 +618,12 @@ impl Engine {
             // silence. A send-time wall clock would drift forward of the
             // actual capture time whenever `write_frame` blocks on transport
             // backpressure, and WebCodecs listeners schedule playback off
-            // this value. Mirrors Amethyst's `nextFrameIndex`.
+            // this value (a monotonically increasing frame index).
             let mut frame_index: u64 = 0;
             // Mute-edge latch: FIN the open group exactly once per
             // unmuted→muted transition so listeners see a clean group
             // boundary instead of a half-delivered group that never
-            // completes (Amethyst's web watchers render a "stalled"
+            // completes (web watchers render a "stalled"
             // indicator on the latter).
             let mut was_muted = false;
             // Batched group state: FRAMES_PER_GROUP consecutive frames share
@@ -796,9 +796,9 @@ impl Engine {
                     Ok(Some(frame)) => {
                         // Decode with a bare-Opus fallback: conforming
                         // speakers send `varint(timestamp_us) ++
-                        // opus_packet` (Amethyst, NestsUI web, nostr.blue
-                        // web — mirrors Amethyst's
-                        // `MoqLiteNestsListener.stripLegacyTimestampPrefix`),
+                        // opus_packet` (nostr.blue web among them — the
+                        // reference listener's legacy-prefix stripper
+                        // expects it),
                         // but old nostr.blue desktop builds published bare
                         // Opus packets, whose TOC byte the stripper eats.
                         // (Desktop playback is ring-buffer based, so the
@@ -908,19 +908,19 @@ mod tests {
             );
         }
         // Malformed: varint header would overrun the payload — pass through
-        // unchanged (surface rather than mask), matching Amethyst's stripper.
+        // unchanged (surface rather than mask), as the reference stripper does.
         assert_eq!(strip_quic_varint_prefix(&[0x80, 0x00]), &[0x80, 0x00]);
         assert_eq!(strip_quic_varint_prefix(&[0xC0]), &[0xC0]);
         assert_eq!(strip_quic_varint_prefix(&[]), &[] as &[u8]);
     }
 
     #[test]
-    fn quic_varint_strip_matches_amethyst_reference_logic() {
-        // Port of Amethyst's `MoqLiteNestsListener.stripLegacyTimestampPrefix`
-        // (the reference listener's frame stripping, including its Kotlin
+    fn quic_varint_strip_matches_reference_logic() {
+        // Port of the reference listener's legacy-prefix stripper
+        // (its frame stripping, including its Kotlin
         // sign-extension semantics for the 2-bit length tag). Our stripper
         // must agree with it on every leading byte value.
-        fn amethyst_strip(payload: &[u8]) -> &[u8] {
+        fn reference_strip(payload: &[u8]) -> &[u8] {
             if payload.is_empty() {
                 return payload;
             }
@@ -939,7 +939,7 @@ mod tests {
             frame.extend_from_slice(&opus);
             assert_eq!(
                 strip_quic_varint_prefix(&frame),
-                amethyst_strip(&frame),
+                reference_strip(&frame),
                 "divergence on leading byte 0x{first_byte:02X}"
             );
         }

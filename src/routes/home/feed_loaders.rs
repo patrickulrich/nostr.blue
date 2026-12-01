@@ -22,7 +22,7 @@ pub const FEED_LIMIT: usize = 33;
 /// Larger than the initial-load `FEED_LIMIT` on purpose: a correctly
 /// cursored page walks into fresh territory, so a bigger page cuts the
 /// number of full-author REQs (and relay subscription pressure) ~3x.
-/// Amethyst's home REQ uses `min(authors * 10, 500)`; NIP-67 notes relays
+/// A common home REQ sizing is `min(authors * 10, 500)`; NIP-67 notes relays
 /// commonly cap around 500 events per filter regardless of the requested
 /// limit.
 pub const PAGINATION_LIMIT: usize = 100;
@@ -35,7 +35,7 @@ const NDB_FEED_LIMIT: usize = 200;
 /// BEFORE classification. Replies and comments the feed rules drop never
 /// make it into `items`, but they still bound the next page's cursor —
 /// without them a page full of classified-away events would look "empty"
-/// and end pagination early (Amethyst's pager: "a relay returning fewer
+/// and end pagination early (the short-page rule: "a relay returning fewer
 /// is its own cap, NOT exhaustion — only an empty page ends a relay").
 #[derive(Debug, Clone, Default)]
 pub struct FeedPage {

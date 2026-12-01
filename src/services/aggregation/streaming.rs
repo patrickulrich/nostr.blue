@@ -78,8 +78,8 @@ fn counter_delta(
 ) -> InteractionCounts {
     let mut delta = InteractionCounts::default();
     if is_quote {
-        // NIP-18 q-tag quote: a reshare, never a reply (Amethyst boost
-        // parity). No user-state: undoing a quote means deleting the note.
+        // NIP-18 q-tag quote: a reshare, never a reply (the
+        // quote rule). No user-state: undoing a quote means deleting the note.
         delta.reposts += 1;
         return delta;
     }
@@ -264,7 +264,7 @@ pub async fn stream_interaction_counts_since(
         ])
         .events(event_ids)
         .since(since);
-    // NIP-18 quote arm (Amethyst parity): `q`-tag quotes are reshares the
+    // NIP-18 quote arm: `q`-tag quotes are reshares the
     // `#e` dimensions can never see.
     let quote_filter = Filter::new()
         .kinds(vec![Kind::TextNote, Kind::Comment])
@@ -509,7 +509,7 @@ mod tests {
 
     /// A streamed NIP-18 `q`-tag quote increments the reshare counter —
     /// never the reply counter — even though the carrying event is a
-    /// kind-1 text note (Amethyst boost parity).
+    /// kind-1 text note (the quote rule).
     #[test]
     fn increment_cached_counts_treats_quote_as_repost() {
         let event_id = format!(

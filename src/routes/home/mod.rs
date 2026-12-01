@@ -95,8 +95,8 @@ fn realtime_since_floor() -> Timestamp {
 const WAKE_FEED_STALE_SECS: u64 = 180;
 /// Minimum spacing between wake epochs. Absorbs quick tab switching so a
 /// stale-but-quiet feed (no new posts to find) doesn't re-epoch on every
-/// focus flick — the grace-window idea from Amethyst's
-/// `LifecycleAwareKeyDataSourceSubscription`.
+/// focus flick — the grace-window idea (a lifecycle-aware subscription
+/// re-keys only after the window has been quiet).
 #[cfg_attr(not(feature = "web"), allow(dead_code))]
 const WAKE_MIN_INTERVAL_SECS: u64 = 60;
 /// Safety-net poll interval for the freeze-detection wake check: covers
@@ -163,9 +163,9 @@ fn should_wake_reload(
 /// realtime rebuild) for nothing, forever. Escalating the interval on
 /// unproductive streaks keeps the churn bounded while still checking a
 /// possibly-dead pool eventually; any productive epoch (feed top moved —
-/// new content landed) resets the ladder. Mirrors the grace-window idea
-/// from Amethyst's `LifecycleAwareKeyDataSourceSubscription`, extended
-/// over time because a WASM page cannot trust its sockets.
+/// new content landed) resets the ladder. Mirrors the lifecycle-aware
+/// grace-window idea, extended over time because a WASM page cannot trust
+/// its sockets.
 #[cfg_attr(not(feature = "web"), allow(dead_code))]
 fn wake_min_interval(unproductive_streak: u32) -> u64 {
     match unproductive_streak {
@@ -306,8 +306,8 @@ const COUNT_FLUSH_MAX_BACKOFF_MS: u32 = 30_000;
 /// enqueued meanwhile, so no anchors are dropped. The permit releases on
 /// Drop: round completion, component unmount (dioxus drops scope-owned
 /// futures), or panic-unwind — there is no stuck-gate path. Mirrors
-/// `COUNT_FETCH_GATE` (R5a); Amethyst gates background parse work the same
-/// way (`GiftWrapPrefetch`'s `Semaphore(MAX_IN_FLIGHT)`).
+/// `COUNT_FETCH_GATE` (R5a); background parse work is gated the same
+/// way (a `Semaphore(MAX_IN_FLIGHT)` around gift-wrap prefetch).
 static COUNT_FLUSH_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /// FIFO enqueue with dedup for the idle-deferred count queue (R2
@@ -440,8 +440,8 @@ fn probe_render_turn(cards: usize) {
 /// the pool has settled, so the initial load converges to what a refresh
 /// would show without the user pressing anything. With the cache-top
 /// partition (below), whatever it finds lands in the pending-posts
-/// banner — the rendered feed never jumps. Amethyst re-issues its home
-/// REQ on outbox-map warm-up the same way (`TopNavFeedSubAssembler`).
+/// banner — the rendered feed never jumps. The home REQ is re-issued
+/// on outbox-map warm-up the same way.
 const SETTLE_PASS_DELAY_MS: u32 = 15_000;
 
 /// Everything the shared feed network phase needs. `Copy` so the initial
@@ -613,9 +613,9 @@ fn merge_and_cap_with(
 /// the UNION of cache and rendered — banner posts accepted after the
 /// last cache store exist only in `feed_state`, so a plain replace drops
 /// them from the screen mid-epoch and the epoch's re-fetch feeds them
-/// back into the banner. Amethyst's reload is a store query that
-/// re-finds everything ever consumed; merging gives unattended epochs
-/// the same non-destructive property.
+/// back into the banner. A store-query reload re-finds everything
+/// ever consumed; merging gives unattended epochs the same
+/// non-destructive property.
 ///
 /// The returned `cache_top` is the cache top lifted to the rendered top
 /// ([`effective_cache_top`]) so already-rendered items merge directly on
@@ -935,7 +935,7 @@ async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx
                     if !is_stale() {
                         if ctx.interaction_stream_handle.peek().is_none() {
                             // Counts cover the rendered set only
-                            // (Amethyst's composition-driven model):
+                            // (the composition-driven model):
                             // banner items load their counts lazily on
                             // accept.
                             let items_for_counts = rendered_final.clone();
@@ -1096,7 +1096,7 @@ async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx
                     if !is_stale() {
                         if ctx.interaction_stream_handle.peek().is_none() {
                             // Counts cover the rendered set only
-                            // (Amethyst's composition-driven model):
+                            // (the composition-driven model):
                             // banner items load their counts lazily on
                             // accept.
                             let items_for_counts = rendered_final.clone();
@@ -1234,7 +1234,7 @@ async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx
                     if !is_stale() {
                         if ctx.interaction_stream_handle.peek().is_none() {
                             // Counts cover the rendered set only
-                            // (Amethyst's composition-driven model):
+                            // (the composition-driven model):
                             // banner items load their counts lazily on
                             // accept.
                             let items_for_counts = rendered_final.clone();
@@ -1366,7 +1366,7 @@ async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx
                     if !is_stale() {
                         if ctx.interaction_stream_handle.peek().is_none() {
                             // Counts cover the rendered set only
-                            // (Amethyst's composition-driven model):
+                            // (the composition-driven model):
                             // banner items load their counts lazily on
                             // accept.
                             let items_for_counts = rendered_final.clone();
@@ -1497,7 +1497,7 @@ async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx
                     if !is_stale() {
                         if ctx.interaction_stream_handle.peek().is_none() {
                             // Counts cover the rendered set only
-                            // (Amethyst's composition-driven model):
+                            // (the composition-driven model):
                             // banner items load their counts lazily on
                             // accept.
                             let items_for_counts = rendered_final.clone();
@@ -1598,7 +1598,7 @@ pub fn Home(list: String) -> Element {
     let mut backward_cursor = use_signal(BackwardPageCursor::new);
     // Phase-2 per-relay cursor session for author feeds (Following /
     // WithReplies / PeopleList): each connected relay walks its own
-    // timeline (Amethyst `RelayLoadingCursors` port). `backward_cursor`
+    // timeline (a per-relay loading-cursor port). `backward_cursor`
     // remains the cursor for Global (DB-merge) and RelayFeed pages.
     let mut relay_cursors = use_signal(RelayCursorSet::new);
     // 3c-2: idle-deferred pagination count flush. Page merges enqueue
@@ -3562,8 +3562,8 @@ pub fn Home(list: String) -> Element {
 
             // ── Phase 2: per-relay planning for author feeds ───────────────
             // Following / WithReplies / PeopleList page over the connected
-            // relay snapshot with one cursor per relay (Amethyst-style
-            // `RelayLoadingCursors`); Global (DB-merge) and RelayFeed keep
+            // relay snapshot with one cursor per relay (per-relay
+            // loading cursors); Global (DB-merge) and RelayFeed keep
             // the Phase-1 union cursor. Planning only READS the cursor
             // state — folding happens after the stale guard below.
             enum PerRelayPlan {
@@ -3941,8 +3941,8 @@ pub fn Home(list: String) -> Element {
         if landed_items.is_empty() {
             return;
         }
-        // Lazy counts for accepted banner items (composition-driven, the
-        // Amethyst model): direct-extend the idle-deferred bounded count
+        // Lazy counts for accepted banner items (the
+        // composition-driven model): direct-extend the idle-deferred bounded count
         // queue — NOT enqueue_counts_for_visible, whose >=30 skip gate
         // would drop exactly these large accept backlogs — so cards paint
         // instantly from local-DB counts (use_global_interaction) and
@@ -4497,7 +4497,7 @@ mod tests {
     #[test]
     fn wake_reload_rate_limits_rapid_returns() {
         // Focus + online + poll can all fire within the same return; only
-        // the first may epoch (grace window, Amethyst-style).
+        // the first may epoch (grace window).
         let now = 10_000;
         let first = should_wake_reload(false, Some(600), now, 0, WAKE_MIN_INTERVAL_SECS);
         assert!(first, "stale feed + never woken must epoch");

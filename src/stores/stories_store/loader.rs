@@ -7,7 +7,7 @@
 
 use super::{group_stories, now_secs, StoryPost, STORIES, STORIES_LOADED};
 use crate::stores::auth_store;
-use crate::utils::nkbips::nkbip05 as wire;
+use crate::utils::stories as wire;
 use dioxus::prelude::*;
 use nostr::event::Kind;
 use nostr::filter::SingleLetterTag;

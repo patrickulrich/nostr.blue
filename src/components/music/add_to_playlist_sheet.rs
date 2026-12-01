@@ -1,5 +1,5 @@
 //! Add-to-playlist modal — the kind-34139 playlist picker used from track
-//! cards. Mirrors Amethyst's `AddToMusicPlaylistSheet`: lists the user's own
+//! cards. It lists the user's own
 //! playlists with a contains-checkmark, toggles membership by re-publishing
 //! the addressable with the track appended/removed, and offers
 //! create-new-playlist-with-track.

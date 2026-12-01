@@ -450,15 +450,6 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
     },
     SupportedSpec {
         spec_type: SpecType::Nkbip,
-        number: "05",
-        title: "Stories",
-        kinds: Some("20, 22"),
-        upstream_url: "https://nostr.blue/wiki/nkbip-05",
-        notes: Some(include_str!("content/nkbip_05.md")),
-        naddr: None,
-    },
-    SupportedSpec {
-        spec_type: SpecType::Nkbip,
         number: "06",
         title: "Nostr MIME Types",
         kinds: Some("M tag"),

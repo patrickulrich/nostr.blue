@@ -76,6 +76,10 @@ Don't assert a diagnosis you haven't reproduced. This repo gives you cheap verif
 - **LGPL, or GPL/EPL with a linking/Classpath exception** → WARN. Acceptable to link, but call it out in your summary. Confirm the exception actually exists in the license text.
 - **Stricter than LGPL** — GPL/AGPL without a linking exception, SSPL, proprietary → STRONGLY WARN and STOP. Surface it prominently and require an explicit maintainer call-out. Prefer a permissive alternative.
 
+### Repository Naming Rule
+
+No third-party client names anywhere in the repository — not in code, comments, identifiers, commit messages, README, this file, or shipped docs (`public/docs`). Describe a rule by its standard or by the idea behind it ("the NIP-18 quote rule", "a per-relay loading cursor"), never by the client that inspired it. Protocol wire values are not names and stay as they are (`mialuna.story` is a label value, not a reference), and standards sources may be cited. Check with `git grep -niE "amethyst|mia ?luna|gc-alexandria" -- src AGENTS.md README.md public/docs | grep -vi 'mialuna\.story'`, which must print nothing.
+
 ## Project Overview
 
 **nostr.blue** is a comprehensive Nostr social client built with Rust + Dioxus, compiled to WebAssembly for browsers, Android via WebView, and Linux Desktop. It is a full-featured social platform with **150+ routes** and **450+ component files**.
@@ -114,6 +118,7 @@ Don't assert a diagnosis you haven't reproduced. This repo gives you cheap verif
 | Pinboards | `/pinboards` | `routes/pin/`, `components/board/` |
 | Events / Calendar (NIP-52) | `/events`, `/calendar` | `routes/events/`, `components/calendar/`, `stores/calendar_store/` |
 | Photos | `/photos` | `routes/photos/`, `components/photo_card.rs` |
+| Stories | `/photos` (rail), `/story/new` | `components/stories/`, `stores/stories_store/`, `utils/stories.rs` |
 | Voice Messages | `/voicemessages` | `routes/voice/`, `components/voice/` |
 | Polls (NIP-88) | `/polls` | `routes/polls/`, `components/poll/` |
 | Games / Chess | `/games` | `routes/games/`, `components/chess/`, `stores/chess/` |
@@ -235,13 +240,14 @@ src/
 │   ├── nips/             # NIP parsers/builders (chess, nip34, nip36, nip39, nip48,
 │   │                     #   nip49, nip52, nip53, nip54, nip58, nip5a, nip69, nip73,
 │   │                     #   nip84, nip89, nip98, nip99, nip_bb)
-│   ├── nkbips/           # nostr.blue extensions (nkbip03, nkbip06, nkbip08)
+│   ├── nkbips/           # implementations of the external NKBIP specs (nkbip03, nkbip06, nkbip08)
 │   ├── parsing/          # Content parsing (markdown, asciidoc, mentions, thread tree)
 │   ├── audio/            # Audio utilities (podcast, radio, v4v payment)
 │   ├── recipes/          # Recipe data types and tag parsing
 │   ├── format.rs         # Text formatting (bytes, relative time, sats, pubkey)
 │   ├── repost.rs         # FeedItem extraction, feed processing
 │   ├── route_for_kind.rs # Maps Nostr event kinds to app routes
+│   ├── stories.rs        # Stories wire format: labels, kinds 20/22, `story-text` stickers
 │   └── ...
 ├── platform/             # Platform abstraction layer
 │   ├── clipboard.rs      # Clipboard (web: navigator.clipboard, native: arboard)
@@ -477,13 +483,38 @@ repos:
 | NUTs | [cashubtc/nuts](https://github.com/cashubtc/nuts) | Cashu specs (00-30) |
 | BUDs | [hzrd149/blossom](https://github.com/hzrd149/blossom/tree/master/buds) | Blossom media (00-12) |
 | Market | [GammaMarkets/market-spec](https://github.com/GammaMarkets/market-spec) | NIP-99 marketplace |
-| NKBIPs | [nostr.blue/wiki/nkbip-XX](https://nostr.blue/wiki) | nostr.blue extensions (01-08) |
+| NKBIPs | [limina1/NKBIPs](https://github.com/limina1/NKBIPs) | external proposal series ("Nostr Knowledge Base Implementation Possibilities"); texts live as kind 30817 and 30818 events; see the chart below |
+
+NKBIP numbers belong to that external series. nostr.blue implements the
+specs below and never assigns a number of its own. Number 05 does not
+exist in the series — the gap in the table is the series' own, not an
+omission.
+
+| NKBIP | Title | Kinds |
+|---|---|---|
+| 01 | Curated Publications | 30040, 30041 |
+| 02 | Vector Embeddings | 1987 |
+| 03 | Citations | 30–33 |
+| 04 | Directory System | 30042–30045 |
+| 06 | Nostr MIME Types | NIP-94 `m` |
+| 07 | Hierarchical Blossom Piece Indexes | 32176 |
+| 08 | Book Wikilinks | `book::` macro |
+
+```text
+01  naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqy2hwumn8ghj7un9d3shjtnyd968gmewwp6kyqghwaehxw309aex2mrp0yhxgun9v9kkjarg9e6x7qqgde4ky6ts95crzcsyn4q
+02  naddr1qqyxu6mzd9cz6vpjqgs06gywary09qmcp2249ztwfq3ue8wxhl2yyp3c39thzp55plvj0sgrqsqqq7rz2zsdd8
+03  naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqy2hwumn8ghj7un9d3shjtnyd968gmewwp6kyqghwaehxw309aex2mrp0yhxgun9v9kkjarg9e6x7qqgde4ky6ts95crxh6x466
+04  naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqy2hwumn8ghj7un9d3shjtnyd968gmewwp6kyqghwaehxw309aex2mrp0yhxgun9v9kkjarg9e6x7qqgde4ky6ts95crg4ppucs
+06  naddr1qqyxu6mzd9cz6vpkqgs06gywary09qmcp2249ztwfq3ue8wxhl2yyp3c39thzp55plvj0sgrqsqqq7rzl4h0rj
+07  naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqy2hwumn8ghj7un9d3shjtnyd968gmewwp6kyqghwaehxw309aex2mrp0yhxgun9v9kkjarg9e6x7qqgde4ky6ts95crwfwzey8
+08  naddr1qqyxu6mzd9cz6vpcqgs06gywary09qmcp2249ztwfq3ue8wxhl2yyp3c39thzp55plvj0sgrqsqqq7rzh6fgk6
+```
 
 ## Nostr Data Modeling
 
 ### NIP/Kind Pre-flight Checklist
 
-Before implementing any Nostr feature, check the full list of existing NIPs/kinds (use the in-app `/nips` registry at `src/routes/nips/registry.rs`, the `mcp__nostrbook__*` tools, or the upstream repos linked above) to see what's already in use. Read the relevant NIPs thoroughly — several may apply. **Prefer extending an existing kind over creating a new one**, even if it requires minor compromises: custom kinds aren't interoperable with other clients. Only generate a new kind number if no existing kind fits after comprehensive research. Document custom kinds as a new NKBIP at `https://nostr.blue/wiki/nkbip-XX`.
+Before implementing any Nostr feature, check the full list of existing NIPs/kinds (use the in-app `/nips` registry at `src/routes/nips/registry.rs`, the `mcp__nostrbook__*` tools, or the upstream repos linked above) to see what's already in use. Read the relevant NIPs thoroughly — several may apply. **Prefer extending an existing kind over creating a new one**, even if it requires minor compromises: custom kinds aren't interoperable with other clients. Only generate a new kind number if no existing kind fits after comprehensive research. NKBIP numbers belong to an external proposal series; never assign one to a nostr.blue feature. Build nostr.blue conventions on existing NIPs (labels, expiration, tags) and document them in `public/docs/`.
 
 ### Kind Ranges
 

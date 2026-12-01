@@ -177,7 +177,7 @@ pub async fn publish_picture(
         .map(|result| result.event_id)
 }
 
-/// Publish a story (NKBIP-05): a kind 20 picture or kind 22 short video
+/// Publish a story (see public/docs/stories.md): a kind 20 picture or kind 22 short video
 /// that carries the story labels, a NIP-40 expiration 24 hours out, and
 /// the text stickers as `story-text` tags (their hashtags also travel as
 /// `t` tags, so stories surface in hashtag searches like any other post).
@@ -189,9 +189,9 @@ pub async fn publish_story_tracked(
     media_url: String,
     preview_url: Option<String>,
     is_video: bool,
-    overlays: Vec<crate::utils::nkbips::nkbip05::StoryText>,
+    overlays: Vec<crate::utils::stories::StoryText>,
 ) -> std::result::Result<PublishResult, String> {
-    use crate::utils::nkbips::nkbip05 as wire;
+    use crate::utils::stories as wire;
     let _client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());

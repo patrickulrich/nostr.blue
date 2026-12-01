@@ -1177,7 +1177,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         // page floor (dedup rejects the re-served boundary).
                         data.oldest_timestamp =
                             clamped_cursor(data.oldest_timestamp, outcome.oldest_cursor);
-                        // Progress-based termination (Amethyst `onEose` rule,
+                        // Progress-based termination (the EOSE-progress rule,
                         // mirrored by `BackwardPageCursor::fold_page`): a page
                         // that appended nothing new is the bottom — stop
                         // instead of re-requesting the same window forever.

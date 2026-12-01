@@ -196,7 +196,7 @@ pub struct NostrPlaylist {
     pub track_hints: HashMap<String, Vec<String>>,
     /// Category/genre tags
     pub categories: Vec<String>,
-    /// Public visibility (Quartz/NIP-WW rule: `private` is authoritative —
+    /// Public visibility (NIP-WW rule: `private` is authoritative —
     /// an event with no visibility tags defaults to public).
     pub is_public: bool,
     /// Collaborative editing
@@ -326,7 +326,7 @@ pub fn content_looks_encrypted(content: &str) -> bool {
 /// Parse a music playlist event into a [NostrPlaylist].
 ///
 /// Accepts kind 34139 (NIP-WW) and playlist-shaped kind 30003 bookmark sets
-/// ([is_playlist_shaped_event]). Visibility follows the Quartz/NIP-WW rule:
+/// ([is_playlist_shaped_event]). Visibility follows the NIP-WW rule:
 /// the `private` tag is authoritative and absent flags default to public.
 pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
     let kind = event.kind.as_u16();
@@ -394,9 +394,9 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
         .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some("t"))
         .filter_map(|t| t.as_slice().get(1).map(|s| s.to_string()))
         .collect();
-    // Quartz/NIP-WW visibility rule: `private` wins when asserted; absent or
-    // contradictory flags fall back to public. Matches MusicPlaylistEvent
-    // in quartz (`isPrivate() ?: false`, `isPublic() = !isPrivate()`).
+    // NIP-WW visibility rule: `private` wins when asserted; absent or
+    // contradictory flags fall back to public (private is read first;
+    // public is simply the absence of private).
     let is_private = get_tag_value(event, "private")
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -1079,7 +1079,7 @@ pub async fn publish_playlist(
             "alt",
             vec![format!("Music playlist: {}", title)],
         ),
-        // Category marker used by Quartz/Amethyst's music feeds.
+        // Category marker used by music feeds (the `playlist` hashtag convention).
         Tag::hashtag("playlist"),
     ];
     if let Some(desc) = description {
@@ -1101,9 +1101,9 @@ pub async fn publish_playlist(
         }
         tags.push(Tag::hashtag(cat));
     }
-    // Quartz/NIP-WW rule: emit exactly ONE visibility flag so clients that
+    // NIP-WW rule: emit exactly ONE visibility flag so clients that
     // read either `public` or `private` agree. A private playlist without a
-    // `private` tag renders as public in Quartz-based clients.
+    // `private` tag renders as public in clients that read only that tag.
     if is_public {
         tags.push(Tag::custom("public",
             vec!["true".to_string()],
@@ -1134,8 +1134,8 @@ pub async fn publish_playlist(
 // ---------------------------------------------------------------------------
 // Playlist mutation (NIP-WW lifecycle)
 //
-// Modeled on the music library's republish flow and Quartz's
-// `MusicPlaylistEvent.edit/addTrack/removeTrack`: re-fetch the latest event
+// Modeled on the music library's republish flow and the NIP-WW
+// edit/add-track/remove-track operations: re-fetch the latest event
 // version by coordinate, transform tags (preserving every tag the composer
 // doesn't own — including non-track `a` refs and unknown tags), re-sign and
 // enqueue through the publish queue (which coalesces replaceable events).
@@ -1179,7 +1179,7 @@ pub fn playlist_tags_with_track_removed(tags: &[Tag], coordinate: &str) -> Vec<T
 /// Reset the track list to `ordered_coordinates`, preserving each track's
 /// original tag (relay hints included) and every non-track tag (including
 /// non-track `a` refs, in their original relative order). The tracks are
-/// appended after the retained tags in the given order — Quartz `edit()`
+/// appended after the retained tags in the given order — the edit
 /// semantics where the editor's order is authoritative for the track list.
 pub fn playlist_tags_with_tracks_reordered(
     tags: &[Tag],
@@ -1217,7 +1217,7 @@ pub fn playlist_tags_with_tracks_reordered(
 
 /// Drop all `title`, `name`, `description`, `image`, `public`, `private` and
 /// `collaborative` tags, then re-add the composer-owned ones. Exactly one
-/// visibility flag is re-asserted (Quartz rule). The `d` tag, track refs,
+/// visibility flag is re-asserted (NIP-WW rule). The `d` tag, track refs,
 /// hashtags, and unknown tags are preserved. When the source set carried a
 /// deprecated NIP-51 `name` tag, it is re-added in sync with the new title
 /// (other bookmark-set clients read `name` and would keep showing the old
@@ -1297,7 +1297,7 @@ pub async fn fetch_own_playlists() -> Result<Vec<NostrPlaylist>, String> {
 
 /// Re-fetch the latest version of a playlist event by coordinate. Mutations
 /// must operate on the freshest version so concurrent edits aren't clobbered
-/// (best-effort: last-write-wins by `created_at`, matching Quartz).
+/// (best-effort: last-write-wins by `created_at`).
 async fn fetch_latest_playlist_event(
     playlist: &NostrPlaylist,
 ) -> Result<Event, String> {
@@ -1375,7 +1375,7 @@ pub async fn remove_track_from_playlist(
     republish_playlist_event(&latest, tags).await
 }
 
-/// Update playlist metadata and track order (Quartz `edit` semantics):
+/// Update playlist metadata and track order (NIP-WW `edit` semantics):
 /// title always replaces; `None` image/description removes those tags;
 /// the track list is reset to `track_refs` order; unknown tags, non-track
 /// `a` refs, the `d` tag and `content` are preserved.
@@ -1479,7 +1479,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Visibility semantics (Quartz/NIP-WW: `private` authoritative)
+    // Visibility semantics (NIP-WW: `private` authoritative)
     // ------------------------------------------------------------------
 
     #[test]
@@ -1637,7 +1637,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Tag transforms (Quartz edit/addTrack/removeTrack semantics)
+    // Tag transforms (NIP-WW edit/addTrack/removeTrack semantics)
     // ------------------------------------------------------------------
 
     fn sample_tags() -> Vec<Tag> {

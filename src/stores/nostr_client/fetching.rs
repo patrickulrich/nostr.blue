@@ -1003,9 +1003,9 @@ async fn fetch_events_from_connected_relays_inner(
 }
 
 /// Count-backfill relay budget (3c-8). The interaction-count backfill is
-/// background data — Amethyst-style it only needs to sweep the space
-/// eventually, not watch all of it at once (its per-note engagement REQs
-/// go to the author's inbox + seen-on relays; its background sweeps cap
+/// background data — it only needs to sweep the space
+/// eventually, not watch all of it at once (per-note engagement REQs
+/// go to the author's inbox + seen-on relays; background sweeps cap
 /// fan-out at `RELAYS_PER_PASS = 5`). A broadcast here sends the same
 /// filter to every connected relay (~7-8), and their EOSE pages land
 /// together: ~50/page × N relays raw parse+verify+save on the single

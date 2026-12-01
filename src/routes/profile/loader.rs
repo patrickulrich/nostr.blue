@@ -335,8 +335,8 @@ pub async fn load_tab_events(
             let mut current_until = until;
             let mut total_fetched = 0;
             let mut hit_end = false;
-            // One bounded pool sweep per load_more call (Amethyst pager
-            // semantics: a short page is a relay's own cap, NOT
+            // One bounded pool sweep per load_more call (the short-page
+            // rule: a short page is a relay's own cap, NOT
             // exhaustion). The targeted fetch below covers only the
             // author's resolved write relays — a set small enough that
             // relay churn (timeouts, disconnects) can shrink it to a

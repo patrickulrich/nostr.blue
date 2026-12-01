@@ -39,8 +39,8 @@ pub fn safe_cursor_from_timestamps(timestamps: &[u64]) -> Option<u64> {
 /// filter those render twice. Keeps the newest-first order and returns
 /// how many events were actually appended: a page that appends nothing
 /// is the pagination stop (the `BackwardPageCursor` non-advancing-page
-/// rule applied at the display layer; Amethyst's `RelayLoadingCursors`
-/// "treat that as the bottom").
+/// rule applied at the display layer; a per-relay loading cursor
+/// "treats that as the bottom").
 pub fn merge_page_events(
     existing: Vec<nostr::event::Event>,
     incoming: Vec<nostr::event::Event>,
@@ -78,18 +78,18 @@ pub fn clamped_cursor(old: Option<u64>, floor: Option<u64>) -> Option<u64> {
 }
 
 /// Backward-pagination cursor over raw (pre-classification) event
-/// timestamps — a global-fetch port of Amethyst's `RelayLoadingCursors`.
+/// timestamps — a global-fetch port of the per-relay loading cursor.
 ///
 /// `reached` is the running minimum `created_at` observed across pages.
 /// The next page requests `until = reached` **inclusively**: the boundary
 /// second is re-sent and rejected by dedup (NIP-67 tie-safe — stepping
-/// below the boundary could skip events sharing the timestamp; Amethyst's
-/// mirror worker uses the same overlap: "until re-sends the boundary ts
+/// below the boundary could skip events sharing the timestamp; the usual
+/// overlap rule is the same: "until re-sends the boundary ts
 /// (dupes rejected)").
 ///
 /// A page that delivers nothing strictly older than `reached` makes no
-/// progress and must end pagination instead of looping (Amethyst
-/// `RelayLoadingCursorsTest`:
+/// progress and must end pagination instead of looping (the per-relay
+/// cursor rule:
 /// "a non-advancing page should end the relay, not re-loop"). This is the
 /// guard against the pagination fixed point where a display-level gap
 /// heuristic re-derived the same cursor forever and `load_more` re-issued
@@ -154,7 +154,7 @@ impl BackwardPageCursor {
 }
 
 /// Consecutive stalled (non-EOSE) folds before a relay is retired.
-/// Three strikes × the W1 page deadline (~10s) ≈ Amethyst's
+/// Three strikes × the W1 page deadline (~10s) ≈ a typical
 /// silence-watchdog tolerance: a network blip keeps the window open, a
 /// permanently dead relay cannot pin `exhausted` forever. Retirement is
 /// no longer permanent — see [`STALL_RETIRE_COOLDOWN_SECS`].
@@ -175,7 +175,7 @@ pub const STALL_RETIRE_COOLDOWN_SECS: u64 = 120;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct RelayCursor {
     /// Oldest raw `created_at` this relay has delivered across settled
-    /// pages (Amethyst: "reachedUntil moves in onEose" — deliveries on a
+    /// pages (the reached floor moves only on a clean EOSE — deliveries on a
     /// stalled page never move it).
     reached: Option<u64>,
     /// Set once the relay answered an empty or non-advancing page with a
@@ -194,7 +194,7 @@ struct RelayCursor {
 }
 
 /// Per-relay backward-pagination cursors — a pull-model port of
-/// Amethyst's `RelayLoadingCursors` (quartz) for the home feed.
+/// the per-relay loading cursor for the home feed.
 ///
 /// Where [`BackwardPageCursor`] keeps one global floor for the union
 /// fetch, `RelayCursorSet` lets every relay walk its own timeline: a
@@ -202,7 +202,7 @@ struct RelayCursor {
 /// sparse relay stops re-serving the window a denser relay already paged
 /// past (the ~40% duplicate work seen in live logs).
 ///
-/// Deviations from Amethyst, both deliberate:
+/// Two deliberate deviations from the classic per-relay pager:
 /// - **Inclusive overlap**: the next page asks `until = reached` (not
 ///   `reached - 1`) so events sharing the boundary second are re-sent
 ///   and dedup rejects the seen ones — NIP-67 tie-safe, same rule as
@@ -294,10 +294,10 @@ impl RelayCursorSet {
     ///   surface in the page union, but the cursor never moves on a
     ///   stalled page and the relay is **never** marked done on a single
     ///   stall — a silent relay must not be mistaken for an empty one
-    ///   (Amethyst: stalled relays are "kept, retry on advance").
+    ///   (stalled relays are "kept, retry on advance").
     ///   Repeated stalls accumulate [`STALL_STRIKE_OUT`] strikes and then
-    ///   retire the relay for the session, mirroring Amethyst's
-    ///   `BackwardRelayPager` rule that the window settles once every
+    ///   retire the relay for the session — the backward-pager
+    ///   rule that the window settles once every
     ///   relay is "done **or stalled**" — without this, one dead relay
     ///   pins `exhausted` false forever and `load_more` spins (observed
     ///   11 consecutive non-advancing folds at `done=7/8`).
@@ -382,7 +382,7 @@ impl RelayCursorSet {
     /// exception is strike-out (see [`STALL_STRIKE_OUT`]): a relay that
     /// stalled that many times consecutively counts as done here, so a
     /// dead relay settles the window as "stopped early" instead of
-    /// spinning `load_more` forever (Amethyst `BackwardRelayPager`:
+    /// spinning `load_more` forever (the backward-pager rule:
     /// exhausted = every relay done **or stalled**).
     pub fn exhausted(&self, live: &[RelayUrl]) -> bool {
         !live.is_empty() && live.iter().all(|url| self.is_done(url))
@@ -569,7 +569,7 @@ mod tests {
         assert_eq!(c.next_until(), Some(900));
     }
 
-    // ── RelayCursorSet: ported from Amethyst RelayLoadingCursorsTest ──
+    // ── RelayCursorSet: per-relay loading-cursor semantics ──
 
     fn url(name: &str) -> RelayUrl {
         RelayUrl::parse(name).unwrap()
@@ -589,7 +589,7 @@ mod tests {
     /// "firstAdvanceRequestsTheFloorThenSubsequentPagesStepBelowReached",
     /// with our inclusive-overlap deviation: the next page re-asks AT
     /// the reached floor (boundary second re-sent, dedup rejects), not
-    /// Amethyst's `reached - 1`.
+    /// `reached - 1`.
     #[test]
     fn relay_cursors_next_until_is_inclusive_at_reached() {
         let mut cursors = RelayCursorSet::new();
@@ -650,7 +650,7 @@ mod tests {
         assert_eq!(cursors.deepest_reached(), None);
     }
 
-    /// Amethyst's stalled semantics: a page that ends without a clean
+    /// Stalled semantics: a page that ends without a clean
     /// EOSE (CLOSE notice, silence, disconnect, failed subscribe) never
     /// moves the cursor and never ends the relay on its own — "kept,
     /// retry" — until three consecutive stalls retire it (strike-out).
@@ -660,8 +660,8 @@ mod tests {
         let a = url("wss://a.relay");
         assert!(cursors.fold_page(&a, Some(800), Some(1_000), true, false));
         // Stalled page that still delivered events: union keeps them,
-        // but `reached` must not move (Amethyst: reachedUntil moves in
-        // onEose only) and the relay must stay retryable.
+        // but `reached` must not move (the reached floor moves in
+        // onEOSE only) and the relay must stay retryable.
         assert!(!cursors.fold_page(&a, Some(500), Some(800), false, false));
         assert!(!cursors.is_done(&a));
         assert_eq!(cursors.until_for(&a, Some(1_000)), Some(800));
@@ -715,7 +715,7 @@ mod tests {
     /// 3c-1 strike-out: three consecutive stalled folds retire the relay
     /// for the session so one dead relay cannot pin `exhausted` false
     /// forever (device evidence: 11 straight `advanced=false, done=7/8`
-    /// folds). Amethyst parity: the pager settles the window once every
+    /// folds). The pager settles the window once every
     /// relay is "done or stalled".
     #[test]
     fn relay_cursors_stalled_strike_out_retires_relay() {

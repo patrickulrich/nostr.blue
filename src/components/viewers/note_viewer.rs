@@ -626,7 +626,7 @@ async fn fetch_replies_bfs(
 
         let ids_hex: Vec<String> = ids_to_query.iter().map(|id| id.to_hex()).collect();
 
-        // 500/round (Amethyst parity: their engagement REQs use limit 1000
+        // 500/round (engagement REQs are commonly limited to 1000
         // per relay): 200/round truncated busy threads to a fraction of
         // the badge's claimed reply count.
         let filter_lower = Filter::new()
@@ -825,9 +825,9 @@ const THREAD_COUNT_AUTHOR_CAP: usize = 10;
 /// Concurrent resolution width + overall deadline for the sweep authors'
 /// kind-10002 lists (R3 review): resolving serially awaited each author's
 /// tier-3 indexer fetch (5s each) back-to-back — ~8 uncached authors ≈ 40s
-/// before the sweep even connected, blocking the counts paint. Amethyst's
-/// equivalent (`User.inboxRelays()`) is a pure cache read and never blocks
-/// thread-open on network resolution.
+/// before the sweep even connected, blocking the counts paint. An
+/// inbox-relay lookup that is a pure cache read never blocks thread-open
+/// on network resolution.
 const SWEEP_RESOLVE_CONCURRENCY: usize = 4;
 const SWEEP_RESOLVE_DEADLINE: Duration = Duration::from_secs(8);
 
@@ -941,8 +941,8 @@ fn collect_thread_count_authors(
 /// Sweep the relays where a thread's interactions actually land: each
 /// thread author's NIP-65 read/inbox relays (NIP-25/57 outbox — reactors
 /// and zappers publish to the reacted-to author's read relays), plus
-/// coverage-ranked seen-on relays for the same authors. This mirrors
-/// Amethyst's `relayUrlsForReactions` (author inbox + seen-on).
+/// coverage-ranked seen-on relays for the same authors (the engagement
+/// relay set: author inbox + seen-on).
 ///
 /// The count backfill's pool leg (3c-8) only reaches ≤3 relays already in
 /// the connected READ|WRITE pool and structurally cannot see these
@@ -992,7 +992,7 @@ async fn fetch_thread_interactions_from_author_inbox(
     let ephemeral = relay::coverage::connect_ephemeral_relays(&client, &urls).await;
 
     // Already-connected READ pool relays are free targets (no ephemeral
-    // connect, one bounded REQ each) — Amethyst's engagement set is author
+    // connect, one bounded REQ each) — the engagement set is author
     // inbox ∪ seen-on ∪ the user's own relays, and reshares/reactions by
     // third parties propagate on the user's pool (that's how the feed
     // received the note). The batch's 3c-8 pool leg only reaches ≤3
@@ -1027,8 +1027,8 @@ async fn fetch_thread_interactions_from_author_inbox(
             .until(backfill_until)
             .limit(SWEEP_FETCH_LIMIT);
         // NIP-18 quote arm: `q`-tag quotes are reshares the `#e` filter can
-        // never see (Amethyst parity: `FilterRepliesAndReactionsToNotes`
-        // carries the same second filter).
+        // never see (the engagement filter set carries the same second
+        // filter).
         let quote_filter = Filter::new()
             .kinds(vec![Kind::TextNote, Kind::Comment])
             .custom_tags(

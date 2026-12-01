@@ -22,9 +22,9 @@
 //! Rendering/UX parity: a hydrated [`FeedItem::Repost`] is structurally
 //! identical to one unwrapped from embedded JSON, so the banner, NoteCard,
 //! cache round-trip and dedup (by *original* event id) all behave the same.
-//! Amethyst follows the same model — feeds admit e-tag-only reposts
-//! (`RepostRenderability.kt`: "a repost that declares no boosted kind is
-//! assumed renderable") and resolve the boosted note lazily by id.
+//! This is the usual feed model — feeds admit e-tag-only reposts
+//! (a repost that declares no boosted kind is assumed renderable) and
+//! resolve the boosted note lazily by id.
 
 use std::collections::{HashMap, HashSet};
 

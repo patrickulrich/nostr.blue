@@ -1,5 +1,5 @@
-//! Stories state: the last 24 hours of story-labeled media events
-//! (NKBIP-05), grouped by creator.
+//! Stories state: the last 24 hours of story-labeled media events,
+//! grouped by creator. See public/docs/stories.md.
 //!
 //! The store keeps every parsed story it has seen ([`STORIES`]); expiry is
 //! enforced where it matters — expired stories are dropped at render time
@@ -12,7 +12,7 @@
 pub mod loader;
 pub mod seen;
 
-use crate::utils::nkbips::nkbip05 as wire;
+use crate::utils::stories as wire;
 use dioxus::prelude::*;
 use nostr::event::Event;
 use once_cell::sync::Lazy;

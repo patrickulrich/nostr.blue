@@ -50,8 +50,8 @@ pub fn is_refusal_message(message: &str) -> bool {
 /// subs + per-relay pagination pages + count backfills against the
 /// same relays simultaneously) — those require
 /// [`TRANSIENT_REFUSAL_STRIKES`] hits within the TTL before the relay
-/// is skipped for user-facing fetches (Amethyst's `RelayReqRefusals`
-/// uses the same threshold-of-2 rule).
+/// is skipped for user-facing fetches (the common
+/// threshold-of-2 refusal rule).
 pub fn is_structural_refusal(message: &str) -> bool {
     let m = message.trim().to_lowercase();
     m.starts_with("auth-required") || m.starts_with("blocked:")

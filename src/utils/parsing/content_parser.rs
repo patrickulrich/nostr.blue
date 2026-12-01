@@ -21,8 +21,8 @@ fn clean_url_trailing_punctuation(url: &str) -> &str {
 /// *transformed* values for embeds (YouTube IDs, widget URLs, …), not the
 /// raw URLs as written, so they cannot be used to answer "which URLs does
 /// this note contain?". Callers that need the literal URL set — e.g.
-/// NIP-92 `imeta` matching, which is exact-token (Amethyst's
-/// `filterIsIn`), not substring — must use this helper. Deduplication is
+/// NIP-92 `imeta` matching, which is exact-token,
+/// not substring — must use this helper. Deduplication is
 /// not performed.
 pub fn extract_content_urls(content: &str) -> Vec<String> {
     URL_PATTERN

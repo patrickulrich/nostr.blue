@@ -9,7 +9,7 @@
 //! device regardless of the user's font-size setting — the same rule the
 //! composer edits by.
 
-use crate::utils::nkbips::nkbip05 as wire;
+use crate::utils::stories as wire;
 use dioxus::prelude::*;
 use once_cell::sync::Lazy;
 use regex::Regex;

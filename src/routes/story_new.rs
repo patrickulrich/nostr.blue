@@ -9,7 +9,7 @@
 use crate::components::stories::text_overlay::{StoryStageFrame, StoryTextSticker};
 use crate::components::MediaUploader;
 use crate::stores::{auth_store, nostr_client, stories_store};
-use crate::utils::nkbips::nkbip05 as wire;
+use crate::utils::stories as wire;
 use dioxus::prelude::*;
 
 const STAGE_BOX_ID: &str = "story-stage-box";

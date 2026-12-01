@@ -51,8 +51,8 @@ pub fn NestViewer(naddr: String) -> Element {
     // room event arrives (which populates `room_relays` on NEST_ROOM). All
     // room subscriptions (presence, room updates, admin, chat) target this
     // set so edits and stage promotions on a room-specific relay are
-    // received without manual relay addition. Mirrors NestsUI-v2's
-    // RoomRelaysProvider.
+    // received without manual relay addition (a room-relays provider
+    // pattern).
     let naddr_hints = parsed_naddr
         .read()
         .as_ref()
@@ -377,8 +377,8 @@ pub fn NestViewer(naddr: String) -> Element {
         // presence (60s heartbeats with `publishing=1` once promoted) echoes
         // back from relays whenever our write relays overlap the effective
         // room relays; without this filter the speaker would hear their own
-        // audio loop back through the relay (mirrors Amethyst's
-        // `NestViewModel.updateSpeakers` self-subtraction).
+        // audio loop back through the relay (self-subtraction from the
+        // speaker list).
         let my_pk_for_reconcile = (*my_pubkey.read()).clone();
         use_effect(use_reactive(&*NEST_ROOM.read(), move |_| {
             let (joined, parts_vec, current_subscribed) = {
@@ -1462,7 +1462,7 @@ pub fn NestViewer(naddr: String) -> Element {
                         // set to "participant" (EGG-07 rule 2), mirroring the
                         // approve path above. A 4312 admin command is NOT used
                         // here: `remove_speaker` is a nostr.blue-ism that
-                        // other clients (Amethyst, NestsUI) correctly ignore
+                        // other clients correctly ignore
                         // as an unknown verb, so demotions emitted that way
                         // never propagate cross-client.
                         on_demote: move |pubkey: String| {

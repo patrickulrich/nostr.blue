@@ -4,7 +4,7 @@
 //! hints first (https preferred for bare domains), then `as`-authors' kind
 //! 10063 server lists, then the user's configured servers. Verified URLs are
 //! cached keyed by sha256 so the cache survives server flips, with a short
-//! negative cache so dead URIs stay cheap (Amethyst's resolver pattern).
+//! negative cache so dead URIs stay cheap (the resolver pattern).
 
 use std::collections::HashMap;
 
@@ -26,8 +26,8 @@ const MISS_TTL_SECS: u64 = 30;
 /// Content-addressed (not URL-keyed) so entries survive server flips.
 pub static BLOSSOM_URL_CACHE: GlobalSignal<HashMap<String, (String, u64)>> =
     Signal::global(HashMap::new);
-/// Negative cache: `sha256 -> failed_at` (short TTL, see Amethyst's
-/// `MISS_TTL_MS` — a brief outage must not permanently hide a blob).
+/// Negative cache: `sha256 -> failed_at` (short TTL, see `MISS_TTL_SECS` —
+/// a brief outage must not permanently hide a blob).
 static BLOSSOM_MISS_CACHE: GlobalSignal<HashMap<String, u64>> = Signal::global(HashMap::new);
 
 /// What the renderer should do with a blob of a given file extension.
@@ -273,8 +273,7 @@ pub async fn head_probe(url: &str, expected_size: Option<u64>) -> ProbeOutcome {
 
 /// Server-controlled text (X-Reason) is display-only per BUD-05/12; replace
 /// control characters (including RTL/bidi overrides used to spoof dialogs)
-/// with spaces and clamp the length before rendering (Amethyst's
-/// `sanitizedReason`).
+/// with spaces and clamp the length before rendering.
 pub fn sanitize_server_text(raw: &str) -> String {
     let cleaned: String = raw
         .chars()

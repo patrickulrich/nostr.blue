@@ -393,18 +393,18 @@ The wallet is built on [CDK (Cashu Development Kit)](https://github.com/cashubtc
 
 \* NUT-20 support is detected and surfaced in the mint details UI; cdk 0.18 manages deterministic NUT-20 quote-locking keys internally (including key recovery via `fetch_mint_quote_with_key_search`), while response-level signature verification remains mint-side. NUT-25/30 are mint-gated: the flows activate only when a mint advertises the method.
 
-### NKBIP (Nostr Knowledge Base Interoperability Proposals)
+### NKBIP (Nostr Knowledge Base Implementation Possibilities)
 
-These specifications extend Nostr for publishing, citations, and knowledge management. Based on [gc-alexandria](https://github.com/limina1/gc-alexandria) implementation.
+An external proposal series that extends Nostr for publishing, citations, and knowledge management ([series origin](https://github.com/limina1/NKBIPs)). nostr.blue implements the following specs; each links to its in-app page.
 
 | NKBIP | Description | Kinds | Status |
 |-------|-------------|-------|--------|
-| [NKBIP-01](https://nostr.blue/wiki/nkbip-01) | Curated Publications | 30040, 30041 | ✅ |
-| [NKBIP-02](https://nostr.blue/wiki/nkbip-02) | Vector Embeddings | 1987 | ✅ |
-| [NKBIP-03](https://nostr.blue/wiki/nkbip-03) | Citations | 30, 31, 32, 33 | ✅ |
-| [NKBIP-04](https://nostr.blue/wiki/nkbip-04) | Directory System | 30042-30045 | ✅ |
-| [NKBIP-06](https://nostr.blue/wiki/nkbip-06) | Nostr MIME Types | M tag | ✅ |
-| [NKBIP-08](https://nostr.blue/wiki/nkbip-08) | Book Wikilinks | book:: macro | ✅ |
+| [NKBIP-01](https://nostr.blue/nips/nkbip-01) | Curated Publications | 30040, 30041 | ✅ |
+| [NKBIP-02](https://nostr.blue/nips/nkbip-02) | Vector Embeddings | 1987 | ✅ |
+| [NKBIP-03](https://nostr.blue/nips/nkbip-03) | Citations | 30, 31, 32, 33 | ✅ |
+| [NKBIP-04](https://nostr.blue/nips/nkbip-04) | Directory System | 30042-30045 | ✅ |
+| [NKBIP-06](https://nostr.blue/nips/nkbip-06) | Nostr MIME Types | M tag | ✅ |
+| [NKBIP-08](https://nostr.blue/nips/nkbip-08) | Book Wikilinks | book:: macro | ✅ |
 
 **NKBIP Features:**
 - **Publications (NKBIP-01)**: Create and browse curated publications with nested chapters/sections using Kind 30040 (index) and Kind 30041 (content) with AsciiDoc markup and wikilink support

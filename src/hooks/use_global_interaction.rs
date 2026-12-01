@@ -16,7 +16,7 @@ static INTERACTION_GLOBAL_CACHE: GlobalSignal<LruCache<String, InteractionCounts
 /// have their own count paths (home engagement + live interaction stream,
 /// community viewer, route-level fetches); every event still gets instant
 /// local-DB counts below. Small batches (threads, embeds) keep full relay
-/// accuracy. This is the Amethyst model: local counting + live streams, no
+/// accuracy. The model is local counting + live streams, no
 /// bulk backfill for large sets.
 pub const LARGE_INTERACTION_BATCH_SKIP: usize = 30;
 

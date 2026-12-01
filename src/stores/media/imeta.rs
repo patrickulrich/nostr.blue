@@ -4,8 +4,8 @@
 //! composer (keyed by URL); the publish paths drain the registry, emitting
 //! one `["imeta", "url …", "m …", …]` tag per attachment whose URL appears
 //! in the note content as an **exact URL token** (NIP-92: clients MAY
-//! ignore imetas that do not match a content URL — Amethyst's `filterIsIn`
-//! rule matches tokens by equality, not by substring). This keeps the
+//! ignore imetas that do not match a content URL — match tokens by
+//! equality, not by substring). This keeps the
 //! `MediaUploader`/`GifPicker` → composer wiring unchanged: everything
 //! still flows through plain URL strings.
 
@@ -161,8 +161,8 @@ fn build_imeta_tag(attachment: &ImetaAttachment) -> Option<Vec<String>> {
 /// appears in `content` as an exact URL token, and remove those entries
 /// (publish consumes them). Substring containment is NOT enough: an
 /// attachment for `https://cdn.example/a.png` must not be attached to a
-/// note whose token is `https://cdn.example/a.png?w=64` (Amethyst's
-/// `filterIsIn` token-equality rule). Attachments that never matched stay
+/// note whose token is `https://cdn.example/a.png?w=64` (the
+/// token-equality rule). Attachments that never matched stay
 /// registered for a later publish.
 pub fn take_imeta_tags_for(content: &str) -> Vec<Vec<String>> {
     let tokens = extract_content_urls(content);

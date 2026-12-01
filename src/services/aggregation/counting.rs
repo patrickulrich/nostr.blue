@@ -49,8 +49,8 @@ const ZAP_MAX_TOTAL: usize = 2_500;
 /// span stacking was gone (max 2 open count_fetch spans) but the one big
 /// coalesced round (66 anchors, ≤150 events) parsing beside a coincident
 /// micro batch still blocked the loop 2-3s at scroll pauses. Truncated
-/// counts converge via the live stream (Amethyst does not bulk-fetch
-/// counts at all — local DB + live stream).
+/// counts converge via the live stream (no bulk-fetch at all —
+/// local DB + live stream).
 const INTERACTION_PAGINATION_PAGE_LIMIT: usize = 50;
 const INTERACTION_PAGINATION_MAX_PAGES: usize = 2;
 const INTERACTION_PAGINATION_MAX_TOTAL: usize = 100;
@@ -83,7 +83,7 @@ pub(crate) fn interaction_pagination_limits() -> (usize, usize, usize) {
 }
 
 /// Phase 2 escalation switch — FLIPPED (v2 boot-stail plan, pre-authorized):
-/// the first-load bulk backfill is disabled entirely — the Amethyst model,
+/// the first-load bulk backfill is disabled entirely — the local-first model,
 /// where counts come from the local DB (`fetch_local_db_counts` counts each
 /// kind via db.count) plus the live since-now stream and nothing is
 /// bulk-fetched at paint time. The `98630372` smoke traced the boot burst to
@@ -93,7 +93,7 @@ pub(crate) fn interaction_pagination_limits() -> (usize, usize, usize) {
 pub const COUNTS_FIRST_LOAD_BACKFILL: bool = false;
 /// Full kind set (replies included) — pagination, polls and AI-tool
 /// callers. Kind 16 (NIP-18 generic repost) is included alongside kind 6
-/// and counted as a repost (Amethyst parity): reshares of non-text notes
+/// and counted as a repost: reshares of non-text notes
 /// only exist as kind 16, so excluding it under-counts reshares.
 const ALL_COUNT_KINDS: [Kind; 7] = [
     Kind::TextNote,
@@ -444,8 +444,8 @@ async fn fetch_paginated_interaction_events(
     .await
 }
 
-/// Quote-repost pass (Amethyst parity: `FilterRepliesAndReactionsToNotes`
-/// carries a dedicated `#q` filter arm): NIP-18 `q`-tag quotes of the
+/// Quote-repost pass (the engagement filter set carries a dedicated `#q`
+/// filter arm): NIP-18 `q`-tag quotes of the
 /// anchors, counted as reshares. Same pagination bounds as the e-tag pass.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_paginated_quote_events(
@@ -917,7 +917,7 @@ async fn fetch_interaction_counts_batch_with_limits(
             event_map.insert(event.id, event);
         }
     }
-    // NIP-18 `#q` quote pass (Amethyst parity): quotes are reshares — the
+    // NIP-18 `#q` quote pass: quotes are reshares — the
     // e-tag dimensions above can never see them. Same chunking + bounds;
     // serialized behind the e-tag pages by the COUNT_FETCH_GATE.
     let quote_futures: Vec<_> = uncached_ids
@@ -1238,15 +1238,14 @@ pub(super) fn extract_referenced_event(
 pub(crate) struct ReferencedEvent {
     pub id: EventId,
     /// The reference came from a NIP-18 `q` tag (a quote) — it counts as a
-    /// reshare, never a reply (Amethyst boost parity: `addQuoteBoosts`).
+    /// reshare, never a reply (the NIP-18 quote rule).
     pub quote: bool,
 }
 
 /// Marker-aware, multi-id attribution of an interaction event to a set of
 /// requested anchor ids — the counting twin of the thread-tree builder
 /// (`get_parent_id`), so count badges and rendered comments finally agree.
-/// Mirrors Amethyst's `computeReplyTo` + `tagsWithoutCitations` +
-/// `addQuoteBoosts` (quartz `BaseThreadedEvent`):
+/// The rule set (reply attribution, citation exclusion, quote-as-boost):
 ///
 /// * Reply attribution: every marked `root`/`reply` e tag (the "certain"
 ///   set) — or, when none are marked, the positional (unmarked) e tags
@@ -1265,9 +1264,8 @@ pub(crate) struct ReferencedEvent {
 ///   that parent as a CERTAIN reference (R5 review) — per the spec the
 ///   parent `e` MUST point at the parent, an explicit reference rather
 ///   than a positional guess, so it survives the certain-wins discard and
-///   is exempt from q-subtraction (mirrors quartz's
-///   `CommentEvent.markedReplyTos()` = root + parent ids with
-///   `unmarkedReplyTos()` = empty). `Nip10Tag` rejects the shape as an
+///   is exempt from q-subtraction (marked reply-tos are the root +
+///   parent ids, and there are no unmarked ones). `Nip10Tag` rejects the shape as an
 ///   invalid marker (see `thread_tree::nip22_parent_e_tag_id`), so without
 ///   this the parent would miss the reply count entirely.
 /// * `q`-tag citations attribute to every requested id they cite as
@@ -1322,7 +1320,7 @@ pub(super) fn attribute_referenced_events(
             // certain-wins discard, is exempt from q-subtraction, and only
             // a comment that q-cites its own parent still counts it once —
             // as a reply (the `seen` dedup below makes reply win over
-            // quote, matching quartz's never-subtract-the-certain-set).
+            // quote — the certain set is never subtracted).
             Some("e") if event.kind == Kind::Comment => {
                 if let Some(id) =
                     crate::utils::parsing::thread_tree::nip22_parent_e_tag_id(tag)
@@ -1397,8 +1395,8 @@ fn apply_count_for_reference(
 ) {
     let is_current_user = current_user_pk.is_some_and(|pk| event.pubkey == pk);
     if is_quote {
-        // NIP-18 q-tag quote: a reshare, never a reply (Amethyst boost
-        // parity). No user-state: undoing a quote means deleting the note.
+        // NIP-18 q-tag quote: a reshare, never a reply (the
+        // quote rule). No user-state: undoing a quote means deleting the note.
         counts.reposts += 1;
         return;
     }
@@ -1933,8 +1931,8 @@ mod tests {
     }
 
     /// When marked tags exist, positional tags are discarded entirely and
-    /// mention tags stay excluded (Amethyst `tagsWithoutCitations`: the
-    /// certain set wins).
+    /// mention tags stay excluded (citations are never subtracted
+    /// from the certain set).
     #[test]
     fn attribution_certain_set_wins() {
         let (_, root) = attribution::anchor();
@@ -1983,8 +1981,8 @@ mod tests {
         );
     }
 
-    /// Self-quotes never attribute (mirrors Amethyst's `quoted != note`
-    /// guard). A cryptographically valid self-quote is unconstructible (the
+    /// Self-quotes never attribute (the `quoted != note` guard).
+    /// A cryptographically valid self-quote is unconstructible (the
     /// id hashes the tags), so this exercises the guard by asserting a
     /// quote whose id merely differs attributes while the guard's equality
     /// path is covered by the empty-refs cases above.
@@ -2089,8 +2087,7 @@ mod tests {
     /// comment embedding its own parent as a nostr: link must still count
     /// the parent as a REPLY, never as a reshare. q-subtraction only
     /// applies to the positional fallback; certain references are trusted
-    /// (mirrors quartz's `tagsWithoutCitations`, which never subtracts
-    /// citations from the certain set).
+    /// (citations are never subtracted from the certain set).
     #[test]
     fn attribution_nip22_parent_q_cited_counts_once_as_reply() {
         let (parent_keys, parent) = attribution::anchor();

@@ -76,9 +76,8 @@ pub(crate) fn nip22_parent_e_tag_id(tag: &nostr::event::Tag) -> Option<EventId> 
 /// also denotes the parent, so it stays first; the NIP-22 parent hint is an
 /// EXPLICIT parent reference per the spec and outranks the `root` marker
 /// and the positional fallback — a root is not a parent, and parenting a
-/// comment to its root flattens the thread (mirrors quartz's
-/// `CommentEvent.replyingTo() = replyEventIds().lastOrNull() ?:
-/// rootEventIds().lastOrNull()`).
+/// comment to its root flattens the thread (the last-marked-parent rule:
+/// the last `reply` marker, else the last `root` marker).
 pub fn get_parent_id(event: &Event) -> Option<EventId> {
     let is_comment = event.kind == nostr::event::Kind::Comment;
     let mut reply_marker_id = None;
@@ -114,8 +113,8 @@ pub fn get_parent_id(event: &Event) -> Option<EventId> {
         // NIP-22 codec: `["e", <id>, <relay>, <parent-pubkey>]` (see
         // `nip22_parent_e_tag_id`). Collected here in one pass so it can
         // participate in the priority chain below; last match wins,
-        // mirroring the last-unmarked convention above and quartz /
-        // Amethyst's `replyEventIds().lastOrNull()`.
+        // mirroring the last-unmarked convention above (the
+        // last-parent-wins rule for replies).
         if is_comment {
             if let Some(id) = nip22_parent_e_tag_id(tag) {
                 nip22_parent_id = Some(id);
@@ -230,8 +229,8 @@ pub fn resolve_thread_root_id(event: &Event) -> Option<EventId> {
     // root from the positional rule — the first `e` tag may be a citation,
     // sending the note viewer to the wrong thread. Returning `None` leaves
     // the comment as its own thread root (callers `unwrap_or` the clicked
-    // id). Quartz takes the same no-positional stance for comments
-    // (`unmarkedReplyTos() = emptyList()`).
+    // id). Comments take the same no-positional stance
+    // (unmarked reply-tos are ignored).
     if !nip22_parent_seen && e_tag_count >= 2 {
         return first_e_tag_id;
     }

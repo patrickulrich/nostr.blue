@@ -213,7 +213,7 @@ pub fn NestCreate(naddr: Option<String>) -> Element {
             let d_tag = edit_d.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             // EGG-08: scheduled rooms carry `status=planned` + a required
             // `starts` unix timestamp. A planned room without `starts` is
-            // un-renderable per spec (and Amethyst sorts it to the bottom of
+            // un-renderable per spec (and is sorted to the bottom of
             // the SCHEDULED bucket with no time shown).
             // Status preservation on edit: a Private room must not silently
             // become a public live room because the host fixed a typo, and a
@@ -366,7 +366,7 @@ pub fn NestCreate(naddr: Option<String>) -> Element {
                 // EGG-01 rule 10: publish the room to the `relays` tag ∪ the
                 // NIP-65 outbox, and emit the tag itself so other clients can
                 // target their room-update / presence / chat subscriptions at
-                // it (Amethyst unions the room's `relays` tag into its
+                // it (readers union the room's `relays` tag into their
                 // in-room subscription set). Seed from the user's NIP-65
                 // write relays, falling back to the default pool.
                 let room_relays: Vec<String> = {

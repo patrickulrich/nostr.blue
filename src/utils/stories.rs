@@ -1,4 +1,5 @@
-//! NKBIP-05: Stories — 24-hour expiring picture and video posts.
+//! Stories wire format: 24-hour expiring picture and video posts.
+//! The convention is described in public/docs/stories.md.
 //!
 //! A story is an ordinary NIP-68 picture (kind 20) or NIP-71 short video
 //! (kind 22) event that carries:
