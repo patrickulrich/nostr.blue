@@ -5,7 +5,7 @@ use nostr_sdk::prelude::*;
 use nostr_sdk::client::Client;
 use nostr_sdk::relay::SubscribeAutoCloseOptions;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 type OnEvent = Arc<Mutex<Box<dyn FnMut(&nostr::event::Event)>>>;
@@ -89,11 +89,24 @@ pub fn use_relay_subscription_to(
     let on_event: OnEvent = Arc::new(Mutex::new(Box::new(on_event)));
     let cancelled = use_hook(|| Arc::new(AtomicBool::new(false)));
     let cancelled_drop = cancelled.clone();
+    // Every effect run gets its own generation; a subscribe task that
+    // finishes after a newer run started (or after unmount) installs nothing.
+    let generation = use_hook(|| Arc::new(AtomicU64::new(0)));
+    let generation_drop = generation.clone();
 
     use_effect(use_reactive!(|filter, relay_urls| {
         let on_event = on_event.clone();
         let cancelled = cancelled.clone();
+        let generation = generation.clone();
         spawn(async move {
+            let my_generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let stale = {
+                let cancelled = cancelled.clone();
+                move || {
+                    cancelled.load(Ordering::Relaxed)
+                        || generation.load(Ordering::SeqCst) != my_generation
+                }
+            };
             let old_sub = sub_state.peek().clone();
             sub_state.set(None);
 
@@ -112,7 +125,7 @@ pub fn use_relay_subscription_to(
                 }
             }
 
-            if cancelled.load(Ordering::Relaxed) {
+            if stale() {
                 return;
             }
 
@@ -131,8 +144,12 @@ pub fn use_relay_subscription_to(
                 .filter_map(|u| RelayUrl::parse(u).ok())
                 .collect();
 
+            // A targeted subscription with no targets subscribes nowhere —
+            // it used to degrade to a pool-wide subscription of the filter
+            // (DM and trade filters included) on every connected relay.
             let result = if urls.is_empty() {
-                subscribe_with_close_opts(&client, &filter, None, close_opts).await
+                log::debug!("use_relay_subscription_to: no target relays, not subscribing");
+                return;
             } else {
                 match subscribe_with_close_opts(
                     &client,
@@ -179,7 +196,10 @@ pub fn use_relay_subscription_to(
                             );
                         }
                         if member_urls.is_empty() {
-                            subscribe_with_close_opts(&client, &filter, None, close_opts).await
+                            log::warn!(
+                                "use_relay_subscription: no target relay is in the pool, not subscribing"
+                            );
+                            return;
                         } else {
                             subscribe_with_close_opts(
                                 &client,
@@ -193,7 +213,7 @@ pub fn use_relay_subscription_to(
                 }
             };
 
-            if cancelled.load(Ordering::Relaxed) {
+            if stale() {
                 if let Ok(output) = result {
                     let _ = client.unsubscribe(&output.value).await;
                 }
@@ -214,11 +234,14 @@ pub fn use_relay_subscription_to(
                         spawn_fallback_listener(client.clone(), sub_id.clone(), on_event.clone());
                     }
 
-                    if cancelled.load(Ordering::Relaxed) {
+                    if stale() {
                         if let Some(handle) = handle {
-                            spawn(async move {
-                                handle.unregister().await;
-                            });
+                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                "relay_sub_stale",
+                                async move {
+                                    handle.unregister().await;
+                                },
+                            );
                         } else {
                             let _ = client.unsubscribe(&sub_id).await;
                         }
@@ -240,22 +263,31 @@ pub fn use_relay_subscription_to(
 
     use_drop(move || {
         cancelled_drop.store(true, Ordering::Relaxed);
-        if let Some(old) = sub_state() {
-            if let Ok(s) = Arc::try_unwrap(old) {
-                if let Some(handle) = s.handle {
-                    spawn(async move {
-                        handle.unregister().await;
-                    });
-                } else {
-                    spawn(async move {
-                        let _ = s.client.unsubscribe(&s.sub_id).await;
-                    });
+        // Invalidate any subscribe task still in flight.
+        generation_drop.fetch_add(1, Ordering::SeqCst);
+        // Take the state out of the signal FIRST so this is the last `Arc`:
+        // a plain read leaves the signal holding one, `try_unwrap` fails, and
+        // the dispatcher entry is never unregistered (it leaked until the
+        // client was rebuilt).
+        let old = sub_state.try_write().ok().and_then(|mut w| w.take());
+        if let Some(old) = old {
+            // Cleanup runs on the root scope: a task spawned here on the
+            // component's own scope is dropped with the component before it
+            // is ever polled, so nothing was ever cleaned up.
+            crate::platform::spawn::spawn_forever_catch_unwind("relay_sub_cleanup", async move {
+                match Arc::try_unwrap(old) {
+                    Ok(s) => {
+                        if let Some(handle) = s.handle {
+                            handle.unregister().await;
+                        } else {
+                            let _ = s.client.unsubscribe(&s.sub_id).await;
+                        }
+                    }
+                    Err(still_shared) => {
+                        let _ = still_shared.client.unsubscribe(&still_shared.sub_id).await;
+                    }
                 }
-            } else if let Some(old) = sub_state() {
-                spawn(async move {
-                    let _ = old.client.unsubscribe(&old.sub_id).await;
-                });
-            }
+            });
         }
     });
 }
