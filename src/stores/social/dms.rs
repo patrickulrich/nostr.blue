@@ -247,9 +247,12 @@ pub fn upsert_message(msg: ConversationMessage, partner_pubkey: String) {
     let mut conversations = CONVERSATIONS.read().data();
     let mut store = conversations.write();
     let convo = store
-        .entry(partner_pubkey)
+        .entry(partner_pubkey.clone())
         .or_insert_with(|| Conversation {
-            pubkey: String::new(),
+            // The conversation must carry its partner pubkey: UI and routing
+            // read `Conversation::pubkey`, not the map key (a live-created
+            // conversation used to be inserted with an empty pubkey).
+            pubkey: partner_pubkey.clone(),
             messages: Vec::new(),
             unread_count: 0,
         });
@@ -794,4 +797,68 @@ pub fn get_conversations_sorted() -> Vec<Conversation> {
         last_b.cmp(&last_a)
     });
     convos
+}
+
+#[cfg(test)]
+mod upsert_tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    /// Run `f` with a Dioxus runtime and inside a scope: `GlobalSignal`
+    /// access needs the runtime, and the tracked `Store` write inside
+    /// `upsert_message` needs a current scope to subscribe.
+    fn with_root_scope(f: impl FnOnce()) {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus_core::ScopeId::ROOT, f);
+    }
+
+    fn nip04_message() -> ConversationMessage {
+        let keys = nostr::key::Keys::generate();
+        let event = nostr::event::EventBuilder::new(nostr::event::Kind::EncryptedDirectMessage, "?iv=AA==")
+            .finalize(&keys)
+            .unwrap();
+        ConversationMessage::Nip04 { event }
+    }
+
+    #[test]
+    fn live_upserted_conversation_carries_the_partner_pubkey() {
+        with_root_scope(|| {
+            *CONVERSATIONS.write() = Store::new(ConversationsStore::default());
+
+            let partner = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a";
+            upsert_message(nip04_message(), partner.to_string());
+
+            let store = CONVERSATIONS.read();
+            let conversations = store.data();
+            let data = conversations.read();
+            let convo = data.get(partner).expect("conversation inserted");
+            assert_eq!(convo.pubkey, partner);
+            assert_eq!(convo.messages.len(), 1);
+
+            drop(data);
+            drop(store);
+            *CONVERSATIONS.write() = Store::new(ConversationsStore::default());
+        });
+    }
+
+    #[test]
+    fn upsert_deduplicates_by_event_id() {
+        with_root_scope(|| {
+            *CONVERSATIONS.write() = Store::new(ConversationsStore::default());
+
+            let partner = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a".to_string();
+            let msg = nip04_message();
+            upsert_message(msg.clone(), partner.clone());
+            upsert_message(msg, partner.clone());
+
+            let store = CONVERSATIONS.read();
+            let conversations = store.data();
+            assert_eq!(conversations.read().get(&partner).unwrap().messages.len(), 1);
+
+            drop(store);
+            *CONVERSATIONS.write() = Store::new(ConversationsStore::default());
+        });
+    }
 }
