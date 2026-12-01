@@ -236,7 +236,9 @@ mod tests {
             .description_hash(Sha256::hash(description.as_bytes()))
             .payment_hash(Sha256::hash(b"zap test payment preimage"))
             .payment_secret(PaymentSecret([0x22; 32]))
-            .current_timestamp()
+            // Explicit timestamp: `current_timestamp()` is `std`-gated in
+            // lightning-invoice and absent on the mobile feature sets.
+            .duration_since_epoch(std::time::Duration::from_secs(1_700_000_000))
             .min_final_cltv_expiry_delta(40)
             .build_signed(|hash: &Message| -> RecoverableSignature {
                 secp.sign_ecdsa_recoverable(hash, &secret)
