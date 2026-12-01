@@ -33,7 +33,26 @@ fn get_decrypt_cache() -> &'static Mutex<LruCache<EventId, DecryptResult>> {
 
 const RETRY_COOLDOWN_SECS: u64 = 10;
 
-async fn recipient_has_inbox_relays(client: &nostr_sdk::client::Client, recipient_pk: PublicKey) -> bool {
+/// The newest kind-10050 (NIP-17) inbox list of `recipient_pk` found in
+/// `events`, as relay URLs.
+fn inbox_relays_from(
+    events: impl IntoIterator<Item = Event>,
+) -> Vec<nostr::types::url::RelayUrl> {
+    let Some(newest) = events.into_iter().max_by_key(|event| event.created_at) else {
+        return Vec::new();
+    };
+    nip17::extract_relay_list(&newest).collect()
+}
+
+/// The recipient's DM inbox relays (NIP-17 kind 10050), newest list first
+/// from the local database, then the general pool, then the indexers — the
+/// only path that reaches DISCOVERY-only relays. Empty when the recipient
+/// has published no inbox list: NIP-17 says such a user is not ready to
+/// receive messages and clients must not try.
+async fn recipient_inbox_relays(
+    client: &nostr_sdk::client::Client,
+    recipient_pk: PublicKey,
+) -> Vec<nostr::types::url::RelayUrl> {
     let filter = Filter::new()
         .author(recipient_pk)
         .kind(Kind::InboxRelays)
@@ -44,46 +63,44 @@ async fn recipient_has_inbox_relays(client: &nostr_sdk::client::Client, recipien
         .query(filter.clone())
         .await
         .unwrap_or_default();
-
-    if !cached_events.is_empty() {
-        if let Some(event) = cached_events.into_iter().next() {
-            return nip17::extract_relay_list(&event).next().is_some();
-        }
-        return false;
+    let cached = inbox_relays_from(cached_events);
+    if !cached.is_empty() {
+        return cached;
     }
 
     match nostr_client::fetch_with_client(
         client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
+        nostr_client::FetchTarget::Auto(vec![filter.clone()]),
         nostr_client::FetchProfile::Fast,
     )
     .await
     {
         Ok(events) if !events.is_empty() => {
-            if let Some(event) = events.into_iter().next() {
-                nip17::extract_relay_list(&event).next().is_some()
+            let relays = inbox_relays_from(events);
+            if relays.is_empty() {
+                recipient_inbox_relays_from_indexers(client, recipient_pk).await
             } else {
-                false
+                relays
             }
         }
-        _ => recipient_has_inbox_relays_from_indexers(client, recipient_pk).await,
+        _ => recipient_inbox_relays_from_indexers(client, recipient_pk).await,
     }
 }
 
-async fn recipient_has_inbox_relays_from_indexers(
+async fn recipient_inbox_relays_from_indexers(
     client: &nostr_sdk::client::Client,
     recipient_pk: PublicKey,
-) -> bool {
+) -> Vec<nostr::types::url::RelayUrl> {
     let indexer_urls = relay::nip65::get_indexer_relay_urls();
     if indexer_urls.is_empty() {
-        return false;
+        return Vec::new();
     }
     let relay_urls: Vec<nostr::types::url::RelayUrl> = indexer_urls
         .iter()
         .filter_map(|s| nostr::types::url::RelayUrl::parse(s).ok())
         .collect();
     if relay_urls.is_empty() {
-        return false;
+        return Vec::new();
     }
     let filter = Filter::new()
         .author(recipient_pk)
@@ -100,17 +117,18 @@ async fn recipient_has_inbox_relays_from_indexers(
     )
     .await
     {
-        Ok(events) if !events.is_empty() => {
-            if let Some(event) = events.into_iter().next() {
-                nip17::extract_relay_list(&event).next().is_some()
-            } else {
-                false
-            }
-        }
-        _ => false,
+        Ok(events) if !events.is_empty() => inbox_relays_from(events),
+        _ => Vec::new(),
     }
 }
 
+/// Whether the recipient has published a DM inbox list (NIP-17 kind 10050).
+async fn recipient_has_inbox_relays(
+    client: &nostr_sdk::client::Client,
+    recipient_pk: PublicKey,
+) -> bool {
+    !recipient_inbox_relays(client, recipient_pk).await.is_empty()
+}
 /// Clear DM caches (called on logout/account switch)
 pub fn clear_caches() {
     CONVERSATIONS.read().data().write().clear();
@@ -136,10 +154,18 @@ pub enum ConversationMessage {
 }
 impl ConversationMessage {
     /// Get a unique identifier for this message (for keying in UI lists)
+    ///
+    /// A NIP-17 message is identified by its rumor (the unsealed inner
+    /// message): the sender and the receiver each hold a different gift wrap
+    /// of the same rumor, so keying by the wrap id shows every message twice
+    /// — once per copy — and dedup never matches the sender's own copy
+    /// against the receiver's.
     pub fn id(&self) -> EventId {
         match self {
             Self::Nip04 { event } => event.id,
-            Self::Nip17 { gift_wrap, .. } => gift_wrap.id,
+            // The rumor id is set before sealing; the wrap id is only a
+            // fallback for a rumor that somehow lost it.
+            Self::Nip17 { rumor, gift_wrap, .. } => rumor.id.unwrap_or(gift_wrap.id),
         }
     }
     /// Get the actual message timestamp (uses rumor timestamp for NIP-17)
@@ -205,6 +231,21 @@ pub static DECRYPTED_BY_PARTNER: GlobalSignal<Store<DecryptedByPartnerStore>> =
 #[derive(Clone, Debug, PartialEq, Default, Store)]
 pub struct LastDmSyncStore {
     pub data: Timestamp,
+}
+
+/// NIP-59 randomizes a gift wrap's `created_at` up to two days into the
+/// past; fetching since the last sync alone would miss those.
+const NIP59_RANDOMIZATION_WINDOW_SECS: u64 = 48 * 60 * 60;
+
+/// The lower bound for a DM fetch given the last sync time: the sync minus
+/// the randomization window. A never-synced client (epoch) fetches
+/// everything up to the filters' limits.
+fn dm_fetch_since(last_sync: Timestamp) -> Timestamp {
+    let last = last_sync.as_secs();
+    if last == 0 {
+        return Timestamp::from(0);
+    }
+    Timestamp::from(last.saturating_sub(NIP59_RANDOMIZATION_WINDOW_SECS))
 }
 
 /// Global store for the last DM sync timestamp.
@@ -389,15 +430,26 @@ pub async fn init_dms() -> Result<(), String> {
         dm_relays.len(),
         dm_relays
     );
+    // Resume from the last sync, widened by the NIP-59 randomization window:
+    // gift wraps and seals carry a `created_at` up to two days in the past,
+    // so a fetch since the exact last sync misses every wrap randomized
+    // before it. The limits below still bound the result.
+    let since = dm_fetch_since(*LAST_DM_SYNC.read().data().read());
     let received_nip04 = Filter::new()
         .kind(Kind::EncryptedDirectMessage)
         .pubkey(pubkey)
+        .since(since)
         .limit(200);
     let sent_nip04 = Filter::new()
         .kind(Kind::EncryptedDirectMessage)
         .author(pubkey)
+        .since(since)
         .limit(200);
-    let nip17_all = Filter::new().kind(Kind::GiftWrap).pubkey(pubkey).limit(300);
+    let nip17_all = Filter::new()
+        .kind(Kind::GiftWrap)
+        .pubkey(pubkey)
+        .since(since)
+        .limit(300);
     let (received_nip04_result, sent_nip04_result, nip17_all_result) = tokio::join!(
         relay::connection::fetch_events_from_relays(
             &client,
@@ -706,9 +758,14 @@ pub async fn decrypt_dm(msg: &ConversationMessage) -> Result<String, NostrBlueEr
             event.kind
         )));
     }
-    // Unencrypted NIP-04 content (no ?iv= parameter)
+    // NIP-04 content always carries an IV. Without one this is not an
+    // encrypted message at all — anyone can author a kind-4 event with
+    // arbitrary plaintext, and returning it here rendered that plaintext as
+    // if it were a decrypted private message from the sender.
     if !event.content.contains("?iv=") {
-        return Ok(event.content.clone());
+        return Err(NostrBlueError::Other(
+            "Message is not encrypted (missing IV) and was not displayed".to_string(),
+        ));
     }
     // Check decrypt cache first
     {
@@ -860,5 +917,72 @@ mod upsert_tests {
             drop(store);
             *CONVERSATIONS.write() = Store::new(ConversationsStore::default());
         });
+    }
+}
+
+#[cfg(test)]
+mod inbox_and_id_tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Tag};
+    use nostr::key::Keys;
+
+    fn inbox_event(relay: &str) -> Event {
+        let keys = Keys::generate();
+        EventBuilder::new(Kind::InboxRelays, "")
+            .tags(vec![Tag::parse(["relay", relay]).unwrap()])
+            .finalize(&keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn inbox_relays_come_from_the_newest_list() {
+        let keys = Keys::generate();
+        let old = EventBuilder::new(Kind::InboxRelays, "")
+            .tags(vec![Tag::parse(["relay", "wss://old.example"]).unwrap()])
+            .custom_created_at(Timestamp::from(1_700_000_000))
+            .finalize(&keys)
+            .unwrap();
+        let new = inbox_event("wss://new.example");
+        let relays = inbox_relays_from(vec![old, new]);
+        assert_eq!(relays.len(), 1);
+        assert_eq!(relays[0].as_str(), "wss://new.example");
+        assert!(inbox_relays_from(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn nip17_messages_are_identified_by_their_rumor() {
+        let keys = Keys::generate();
+        let recipient = Keys::generate().public_key();
+        let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, "hello")
+            .finalize_unsigned(keys.public_key());
+        rumor.ensure_id();
+        // The wrap is an opaque encrypted container; any signed kind-1059
+        // event stands in for it here.
+        let wrap = EventBuilder::new(Kind::GiftWrap, "?")
+            .finalize(&Keys::generate())
+            .unwrap();
+        let _ = recipient;
+        let message = ConversationMessage::Nip17 {
+            gift_wrap: wrap,
+            rumor,
+            sender: keys.public_key(),
+        };
+        // The wrap is sealed by an ephemeral key and differs per copy; the
+        // rumor id is what both copies share.
+        assert_ne!(message.id(), match &message {
+            ConversationMessage::Nip17 { gift_wrap, .. } => gift_wrap.id,
+            _ => unreachable!(),
+        });
+    }
+
+    #[test]
+    fn dm_fetch_since_widens_by_the_randomization_window() {
+        assert_eq!(dm_fetch_since(Timestamp::from(0)).as_secs(), 0);
+        assert_eq!(
+            dm_fetch_since(Timestamp::from(2_000_000_000)).as_secs(),
+            2_000_000_000 - 48 * 60 * 60
+        );
+        // Never before the epoch.
+        assert_eq!(dm_fetch_since(Timestamp::from(60)).as_secs(), 0);
     }
 }

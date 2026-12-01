@@ -761,6 +761,8 @@ where
     }
 
     // 2. Zero-config BUD-05: optimize server-side where the client cannot.
+    //    A proof paid here is kept for the /upload fallback below.
+    let mut media_proof = None;
     if *MEDIA_OPTIMIZATION_ENABLED.read() && ct.as_deref().is_some_and(media_eligible) {
         // Preflight first when available so payment happens before bytes
         // (and before any clone is made).
@@ -773,7 +775,7 @@ where
                 Some(signer),
             )
             .await;
-        let media_proof = match preflight {
+        media_proof = match preflight {
             Ok(BlossomPreflight::PaymentRequired(requests)) => {
                 match payment_flow(server, &sha256, requests).await? {
                     Some(proof) => Some(proof),
@@ -834,6 +836,16 @@ where
             log::debug!("upload preflight inconclusive, uploading anyway: {message}");
         }
     }
+
+    // The BUD-05 media proof was paid for this exact blob; offer it to
+    // /upload as well when the upload preflight issued no proof of its own,
+    // so a server that fell back from /media does not charge twice.
+    let upload_proof = match upload_proof {
+        Some(proof) => Some(proof),
+        None => media_proof.inspect(|_| {
+            log::info!("BUD-05: reusing the paid media proof for the /upload fallback");
+        }),
+    };
 
     // 4. PUT /upload. If the server 402s here (no preflight support),
     //    re-run the preflight to harvest the X-* payment headers, pay, and
@@ -1065,6 +1077,20 @@ pub fn calculate_sha256(data: &[u8]) -> String {
 /// Works on both WASM (via `reqwest`'s fetch adapter) and native.
 #[allow(dead_code)]
 pub async fn download_blob(url: &str) -> Result<Vec<u8>, String> {
+    download_blob_checked(url, None).await
+}
+
+/// Download a blob, refusing non-public URLs and — when the caller knows
+/// which blob it asked for — refusing bytes that are not that blob. Callers
+/// that decrypt the bytes (AES-GCM file messages) pass `None`: their
+/// integrity check is the tag on the ciphertext.
+pub async fn download_blob_checked(
+    url: &str,
+    expected_sha256: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if !crate::utils::validation::is_public_media_url(url) {
+        return Err("Refusing to download from a non-public URL".to_string());
+    }
     let client = crate::platform::http::http_client()
         .map_err(|e| format!("http client: {e}"))?;
     let resp = client
@@ -1075,10 +1101,26 @@ pub async fn download_blob(url: &str) -> Result<Vec<u8>, String> {
     if !resp.status().is_success() {
         return Err(format!("download HTTP {}", resp.status()));
     }
-    resp.bytes()
+    let bytes = resp
+        .bytes()
         .await
         .map(|b| b.to_vec())
-        .map_err(|e| format!("read body failed: {e}"))
+        .map_err(|e| format!("read body failed: {e}"))?;
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "Downloaded blob is not the requested one (expected {expected}, got {actual})"
+            ));
+        }
+    }
+    Ok(bytes)
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 /// Fetch user's Blossom servers from kind 10063 (NIP-B7)
 /// Should be called on authentication to load user's preferred servers
@@ -1238,12 +1280,19 @@ pub async fn get_auth_header(
     action: &str,
     sha256: Option<&str>,
     content: &str,
+    server: Option<&str>,
 ) -> Result<String, String> {
     let signer = nostr_client::get_signer().ok_or("Not authenticated. Please sign in.")?;
     let mut tags: Vec<Tag> = vec![
         Tag::custom("t", vec![action.to_string()]),
         Tag::expiration(Timestamp::now() + Duration::from_secs(600)),
     ];
+    // BUD-11: scope the token to the one server it is meant for, so a
+    // token minted for a delete or mirror on one server is rejected by
+    // every other. Servers that do not check the tag ignore it.
+    if let Some(server) = server {
+        tags.push(Tag::custom("server", vec![server.trim_end_matches('/').to_string()]));
+    }
     if let Some(hash) = sha256 {
         for h in hash.split(',') {
             let h = h.trim();
@@ -1485,12 +1534,15 @@ pub async fn delete_file(sha256: &str) -> Result<(), String> {
     if servers.is_empty() {
         return Err("No servers configured".to_string());
     }
-    let auth_header = get_auth_header("delete", Some(sha256), "Delete file via nostr.blue").await?;
     let mut success_count = 0;
     let mut last_error = String::new();
     for server in &servers {
         let server_url = server.trim_end_matches('/');
         let delete_url = format!("{}/{}", server_url, sha256);
+        // One token per server, scoped to it (BUD-11).
+        let auth_header =
+            get_auth_header("delete", Some(sha256), "Delete file via nostr.blue", Some(server_url))
+                .await?;
         log::info!("Deleting {} from {}", sha256, server);
         match delete_from_server(&delete_url, &auth_header).await {
             Ok(_) => {
@@ -1587,7 +1639,6 @@ pub async fn mirror_file(
     if servers.is_empty() {
         return Err("No target servers".to_string());
     }
-    let auth_header = get_auth_header("upload", Some(sha256), "Mirror file via nostr.blue").await?;
     let mut new_mirrors: Vec<String> = vec![];
     for server in &servers {
         let server_url = server.trim_end_matches('/');
@@ -1597,8 +1648,16 @@ pub async fn mirror_file(
             continue;
         }
         let mirror_url = format!("{}/mirror", server_url);
+        // One token per target server, scoped to it (BUD-11).
+        let auth_header = get_auth_header(
+            "upload",
+            Some(sha256),
+            "Mirror file via nostr.blue",
+            Some(server_url),
+        )
+        .await?;
         log::info!("Mirroring {} to {}", sha256, server);
-        match mirror_to_server(&mirror_url, source_url, &auth_header).await {
+        match mirror_to_server(&mirror_url, source_url, &auth_header, sha256).await {
             Ok(new_url) => {
                 let new_url_origin = get_url_origin(&new_url);
                 if new_url_origin.as_ref() != server_origin.as_ref() {
@@ -1627,17 +1686,30 @@ pub async fn mirror_file(
 }
 /// Response from mirror endpoint
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct MirrorResponse {
     url: String,
-    #[allow(dead_code)]
     sha256: Option<String>,
 }
-/// Internal helper to mirror file to a single server
+
+/// Whether a mirror response names the blob that was asked for.
+///
+/// The server is remote: a mirror that reports a different hash stored
+/// something else under the requested name, and a response without a hash
+/// cannot be checked. Either way the mirror is not recorded.
+fn mirror_response_matches(response: &MirrorResponse, requested_sha256: &str) -> bool {
+    response
+        .sha256
+        .as_deref()
+        .is_some_and(|sha| sha.eq_ignore_ascii_case(requested_sha256))
+}
+
+/// Internal helper to mirror file to a single server. Fails when the server
+/// does not confirm it stored the requested blob.
 async fn mirror_to_server(
     mirror_url: &str,
     source_url: &str,
     auth_header: &str,
+    requested_sha256: &str,
 ) -> Result<String, String> {
     let body = serde_json::json!({ "url": source_url });
     let response = http_client()
@@ -1656,6 +1728,13 @@ async fn mirror_to_server(
         .json()
         .await
         .map_err(|e| format!("Failed to parse response: {}", e))?;
+    if !mirror_response_matches(&mirror_response, requested_sha256) {
+        return Err(format!(
+            "Server reported a mirrored blob that is not {}: {:?}",
+            requested_sha256,
+            mirror_response.sha256
+        ));
+    }
     Ok(mirror_response.url)
 }
 /// Mirror multiple files to all servers

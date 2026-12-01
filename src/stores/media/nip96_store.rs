@@ -147,6 +147,8 @@ pub async fn upload_to_nip96(
     log::info!("File hash calculated");
     *NIP96_UPLOAD_PROGRESS.write() = Some(20.0);
     let payload_hash = nostr::nips::nip98::Sha256Hash::from_byte_array(file_hash.into());
+    // Hex form of the same hash, to check the server's NIP-94 tags against.
+    let local_sha256: String = file_hash.iter().map(|b| format!("{b:02x}")).collect();
     let auth_result = match nip98_utils::create_auth_header_with_payload(
         NOSTR_BUILD_API_URL,
         nip98::HttpMethod::POST,
@@ -169,6 +171,7 @@ pub async fn upload_to_nip96(
         alt,
         auth_result.header,
         &auth_result.signed_url,
+        &local_sha256,
     )
     .await
     {
@@ -212,6 +215,7 @@ async fn upload_with_fetch(
     alt: String,
     authorization: String,
     upload_url: &str,
+    local_sha256: &str,
 ) -> Result<UploadedFileMetadata, String> {
     let window = web_sys::window().ok_or("No window object")?;
     let form_data = FormData::new().map_err(|e| format!("Failed to create FormData: {:?}", e))?;
@@ -292,7 +296,29 @@ async fn upload_with_fetch(
         .ok_or("No nip94_event in response")?;
     let metadata = UploadedFileMetadata::from_tags(&nip94_event.tags)
         .ok_or("Failed to parse file metadata from response")?;
+    // The upload asked for `no_transform`, so what the server stored must be
+    // byte-identical to what was sent: its NIP-94 hash has to equal ours. A
+    // server that reports another hash (or none) stored something else under
+    // this file's identity, and the upload is not accepted.
+    if !nip96_response_hash_matches(&metadata, local_sha256) {
+        return Err(format!(
+            "Server stored a different file (expected {local_sha256}, got {:?})",
+            metadata.original_hash.or(metadata.transformed_hash)
+        ));
+    }
     Ok(metadata)
+}
+
+/// Whether a NIP-96 upload response names the file that was uploaded: its
+/// `ox` (original) hash, or failing that its `x` hash, equals `local_sha256`
+/// (case-insensitive). A response with neither hash cannot be verified.
+#[cfg(any(feature = "web", test))]
+fn nip96_response_hash_matches(metadata: &UploadedFileMetadata, local_sha256: &str) -> bool {
+    metadata
+        .original_hash
+        .as_deref()
+        .or(metadata.transformed_hash.as_deref())
+        .is_some_and(|hash| hash.eq_ignore_ascii_case(local_sha256))
 }
 /// Get the list of available upload servers
 #[allow(dead_code)]
@@ -305,4 +331,46 @@ pub fn get_upload_servers() -> Vec<(String, String)> {
         servers.push(("Default Blossom".to_string(), blossom_server));
     }
     servers
+}
+
+#[cfg(test)]
+mod response_hash_tests {
+    use super::*;
+
+    fn metadata(original: Option<&str>, transformed: Option<&str>) -> UploadedFileMetadata {
+        UploadedFileMetadata {
+            url: String::new(),
+            original_hash: original.map(str::to_string),
+            transformed_hash: transformed.map(str::to_string),
+            mime_type: None,
+            size: None,
+            dimensions: None,
+            blurhash: None,
+            thumbnail: None,
+        }
+    }
+
+    #[test]
+    fn a_response_naming_the_uploaded_file_is_accepted() {
+        let local = "ab".repeat(32);
+        assert!(nip96_response_hash_matches(&metadata(Some(&local), None), &local));
+        assert!(nip96_response_hash_matches(&metadata(Some(&local.to_uppercase()), None), &local));
+        assert!(nip96_response_hash_matches(&metadata(None, Some(&local)), &local));
+    }
+
+    #[test]
+    fn a_response_naming_another_file_or_nothing_is_rejected() {
+        let local = "ab".repeat(32);
+        assert!(!nip96_response_hash_matches(
+            &metadata(Some(&"cd".repeat(32)), None),
+            &local
+        ));
+        // The original hash is authoritative: a matching transformed hash
+        // does not rescue a mismatching original.
+        assert!(!nip96_response_hash_matches(
+            &metadata(Some(&"cd".repeat(32)), Some(&local)),
+            &local
+        ));
+        assert!(!nip96_response_hash_matches(&metadata(None, None), &local));
+    }
 }
