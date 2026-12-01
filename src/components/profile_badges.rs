@@ -2,6 +2,13 @@
 //!
 //! Displays accepted badges on a user's profile page.
 //! Clicking a badge opens the badge detail modal.
+//!
+//! Every badge comes from [`nip58::fetch_profile_badges`], which returns an
+//! entry only if its kind-8 award was signed by the badge's issuer and lists
+//! this profile among its awardees ([`nip58::badge_award_proves`]) — anyone
+//! can publish an award naming anyone, so an unverified award is never shown.
+//! This component does no filtering of its own: it passes the profile pubkey
+//! through and renders what comes back.
 use crate::components::badge_detail_modal::BadgeDetailModal;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip58::{self, BadgeDefinition};
@@ -24,6 +31,9 @@ pub fn ProfileBadgesSection(pubkey: String) -> Element {
         }
         spawn(async move {
             loading.set(true);
+            // Verified upstream: an entry is returned only if its award event
+            // is signed by the badge's issuer and names this profile in its
+            // `p` tags. Forged or unfindable awards are dropped there.
             match nip58::fetch_profile_badges(&pk).await {
                 Ok(entries) if !entries.is_empty() => {
                     let futures: Vec<_> = entries
