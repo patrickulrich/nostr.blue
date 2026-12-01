@@ -159,12 +159,21 @@ fn ChapterItem(props: ChapterItemProps) -> Element {
                 }
                 if !props.compact {
                     if let Some(ref url) = chapter.url {
-                        a {
-                            href: "{url}",
-                            target: "_blank",
-                            class: "text-xs text-muted-foreground hover:text-primary hover:underline truncate block",
-                            onclick: |e| e.stop_propagation(),
-                            "{url}"
+                        if let Some(href) = crate::utils::validation::safe_external_href(url) {
+                            a {
+                                href: "{href}",
+                                target: "_blank",
+                                rel: "noopener noreferrer",
+                                class: "text-xs text-muted-foreground hover:text-primary hover:underline truncate block",
+                                onclick: |e| e.stop_propagation(),
+                                "{url}"
+                            }
+                        } else {
+                            span {
+                                class: "text-xs text-muted-foreground truncate block",
+                                onclick: |e| e.stop_propagation(),
+                                "{url}"
+                            }
                         }
                     }
                 }

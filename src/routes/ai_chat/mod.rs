@@ -1515,17 +1515,30 @@ fn MessageBubble(message: DisplayMessage) -> Element {
                 if !message.images.is_empty() {
                     div { class: if message.content.is_empty() { "space-y-3" } else { "mt-3 space-y-3" },
                         for (index, image) in message.images.iter().enumerate() {
-                            a {
-                                key: "{message.id}-image-{index}",
-                                href: "{image.url}",
-                                target: "_blank",
-                                rel: "noreferrer noopener",
-                                class: "block overflow-hidden rounded-xl border border-border bg-background transition hover:opacity-95",
+                            if let Some(href) = crate::utils::validation::safe_external_href(&image.url) {
+                                a {
+                                    key: "{message.id}-image-{index}",
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noreferrer noopener",
+                                    class: "block overflow-hidden rounded-xl border border-border bg-background transition hover:opacity-95",
+                                    img {
+                                        src: "{image.url}",
+                                        alt: "{image.alt}",
+                                        title: "{image.title}",
+                                        class: "max-h-96 w-full object-contain bg-background",
+                                    }
+                                }
+                            } else {
+                                // Not linkable (a locally generated `data:`/`blob:`
+                                // image or a non-http(s) URL): keep the picture,
+                                // drop the anchor.
                                 img {
+                                    key: "{message.id}-image-{index}",
                                     src: "{image.url}",
                                     alt: "{image.alt}",
                                     title: "{image.title}",
-                                    class: "max-h-96 w-full object-contain bg-background",
+                                    class: "max-h-96 w-full object-contain bg-background rounded-xl border border-border",
                                 }
                             }
                         }

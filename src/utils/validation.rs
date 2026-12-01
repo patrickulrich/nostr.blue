@@ -44,6 +44,33 @@ pub fn parse_http_url(url_str: &str) -> Option<Url> {
         .ok()
         .filter(|u| matches!(u.scheme(), "http" | "https"))
 }
+/// A remote-supplied URL may only become a link when it is an absolute
+/// http(s) URL. Returns the href to render, or `None` when the value must
+/// not become a link (`javascript:`, `data:`, `vbscript:`, relative paths,
+/// malformed values). Every anchor built from the result must carry
+/// `target: "_blank"` and `rel: "noopener noreferrer"`.
+///
+/// The trimmed original string is returned (not the normalized [`Url`]
+/// display) so the rendered text and href stay as authored.
+///
+/// # Examples
+/// ```
+/// let href = safe_external_href("https://example.com/a?b=1");
+/// assert_eq!(href.as_deref(), Some("https://example.com/a?b=1"));
+/// assert_eq!(safe_external_href("javascript:alert(1)"), None);
+/// assert_eq!(safe_external_href("/relative"), None);
+/// ```
+pub fn safe_external_href(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = parse_http_url(trimmed)?;
+    match parsed.host_str() {
+        Some(host) if !host.is_empty() => Some(trimmed.to_string()),
+        _ => None,
+    }
+}
 /// Result type for signer validation operations
 pub enum SignerValidationResult {
     /// Successfully retrieved user's public key
@@ -552,6 +579,55 @@ mod tests {
         assert_eq!(
             validate_blossom_server_url("https://0.0.0.0"),
             Err("Private/local addresses not allowed".to_string())
+        );
+    }
+
+    #[test]
+    fn safe_external_href_rejects_script_schemes_relative_paths_and_malformed_values() {
+        // Script-bearing schemes, in any casing and with leading whitespace
+        // or embedded control characters the URL parser strips.
+        for rejected in [
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            " javascript:alert(1)",
+            "java\tscript:alert(1)",
+            "data:text/html,x",
+            "vbscript:x",
+            "file:///etc/passwd",
+            "blob:https://example.com/id",
+        ] {
+            assert_eq!(safe_external_href(rejected), None, "{rejected:?} must be rejected");
+        }
+        // Relative, protocol-relative and host-less values.
+        for rejected in [
+            "/relative",
+            "relative/path",
+            "//example.com/x",
+            "https://",
+            "http://",
+            "not a url",
+            "",
+            "   ",
+        ] {
+            assert_eq!(safe_external_href(rejected), None, "{rejected:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn safe_external_href_returns_absolute_http_urls_as_authored() {
+        assert_eq!(
+            safe_external_href("https://example.com/a?b=1"),
+            Some("https://example.com/a?b=1".to_string())
+        );
+        assert_eq!(
+            safe_external_href("http://example.com"),
+            Some("http://example.com".to_string())
+        );
+        // Trimmed, but otherwise verbatim: the `Url` display form would add a
+        // trailing slash, which must not leak into the rendered link.
+        assert_eq!(
+            safe_external_href("  https://example.com  "),
+            Some("https://example.com".to_string())
         );
     }
 }

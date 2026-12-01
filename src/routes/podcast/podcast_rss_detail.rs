@@ -340,19 +340,25 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                                 "Boost"
                             }
                         }
-                        a {
-                            href: "{feed.url}",
-                            target: "_blank",
-                            class: "px-4 py-2 text-sm font-medium border border-border rounded-full hover:bg-muted transition",
-                            "RSS Feed"
+                        if let Some(href) = crate::utils::validation::safe_external_href(&feed.url) {
+                            a {
+                                href: "{href}",
+                                target: "_blank",
+                                rel: "noopener noreferrer",
+                                class: "px-4 py-2 text-sm font-medium border border-border rounded-full hover:bg-muted transition",
+                                "RSS Feed"
+                            }
                         }
                         if let Some(ref link) = feed.link {
-                            a {
-                                href: "{link}",
-                                target: "_blank",
-                                class: "p-2 hover:bg-muted rounded-full transition",
-                                title: "Visit website",
-                                dangerous_inner_html: icons::EXTERNAL_LINK,
+                            if let Some(href) = crate::utils::validation::safe_external_href(link) {
+                                a {
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "p-2 hover:bg-muted rounded-full transition",
+                                    title: "Visit website",
+                                    dangerous_inner_html: icons::EXTERNAL_LINK,
+                                }
                             }
                         }
                         button {

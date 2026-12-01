@@ -132,11 +132,16 @@ fn PagesCard(manifest: SiteManifest) -> Element {
                 }
             }
             div { class: "flex items-center gap-2 mt-2",
-                a {
-                    href: "{url}",
-                    target: "_blank",
-                    class: "text-xs text-primary hover:underline truncate",
-                    "{url}"
+                if let Some(href) = crate::utils::validation::safe_external_href(&url) {
+                    a {
+                        href: "{href}",
+                        target: "_blank",
+                        rel: "noopener noreferrer",
+                        class: "text-xs text-primary hover:underline truncate",
+                        "{url}"
+                    }
+                } else {
+                    span { class: "text-xs text-muted-foreground truncate", "{url}" }
                 }
             }
         }

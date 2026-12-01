@@ -368,12 +368,21 @@ fn PodcastDetailContent(props: PodcastDetailContentProps) -> Element {
                     h3 { class: "font-semibold mb-2", "Support this podcast" }
                     div { class: "flex flex-wrap gap-2",
                         for link in &metadata.funding {
-                            a {
-                                key: "{link.url}",
-                                href: "{link.url}",
-                                target: "_blank",
-                                class: "px-3 py-1.5 text-sm bg-muted hover:bg-muted/80 rounded-full transition",
-                                {link.name.as_deref().unwrap_or("Support")}
+                            if let Some(href) = crate::utils::validation::safe_external_href(&link.url) {
+                                a {
+                                    key: "{link.url}",
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "px-3 py-1.5 text-sm bg-muted hover:bg-muted/80 rounded-full transition",
+                                    {link.name.as_deref().unwrap_or("Support")}
+                                }
+                            } else {
+                                span {
+                                    key: "{link.url}",
+                                    class: "px-3 py-1.5 text-sm bg-muted rounded-full transition",
+                                    {link.name.as_deref().unwrap_or("Support")}
+                                }
                             }
                         }
                     }

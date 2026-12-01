@@ -258,9 +258,9 @@ fn GitHubCommitRow(commit: GitHubCommit) -> Element {
         div { class: "p-4 hover:bg-muted/50 transition",
             div { class: "flex items-start justify-between gap-4",
                 div { class: "flex-1 min-w-0",
-                    if commit.html_url.starts_with("https://") || commit.html_url.starts_with("http://") {
+                    if let Some(href) = crate::utils::validation::safe_external_href(&commit.html_url) {
                         a {
-                            href: "{commit.html_url}",
+                            href: "{href}",
                             target: "_blank",
                             rel: "noopener noreferrer",
                             class: "font-medium hover:text-primary truncate block",
@@ -300,9 +300,9 @@ fn GitHubCommitRow(commit: GitHubCommit) -> Element {
                         span { "committed {formatted_date}" }
                     }
                 }
-                if commit.html_url.starts_with("https://") || commit.html_url.starts_with("http://") {
+                if let Some(href) = crate::utils::validation::safe_external_href(&commit.html_url) {
                     a {
-                        href: "{commit.html_url}",
+                        href: "{href}",
                         target: "_blank",
                         rel: "noopener noreferrer",
                         class: "flex items-center gap-2 px-2 py-1 bg-muted rounded text-xs font-mono hover:bg-accent transition",

@@ -328,12 +328,16 @@ pub fn ShopOrders() -> Element {
                                                 p { class: "text-xs text-muted-foreground mb-1",
                                                     "Download Link"
                                                 }
-                                                a {
-                                                    href: "{url}",
-                                                    target: "_blank",
-                                                    rel: "noopener noreferrer",
-                                                    class: "text-blue-500 hover:underline text-sm break-all",
-                                                    "{url}"
+                                                if let Some(href) = crate::utils::validation::safe_external_href(url) {
+                                                    a {
+                                                        href: "{href}",
+                                                        target: "_blank",
+                                                        rel: "noopener noreferrer",
+                                                        class: "text-blue-500 hover:underline text-sm break-all",
+                                                        "{url}"
+                                                    }
+                                                } else {
+                                                    span { class: "text-blue-500 text-sm break-all", "{url}" }
                                                 }
                                             }
                                         }

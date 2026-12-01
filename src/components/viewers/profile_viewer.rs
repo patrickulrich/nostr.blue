@@ -1491,9 +1491,9 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     }
                     div { class: "flex flex-wrap gap-4 mt-3 text-sm text-muted-foreground",
                         if let Some(website) = &metadata.website {
-                            if !website.is_empty() {
+                            if let Some(href) = crate::utils::validation::safe_external_href(website) {
                                 a {
-                                    href: "{website}",
+                                    href: "{href}",
                                     target: "_blank",
                                     rel: "noopener noreferrer",
                                     class: "text-blue-500 hover:underline flex items-center gap-1",

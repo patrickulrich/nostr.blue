@@ -287,12 +287,16 @@ fn BlameCommitHeader(commits: Vec<GitHubCommit>, filename: String) -> Element {
                                 line { x1: "3", y1: "12", x2: "9", y2: "12" }
                                 line { x1: "15", y1: "12", x2: "21", y2: "12" }
                             }
-                            a {
-                                href: "{latest.html_url}",
-                                target: "_blank",
-                                rel: "noopener noreferrer",
-                                class: "font-medium text-sm hover:text-primary truncate",
-                                "{title}"
+                            if let Some(href) = crate::utils::validation::safe_external_href(&latest.html_url) {
+                                a {
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "font-medium text-sm hover:text-primary truncate",
+                                    "{title}"
+                                }
+                            } else {
+                                span { class: "font-medium text-sm truncate", "{title}" }
                             }
                         }
                         div { class: "flex items-center gap-3 text-xs text-muted-foreground ml-6",
@@ -311,12 +315,19 @@ fn BlameCommitHeader(commits: Vec<GitHubCommit>, filename: String) -> Element {
                             span { "{formatted_date}" }
                         }
                     }
-                    a {
-                        href: "{latest.html_url}",
-                        target: "_blank",
-                        rel: "noopener noreferrer",
-                        class: "flex items-center gap-1.5 px-2 py-1 bg-muted rounded text-xs font-mono hover:bg-accent transition flex-shrink-0",
-                        "{short_sha}"
+                    if let Some(href) = crate::utils::validation::safe_external_href(&latest.html_url) {
+                        a {
+                            href: "{href}",
+                            target: "_blank",
+                            rel: "noopener noreferrer",
+                            class: "flex items-center gap-1.5 px-2 py-1 bg-muted rounded text-xs font-mono hover:bg-accent transition flex-shrink-0",
+                            "{short_sha}"
+                        }
+                    } else {
+                        span {
+                            class: "flex items-center gap-1.5 px-2 py-1 bg-muted rounded text-xs font-mono flex-shrink-0",
+                            "{short_sha}"
+                        }
                     }
                 }
             }
