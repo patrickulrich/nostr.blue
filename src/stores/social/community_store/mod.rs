@@ -94,6 +94,9 @@ pub struct Approval {
     pub event_id: String,
     pub moderator_pubkey: String,
     pub approved_at: u64,
+    /// `a` tag of the approval event naming the community it was issued in.
+    /// `None` when the emitter omitted it.
+    pub community_a_tag: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +105,9 @@ pub struct Removal {
     pub moderator_pubkey: String,
     pub removed_at: u64,
     pub reason: Option<String>,
+    /// `a` tag of the removal event naming the community it was issued in.
+    /// `None` when the emitter omitted it.
+    pub community_a_tag: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -380,6 +386,7 @@ pub fn parse_approval_event(event: &NostrEvent) -> Option<(String, Approval)> {
             event_id: event.id.to_hex(),
             moderator_pubkey: event.pubkey.to_hex(),
             approved_at: event.created_at.as_secs(),
+            community_a_tag: moderation_community_a_tag(event),
         },
     ))
 }
@@ -406,8 +413,97 @@ pub fn parse_removal_event(event: &NostrEvent) -> Option<(String, Removal)> {
             } else {
                 Some(event.content.clone())
             },
+            community_a_tag: moderation_community_a_tag(event),
         },
     ))
+}
+
+/// `a` tag of a moderation event (kind 4550/4551): the coordinate of the
+/// community it was issued in, when the emitter included one.
+fn moderation_community_a_tag(event: &NostrEvent) -> Option<String> {
+    event
+        .tags
+        .iter()
+        .find(|t| t.kind() == "a")
+        .and_then(|t| t.content())
+        .map(|s| s.to_string())
+}
+
+/// Whether `moderator_pubkey` may moderate `community`: its owner or one of
+/// the moderators `p`-tagged in the definition event.
+///
+/// Case-insensitive on purpose: the definition's `pubkey` and every
+/// moderation-event author are normalised to lowercase hex by `to_hex()`,
+/// while `moderators` entries are stored verbatim as tagged, so a
+/// differently-cased `p` tag must still match.
+pub fn is_community_moderator(moderator_pubkey: &str, community: &Community) -> bool {
+    community.pubkey.eq_ignore_ascii_case(moderator_pubkey)
+        || community
+            .moderators
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(moderator_pubkey))
+}
+
+/// Whether a moderation event (kind 4550/4551) is bound to `community`.
+///
+/// The event's `a` tag names the community it was issued in. The moderation
+/// caches are keyed by post id and a post can live in several communities,
+/// so a decision taken in one community must not leak into another: when the
+/// event names a community, it must equal the one being viewed. The
+/// comparison is exact (the `d` part of a coordinate is case-sensitive). An
+/// event without an `a` tag is tolerated and judged by its sender alone.
+pub fn moderation_event_targets_community(
+    issued_in: Option<&str>,
+    community: &Community,
+) -> bool {
+    match issued_in {
+        Some(a_tag) => a_tag == community.a_tag,
+        None => true,
+    }
+}
+
+/// Whether a cached removal may hide a post in `community`. It must come
+/// from someone allowed to moderate this community AND name this community;
+/// anything else (a kind 4551 forged by a third party, a removal issued in a
+/// different community) is ignored.
+pub fn removal_applies_to_community(removal: &Removal, community: &Community) -> bool {
+    is_community_moderator(&removal.moderator_pubkey, community)
+        && moderation_event_targets_community(removal.community_a_tag.as_deref(), community)
+}
+
+/// Whether a cached approval counts in `community` (same rules as
+/// [`removal_applies_to_community`]).
+pub fn approval_applies_to_community(approval: &Approval, community: &Community) -> bool {
+    is_community_moderator(&approval.moderator_pubkey, community)
+        && moderation_event_targets_community(approval.community_a_tag.as_deref(), community)
+}
+
+/// `p`-tag pubkeys of a NIP-72 members-list event (kinds 34551/34553/34554),
+/// normalised to lowercase hex. Entries that are not valid hex pubkeys are
+/// dropped.
+pub fn member_list_pubkeys(event: &NostrEvent) -> Vec<String> {
+    event
+        .tags
+        .iter()
+        .filter(|t| t.kind() == "p")
+        .filter_map(|t| t.content())
+        .filter_map(|pubkey| PublicKey::from_hex(pubkey).ok())
+        .map(|pubkey| pubkey.to_hex())
+        .collect()
+}
+
+/// The newest owner-authored members-list event in a relay response.
+/// Relays are untrusted: events signed by anyone other than `owner` are
+/// dropped, and when several relays each answer their own copy the newest
+/// `created_at` wins (these lists are replaceable events).
+pub fn newest_members_list_event(
+    events: Vec<NostrEvent>,
+    owner: PublicKey,
+) -> Option<NostrEvent> {
+    events
+        .into_iter()
+        .filter(|event| event.pubkey == owner)
+        .max_by_key(|event| event.created_at)
 }
 
 /// Helper to extract uppercase tags (A, K, P for NIP-22)
@@ -479,6 +575,11 @@ pub fn get_user_role(user_pubkey: &str, community: &Community) -> UserRole {
 }
 
 /// Check if a post should be auto-approved based on author's role
+///
+/// Cached approvals (kind 4550) and removals (kind 4551) are relay data and
+/// therefore untrusted: a decision is only honoured when its sender may
+/// moderate this community and the event names this community (see
+/// [`removal_applies_to_community`] / [`approval_applies_to_community`]).
 pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> ApprovalStatus {
     let role = get_user_role(&post.pubkey, community);
     match role {
@@ -489,17 +590,18 @@ pub fn compute_approval_status(post: &CommunityPost, community: &Community) -> A
         }
         UserRole::Pending | UserRole::Declined | UserRole::Visitor => {
             let removals = REMOVALS_CACHE.read();
-            if let Some(removal) = removals.get(&post.id) {
+            if let Some(removal) = removals
+                .get(&post.id)
+                .filter(|removal| removal_applies_to_community(removal, community))
+            {
                 return ApprovalStatus::Removed(removal.clone());
             }
+            drop(removals);
             let approvals = APPROVALS_CACHE.read();
             if let Some(post_approvals) = approvals.get(&post.id) {
                 let valid_approvals: Vec<_> = post_approvals
                     .iter()
-                    .filter(|a| {
-                        community.pubkey == a.moderator_pubkey
-                            || community.moderators.contains(&a.moderator_pubkey)
-                    })
+                    .filter(|a| approval_applies_to_community(a, community))
                     .cloned()
                     .collect();
                 if !valid_approvals.is_empty() {
@@ -775,4 +877,193 @@ pub fn flatten_thread_tree(tree: Vec<CommunityThread>) -> Vec<(CommunityPost, us
     }
     flatten_recursive(tree, &mut result);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    /// Sign a `kind` event carrying `tags` with `keys` (no runtime needed).
+    fn signed(kind: u16, tags: Vec<Tag>, keys: &nostr::key::Keys) -> NostrEvent {
+        EventBuilder::new(Kind::Custom(kind), "")
+            .tags(tags)
+            .finalize(keys)
+            .unwrap()
+    }
+
+    /// Community owned by `owner` whose definition `p`-tags each entry of
+    /// `moderators` verbatim as a moderator.
+    fn make_community(owner: &nostr::key::Keys, moderators: &[String]) -> Community {
+        let mut tags = vec![Tag::identifier("test-community")];
+        for moderator in moderators {
+            tags.push(Tag::custom(
+                "p",
+                vec![moderator.clone(), "".to_string(), "moderator".to_string()],
+            ));
+        }
+        parse_community_event(&signed(KIND_COMMUNITY_DEFINITION, tags, owner)).unwrap()
+    }
+
+    /// Kind 4550/4551 moderation event by `keys` for a fixed post, optionally
+    /// naming a community in an `a` tag.
+    fn moderation_event(kind: u16, keys: &nostr::key::Keys, a_tag: Option<&str>) -> NostrEvent {
+        let post_id = "ab".repeat(32);
+        let mut tags = vec![Tag::parse(["e", post_id.as_str()]).unwrap()];
+        if let Some(a_tag) = a_tag {
+            tags.push(Tag::parse(["a", a_tag]).unwrap());
+        }
+        signed(kind, tags, keys)
+    }
+
+    #[test]
+    fn parse_moderation_events_capture_sender_and_community() {
+        let keys = nostr::key::Keys::generate();
+        let event = moderation_event(KIND_REMOVAL, &keys, Some("34550:abc:def"));
+        let (post_id, removal) = parse_removal_event(&event).unwrap();
+        assert_eq!(post_id, "ab".repeat(32));
+        assert_eq!(removal.moderator_pubkey, keys.public_key().to_hex());
+        assert_eq!(removal.community_a_tag.as_deref(), Some("34550:abc:def"));
+        // Without an `a` tag the community binding is simply unknown.
+        let (_, unbound) =
+            parse_removal_event(&moderation_event(KIND_REMOVAL, &keys, None)).unwrap();
+        assert_eq!(unbound.community_a_tag, None);
+        // Approvals carry the same binding.
+        let event = moderation_event(KIND_APPROVAL, &keys, Some("34550:abc:def"));
+        let (post_id, approval) = parse_approval_event(&event).unwrap();
+        assert_eq!(post_id, "ab".repeat(32));
+        assert_eq!(approval.moderator_pubkey, keys.public_key().to_hex());
+        assert_eq!(approval.community_a_tag.as_deref(), Some("34550:abc:def"));
+    }
+
+    #[test]
+    fn is_community_moderator_accepts_owner_and_listed_moderators_only() {
+        let owner = nostr::key::Keys::generate();
+        let moderator = nostr::key::Keys::generate();
+        let community = make_community(&owner, &[moderator.public_key().to_hex()]);
+        assert!(is_community_moderator(&owner.public_key().to_hex(), &community));
+        assert!(is_community_moderator(
+            &moderator.public_key().to_hex(),
+            &community
+        ));
+        // Moderator entries are stored verbatim: an uppercase `p` tag still matches.
+        let upper = make_community(&owner, &[moderator.public_key().to_hex().to_uppercase()]);
+        assert!(is_community_moderator(
+            &moderator.public_key().to_hex(),
+            &upper
+        ));
+        // A random pubkey is neither owner nor moderator.
+        let random = nostr::key::Keys::generate();
+        assert!(!is_community_moderator(&random.public_key().to_hex(), &community));
+        assert!(!is_community_moderator(&random.public_key().to_hex(), &upper));
+    }
+
+    #[test]
+    fn forged_removal_is_ignored() {
+        let owner = nostr::key::Keys::generate();
+        let community = make_community(&owner, &[]);
+        // Anyone can publish a kind 4551 naming this community's post…
+        let attacker = nostr::key::Keys::generate();
+        let event = moderation_event(KIND_REMOVAL, &attacker, Some(&community.a_tag));
+        let (_, forged) = parse_removal_event(&event).unwrap();
+        assert!(!removal_applies_to_community(&forged, &community));
+        // …but only the owner's (or a moderator's) removal hides the post.
+        let event = moderation_event(KIND_REMOVAL, &owner, Some(&community.a_tag));
+        let (_, legit) = parse_removal_event(&event).unwrap();
+        assert!(removal_applies_to_community(&legit, &community));
+    }
+
+    #[test]
+    fn removal_from_another_community_is_ignored() {
+        let owner = nostr::key::Keys::generate();
+        let viewed = make_community(&owner, &[]);
+        let other = "34550:0000000000000000000000000000000000000000000000000000000000000000:other";
+        // Legitimate sender, but the removal was issued in a different
+        // community: a cross-posted post must stay visible here.
+        let event = moderation_event(KIND_REMOVAL, &owner, Some(other));
+        let (_, foreign) = parse_removal_event(&event).unwrap();
+        assert!(!removal_applies_to_community(&foreign, &viewed));
+        let event = moderation_event(KIND_REMOVAL, &owner, Some(&viewed.a_tag));
+        let (_, own) = parse_removal_event(&event).unwrap();
+        assert!(removal_applies_to_community(&own, &viewed));
+        // Approvals are bound the same way.
+        let event = moderation_event(KIND_APPROVAL, &owner, Some(other));
+        let (_, foreign) = parse_approval_event(&event).unwrap();
+        assert!(!approval_applies_to_community(&foreign, &viewed));
+        let event = moderation_event(KIND_APPROVAL, &owner, Some(&viewed.a_tag));
+        let (_, own) = parse_approval_event(&event).unwrap();
+        assert!(approval_applies_to_community(&own, &viewed));
+    }
+
+    #[test]
+    fn unbound_moderation_events_are_judged_by_sender() {
+        let owner = nostr::key::Keys::generate();
+        let viewed = make_community(&owner, &[]);
+        let stranger = nostr::key::Keys::generate();
+        // No `a` tag from the owner: tolerated.
+        let event = moderation_event(KIND_REMOVAL, &owner, None);
+        let (_, unbound) = parse_removal_event(&event).unwrap();
+        assert!(removal_applies_to_community(&unbound, &viewed));
+        // No `a` tag from a stranger: still ignored.
+        let event = moderation_event(KIND_REMOVAL, &stranger, None);
+        let (_, forged) = parse_removal_event(&event).unwrap();
+        assert!(!removal_applies_to_community(&forged, &viewed));
+        let event = moderation_event(KIND_APPROVAL, &stranger, None);
+        let (_, forged) = parse_approval_event(&event).unwrap();
+        assert!(!approval_applies_to_community(&forged, &viewed));
+    }
+
+    #[test]
+    fn member_list_pubkeys_normalises_and_drops_invalid_entries() {
+        let owner = nostr::key::Keys::generate();
+        let alice = nostr::key::Keys::generate();
+        let bob = nostr::key::Keys::generate();
+        let alice_hex = alice.public_key().to_hex();
+        let bob_hex = bob.public_key().to_hex().to_uppercase();
+        let event = signed(
+            KIND_APPROVED_MEMBERS,
+            vec![
+                Tag::parse(["a", "34550:x:y"]).unwrap(),
+                Tag::parse(["p", alice_hex.as_str()]).unwrap(),
+                Tag::parse(["p", bob_hex.as_str()]).unwrap(),
+                Tag::parse(["p", "not-a-pubkey"]).unwrap(),
+            ],
+            &owner,
+        );
+        let mut members = member_list_pubkeys(&event);
+        members.sort();
+        let mut expected = vec![alice.public_key().to_hex(), bob.public_key().to_hex()];
+        expected.sort();
+        assert_eq!(members, expected);
+    }
+
+    #[test]
+    fn newest_members_list_event_picks_newest_owner_event() {
+        let owner = nostr::key::Keys::generate();
+        let stranger = nostr::key::Keys::generate();
+        let list = |keys: &nostr::key::Keys, at: u64| {
+            EventBuilder::new(Kind::Custom(KIND_APPROVED_MEMBERS), "")
+                .custom_created_at(Timestamp::from(at))
+                .finalize(keys)
+                .unwrap()
+        };
+        let older = list(&owner, 1_000);
+        let newer = list(&owner, 2_000);
+        let foreign = list(&stranger, 3_000);
+        // Newest owner-authored event wins, whatever the order.
+        let picked = newest_members_list_event(
+            vec![older.clone(), foreign.clone(), newer.clone()],
+            owner.public_key(),
+        );
+        assert_eq!(picked.map(|event| event.id), Some(newer.id));
+        // A newer list by someone else is never a base.
+        let picked = newest_members_list_event(
+            vec![older.clone(), foreign.clone()],
+            owner.public_key(),
+        );
+        assert_eq!(picked.map(|event| event.id), Some(older.id));
+        // Only foreign events, or nothing at all: None.
+        assert!(newest_members_list_event(vec![foreign], owner.public_key()).is_none());
+        assert!(newest_members_list_event(vec![], owner.public_key()).is_none());
+    }
 }
