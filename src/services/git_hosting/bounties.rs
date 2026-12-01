@@ -274,6 +274,14 @@ pub async fn release_bounty(
     .await
     .map_err(|e| format!("Failed to get invoice: {}", e))?;
 
+    // The invoice came from the claimer's LNURL server: pay only if it is
+    // mainnet, unexpired and for exactly the bounty amount validated above.
+    crate::utils::bolt11::validate_invoice(
+        &invoice,
+        crate::utils::bolt11::InvoiceExpectation::for_sats(amount_sats)?,
+    )
+    .map_err(|e| format!("Refusing to pay: {}", e))?;
+
     nwc_store::pay_invoice(invoice)
         .await
         .map_err(|e| format!("Payment failed: {}", e))?;

@@ -120,9 +120,18 @@ async fn resolve_lnurl_invoice(address: &str, amount_sats: u64) -> Result<String
             amount_sats, address, info.min_sendable / 1000, info.max_sendable / 1000
         ));
     }
-    let callback_url = Url::parse(&info.callback)
+    let parsed_callback = Url::parse(&info.callback)
         .map_err(|e| format!("Invalid callback URL for {}: {}", address, e))?;
-    let mut callback_url = callback_url;
+    // The callback comes from the podcast's LNURL metadata, i.e. remote
+    // input: never send the request to a loopback, private, CGNAT or
+    // link-local host (SSRF).
+    if !crate::utils::validation::is_public_host(&parsed_callback) {
+        return Err(format!(
+            "Unsafe LNURL callback for {}: private or local addresses are not allowed",
+            address
+        ));
+    }
+    let mut callback_url = parsed_callback;
     callback_url
         .query_pairs_mut()
         .append_pair("amount", &amount_msats.to_string());

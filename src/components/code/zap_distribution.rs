@@ -116,13 +116,18 @@ fn clear_persisted_send_state_if_needed(
     }
 }
 
+/// Request a zap invoice for one recipient.
+///
+/// Returns the bolt11 string together with the JSON of the signed zap
+/// request it must be bound to, so the pay site can verify the invoice
+/// against the recipient's split and that request right before paying.
 async fn create_repo_zap_invoice(
     recipient_pubkey: &str,
     lud16: Option<&str>,
     lud06: Option<&str>,
     amount_sats: u64,
     repo_event_id: &str,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let recipient_pubkey = PublicKey::parse(recipient_pubkey)
         .map_err(|e| format!("Invalid recipient pubkey: {}", e))?;
     let repo_event_id =
@@ -158,7 +163,7 @@ async fn create_repo_zap_invoice(
             .await
             .map_err(|e| format!("Failed to get zap invoice: {}", e))?;
 
-    Ok(invoice.pr)
+    Ok((invoice.pr, zap_request.as_json()))
 }
 
 fn compute_allocations(
@@ -513,7 +518,34 @@ pub fn ZapDistribution(
                     }
                 };
                 match invoice_result {
-                    Ok(invoice) => {
+                    Ok((invoice, zap_request_json)) => {
+                        // The invoice came from the recipient's LNURL server:
+                        // pay only if it is mainnet, unexpired, for exactly
+                        // this recipient's split, and bound to the zap
+                        // request we signed.
+                        let check = recip
+                            .amount
+                            .checked_mul(1000)
+                            .ok_or_else(|| "Split amount is too large".to_string())
+                            .and_then(|amount_msats| {
+                                crate::utils::bolt11::validate_invoice(
+                                    &invoice,
+                                    crate::utils::bolt11::InvoiceExpectation::for_zap(
+                                        amount_msats,
+                                        &zap_request_json,
+                                    ),
+                                )
+                                .map(|_| ())
+                            });
+                        if let Err(e) = check {
+                            log::warn!("Refusing to pay invoice for {}: {}", recip.pubkey, e);
+                            fail_count += 1;
+                            let mut recips = recipients.write();
+                            if let Some(r) = recips.iter_mut().find(|r| r.pubkey == recip.pubkey) {
+                                r.status = PaymentStatus::Failed(format!("Refusing to pay: {}", e));
+                            }
+                            continue;
+                        }
                         // Race payment against a 30s timeout
                         match select(
                             Box::pin(nwc_store::pay_invoice(invoice)),

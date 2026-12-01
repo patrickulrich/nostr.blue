@@ -328,7 +328,10 @@ pub fn is_public_media_url(input: &str) -> bool {
 /// shared-address (CGNAT) and link-local hosts of both families, including
 /// IPv4-mapped IPv6 addresses. Hostnames are checked by their literal
 /// prefix; numeric hosts by address.
-fn is_public_host(url: &url::Url) -> bool {
+///
+/// Crate-visible so outbound-request helpers (LNURL callbacks) can apply the
+/// same rules to remote-controlled URLs instead of hand-rolled blocklists.
+pub(crate) fn is_public_host(url: &url::Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };

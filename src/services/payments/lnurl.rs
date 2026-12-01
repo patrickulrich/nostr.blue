@@ -81,59 +81,32 @@ pub(crate) fn validate_url(url: &str) -> Result<(), LnUrlError> {
     }
     let parsed = url::Url::parse(url)
         .map_err(|e| LnUrlError::InvalidUrl(format!("Failed to parse URL: {}", e)))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| LnUrlError::InvalidUrl("URL has no host".to_string()))?;
-    let host_lower = host.to_lowercase();
-    if let Some(url::Host::Ipv6(addr)) = parsed.host() {
-        if addr.is_loopback() {
-            return Err(LnUrlError::UntrustedDomain(format!(
-                "Private/local addresses not allowed: {}",
-                host
-            )));
-        }
-        let segments = addr.segments();
-        if (segments[0] & 0xffc0) == 0xfe80 {
-            return Err(LnUrlError::UntrustedDomain(format!(
-                "Private/local addresses not allowed: {}",
-                host
-            )));
-        }
-        if (segments[0] & 0xfe00) == 0xfc00 {
-            return Err(LnUrlError::UntrustedDomain(format!(
-                "Private/local addresses not allowed: {}",
-                host
-            )));
-        }
-    }
-    if host_lower == "localhost"
-        || host_lower.starts_with("127.")
-        || host_lower.starts_with("10.")
-        || host_lower.starts_with("192.168.")
-        || host_lower.starts_with("169.254.")
-        || host_lower.starts_with("172.16.")
-        || host_lower.starts_with("172.17.")
-        || host_lower.starts_with("172.18.")
-        || host_lower.starts_with("172.19.")
-        || host_lower.starts_with("172.20.")
-        || host_lower.starts_with("172.21.")
-        || host_lower.starts_with("172.22.")
-        || host_lower.starts_with("172.23.")
-        || host_lower.starts_with("172.24.")
-        || host_lower.starts_with("172.25.")
-        || host_lower.starts_with("172.26.")
-        || host_lower.starts_with("172.27.")
-        || host_lower.starts_with("172.28.")
-        || host_lower.starts_with("172.29.")
-        || host_lower.starts_with("172.30.")
-        || host_lower.starts_with("172.31.")
-    {
+    // Host rules live in `utils::validation::is_public_host` (loopback,
+    // unspecified, private, CGNAT, link-local, IPv4-mapped IPv6). The prefix
+    // list that used to live here missed `0.0.0.0`, `100.64/10` and
+    // `::ffff:127.0.0.1`.
+    if !crate::utils::validation::is_public_host(&parsed) {
         return Err(LnUrlError::UntrustedDomain(format!(
             "Private/local addresses not allowed: {}",
-            host
+            parsed.host_str().unwrap_or("<no host>")
         )));
     }
     Ok(())
+}
+
+/// Check the `pr` an LNURL callback returned before any caller can pay it.
+///
+/// The callback is the payee's, so the invoice string is attacker-controlled:
+/// it must be a mainnet, unexpired invoice for exactly the requested amount
+/// and, for zaps, bound by its description hash to the zap request that was
+/// sent (see [`crate::utils::bolt11::validate_invoice`]).
+fn check_returned_invoice(
+    pr: &str,
+    expected: crate::utils::bolt11::InvoiceExpectation<'_>,
+) -> Result<(), LnUrlError> {
+    crate::utils::bolt11::validate_invoice(pr, expected)
+        .map(|_| ())
+        .map_err(LnUrlError::ParseError)
 }
 impl std::error::Error for LnUrlError {}
 
@@ -287,6 +260,13 @@ pub async fn request_zap_invoice(
         .json()
         .await
         .map_err(|e| LnUrlError::ParseError(e.to_string()))?;
+    check_returned_invoice(
+        &invoice.pr,
+        crate::utils::bolt11::InvoiceExpectation {
+            expected_msats: Some(amount_msats),
+            zap_request_json: Some(&zap_request_json),
+        },
+    )?;
     Ok(invoice)
 }
 /// Get LNURL pay info and return callback details for zap
@@ -351,6 +331,13 @@ pub async fn request_simple_invoice(
         .json()
         .await
         .map_err(|e| LnUrlError::ParseError(e.to_string()))?;
+    check_returned_invoice(
+        &invoice.pr,
+        crate::utils::bolt11::InvoiceExpectation {
+            expected_msats: Some(amount_msats),
+            zap_request_json: None,
+        },
+    )?;
     Ok(invoice)
 }
 /// Get a Lightning invoice from a lud16 address for a specific amount
@@ -627,5 +614,92 @@ mod callback_url_tests {
         assert!(build_callback_url("javascript:alert(1)", &[("amount", "1")]).is_err());
         assert!(build_callback_url("not a url", &[("amount", "1")]).is_err());
         assert!(build_callback_url("http://plain.example/cb", &[("amount", "1")]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod validate_url_tests {
+    use super::*;
+
+    #[test]
+    fn public_http_hosts_are_accepted() {
+        assert!(validate_url("https://lnurl.example/.well-known/lnurlp/alice").is_ok());
+        assert!(validate_url("http://lnurl.example/cb").is_ok());
+        // Just outside the private ranges is public.
+        assert!(validate_url("https://172.15.0.1/cb").is_ok());
+        assert!(validate_url("https://172.32.0.1/cb").is_ok());
+        assert!(validate_url("https://100.63.0.1/cb").is_ok());
+        assert!(validate_url("https://100.128.0.1/cb").is_ok());
+    }
+
+    #[test]
+    fn non_http_schemes_are_rejected_before_any_request_is_made() {
+        assert!(matches!(validate_url("ws://relay.example/x"), Err(LnUrlError::InvalidUrl(_))));
+        assert!(matches!(validate_url("javascript:alert(1)"), Err(LnUrlError::InvalidUrl(_))));
+        assert!(matches!(validate_url("not a url"), Err(LnUrlError::InvalidUrl(_))));
+    }
+
+    #[test]
+    fn private_local_shared_and_mapped_hosts_are_rejected() {
+        let rejected = [
+            "https://localhost/cb",
+            "https://LOCALHOST/cb",
+            "https://127.0.0.1/cb",
+            "https://127.8.8.8/cb",
+            "https://[::1]/cb",
+            // Missed by the prefix list that used to live here.
+            "https://0.0.0.0/cb",
+            "https://100.64.0.1/cb",
+            "https://100.127.255.254/cb",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[::ffff:10.0.0.1]/cb",
+            "https://[::ffff:172.16.0.1]/cb",
+            "https://[::ffff:192.168.0.1]/cb",
+            "https://[::ffff:169.254.1.1]/cb",
+            "https://[::ffff:100.64.1.1]/cb",
+            "https://[::ffff:0.0.0.0]/cb",
+            // Already covered by the old list; must stay covered.
+            "https://10.0.0.1/cb",
+            "https://172.16.0.1/cb",
+            "https://172.31.255.255/cb",
+            "https://192.168.1.1/cb",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[fe80::1]/cb",
+            "https://[fd12:3456:789a::1]/cb",
+        ];
+        for url in rejected {
+            assert!(
+                matches!(validate_url(url), Err(LnUrlError::UntrustedDomain(_))),
+                "{url} must be rejected"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod returned_invoice_tests {
+    use super::*;
+
+    #[test]
+    fn an_invoice_that_fails_validation_surfaces_as_a_parse_error() {
+        // Whatever `validate_invoice` rejects (here: not an invoice at all)
+        // never reaches the caller as `Ok`.
+        assert!(matches!(
+            check_returned_invoice(
+                "not an invoice",
+                crate::utils::bolt11::InvoiceExpectation {
+                    expected_msats: Some(21_000),
+                    zap_request_json: None,
+                },
+            ),
+            Err(LnUrlError::ParseError(_))
+        ));
+        assert!(matches!(
+            check_returned_invoice(
+                "",
+                crate::utils::bolt11::InvoiceExpectation::default(),
+            ),
+            Err(LnUrlError::ParseError(_))
+        ));
     }
 }

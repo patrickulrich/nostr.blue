@@ -55,6 +55,17 @@ fn group_items_by_merchant(items: &[CartItem]) -> Vec<(String, Vec<CartItem>, u6
         .map(|(pk, (items, total))| (pk, items, total))
         .collect()
 }
+/// Check a merchant's invoice against the amount the buyer approved before
+/// it is paid over NWC or shown as a QR code. The invoice comes from the
+/// merchant's LNURL server, so its amount, network and expiry are theirs to
+/// get wrong — or to abuse.
+fn check_merchant_invoice(invoice: &str, amount_sats: u64) -> Result<(), String> {
+    crate::utils::bolt11::validate_invoice(
+        invoice,
+        crate::utils::bolt11::InvoiceExpectation::for_sats(amount_sats)?,
+    )
+    .map(|_| ())
+}
 /// Checkout page
 #[component]
 pub fn ShopCheckout() -> Element {
@@ -440,6 +451,15 @@ pub fn ShopCheckout() -> Element {
                                                                         .await
                                                                     {
                                                                         Ok(invoice) => {
+                                                                            if let Err(e) = check_merchant_invoice(&invoice, next.amount_sats) {
+                                                                                payment_error.set(Some(format!(
+                                                                                    "Refusing to pay invoice from {}: {}",
+                                                                                    next.name, e
+                                                                                )));
+                                                                                show_invoice_qr.set(false);
+                                                                                payment_processing.set(false);
+                                                                                return;
+                                                                            }
                                                                             let mut upd = merchant_payments.read().clone();
                                                                             upd[next_idx].invoice = Some(invoice.clone());
                                                                             merchant_payments.set(upd);
@@ -573,6 +593,14 @@ pub fn ShopCheckout() -> Element {
                                                                         .await
                                                                     {
                                                                         Ok(invoice) => {
+                                                                            if let Err(e) = check_merchant_invoice(&invoice, first.amount_sats) {
+                                                                                payment_error.set(Some(format!(
+                                                                                    "Refusing to pay invoice from {}: {}",
+                                                                                    first.name, e
+                                                                                )));
+                                                                                payment_processing.set(false);
+                                                                                return;
+                                                                            }
                                                                             let mut updated = payments.clone();
                                                                             updated[0].invoice = Some(invoice.clone());
                                                                             merchant_payments.set(updated);
@@ -596,6 +624,15 @@ pub fn ShopCheckout() -> Element {
                                                                                                     .await
                                                                                                 {
                                                                                                     Ok(invoice) => {
+                                                                                                        if let Err(e) = check_merchant_invoice(&invoice, next.amount_sats) {
+                                                                                                            payment_error.set(Some(format!(
+                                                                                                                "Refusing to pay invoice from {}: {}",
+                                                                                                                next.name, e
+                                                                                                            )));
+                                                                                                            show_invoice_qr.set(false);
+                                                                                                            payment_processing.set(false);
+                                                                                                            return;
+                                                                                                        }
                                                                                                         let mut upd = merchant_payments.read().clone();
                                                                                                         upd[1].invoice = Some(invoice.clone());
                                                                                                         merchant_payments.set(upd);
@@ -769,6 +806,13 @@ pub fn ShopCheckout() -> Element {
                                                                         .await
                                                                     {
                                                                         Ok(invoice) => {
+                                                                            if let Err(e) = check_merchant_invoice(&invoice, total) {
+                                                                                payment_error.set(Some(format!(
+                                                                                    "Refusing to pay invoice: {}", e
+                                                                                )));
+                                                                                payment_processing.set(false);
+                                                                                return;
+                                                                            }
                                                                             log::info!("Got invoice: {}", invoice);
                                                                             if nwc_store::is_connected() {
                                                                                 log::info!("NWC connected, attempting auto-pay...");
