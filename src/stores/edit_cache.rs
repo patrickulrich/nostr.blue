@@ -75,10 +75,17 @@ fn append_to_history(key: &str, event: &NostrEvent) {
     entries.sort_by_key(|e| e.timestamp);
 }
 
+/// Apply a kind-1010 edit to the cache.
+///
+/// `original_author` is the author of the edited note and is mandatory: a
+/// kind-1010 event from anyone else is not an edit of that note but an
+/// attempt to replace its content (any signer can publish a kind-1010 event
+/// referencing any note id), so it is dropped. Callers resolve the author
+/// from the original event itself — never from the edit event.
 pub fn process_edit_event(
     original_note_id: &EventId,
     edit_event: &NostrEvent,
-    original_author: Option<PublicKey>,
+    original_author: PublicKey,
 ) {
     // Attribution span: writes EDIT_VERSION / EDIT_HISTORY global signals;
     // called from both the interaction stream task and count processing.
@@ -86,10 +93,8 @@ pub fn process_edit_event(
     if edit_event.kind.as_u16() != KIND_NOTE_EDIT {
         return;
     }
-    if let Some(author) = original_author {
-        if edit_event.pubkey != author {
-            return;
-        }
+    if edit_event.pubkey != original_author {
+        return;
     }
     append_to_history(&original_note_id.to_hex(), edit_event);
     let mut cache = get_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -111,52 +116,6 @@ pub fn process_edit_event(
             },
         );
         drop(cache);
-        bump_version();
-    }
-}
-
-pub fn process_edit_events_batch(
-    edit_events: &[NostrEvent],
-    original_author_map: &HashMap<EventId, PublicKey>,
-) {
-    // Attribution span: batch variant of the EDIT signal writer.
-    let _span = crate::platform::perf::begin("edit_cache");
-    let mut cache = get_cache().lock().unwrap_or_else(|p| p.into_inner());
-    let mut changed = false;
-    for event in edit_events {
-        if event.kind.as_u16() != KIND_NOTE_EDIT {
-            continue;
-        }
-        if let Some(original_id) = event.tags.event_ids().next() {
-            let key = original_id.to_hex();
-            if let Some(original_author) = original_author_map.get(&original_id) {
-                if event.pubkey != *original_author {
-                    continue;
-                }
-            }
-            append_to_history(&key, event);
-            let new_created_at = event.created_at.as_secs();
-            let should_update = match cache.edits.get(&key) {
-                Some(existing) => new_created_at > existing.edited_at,
-                None => true,
-            };
-            if should_update {
-                let edit_count = cache.edits.get(&key).map(|e| e.edit_count + 1).unwrap_or(1);
-                cache.edits.insert(
-                    key,
-                    EditInfo {
-                        edited_content: event.content.clone(),
-                        edited_at: new_created_at,
-                        edit_event_id: event.id.to_hex(),
-                        edit_count,
-                    },
-                );
-                changed = true;
-            }
-        }
-    }
-    drop(cache);
-    if changed {
         bump_version();
     }
 }
@@ -216,5 +175,49 @@ pub fn apply_edits_to_event_map(
     drop(cache);
     if changed {
         bump_version();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    /// GlobalSignal access needs a Dioxus runtime on this thread. The dom
+    /// must outlive the guard: it owns the runtime.
+    fn runtime() -> (VirtualDom, dioxus_core::RuntimeGuard) {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let guard = dioxus_core::RuntimeGuard::new(vdom.runtime());
+        (vdom, guard)
+    }
+
+    fn edit_event(keys: &Keys, original: EventId, content: &str) -> NostrEvent {
+        EventBuilder::new(Kind::Custom(KIND_NOTE_EDIT), content)
+            .tags(vec![Tag::parse(["e", &original.to_hex()]).unwrap()])
+            .finalize(keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn kind_1010_from_a_non_author_is_not_applied() {
+        let (_vdom, _rt) = runtime();
+        // Fresh id per run: the edit cache is a process-wide static.
+        let original = EventId::from_slice(&[0xAB; 32]).unwrap();
+
+        let author = Keys::generate();
+        let impostor = Keys::generate();
+
+        let forged = edit_event(&impostor, original, "replaced by a third party");
+        process_edit_event(&original, &forged, author.public_key());
+        assert_eq!(get_latest_edit(&original.to_hex()), None);
+        assert!(get_edit_history(&original.to_hex()).is_empty());
+
+        let genuine = edit_event(&author, original, "fixed a typo");
+        process_edit_event(&original, &genuine, author.public_key());
+        assert_eq!(
+            get_latest_edit(&original.to_hex()).map(|e| e.edited_content),
+            Some("fixed a typo".to_string())
+        );
+        assert_eq!(get_edit_history(&original.to_hex()).len(), 1);
     }
 }

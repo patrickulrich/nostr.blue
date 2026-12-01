@@ -458,11 +458,20 @@ pub async fn stream_interaction_counts_since(
                         if event.kind.as_u16() == 1010 {
                             if let Ok(original_id) = nostr::event::EventId::from_hex(&referenced_id)
                             {
-                                crate::stores::edit_cache::process_edit_event(
-                                    &original_id,
-                                    &event,
-                                    None,
-                                );
+                                // Only the original author may edit a note. The
+                                // author is taken from the stored original event —
+                                // never from the edit event itself — and an edit
+                                // whose original is unknown cannot be verified, so
+                                // it is skipped rather than applied.
+                                if let Ok(Some(original)) =
+                                    client.database().event_by_id(&original_id).await
+                                {
+                                    crate::stores::edit_cache::process_edit_event(
+                                        &original_id,
+                                        &event,
+                                        original.pubkey,
+                                    );
+                                }
                             }
                         }
                     }
