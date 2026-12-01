@@ -1,0 +1,123 @@
+# Remediation plan — verification errata
+
+Verified against the working tree at `88808d17` (2026-12-01) and the pinned
+dependency sources in the cargo registry. Every file:line anchor in
+`design.md` and `findings-registry.md` was checked; the large majority match.
+This file records only what differs from the plan text. Fix designs are
+unchanged unless stated.
+
+## Defect mechanisms the plan misdescribes (fixes stand; commit messages and
+tests should describe the real mechanism)
+
+* **F5 — worse than stated.** `send_signed_builder` fabricates
+  `Output::new(event.id)`, which carries an *empty* success map (nostr-sdk
+  `client/api/output.rs`). The callers' `!event_output.success.is_empty()`
+  guards at `stores/cashu/lightning.rs:195/:760/:928` are therefore never
+  satisfied: every send takes the "no relays accepted" arm, re-signs the
+  builder (new `created_at` → new `EventId`) and double-enqueues. The
+  double-publish is unconditional today.
+* **F2 — mechanism.** The wallet *privkey* is generated once and persisted in
+  the NIP-44-encrypted kind-17375 event; that part is fine. The unstable value
+  is the CDK localstore *seed* from `derive_wallet_seed`
+  (`stores/cashu/internal.rs:330-387`, used at `:797`): for external signers it
+  is the signature of a fixed challenge event, which is only stable if the
+  signer's Schnorr nonces are deterministic (not guaranteed for NIP-07/46/55),
+  and it is never persisted.
+* **N10** — `effective_max_age_secs()` returns `u64::MAX` for "never expire"
+  and the comparison casts it with `as i64`, producing `-1`, so
+  `age >= -1` expires every terminal trade. The `Option<u64>` fix and both
+  planned tests are correct.
+* **N1** — latest-`created_at` ordering is already enforced
+  (`stores/edit_cache.rs:98-101`). Only the author check is missing.
+* **P10** — the NDB `FollowingFeed` subscribe sits *after* the infinite
+  notifications loop inside the same spawned task
+  (`routes/home/mod.rs:2839-2950`): unreachable during the feed's lifetime.
+* **N2 framing** — `mute_post`/`block_user`/`mute_word` already fetch a fresh
+  base and already abort on fetch *error* (`fetch_mute_list(true).await?`).
+  The remaining gap is the `Ok(None)` (empty) result publishing from an empty
+  base, plus no DB-first reconcile, signature check, or per-key mutex.
+* **N4 approve/decline** — the `unwrap_or_default()` is on the in-memory
+  `APPROVED_MEMBERS_CACHE`/`DECLINED_MEMBERS_CACHE` read; the publish path
+  never fetches the newest kind-34551 at all.
+
+## Claims already implemented in code (reduce the item)
+
+* **S8 `platform/storage.rs:144-155` `save_store`** — already atomic
+  (temp file + rename). Only `0o600` mode-on-create remains.
+* **S8 `stores/nwc_store.rs:31-44`** — already `0o600` with rollback. Residual:
+  the window between `fs::write` and the post-write chmod.
+* **F6 `validate_proof_format` (`internal.rs:408-431`)** — already requires a
+  16-char keyset id and 66-char `C`. Only
+  `mint_mgmt.rs:191-200 extract_keyset_id_from_proof` accepts 14/64.
+* **R9 per-relay EOSE dedup** — already present in
+  `fetch_events_quorum_multi` (`fetching.rs:120/:226`). Keep the Drop guard,
+  `RelayMessage::Closed` handling and `target == 0` early exit.
+* **M1** — `PROFILE_QUEUE_VERSION` does not exist yet; the "split" creates it.
+
+## Line and path drifts (mechanism verified)
+
+| Plan says | Actually |
+|---|---|
+| `admit_auth` invoked at nostr-sdk `relay/inner.rs:1838` | `inner.rs:1423` (inside `async fn auth`) |
+| mostro checkout anchors `admin_cancel.rs:29-30`, `admin_settle.rs:312` | checkout is now v0.20.3+; the seal-signing proof is `src/util.rs:783-789` (daemon passes its single keypair as identity keys) + mostro-core `nip59.rs:123-129` ("seal is encrypted and signed with identity_keys") |
+| `src/stores/cashu/indexeddb_database.rs` | `src/stores/indexeddb_database.rs` (re-exported by `stores/cashu/persistence.rs`) |
+| `counting.rs:1521-1547` zap fallback | `:1494-1518`, delegating to `parse_amount_from_description` `:1521-1547` |
+| `community_store/fetch.rs:165-205` (34551 check) | `:240-312` |
+| `sidecar.rs:55` (ai_credentials placeholder) | `:69` |
+| `recovery.rs:269` raw slice | `:271` (further slices at `:279`, `:285`, `:295`) |
+| `nests_audio/native.rs:448-450` (`do_start_publishing`) | `:546` (`:448-450` is the dispatch arm) |
+| `routes/mod.rs:1070-1104` watchers on "USER_PREFS/MOSTRO_PREFS" versions | they watch `CREATION_LEDGER_VERSION` / `MOSTRO_KEYS_VERSION`; gate on the prefs load-state signals regardless |
+
+## Scope the plan under-states (fold into the named batch item)
+
+* **S9a — additional unprotected remote `href` sites** beyond the eight
+  listed: `components/nests/nest_header.rs:140`, `routes/ai_chat/mod.rs:1520/:1525`,
+  `components/viewers/p2p_order_viewer.rs:171`, `routes/code/code_pages.rs:136`,
+  `components/code/repo_pages_panel.rs:153`, `routes/shop/shop_orders.rs:332`,
+  `components/external_content_card.rs:1345/:1359`,
+  `components/viewers/code_snippet_viewer.rs:270`,
+  `routes/code/code_repo_blame.rs:231/:291/:315`,
+  `routes/code/code_repo_commits.rs:263/:305`. Confirm each as touched.
+* **S3 — extra secret-leak channels:** the panic hook (`main.rs:150-157`) and
+  `log_caught_panic` (`platform/spawn.rs:33-48`) persist panic payloads —
+  including derived `Debug` of secret-bearing structs — to localStorage
+  (`__rust_panic__`); `GoogleBackupState` and `ProviderAuth` derive `Debug`
+  over tokens/mnemonics; raw secret rendering at `routes/settings/home.rs:1137`,
+  `components/ai_settings_panel.rs:341`, `components/routstr_settings_panel.rs:454`,
+  `components/nwc_setup_modal.rs:82`; proof-secret fragments logged at
+  `stores/cashu/recovery.rs:262` and `stores/cashu/send.rs:767`.
+* **P3 clippy ratchet** — eight cfg-gated native-only `SystemTime::now()`
+  sites will fire on the desktop/mobile/playstore clippy runs once the
+  `disallowed-methods` entry activates: `stores/ui/ai_chat_store.rs:115`,
+  `components/virtual_list.rs:271`, `stores/audio/radio_cache.rs:29`,
+  `stores/mostro/chat.rs:40`, `stores/nostr_client/fetching.rs:268`,
+  `routes/music/radio.rs:66` (plus `platform/timestamp.rs` itself).
+* **B7 audio ring** — the input callback already only does a channel send;
+  the real-time hazard is the cpal *output* callback locking the shared
+  `std::Mutex` ring buffer (`nests_audio/native.rs:765-770`) that the decode
+  task also locks (`:819`). Aim the lock-free ring at the output path.
+* **M5 naming rule** — the third-party client name also appears in
+  `stores/mostro/node_config.rs:351/:362/:665` in addition to `client.rs:679`.
+
+## Couplings to keep visible while implementing
+
+* **D2 ↔ R6.** On web the publish queue persists into the shared
+  `cashu_wallet_db` (object store `publish_queue`), so the per-account
+  database rename *delivers* per-account web queue persistence — and the
+  legacy import must carry the `publish_queue` store. Native
+  (`publish_queue.json`) needs its own per-pubkey scheme. Web queue
+  persistence no-ops while `SHARED_LOCALSTORE` is uninitialized.
+* **B5 ordering.** The `profile_viewer.rs:219-233` predicate change to
+  `has_gossip() && !has_discovery()` only matches reality after the
+  GOSSIP-capability changes land (`use_group_subscription.rs:137`, home feed
+  `routes/home/mod.rs:2586` — currently READ).
+* `utils/validation.rs::is_public_host` is private; the F1 LNURL delegation
+  needs `pub(crate)` first.
+* The player engine exposes `toggle_play`/`play_track` but no idempotent
+  `play`/`pause`; the P11h MPRIS mapping adds them.
+* `hooks/use_group_subscription.rs` carries a stale `#[allow(dead_code)]` — it
+  is live (`routes/groups/group_detail.rs:66`).
+* Dead until their batch wires them: `user_prefs::sidecar::{start,stop}_subscriptions`
+  (AGENTS.md:467 is wrong today), `relay::coverage::clear_coverage`,
+  `cashu::signals::reset_wallet_state`/`clear_shared_localstore`,
+  `mostro::admin_keys::clear`.
