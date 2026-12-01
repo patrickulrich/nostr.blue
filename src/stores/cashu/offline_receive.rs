@@ -16,13 +16,6 @@ pub static PENDING_OFFLINE_TOKENS: GlobalSignal<Vec<PendingOfflineToken>> =
 
 const STORAGE_KEY: &str = "pending_offline_tokens";
 
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 fn persist_tokens(tokens: &[PendingOfflineToken]) -> Result<(), String> {
     storage::set(STORAGE_KEY, tokens)
 }
@@ -44,7 +37,7 @@ pub async fn store_offline_token(
         token_string,
         mint_url,
         value,
-        stored_at: now_millis(),
+        stored_at: crate::platform::timestamp::now_millis(),
     };
     let mut tokens = PENDING_OFFLINE_TOKENS.write();
     tokens.push(pending);
