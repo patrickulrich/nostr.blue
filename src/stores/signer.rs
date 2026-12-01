@@ -103,6 +103,56 @@ pub async fn unwrap_gift_wrap(
     })
 }
 
+/// Wrap a rumor (NIP-59) for `receiver` using the unified [`BlueSigner`].
+///
+/// The same steps as the SDK's `GiftWrapBuilder::finalize_async`, which is
+/// off limits here: it wants the `Async*` traits, and `dyn BlueSigner`
+/// cannot implement them without colliding with its own blanket impl. The
+/// seal — the rumor JSON, encrypted to the receiver and signed by the
+/// sender's main key at a randomized past timestamp — is wrapped in an
+/// event signed by a fresh one-time key, so relays see neither the sender
+/// nor the content. Replaces the per-backend matches the DM and shop paths
+/// each carried.
+pub async fn gift_wrap(
+    signer: &dyn BlueSigner,
+    receiver: PublicKey,
+    mut rumor: UnsignedEvent,
+) -> Result<Event, String> {
+    use nostr::event::{EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind};
+    use nostr::nips::nip44;
+    // Exactly what the receiver will parse: the JSON, with its event id.
+    rumor.ensure_id();
+    let seal_content = signer.nip44_encrypt(&receiver, &rumor.as_json()).await?;
+    let seal_unsigned = EventBuilder::new(Kind::Seal, seal_content)
+        .custom_created_at(tweaked_timestamp())
+        .finalize_unsigned(signer.get_public_key().await?);
+    let seal = signer.sign_event(seal_unsigned).await?;
+
+    let one_time = Keys::generate();
+    let wrap_content = nip44::encrypt(
+        one_time.secret_key(),
+        &receiver,
+        seal.as_json(),
+        nip44::Version::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    EventBuilder::new(Kind::GiftWrap, wrap_content)
+        .tags(vec![nostr::event::Tag::public_key(receiver)])
+        .custom_created_at(tweaked_timestamp())
+        .finalize(&one_time)
+        .map_err(|e| e.to_string())
+}
+
+/// A timestamp randomized into the last two days, to thwart time-analysis
+/// of wraps (the SDK's own `tweaked_timestamp`, which is private).
+fn tweaked_timestamp() -> nostr::types::Timestamp {
+    use rand::Rng;
+    let backoff: u64 = rand::thread_rng().gen_range(0..172_800);
+    nostr::types::Timestamp::from_secs(
+        nostr::types::Timestamp::now().as_secs().saturating_sub(backoff),
+    )
+}
+
 /// NIP-42 authenticator adapter over [`BlueSigner`].
 ///
 /// `SignerAuthenticator` is generic over the concrete signer type; this

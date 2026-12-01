@@ -6,10 +6,12 @@
 //! and swept on the next refresh — because relays may keep NIP-40 events
 //! longer than the client does.
 //!
-//! Watched stories ([`seen`]) are device-local only: nothing about who
-//! watched what ever leaves the device.
+//! Watched stories ([`seen`]) are device-local: nothing about who
+//! watched what leaves the device unless view receipts are enabled
+//! ([`receipts`]), which is off by default.
 
 pub mod loader;
+pub mod receipts;
 pub mod seen;
 
 use crate::utils::stories as wire;

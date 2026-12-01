@@ -1,6 +1,7 @@
-//! Stories already watched, kept on this device only. Nothing about who
-//! watched what is ever published — this list exists purely so the rail can
-//! grey out rings and the viewer can resume at the first unseen story.
+//! Stories already watched, kept on this device. Nothing about who watched
+//! what leaves the device unless view receipts are enabled (see
+//! [`super::receipts`]); this list exists so the rail can grey out rings and
+//! the viewer can resume at the first unseen story.
 
 use super::STORIES_TICK;
 use dioxus::prelude::*;
@@ -55,7 +56,7 @@ pub fn mark_seen(id: &str) {
 
 /// Bumps [`STORIES_TICK`] once a minute so expiry-driven UI (rings that must
 /// grey out, stories that must vanish) re-renders without user interaction.
-/// Spawned once from the rail; dies with the home scope.
+/// Spawned once from the rail; dies with the photos page scope.
 pub async fn expiry_ticker() {
     loop {
         crate::platform::timer::sleep_ms(60_000).await;

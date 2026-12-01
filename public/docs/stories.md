@@ -2,8 +2,8 @@
 
 Stories are picture and video posts that expire 24 hours after they are
 published. They appear in a rail at the top of the photos page, not in the
-photo grids or video feeds, and the list of stories you have watched stays
-on your device.
+photo grids or video feeds. The list of stories you have watched stays on
+your device; nothing about it leaves unless you turn on view receipts.
 
 A story is an ordinary Nostr event: a client that does not know the labels
 sees a normal expiring picture or video. The convention is documented here
@@ -84,6 +84,28 @@ tappable; those hashtags are also published as `t` tags.
   play until the viewer reveals it, and is not marked watched before that.
 - A story appears in the stories rail and in search results, never in the
   photo grids or video feeds; feeds page past it.
+
+## View receipts
+
+A view receipt is a rumor of kind `1417` with one `e` tag per story
+watched, one `p` tag for the author, and empty content. It is gift-wrapped
+(NIP-59) to the author only, with no copy to self, and sent as one message
+per author when the viewer leaves that author's stories (and for every
+pending author when the viewer closes).
+
+nostr.blue's additions to that convention:
+
+- Receipts are **off by default**. With the setting off, nothing about
+  viewing leaves the device.
+- More than 30 story ids are sent as several messages rather than cut.
+- Ids are recorded as sent only after the publish was queued; a story is
+  reported once.
+- Receipt wraps are broadcast from your write relays and routed to the
+  author from there, not addressed to the author's inbox relays alone. The
+  wrap's `p` tag names the author in clear, and your write relays can
+  attribute the send to your connection. The content stays readable only
+  by the author.
+- nostr.blue does not receive or display receipts.
 
 ## Standards source
 

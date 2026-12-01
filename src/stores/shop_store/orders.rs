@@ -360,43 +360,6 @@ fn parse_order_message_from_rumor(rumor: &nostr::event::UnsignedEvent) -> Option
     })
 }
 
-/// Create a NIP-59 gift wrap with the given signer backend
-/// (replacement for the removed `EventBuilder::gift_wrap(&dyn NostrSigner)`).
-async fn gift_wrap_with_signer(
-    signer: &crate::stores::signer::SignerType,
-    receiver: PublicKey,
-    rumor: nostr::event::UnsignedEvent,
-) -> std::result::Result<nostr::event::Event, String> {
-    use crate::stores::signer::SignerType;
-    use nostr::event::{FinalizeEvent, FinalizeEventAsync};
-    use nostr::nips::nip59::GiftWrapBuilder;
-    match signer {
-        SignerType::Keys(keys) => GiftWrapBuilder::new(receiver, rumor)
-            .finalize(keys)
-            .map_err(|e| e.to_string()),
-        #[cfg(target_family = "wasm")]
-        SignerType::BrowserExtension(browser_signer) => {
-            GiftWrapBuilder::new(receiver, rumor)
-                .finalize_async(browser_signer.as_ref())
-                .await
-                .map_err(|e| e.to_string())
-        }
-        SignerType::NostrConnect(remote_signer) => {
-            GiftWrapBuilder::new(receiver, rumor)
-                .finalize_async(remote_signer.as_ref())
-                .await
-                .map_err(|e| e.to_string())
-        }
-        #[cfg(feature = "mobile_platform")]
-        SignerType::AndroidSigner(android_signer) => {
-            GiftWrapBuilder::new(receiver, rumor)
-                .finalize_async(android_signer.as_ref())
-                .await
-                .map_err(|e| e.to_string())
-        }
-    }
-}
-
 /// Helper to create and send gift-wrapped events to both recipient and sender
 ///
 /// Creates NIP-17 gift wraps for both the recipient and sender (for their records),
@@ -409,10 +372,11 @@ async fn send_gift_wrapped_rumor(
     rumor: nostr::event::UnsignedEvent,
     _log_context: &str,
 ) -> Result<(String, String)> {
-    let receiver_gift_wrap = gift_wrap_with_signer(signer, recipient_pk, rumor.clone())
+    let signer_arc = signer.as_nostr_signer();
+    let receiver_gift_wrap = crate::stores::signer::gift_wrap(&*signer_arc, recipient_pk, rumor.clone())
         .await
         .map_err(|e| format!("Failed to create receiver gift wrap: {}", e))?;
-    let sender_gift_wrap = gift_wrap_with_signer(signer, sender_pk, rumor)
+    let sender_gift_wrap = crate::stores::signer::gift_wrap(&*signer_arc, sender_pk, rumor)
         .await
         .map_err(|e| format!("Failed to create sender gift wrap: {}", e))?;
     let receiver_event_id = receiver_gift_wrap.id.to_hex();

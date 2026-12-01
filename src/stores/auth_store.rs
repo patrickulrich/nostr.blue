@@ -1417,6 +1417,12 @@ pub async fn logout() -> Result<(), String> {
     crate::stores::notifications::stop_realtime_subscription().await;
     crate::stores::relay::stop_relay_list_subscription().await;
     crate::stores::audio::radio_favorites::reset();
+    // Stories are per account: the rail, and the view-receipt lists.
+    if let Some(pk) = get_pubkey() {
+        crate::stores::stories_store::receipts::clear(&pk);
+    }
+    crate::stores::stories_store::STORIES.with_mut(|groups| groups.clear());
+    crate::stores::stories_store::STORIES_LOADED.with_mut(|loaded| *loaded = false);
     // Flush any pending unified blob saves before clearing auth state.
     crate::stores::user_prefs::sidecar::flush_all().await;
     #[cfg(feature = "cashu")]

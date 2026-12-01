@@ -36,6 +36,11 @@ pub struct AppSettings {
     pub cashu_wallet_auto_load: bool,
     #[serde(default)]
     pub show_sensitive_content: bool,
+    /// Send a view receipt to each story's author when watching their
+    /// stories. Off by default: publishing viewing activity is an explicit
+    /// choice.
+    #[serde(default)]
+    pub story_view_receipts: bool,
     /// Workout distance/elevation/weight units: "auto", "metric", or
     /// "imperial". Auto resolves from the viewer's locale.
     #[serde(default)]
@@ -71,6 +76,7 @@ impl Default for AppSettings {
             negentropy_sync_interval_minutes: default_negentropy_sync_interval_minutes(),
             cashu_wallet_auto_load: false,
             show_sensitive_content: false,
+            story_view_receipts: false,
             workout_units: String::new(),
             version: 7,
         }
@@ -441,6 +447,17 @@ pub async fn update_show_sensitive_content(enabled: bool) {
     };
     if let Err(e) = save_settings(&settings).await {
         log::error!("Failed to save show_sensitive_content setting: {}", e);
+    }
+}
+
+pub async fn update_story_view_receipts(enabled: bool) {
+    let settings = {
+        let mut w = SETTINGS.write();
+        w.story_view_receipts = enabled;
+        w.clone()
+    };
+    if let Err(e) = save_settings(&settings).await {
+        log::error!("Failed to save story_view_receipts setting: {}", e);
     }
 }
 

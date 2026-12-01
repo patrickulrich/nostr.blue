@@ -12,7 +12,7 @@ use crate::components::sensitive_content::SensitiveContent;
 use crate::components::stories::avatar::{StoryAvatar, StoryAuthorName};
 use crate::components::stories::media_measure::measure_media;
 use crate::components::stories::text_overlay::{StoryStageFrame, StoryTextSticker};
-use crate::stores::stories_store::{seen, StoryGroup, STORIES_TICK};
+use crate::stores::stories_store::{receipts, seen, StoryGroup, STORIES_TICK};
 use crate::stores::ui::settings_store;
 use crate::utils::format::format_relative_time_or;
 use dioxus::prelude::*;
@@ -72,10 +72,13 @@ pub fn StoryViewer(
         if s + 1 < groups_nav[g].stories.len() {
             story_idx.set(s + 1);
         } else if g + 1 < groups_nav.len() {
+            // Leaving this author: their receipts go out now.
+            receipts::flush(Some(&groups_nav[g].author));
             group_idx.set(g + 1);
             let next = groups_nav[g + 1].first_unseen(&|id| seen::has_seen(id));
             story_idx.set(next);
         } else {
+            receipts::flush(None);
             on_close.call(());
         }
     });
@@ -85,6 +88,7 @@ pub fn StoryViewer(
         if s > 0 {
             story_idx.set(s - 1);
         } else if g > 0 {
+            receipts::flush(Some(&groups_back[g].author));
             group_idx.set(g - 1);
             let prev = groups_back[g - 1].first_unseen(&|id| seen::has_seen(id));
             story_idx.set(prev);
@@ -143,6 +147,12 @@ pub fn StoryViewer(
                 return;
             };
             seen::mark_seen(&story.id);
+            // The receipt note is a no-op while the setting is off.
+            if let Some(me) = crate::stores::auth_store::get_pubkey()
+                .and_then(|pk| nostr::key::PublicKey::parse(&pk).ok())
+            {
+                receipts::note_viewed(&story.author, &story.id, &me);
+            }
             if !story.media.is_video {
                 spawn(async move {
                     let mut elapsed = 0.0f64;
@@ -320,7 +330,12 @@ pub fn StoryViewer(
                 button {
                     class: "p-2 hover:bg-white/10 rounded-full",
                     aria_label: "Close",
-                    onclick: move |_| on_close.call(()),
+                    onclick: move |_| {
+                        // Store-owned task: the send outlives the unmount
+                        // that follows.
+                        receipts::flush(None);
+                        on_close.call(())
+                    },
                     svg {
                         class: "w-6 h-6",
                         view_box: "0 0 24 24",
