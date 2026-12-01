@@ -472,9 +472,8 @@ async fn enrich_with_temp_client(
 }
 
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-pub async fn restore_google_backup(file_id: &str) {
+pub async fn restore_google_backup(file_id: &str, passphrase: &str) {
     use crate::services::cloud_backup;
-
 
     let state = GOOGLE_BACKUP_STATE.read().clone();
     let auth = match state {
@@ -488,19 +487,28 @@ pub async fn restore_google_backup(file_id: &str) {
 
     *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Working;
 
-    match cloud_backup::restore_from_cloud(file_id, &auth).await {
-        Ok(bundle) => match store_key_from_google_restore(&bundle.nsec_hex, bundle.nwc_uri.as_deref())
-            .await
-        {
+    match cloud_backup::restore_from_cloud_with_passphrase(file_id, &auth, passphrase).await {
+        Ok(restored) => {
+            if restored.legacy {
+                log::warn!(
+                    "Restored a legacy (passphrase-less) backup; re-encrypt it from \
+                     Settings → Cloud Backup"
+                );
+            }
+            let bundle = restored.bundle;
+            match store_key_from_google_restore(&bundle.nsec_hex, bundle.nwc_uri.as_deref())
+                .await
+            {
             Ok(()) => {
                 *GOOGLE_BACKUP_STATE.write() =
                     cloud_backup::GoogleBackupState::Done { is_new_account: false };
             }
-            Err(e) => {
-                *GOOGLE_BACKUP_STATE.write() =
-                    cloud_backup::GoogleBackupState::Error(format!("Failed to store key: {}", e));
+                Err(e) => {
+                    *GOOGLE_BACKUP_STATE.write() =
+                        cloud_backup::GoogleBackupState::Error(format!("Failed to store key: {}", e));
+                }
             }
-        },
+        }
         Err(e) => {
             *GOOGLE_BACKUP_STATE.write() =
                 cloud_backup::GoogleBackupState::Error(format!("Failed to restore: {}", e));
@@ -509,7 +517,7 @@ pub async fn restore_google_backup(file_id: &str) {
 }
 
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-pub async fn import_key_to_google(nsec: &str) {
+pub async fn import_key_to_google(nsec: &str, passphrase: &str) {
     use crate::services::cloud_backup;
 
 
@@ -536,7 +544,9 @@ pub async fn import_key_to_google(nsec: &str) {
     };
     let nsec_hex = keys.secret_key().to_secret_hex();
 
-    if let Err(e) = cloud_backup::backup_to_cloud(&nsec_hex, None, None, &auth).await {
+    if let Err(e) =
+        cloud_backup::backup_to_cloud_with_passphrase(&nsec_hex, None, None, &auth, passphrase).await
+    {
         *GOOGLE_BACKUP_STATE.write() =
             cloud_backup::GoogleBackupState::Error(format!("Upload failed: {}", e));
         return;
@@ -555,7 +565,7 @@ pub async fn import_key_to_google(nsec: &str) {
 }
 
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-pub async fn create_key_with_google() {
+pub async fn create_key_with_google(passphrase: &str) {
     use crate::services::cloud_backup;
 
 
@@ -583,6 +593,7 @@ pub async fn create_key_with_google() {
         auth,
         words,
         acknowledged: false,
+        passphrase: crate::utils::zeroize_string::ZeroizeString(passphrase.to_string()),
     };
 }
 
@@ -592,8 +603,10 @@ pub async fn confirm_mnemonic_and_create() {
 
 
     let state = GOOGLE_BACKUP_STATE.read().clone();
-    let (auth, words) = match state {
-        cloud_backup::GoogleBackupState::ShowMnemonic { auth, words, .. } => (auth, words),
+    let (auth, words, passphrase) = match state {
+        cloud_backup::GoogleBackupState::ShowMnemonic { auth, words, passphrase, .. } => {
+            (auth, words, passphrase)
+        }
         _ => {
             *GOOGLE_BACKUP_STATE.write() =
                 cloud_backup::GoogleBackupState::Error("Invalid state".to_string());
@@ -613,7 +626,9 @@ pub async fn confirm_mnemonic_and_create() {
     };
     let nsec_hex = keys.secret_key().to_secret_hex();
 
-    if let Err(e) = cloud_backup::backup_to_cloud(&nsec_hex, None, None, &auth).await {
+    if let Err(e) =
+        cloud_backup::backup_to_cloud_with_passphrase(&nsec_hex, None, None, &auth, &passphrase).await
+    {
         *GOOGLE_BACKUP_STATE.write() =
             cloud_backup::GoogleBackupState::Error(format!("Upload failed: {}", e));
         return;
@@ -637,36 +652,6 @@ pub fn reset_google_backup_state() {
     *GOOGLE_BACKUP_STATE.write() = crate::services::cloud_backup::GoogleBackupState::Idle;
 }
 
-#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-pub async fn backup_current_account_to_cloud(
-    auth: &crate::services::cloud_backup::GoogleAuthResult,
-) -> Result<(), String> {
-    use crate::services::cloud_backup;
-
-    let keys = get_keys().ok_or("Not logged in with private key")?;
-    let nsec_hex = keys.secret_key().to_secret_hex();
-    let nwc_uri = crate::stores::nwc_store::current_nwc_uri();
-    let label = AUTH_STATE
-        .read()
-        .pubkey
-        .as_ref()
-        .and_then(|p| {
-            let cache = crate::stores::profiles::PROFILE_CACHE.read();
-            cache.peek(p).and_then(|prof| {
-                prof.display_name
-                    .clone()
-                    .or(prof.name.clone())
-            })
-        });
-
-    cloud_backup::backup_to_cloud(
-        &nsec_hex,
-        nwc_uri.as_deref(),
-        label.as_deref(),
-        auth,
-    )
-    .await
-}
 
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 async fn store_key_from_google_restore(
