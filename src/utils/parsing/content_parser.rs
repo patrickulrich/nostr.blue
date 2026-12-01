@@ -602,76 +602,57 @@ fn extract_twitch_vod(url: &str) -> Option<String> {
     }
     None
 }
+/// The video-id segment of a path: everything up to the first `?`, `#` or `/`.
+fn youtube_path_segment(s: &str) -> &str {
+    s.split(['?', '#', '/']).next().unwrap_or(s)
+}
+
+/// True when `id` has the fixed 11-byte YouTube video-id length.
+fn is_youtube_video_id(id: &str) -> bool {
+    !id.is_empty() && id.len() == YOUTUBE_VIDEO_ID_LENGTH
+}
+
 /// Extract YouTube video ID from various URL formats
 /// Supports: youtube.com/watch?v=ID, youtu.be/ID, youtube.com/shorts/ID,
 /// youtube.com/embed/ID, youtube.com/live/ID, youtube.com/v/ID
+///
+/// Markers are matched against an ASCII-lowercased copy of `url` and the ID
+/// is sliced from `url` itself, so the ID keeps its case. `to_ascii_lowercase`
+/// is a byte-for-byte transform, so every match offset is a valid char
+/// boundary in `url` as well; the Unicode `to_lowercase` used previously can
+/// change byte lengths (U+0130 lowers to two code points), and slicing `url`
+/// at an offset taken from that copy panicked on crafted input.
 pub fn extract_youtube_id(url: &str) -> Option<String> {
-    let lower = url.to_lowercase();
+    let lower = url.to_ascii_lowercase();
     if !lower.contains("youtube.com") && !lower.contains("youtu.be") {
         return None;
     }
-    let v_pos = url.find("?v=").or_else(|| url.find("&v="));
+    let v_pos = lower.find("?v=").or_else(|| lower.find("&v="));
     if let Some(start) = v_pos {
         let id_start = start + 3;
         let id = &url[id_start..];
         let id = id.split('&').next()?;
         let id = id.split('#').next()?;
-        if !id.is_empty() && id.len() == YOUTUBE_VIDEO_ID_LENGTH {
+        if is_youtube_video_id(id) {
             return Some(id.to_string());
         }
     }
-    if lower.contains("youtu.be/") {
-        if let Some(start) = url.find("youtu.be/") {
-            let id_start = start + 9;
-            let id = &url[id_start..];
-            let id = id.split('?').next()?;
-            let id = id.split('#').next()?;
-            if !id.is_empty() && id.len() == YOUTUBE_VIDEO_ID_LENGTH {
-                return Some(id.to_string());
-            }
-        }
-    }
-    if let Some(start) = lower.find("/shorts/") {
-        let id_start = start + 8;
-        let id = &url[id_start..];
+    if let Some(start) = lower.find("youtu.be/") {
+        let id = &url[start + "youtu.be/".len()..];
         let id = id.split('?').next()?;
         let id = id.split('#').next()?;
-        let id = id.split('/').next()?;
-        if !id.is_empty() && id.len() == YOUTUBE_VIDEO_ID_LENGTH {
+        if is_youtube_video_id(id) {
             return Some(id.to_string());
         }
     }
-    if let Some(start) = lower.find("/embed/") {
-        let id_start = start + 7;
-        let id = &url[id_start..];
-        let id = id.split('?').next()?;
-        let id = id.split('#').next()?;
-        let id = id.split('/').next()?;
-        if !id.is_empty() && id.len() == YOUTUBE_VIDEO_ID_LENGTH {
-            return Some(id.to_string());
-        }
-    }
-    if let Some(start) = lower.find("/live/") {
-        let id_start = start + 6;
-        let id = &url[id_start..];
-        let id = id.split('?').next()?;
-        let id = id.split('#').next()?;
-        let id = id.split('/').next()?;
-        if !id.is_empty() && id.len() == YOUTUBE_VIDEO_ID_LENGTH {
-            return Some(id.to_string());
-        }
-    }
-    if let Some(start) = lower.find("/v/") {
-        let id_start = start + 3;
-        let id = &url[id_start..];
-        let id = id.split('?').next()?;
-        let id = id.split('#').next()?;
-        let id = id.split('/').next()?;
-        if !id.is_empty() && id.len() == YOUTUBE_VIDEO_ID_LENGTH {
-            return Some(id.to_string());
-        }
-    }
-    None
+    let path_id = |marker: &str| -> Option<String> {
+        let start = lower.find(marker)?;
+        let id = youtube_path_segment(&url[start + marker.len()..]);
+        is_youtube_video_id(id).then(|| id.to_string())
+    };
+    ["/shorts/", "/embed/", "/live/", "/v/"]
+        .into_iter()
+        .find_map(path_id)
 }
 /// Check if URL host is a valid Spotify domain
 fn is_spotify_host(url_str: &str) -> bool {
@@ -1391,5 +1372,50 @@ mod tests {
             .filter(|t| matches!(t, ContentToken::EventMention(_)))
             .collect();
         assert_eq!(event_mentions.len(), 2);
+    }
+
+    #[test]
+    fn test_extract_youtube_id_preserves_case_across_url_shapes() {
+        let id = "dQw4w9WgXcQ";
+        for url in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10s",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+            "https://www.youtube.com/embed/dQw4w9WgXcQ?start=5",
+            "https://www.youtube.com/live/dQw4w9WgXcQ",
+            "https://www.youtube.com/v/dQw4w9WgXcQ/extra",
+        ] {
+            assert_eq!(extract_youtube_id(url).as_deref(), Some(id), "{url}");
+        }
+        // Markers are matched case-insensitively; the id keeps its case.
+        assert_eq!(
+            extract_youtube_id("https://YOUTU.BE/dQw4w9WgXcQ").as_deref(),
+            Some(id)
+        );
+    }
+
+    #[test]
+    fn test_extract_youtube_id_rejects_non_youtube_and_wrong_length() {
+        assert_eq!(extract_youtube_id("https://example.com/shorts/dQw4w9WgXcQ"), None);
+        assert_eq!(extract_youtube_id("https://www.youtube.com/shorts/short"), None);
+        assert_eq!(extract_youtube_id("not a url"), None);
+    }
+
+    #[test]
+    fn test_extract_youtube_id_does_not_panic_on_multibyte_input() {
+        // U+0130 lowercases to two code points (3 bytes from 2), so an offset
+        // taken from a `to_lowercase()` copy lands inside the emoji below
+        // when used to slice the original. Matching must be byte-stable.
+        let crafted = "https://İ.youtube.com/shorts/🌍dQw4w9WgXcQ";
+        // The segment is 15 bytes, not 11, so it is not a valid id — but the
+        // call must not panic.
+        assert_eq!(extract_youtube_id(crafted), None);
+        // Same shape with an ASCII id after the length-changing char: the
+        // id is still found because offsets come from the original.
+        assert_eq!(
+            extract_youtube_id("https://İ.youtube.com/shorts/dQw4w9WgXcQ").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
     }
 }
