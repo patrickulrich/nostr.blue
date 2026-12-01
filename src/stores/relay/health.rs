@@ -1,20 +1,44 @@
 //! Relay health tracking and quarantine
 //!
 //! Periodically polls SDK relay status to maintain an accurate health picture.
-//! Relays with sustained failures are soft-quarantined (logged + tracked) but
-//! NOT removed from the pool. The SDK's built-in auto-reconnection handles
-//! retrying with incremental backoff.
+//! A relay accrues a "consecutive failure" ONLY when the SDK reports it in a
+//! state that means the connection is actually down — `Disconnected`,
+//! `Terminated`, `Banned` or `Shutdown` — or when it has been stuck in
+//! `Connecting` across several consecutive polls (a half-open socket).
+//! States that are part of normal operation never accrue:
+//!
+//! - `Connected` — healthy; resets the streak.
+//! - `Sleeping` — the SDK's idle backoff (`sleep_when_idle`), entered only
+//!   from a connected relay and left by the next `connect()`. A normal state,
+//!   not an outage.
+//! - `Initialized` / `Pending` — pre-connection states that last until the
+//!   first connection attempt.
+//! - `Connecting` — a handshake in progress; only a *sustained* one counts
+//!   (see [`CONNECTING_STRIKE_POLLS`]).
+//!
+//! Two tiers act on the streak (see [`quarantine_dead_relays`]):
+//!
+//! - Tier 1 ([`QUARANTINE_THRESHOLD`]): soft quarantine — logged and tracked
+//!   only. The SDK's built-in auto-reconnection keeps retrying with
+//!   incremental backoff.
+//! - Tier 2 ([`REMOVE_THRESHOLD`]): the relay IS removed from the pool via
+//!   `client.remove_relay(url)` (GOSSIP-only members are downgraded instead of
+//!   removed).
+//!
+//! The decision itself is pure ([`status_counts_as_failure`] /
+//! [`next_failure_streak`]) so it is unit-tested without a client.
 //!
 //! # Architecture
 //!
 //! - `RELAY_HEALTH` GlobalSignal stores per-relay health snapshots
 //! - `poll_relay_health()` queries the SDK pool and updates the signal
-//! - `quarantine_dead_relays()` marks relays with excessive failures (soft quarantine)
+//! - `quarantine_dead_relays()` acts on relays whose streak crossed a tier
 //! - `start_health_poll()` spawns the periodic background task
 use super::signals::RelayPoolStoreStoreExt;
 use dioxus::prelude::*;
 use dioxus_core::spawn_forever;
 use nostr_sdk::prelude::*;
+use nostr_sdk::relay::RelayStatus;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -24,7 +48,14 @@ pub struct RelayHealthEntry {
     pub url: String,
     pub connected: bool,
     pub success_rate: f64,
+    /// Consecutive polls in a failure state (`Disconnected` / `Terminated` /
+    /// `Banned` / `Shutdown`, or sustained `Connecting`). Reset by any
+    /// healthy poll; held (neither incremented nor reset) by a `Connecting`
+    /// poll that has not yet sustained.
     pub consecutive_failures: u32,
+    /// Consecutive polls that observed the relay in `Connecting`. Feeds the
+    /// sustained-`Connecting` strike; reset by any other status.
+    pub consecutive_connecting_polls: u32,
     pub last_connected_at: Option<u64>,
     pub quarantine_count: u32,
 }
@@ -45,11 +76,69 @@ const QUARANTINE_THRESHOLD: u32 = 5;
 /// Uses remove_relay() which respects GOSSIP flag (downgrades rather than kills).
 const REMOVE_THRESHOLD: u32 = 20;
 
+/// Consecutive polls a relay may sit in `Connecting` before that state itself
+/// counts as a failure (2 min at the 30s poll). A normal handshake resolves
+/// within a poll or two; only a half-open socket (TCP up, websocket stalled)
+/// stays `Connecting` this long.
+const CONNECTING_STRIKE_POLLS: u32 = 4;
+
 /// Minimum time (ms) between health polls
 const POLL_INTERVAL_MS: u64 = 30_000;
 
 fn now_millis() -> u64 {
     crate::platform::timestamp::now_millis()
+}
+
+/// Pure decision (R4): does a relay in `status` accrue a failure this poll?
+///
+/// Only states that mean the connection is down count. `Sleeping` (the SDK's
+/// idle backoff), `Initialized`, `Pending` and `Connected` are normal
+/// operation and never accrue; `Connecting` does not count on its own — only
+/// a *sustained* one does (see [`connecting_poll_is_failure`]). Counting
+/// every non-connected status (the previous behavior) evicted healthy idle
+/// relays at the removal threshold.
+pub(crate) fn status_counts_as_failure(status: RelayStatus) -> bool {
+    matches!(
+        status,
+        RelayStatus::Disconnected
+            | RelayStatus::Terminated
+            | RelayStatus::Banned
+            | RelayStatus::Shutdown
+    )
+}
+
+/// Pure decision (R4): does a relay observed `Connecting` for the
+/// `consecutive_connecting_polls`-th poll in a row accrue a failure?
+pub(crate) fn connecting_poll_is_failure(consecutive_connecting_polls: u32) -> bool {
+    consecutive_connecting_polls >= CONNECTING_STRIKE_POLLS
+}
+
+/// Pure per-poll fold of a relay's failure streak (R4). Returns the new
+/// `(consecutive_failures, consecutive_connecting_polls)`:
+///
+/// - failure state → failures + 1, connecting streak reset;
+/// - `Connecting` → connecting streak + 1; a failure is added once the
+///   streak is sustained, otherwise the failure streak is held;
+/// - any other state (`Connected`, `Sleeping`, `Initialized`, `Pending`) →
+///   healthy: both streaks reset.
+pub(crate) fn next_failure_streak(
+    status: RelayStatus,
+    prev_failures: u32,
+    prev_connecting_polls: u32,
+) -> (u32, u32) {
+    if status_counts_as_failure(status) {
+        return (prev_failures.saturating_add(1), 0);
+    }
+    if status == RelayStatus::Connecting {
+        let polls = prev_connecting_polls.saturating_add(1);
+        let failures = if connecting_poll_is_failure(polls) {
+            prev_failures.saturating_add(1)
+        } else {
+            prev_failures
+        };
+        return (failures, polls);
+    }
+    (0, 0)
 }
 
 /// Query the SDK pool and update RELAY_HEALTH with current status.
@@ -65,7 +154,8 @@ pub async fn poll_relay_health(client: &Client) -> usize {
     for (url, relay) in &relays {
         let url_str = url.to_string();
         let stats = relay.stats();
-        let is_connected = relay.status().is_connected();
+        let status = relay.status();
+        let is_connected = status.is_connected();
         if is_connected {
             connected += 1;
         }
@@ -82,11 +172,14 @@ pub async fn poll_relay_health(client: &Client) -> usize {
             .cloned()
             .unwrap_or_default();
 
-        let consecutive_failures = if is_connected {
-            0
-        } else {
-            prev.consecutive_failures.saturating_add(1)
-        };
+        // R4: only genuine outage states accrue failures — a `Sleeping`
+        // (idle backoff), `Initialized` or `Pending` relay is healthy.
+        let (consecutive_failures, consecutive_connecting_polls) =
+            next_failure_streak(
+                status,
+                prev.consecutive_failures,
+                prev.consecutive_connecting_polls,
+            );
 
         let last_connected_at = if is_connected {
             Some(now_millis())
@@ -101,6 +194,7 @@ pub async fn poll_relay_health(client: &Client) -> usize {
                 connected: is_connected,
                 success_rate,
                 consecutive_failures,
+                consecutive_connecting_polls,
                 last_connected_at,
                 quarantine_count: prev.quarantine_count,
             },
@@ -368,4 +462,113 @@ pub fn quarantined_count() -> usize {
         .values()
         .filter(|r| r.quarantine_count > 0)
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every status except the genuine outage ones must be failure-free.
+    /// `Sleeping` is the R4 regression: the idle backoff used to accrue a
+    /// failure per poll and evicted healthy relays at `REMOVE_THRESHOLD`.
+    #[test]
+    fn only_outage_statuses_count_as_failures() {
+        assert!(status_counts_as_failure(RelayStatus::Disconnected));
+        assert!(status_counts_as_failure(RelayStatus::Terminated));
+        assert!(status_counts_as_failure(RelayStatus::Banned));
+        assert!(status_counts_as_failure(RelayStatus::Shutdown));
+        assert!(!status_counts_as_failure(RelayStatus::Connected));
+        assert!(!status_counts_as_failure(RelayStatus::Sleeping));
+        assert!(!status_counts_as_failure(RelayStatus::Initialized));
+        assert!(!status_counts_as_failure(RelayStatus::Pending));
+        // A single `Connecting` poll is a handshake, not a failure.
+        assert!(!status_counts_as_failure(RelayStatus::Connecting));
+    }
+
+    #[test]
+    fn sleeping_relay_never_accrues_failures() {
+        let (mut failures, mut connecting) = (0, 0);
+        // Longer than the removal threshold in polls.
+        for _ in 0..(REMOVE_THRESHOLD * 2) {
+            (failures, connecting) =
+                next_failure_streak(RelayStatus::Sleeping, failures, connecting);
+            assert_eq!(failures, 0);
+            assert_eq!(connecting, 0);
+        }
+        // Same for the other pre/normal states, starting from a dirty streak.
+        for status in [
+            RelayStatus::Initialized,
+            RelayStatus::Pending,
+            RelayStatus::Connected,
+        ] {
+            assert_eq!(next_failure_streak(status, 7, 2), (0, 0));
+        }
+    }
+
+    #[test]
+    fn outage_statuses_accrue_and_connected_resets() {
+        let mut failures = 0;
+        for _ in 0..3 {
+            failures = next_failure_streak(RelayStatus::Disconnected, failures, 0).0;
+        }
+        assert_eq!(failures, 3);
+        // A brief success clears the streak.
+        assert_eq!(next_failure_streak(RelayStatus::Connected, failures, 0).0, 0);
+        // Saturates instead of overflowing.
+        assert_eq!(
+            next_failure_streak(RelayStatus::Terminated, u32::MAX, 0).0,
+            u32::MAX
+        );
+    }
+
+    /// A relay that flaps `Disconnected`/`Connecting` still accrues from its
+    /// `Disconnected` polls: `Connecting` before the strike threshold holds
+    /// the streak rather than resetting it.
+    #[test]
+    fn early_connecting_polls_hold_the_streak() {
+        let (failures, connecting) = next_failure_streak(RelayStatus::Disconnected, 0, 0);
+        assert_eq!((failures, connecting), (1, 0));
+        let (failures, connecting) = next_failure_streak(RelayStatus::Connecting, failures, connecting);
+        assert_eq!((failures, connecting), (1, 1));
+        let (failures, connecting) = next_failure_streak(RelayStatus::Connecting, failures, connecting);
+        assert_eq!((failures, connecting), (1, 2));
+        let (failures, connecting) = next_failure_streak(RelayStatus::Disconnected, failures, connecting);
+        assert_eq!((failures, connecting), (2, 0), "the Connecting streak restarts after an outage poll");
+    }
+
+    #[test]
+    fn connecting_counts_only_once_sustained() {
+        assert!(!connecting_poll_is_failure(0));
+        assert!(!connecting_poll_is_failure(CONNECTING_STRIKE_POLLS - 1));
+        assert!(connecting_poll_is_failure(CONNECTING_STRIKE_POLLS));
+        assert!(connecting_poll_is_failure(CONNECTING_STRIKE_POLLS + 5));
+
+        let (mut failures, mut connecting) = (0, 0);
+        for poll in 1..=CONNECTING_STRIKE_POLLS {
+            (failures, connecting) = next_failure_streak(RelayStatus::Connecting, failures, connecting);
+            assert_eq!(connecting, poll);
+            if poll < CONNECTING_STRIKE_POLLS {
+                assert_eq!(failures, 0, "poll {poll}: handshake still in progress");
+            } else {
+                assert_eq!(failures, 1, "poll {poll}: sustained Connecting strikes");
+            }
+        }
+        // Every further sustained poll is another failure ...
+        (failures, connecting) = next_failure_streak(RelayStatus::Connecting, failures, connecting);
+        assert_eq!(failures, 2);
+        // ... until the relay actually connects.
+        assert_eq!(next_failure_streak(RelayStatus::Connected, failures, connecting), (0, 0));
+    }
+
+    /// The streak the two quarantine tiers act on is the one the fold keeps:
+    /// a long-idle pool (every relay `Sleeping`) never reaches either tier.
+    #[test]
+    fn idle_pool_never_reaches_quarantine_or_removal() {
+        let mut failures = 0;
+        for _ in 0..1_000 {
+            failures = next_failure_streak(RelayStatus::Sleeping, failures, 0).0;
+        }
+        assert!(failures < QUARANTINE_THRESHOLD);
+        assert!(failures < REMOVE_THRESHOLD);
+    }
 }

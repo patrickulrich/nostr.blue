@@ -1,4 +1,4 @@
-//! Relay refusal skip-list (plan F1).
+//! Relay refusal skip-list (plan F1 / R9).
 //!
 //! Some relays (observed: ditto.pub) answer every backfill REQ with
 //! `["CLOSED", <id>, "error: too many subscriptions"]` instead of serving
@@ -13,14 +13,35 @@
 //! [`REFUSAL_TTL_MS`] and the relay is retried normally. Normal CLOSE
 //! acknowledgements ("going offline", empty messages, duplicate-sub
 //! notices) do not match the refusal classification and never stamp.
+//!
+//! # NIP-42 (R9)
+//!
+//! An `auth-required:` CLOSED is structural, but NOT when it answers a REQ
+//! that raced the relay's `AUTH` challenge: the SDK is mid-authentication
+//! and re-sends the REQ once it succeeds, so stamping the relay would bench
+//! it for the whole TTL for a transient race. The dispatcher therefore marks
+//! the relay in [`mark_auth_in_flight`] when it relays the `AUTH` challenge
+//! and clears it on the auth `OK`; while a signer is attached
+//! ([`set_auth_available`]) and the mark is live, `auth-required` stamps are
+//! suppressed ([`should_stamp_auth_required`]). Everything in this module is
+//! runtime-free: it is called from the dispatcher's raw thread.
+//!
+//! The registry is per session: call [`reset_for_session`] on login/logout.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, RwLock};
 
 use nostr::types::url::RelayUrl;
 
 /// How long a refusal stamp keeps a relay out of fetch targets.
 pub const REFUSAL_TTL_MS: u64 = 3 * 60 * 1000;
+
+/// How long an authentication-in-flight mark suppresses `auth-required`
+/// stamps when no completion is ever observed (the SDK's auth handshake
+/// waits 10s for the `OK`; an external signer may take longer). Bounds the
+/// damage of a missed [`clear_auth_in_flight`] to a relay re-challenging.
+pub const AUTH_IN_FLIGHT_TTL_MS: u64 = 30_000;
 
 /// Classify a `CLOSED` message as a fetch refusal (vs a normal close ack).
 ///
@@ -55,6 +76,111 @@ pub fn is_refusal_message(message: &str) -> bool {
 pub fn is_structural_refusal(message: &str) -> bool {
     let m = message.trim().to_lowercase();
     m.starts_with("auth-required") || m.starts_with("blocked:")
+}
+
+/// R9: is this the NIP-42 gate specifically (`auth-required: ...`)? The one
+/// structural refusal an in-flight authentication can still resolve — a
+/// `blocked:` refusal is final and always stamps.
+pub fn is_auth_required_refusal(message: &str) -> bool {
+    message.trim().to_lowercase().starts_with("auth-required")
+}
+
+/// Pure decision (R9): should an `auth-required` CLOSED stamp the skip-list?
+///
+/// Not while a signer is attached AND an authentication for that relay is in
+/// flight: the relay refused a REQ that raced its `AUTH` challenge, and the
+/// SDK re-sends the REQ once authenticated — stamping would bench the relay
+/// for the whole TTL over a transient race. Signed out (no authenticator:
+/// nothing will change) or with no auth in flight (the relay refuses a
+/// client that is not mid-handshake), the refusal is real.
+pub fn should_stamp_auth_required(auth_available: bool, auth_in_flight: bool) -> bool {
+    !(auth_available && auth_in_flight)
+}
+
+/// Runtime-free mirror of `nostr_client::HAS_SIGNER`. Every GlobalSignal
+/// access needs the Dioxus runtime, and `mark_refused` runs on the
+/// dispatcher's raw thread; this mirror is written by [`set_auth_available`]
+/// from the login/logout choke points instead.
+static AUTH_CAPABLE: AtomicBool = AtomicBool::new(false);
+
+/// Mirror the signer state for the refusal registry (R9). `true` once a
+/// signer is attached (the client was rebuilt with a NIP-42 authenticator),
+/// `false` on logout / read-only mode.
+///
+/// Call sites: `nostr_client::set_signer` → `reset_for_session(true)`,
+/// `nostr_client::set_read_only` → `reset_for_session(false)` (or this
+/// directly). Until those land this is test-only, hence the allow.
+pub fn set_auth_available(available: bool) {
+    AUTH_CAPABLE.store(available, Ordering::SeqCst);
+}
+
+fn auth_available() -> bool {
+    AUTH_CAPABLE.load(Ordering::SeqCst)
+}
+
+/// Relays with a NIP-42 authentication in flight: relay → mark expiry (ms).
+/// A deadline, not a plain set: a relay that never `OK`s the AUTH event
+/// (the SDK gives up after 10s, an external signer may be dismissed) would
+/// otherwise stay "in flight" forever and suppress every later
+/// `auth-required` stamp for that relay.
+static IN_FLIGHT_AUTH: LazyLock<Mutex<HashMap<RelayUrl, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn in_flight_map() -> std::sync::MutexGuard<'static, HashMap<RelayUrl, u64>> {
+    IN_FLIGHT_AUTH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// R9: the relay sent an `AUTH` challenge and the SDK is answering it.
+/// Called by the notification dispatcher on `RelayMessage::Auth`.
+pub fn mark_auth_in_flight(relay_url: &RelayUrl) {
+    mark_auth_in_flight_at(relay_url, clock_now_ms());
+}
+
+/// Testable core: mark the relay in flight until `AUTH_IN_FLIGHT_TTL_MS`
+/// after `now_ms`.
+fn mark_auth_in_flight_at(relay_url: &RelayUrl, now_ms: u64) {
+    in_flight_map().insert(
+        relay_url.clone(),
+        now_ms.saturating_add(AUTH_IN_FLIGHT_TTL_MS),
+    );
+}
+
+/// R9: the authentication concluded (the relay `OK`'d the AUTH event).
+/// Called by the notification dispatcher on `RelayMessage::Ok` with
+/// `status: true` from that relay.
+pub fn clear_auth_in_flight(relay_url: &RelayUrl) {
+    in_flight_map().remove(relay_url);
+}
+
+/// R9: is an authentication for `relay_url` in flight (mark not expired)?
+#[allow(dead_code)] // diagnostics; wired from notification_dispatcher
+pub fn is_auth_in_flight(relay_url: &RelayUrl) -> bool {
+    auth_in_flight_at(relay_url, clock_now_ms())
+}
+
+fn auth_in_flight_at(relay_url: &RelayUrl, now_ms: u64) -> bool {
+    in_flight_map()
+        .get(relay_url)
+        .is_some_and(|expires_at| now_ms < *expires_at)
+}
+
+/// Drop every refusal stamp and in-flight authentication mark (R9). The
+/// registry encodes the previous account's relay verdicts — a relay that
+/// refused the last user (paywall, block) must not be skipped for the next
+/// one, and vice versa. Call on login and logout
+/// ([`reset_for_session`] does this plus the signer mirror).
+pub fn clear_refusals() {
+    REFUSALS.write().unwrap_or_else(|e| e.into_inner()).clear();
+    in_flight_map().clear();
+}
+
+/// Session boundary hook (R9): forget the previous account's relay refusals
+/// and mirror the new signer state. `true` when a signer just attached
+/// (login), `false` when it detached (logout / read-only).
+#[allow(dead_code)] // wired from nostr_client::{set_signer, set_read_only}
+pub fn reset_for_session(has_signer: bool) {
+    clear_refusals();
+    set_auth_available(has_signer);
 }
 
 /// How many transient-refusal hits within the TTL before the relay is
@@ -97,7 +223,19 @@ pub fn mark_refused(relay_url: &RelayUrl, reason: &str) {
 }
 
 /// Testable stamp core: record the refusal at an explicit clock value.
+///
+/// R9: an `auth-required` refusal is NOT recorded while a signer is
+/// attached and the relay's NIP-42 authentication is in flight — the REQ
+/// raced the handshake and the SDK re-sends it after the `AUTH` `OK`.
 fn mark_refused_at(relay_url: &RelayUrl, reason: &str, now_ms: u64) {
+    if is_auth_required_refusal(reason)
+        && !should_stamp_auth_required(auth_available(), auth_in_flight_at(relay_url, now_ms))
+    {
+        log::debug!(
+            "Relay {relay_url} answered auth-required while its NIP-42 authentication is in flight — not stamping a refusal"
+        );
+        return;
+    }
     let structural = is_structural_refusal(reason);
     let mut map = REFUSALS.write().unwrap_or_else(|e| e.into_inner());
     // Lazy prune: the map is tiny (bounded by pool size), but don't let
@@ -205,14 +343,12 @@ mod tests {
     /// racing made the suite non-deterministic).
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Hermetic setup: clear the global registry and unpin the clock —
-    /// entries stamped by earlier tests would otherwise still be
-    /// effective for this test's clock value.
+    /// Hermetic setup: clear the global registry (refusals + in-flight
+    /// auths) and unpin the clock — entries stamped by earlier tests would
+    /// otherwise still be effective for this test's clock value.
     fn reset_for_test() {
-        REFUSALS
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        clear_refusals();
+        set_auth_available(false);
         TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -323,5 +459,155 @@ mod tests {
         mark_refused_at(&auth, "auth-required: please auth", 499_950);
         assert!(is_recently_refused(&auth));
         TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    // ---- R9: auth-required vs an in-flight NIP-42 authentication ----
+
+    #[test]
+    fn auth_required_stamp_decision() {
+        // Signed out: nothing will change, the refusal is real.
+        assert!(should_stamp_auth_required(false, false));
+        assert!(should_stamp_auth_required(false, true));
+        // Signed in, no auth in flight: the relay refuses an at-rest client.
+        assert!(should_stamp_auth_required(true, false));
+        // Signed in and mid-handshake: the REQ raced the AUTH challenge.
+        assert!(!should_stamp_auth_required(true, true));
+        // The NIP-42 gate is the only structural refusal the decision covers.
+        assert!(is_auth_required_refusal("Auth-Required: please auth"));
+        assert!(!is_auth_required_refusal("blocked: policy"));
+        assert!(!is_auth_required_refusal("error: too many subscriptions"));
+    }
+
+    /// R9 regression: with a signer attached and the relay's authentication
+    /// in flight, an `auth-required` CLOSED must NOT bench the relay; the
+    /// same CLOSED stamps once the auth is over (or when signed out).
+    #[test]
+    fn auth_required_not_stamped_while_auth_in_flight() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        TEST_CLOCK.store(500_000, std::sync::atomic::Ordering::Relaxed);
+        let relay = url("wss://auth-race.example.com");
+        set_auth_available(true);
+        mark_auth_in_flight_at(&relay, 499_900);
+        assert!(is_auth_in_flight(&relay));
+
+        mark_refused_at(&relay, "auth-required: please auth", 500_000);
+        assert!(
+            !is_recently_refused(&relay),
+            "auth-required during the NIP-42 handshake is a race, not a refusal"
+        );
+        assert!(!REFUSALS.read().unwrap_or_else(|e| e.into_inner()).contains_key(&relay));
+
+        // Auth concluded and the relay STILL refuses: now it is a refusal.
+        clear_auth_in_flight(&relay);
+        assert!(!is_auth_in_flight(&relay));
+        mark_refused_at(&relay, "auth-required: please auth", 500_100);
+        assert!(is_recently_refused(&relay));
+        TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Signed out there is no authenticator: an `auth-required` CLOSED is
+    /// final even if a (stale) in-flight mark exists.
+    #[test]
+    fn auth_required_stamps_when_signed_out_regardless_of_in_flight_mark() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        TEST_CLOCK.store(500_000, std::sync::atomic::Ordering::Relaxed);
+        let relay = url("wss://auth-signed-out.example.com");
+        set_auth_available(false);
+        mark_auth_in_flight_at(&relay, 499_900);
+        mark_refused_at(&relay, "auth-required: please auth", 500_000);
+        assert!(is_recently_refused(&relay));
+        TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A block is final: `blocked:` stamps even mid-authentication.
+    #[test]
+    fn blocked_stamps_even_while_auth_in_flight() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        TEST_CLOCK.store(500_000, std::sync::atomic::Ordering::Relaxed);
+        let relay = url("wss://blocked.example.com");
+        set_auth_available(true);
+        mark_auth_in_flight_at(&relay, 499_900);
+        mark_refused_at(&relay, "blocked: policy", 500_000);
+        assert!(is_recently_refused(&relay));
+        // Transient refusals are untouched by the R9 gate as well.
+        let other = url("wss://transient-auth.example.com");
+        mark_auth_in_flight_at(&other, 499_900);
+        mark_refused_at(&other, "error: too many subscriptions", 500_000);
+        assert!(!is_recently_refused(&other), "still needs the 2nd strike");
+        TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The in-flight mark expires: a relay that never `OK`s its AUTH event
+    /// must not suppress `auth-required` stamps forever.
+    #[test]
+    fn in_flight_mark_expires() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        let relay = url("wss://stuck-auth.example.com");
+        set_auth_available(true);
+        mark_auth_in_flight_at(&relay, 10_000);
+        assert!(auth_in_flight_at(&relay, 10_000 + AUTH_IN_FLIGHT_TTL_MS - 1));
+        assert!(!auth_in_flight_at(&relay, 10_000 + AUTH_IN_FLIGHT_TTL_MS));
+        // Re-challenging extends it.
+        mark_auth_in_flight_at(&relay, 10_000 + AUTH_IN_FLIGHT_TTL_MS);
+        assert!(auth_in_flight_at(&relay, 10_000 + 2 * AUTH_IN_FLIGHT_TTL_MS - 1));
+        // And the suppression ends with it.
+        mark_refused_at(
+            &relay,
+            "auth-required: please auth",
+            10_000 + 2 * AUTH_IN_FLIGHT_TTL_MS,
+        );
+        assert!(is_recently_refused_at(&relay, 10_000 + 2 * AUTH_IN_FLIGHT_TTL_MS));
+    }
+
+    /// Session boundary: refusals and in-flight marks are per account.
+    #[test]
+    fn clear_refusals_and_reset_for_session() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        TEST_CLOCK.store(500_000, std::sync::atomic::Ordering::Relaxed);
+        let a = url("wss://a.example.com");
+        let b = url("wss://b.example.com");
+        set_auth_available(true);
+        mark_auth_in_flight_at(&b, 499_900);
+        mark_refused_at(&a, "blocked: x", 499_900);
+        assert!(is_recently_refused(&a));
+        assert!(is_auth_in_flight(&b));
+
+        clear_refusals();
+        assert!(!is_recently_refused(&a));
+        assert!(!is_auth_in_flight(&b));
+
+        // `reset_for_session` = clear + mirror the new signer state.
+        mark_refused_at(&a, "blocked: x", 499_950);
+        mark_auth_in_flight_at(&b, 499_950);
+        reset_for_session(false);
+        assert!(!is_recently_refused(&a));
+        assert!(!is_auth_in_flight(&b));
+        // Signed-out mirror: an in-flight mark never suppresses a stamp.
+        mark_auth_in_flight_at(&b, 499_980);
+        mark_refused_at(&b, "auth-required: x", 499_990);
+        assert!(is_recently_refused(&b));
+        reset_for_session(true);
+        assert!(!is_recently_refused(&b), "login clears the previous account's verdicts");
+        // Signed-in mirror: the suppression is armed again.
+        mark_auth_in_flight_at(&b, 499_995);
+        mark_refused_at(&b, "auth-required: x", 500_000);
+        assert!(!is_recently_refused(&b));
+        TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn is_recently_refused_at(relay_url: &RelayUrl, now_ms: u64) -> bool {
+        REFUSALS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(relay_url)
+            .is_some_and(|e| {
+                now_ms.saturating_sub(e.stamp_ms) < REFUSAL_TTL_MS
+                    && (e.structural || e.strikes >= TRANSIENT_REFUSAL_STRIKES)
+            })
     }
 }

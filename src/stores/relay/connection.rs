@@ -171,27 +171,113 @@ pub async fn revive_stale_pool(client: &Client) {
     }
 }
 
-/// Wait for `USER_RELAYS_APPLIED` signal, polling at 50ms intervals.
-/// Only waits if HAS_SIGNER is true (NIP-46 timing issue).
-/// Returns true if relays were applied within timeout, false if timed out.
+/// Poll interval of the user-relays readiness gate.
+const USER_RELAYS_POLL_MS: u64 = 50;
+
+/// One poll's view of the readiness signals — the pure input of
+/// [`gate_decision`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GateSignals {
+    /// `HAS_SIGNER`
+    pub has_signer: bool,
+    /// `USER_RELAYS_APPLIED`
+    pub relays_applied: bool,
+    /// `user_prefs::AUTH_RESTORING`: the boot-time session restore has not
+    /// returned yet, so a signer may still attach.
+    pub auth_restoring: bool,
+}
+
+/// Outcome of one readiness-gate poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GateOutcome {
+    /// Gate satisfied or not applicable: proceed.
+    Proceed,
+    /// Keep polling: a signer exists (or the boot restore may still attach
+    /// one) and the user's NIP-65 relays are not applied yet.
+    Wait,
+    /// The signer detached while this wait was holding for it (logout): the
+    /// request belonged to a session that no longer exists, so the wait is
+    /// void rather than satisfied.
+    Aborted,
+}
+
+/// Pure readiness-gate decision (R7) — evaluated on EVERY poll, never just
+/// at entry.
 ///
-/// Delegates to the shared bounded-poll gate helper in `nostr_client` (the
-/// poll loops for signer/relay readiness were copy-pasted).
+/// `entry_had_signer` is `HAS_SIGNER` when the wait began:
+///
+/// - Entered signed in: `relays_applied` → `Proceed`; still signed in →
+///   `Wait`; signer gone → `Aborted` (a logout during the wait must not keep
+///   waiting for relays that are being torn down).
+/// - Entered signed out: a signer that attached mid-wait (restored session,
+///   NIP-46/55 login completing) switches the wait to its relays instead of
+///   returning `true` immediately; otherwise the gate only holds while the
+///   boot-time session restore is still running and is a no-op for
+///   logged-out users.
+pub(crate) fn gate_decision(entry_had_signer: bool, signals: GateSignals) -> GateOutcome {
+    if entry_had_signer && !signals.has_signer {
+        return GateOutcome::Aborted;
+    }
+    if signals.has_signer {
+        return if signals.relays_applied {
+            GateOutcome::Proceed
+        } else {
+            GateOutcome::Wait
+        };
+    }
+    if signals.auth_restoring {
+        GateOutcome::Wait
+    } else {
+        GateOutcome::Proceed
+    }
+}
+
+/// Wait for `USER_RELAYS_APPLIED`, re-evaluating the gate every 50ms (R7).
+/// Returns `true` when the gate is satisfied (or did not apply), `false` when
+/// it timed out or the signer detached mid-wait (logout).
+///
+/// The gate (see [`gate_decision`]) is a no-op for logged-out users outside
+/// the boot-time session restore. Inside the loop both `HAS_SIGNER` and
+/// `USER_RELAYS_APPLIED` are re-read: a logout during the wait aborts it
+/// instead of polling until the timeout, and a signer that attaches after
+/// entry is held for its relays instead of being waved through.
+///
+/// Delegates the decision to a pure function so the loop itself is a thin
+/// shell; the shared `nostr_client::wait_for_gate` helper is deliberately not
+/// used because it cannot express the abort.
 pub async fn wait_for_user_relays(timeout: Duration, context: &str) -> bool {
-    if !*crate::stores::nostr_client::HAS_SIGNER.peek() || *USER_RELAYS_APPLIED.peek() {
-        return true;
+    let read_signals = || {
+        let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.peek();
+        GateSignals {
+            has_signer: *crate::stores::nostr_client::HAS_SIGNER.peek(),
+            relays_applied: *USER_RELAYS_APPLIED.peek(),
+            // `AUTH_RESTORING` is also true while the client itself is still
+            // booting (before `CLIENT_INITIALIZED`); only the restore window
+            // that follows may hold callers.
+            auth_restoring: *crate::stores::user_prefs::AUTH_RESTORING.peek() && client_initialized,
+        }
+    };
+    let entry_had_signer = read_signals().has_signer;
+    let max_polls = (timeout.as_millis() as u64 / USER_RELAYS_POLL_MS).max(1);
+    let mut polls: u64 = 0;
+    loop {
+        match gate_decision(entry_had_signer, read_signals()) {
+            GateOutcome::Proceed => return true,
+            GateOutcome::Aborted => {
+                log::info!(
+                    "{context}: signer detached while waiting for the user relay lists — aborting the wait"
+                );
+                return false;
+            }
+            GateOutcome::Wait => {}
+        }
+        if polls >= max_polls {
+            log::warn!("{context}: proceeding without user relay lists after timeout");
+            return false;
+        }
+        polls += 1;
+        crate::stores::nostr_client::platform_sleep_ms(USER_RELAYS_POLL_MS).await;
     }
-    let ready = crate::stores::nostr_client::wait_for_gate(
-        || *USER_RELAYS_APPLIED.peek(),
-        timeout,
-        50,
-        context,
-    )
-    .await;
-    if !ready {
-        log::warn!("{context}: proceeding without user relay lists after timeout");
-    }
-    ready
 }
 
 /// Collect pool handles for the user's NIP-65 READ relays.
@@ -694,7 +780,15 @@ pub async fn fetch_event_by_coordinate_with_relays(
 
 #[cfg(test)]
 mod tests {
-    use super::quorum_required;
+    use super::{gate_decision, quorum_required, GateOutcome, GateSignals};
+
+    fn signals(has_signer: bool, relays_applied: bool, auth_restoring: bool) -> GateSignals {
+        GateSignals {
+            has_signer,
+            relays_applied,
+            auth_restoring,
+        }
+    }
 
     #[test]
     fn quorum_required_rounds_up() {
@@ -720,5 +814,99 @@ mod tests {
         // fraction 0.0 = first-of-N semantics → at least 1
         assert_eq!(quorum_required(10, 0.0), 1);
         assert_eq!(quorum_required(1, 1.0), 1);
+    }
+
+    // ---- R7: user-relays readiness gate ----
+
+    /// Signed in at entry: wait for the relays, proceed once applied.
+    #[test]
+    fn signed_in_waits_for_relays_then_proceeds() {
+        assert_eq!(
+            gate_decision(true, signals(true, false, false)),
+            GateOutcome::Wait
+        );
+        assert_eq!(
+            gate_decision(true, signals(true, true, false)),
+            GateOutcome::Proceed
+        );
+        // The restore flag is irrelevant once a signer exists.
+        assert_eq!(
+            gate_decision(true, signals(true, true, true)),
+            GateOutcome::Proceed
+        );
+    }
+
+    /// R7 regression: a logout during the wait aborts it instead of polling
+    /// until the timeout (the old loop peeked `HAS_SIGNER` once, at entry).
+    #[test]
+    fn logout_during_the_wait_aborts() {
+        assert_eq!(
+            gate_decision(true, signals(false, false, false)),
+            GateOutcome::Aborted
+        );
+        // Even if `USER_RELAYS_APPLIED` has not been reset yet: the session
+        // the caller asked for is gone.
+        assert_eq!(
+            gate_decision(true, signals(false, true, false)),
+            GateOutcome::Aborted
+        );
+        assert_eq!(
+            gate_decision(true, signals(false, false, true)),
+            GateOutcome::Aborted
+        );
+    }
+
+    /// Logged out, restore finished: the gate is a no-op (never delays
+    /// logged-out users).
+    #[test]
+    fn logged_out_proceeds_immediately() {
+        assert_eq!(
+            gate_decision(false, signals(false, false, false)),
+            GateOutcome::Proceed
+        );
+    }
+
+    /// R7 regression: a signer that attaches AFTER entry (restored NIP-46/55
+    /// session) is held for its relays instead of being waved through.
+    #[test]
+    fn signer_attaching_after_entry_is_held_for_its_relays() {
+        assert_eq!(
+            gate_decision(false, signals(true, false, false)),
+            GateOutcome::Wait
+        );
+        assert_eq!(
+            gate_decision(false, signals(true, true, false)),
+            GateOutcome::Proceed
+        );
+    }
+
+    /// During the boot-time session restore a signed-out-looking caller waits
+    /// (bounded by the caller's timeout) because a signer may still attach.
+    #[test]
+    fn boot_restore_window_holds_signed_out_callers() {
+        assert_eq!(
+            gate_decision(false, signals(false, false, true)),
+            GateOutcome::Wait
+        );
+    }
+
+    /// Sequence test: the poll loop's observable behavior follows from the
+    /// pure decision alone.
+    #[test]
+    fn gate_sequence_logout_then_relogin() {
+        // Entry: signed in, relays not applied.
+        let mut s = signals(true, false, false);
+        assert_eq!(gate_decision(true, s), GateOutcome::Wait);
+        // Logout lands mid-wait (HAS_SIGNER flips first, then the applied flag).
+        s.has_signer = false;
+        assert_eq!(gate_decision(true, s), GateOutcome::Aborted);
+        // Re-login: the applied flag is reset for the new account, so even a
+        // wait that missed the signed-out poll keeps waiting for ITS relays
+        // rather than proceeding on a stale `applied` flag.
+        s.has_signer = true;
+        s.relays_applied = false;
+        assert_eq!(gate_decision(true, s), GateOutcome::Wait);
+        s.relays_applied = true;
+        assert_eq!(gate_decision(true, s), GateOutcome::Proceed);
     }
 }
