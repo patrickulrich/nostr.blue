@@ -242,36 +242,14 @@ pub async fn authenticate_with_nest(
 }
 
 #[cfg(feature = "desktop")]
-mod desktop_bridges {
-    use super::native::NativeBridge;
-    use once_cell::sync::Lazy;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    static BRIDGES: Lazy<Mutex<HashMap<String, NativeBridge>>> =
-        Lazy::new(|| Mutex::new(HashMap::new()));
-
-    pub fn get(publisher_id: &str) -> NativeBridge {
-        let mut map = BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(publisher_id.to_string())
-            .or_insert_with(NativeBridge::new)
-            .clone()
-    }
-
-    pub fn remove(publisher_id: &str) {
-        let mut map = BRIDGES.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(publisher_id);
-    }
-}
-
-#[cfg(feature = "desktop")]
 fn get_bridge(publisher_id: &str) -> native::NativeBridge {
-    desktop_bridges::get(publisher_id)
+    native::bridge_or_create(publisher_id)
 }
 
+/// Forget the bridge for `publisher_id` (after a disconnect).
 #[cfg(feature = "desktop")]
 fn remove_bridge(publisher_id: &str) {
-    desktop_bridges::remove(publisher_id)
+    native::remove_bridge(publisher_id);
 }
 
 #[cfg(feature = "desktop")]
@@ -338,14 +316,17 @@ pub async fn js_disconnect(publisher_id: &str) -> Result<(), String> {
 
 #[cfg(feature = "desktop")]
 pub async fn js_get_connection_state(publisher_id: &str) -> ConnectionState {
-    let bridge = get_bridge(publisher_id);
-    bridge.connection_state()
+    // Read-only poll: never creates a bridge (creating one spawns an engine).
+    native::bridge_or_none(publisher_id)
+        .map(|bridge| bridge.connection_state())
+        .unwrap_or(ConnectionState::Disconnected)
 }
 
 #[cfg(feature = "desktop")]
 pub async fn js_get_participant_tracks(publisher_id: &str) -> Vec<String> {
-    let bridge = get_bridge(publisher_id);
-    bridge.participant_tracks()
+    native::bridge_or_none(publisher_id)
+        .map(|bridge| bridge.participant_tracks())
+        .unwrap_or_default()
 }
 
 /// Read the local microphone peak level (0.0–1.0) for Phase 1.5 speaking
@@ -353,8 +334,9 @@ pub async fn js_get_participant_tracks(publisher_id: &str) -> Vec<String> {
 /// AtomicU32. On web/mobile, calls `moq-nest.js`'s `getMicLevel`.
 #[cfg(feature = "desktop")]
 pub async fn js_get_mic_level(publisher_id: &str) -> f32 {
-    let bridge = get_bridge(publisher_id);
-    bridge.get_mic_level()
+    native::bridge_or_none(publisher_id)
+        .map(|bridge| bridge.get_mic_level())
+        .unwrap_or(0.0)
 }
 
 #[cfg(any(feature = "web", feature = "mobile_platform"))]
@@ -458,6 +440,7 @@ pub async fn js_get_all_participant_levels(
 pub async fn js_get_all_participant_levels(
     publisher_id: &str,
 ) -> std::collections::HashMap<String, f32> {
-    let bridge = get_bridge(publisher_id);
-    bridge.get_all_participant_levels()
+    native::bridge_or_none(publisher_id)
+        .map(|bridge| bridge.get_all_participant_levels())
+        .unwrap_or_default()
 }
