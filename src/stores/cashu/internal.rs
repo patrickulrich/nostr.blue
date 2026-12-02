@@ -120,22 +120,71 @@ pub(crate) async fn nip44_decrypt_cached(
     }
 }
 
+/// Serializes localstore creation: exactly one caller holds this across the
+/// `create_localstore().await`; everyone else queues on it and then finds the
+/// store already published. An async mutex rather than a `OnceCell` because
+/// the cell could not be reset from `clear_shared_localstore` (logout), and
+/// the native store is per-account — a stale cell would hand the next
+/// account the previous account's database file.
+static LOCALSTORE_CREATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Get or create the shared wallet localstore
 ///
-/// Uses double-checked locking to prevent race conditions where multiple
-/// concurrent calls could create duplicate localstore instances.
+/// Double-checked single flight: the signal is read first (fast path), then
+/// again under the creation lock. `SHARED_LOCALSTORE` is a Dioxus signal —
+/// a `RefCell` — so its write guard is taken only for the synchronous
+/// store-after-await. The previous version held that guard across
+/// `create_localstore().await`, and any concurrent signal access during the
+/// await (the publish-queue persistence reads it) panicked with "already
+/// borrowed" — the wallet init race.
 pub(crate) async fn get_shared_localstore(
 ) -> Result<crate::stores::wallet_database::SharedLocalstore, String> {
-    if let Some(store) = SHARED_LOCALSTORE.read().clone() {
-        return Ok(store);
+    get_or_create_single_flight(
+        &LOCALSTORE_CREATION_LOCK,
+        // Reads clone out and drop the signal guard before returning.
+        || SHARED_LOCALSTORE.read().clone(),
+        |store| *SHARED_LOCALSTORE.write() = Some(store.clone()),
+        create_localstore,
+    )
+    .await
+}
+
+/// Create-once-publish with a read/publish pair instead of a concrete cell,
+/// so the lock discipline can be exercised without a Dioxus runtime.
+///
+/// Invariants:
+/// - `read_current` and `publish` are synchronous; neither borrow outlives
+///   the call, so nothing is held across the `create().await`.
+/// - Only the caller that acquires `creation_lock` with nothing published
+///   runs `create`; concurrent callers block on the lock, then return the
+///   published value from the double-check.
+/// - A failed `create` publishes nothing and releases the lock, so the next
+///   caller retries.
+async fn get_or_create_single_flight<T, R, P, F, Fut>(
+    creation_lock: &tokio::sync::Mutex<()>,
+    mut read_current: R,
+    publish: P,
+    create: F,
+) -> Result<T, String>
+where
+    T: Clone,
+    R: FnMut() -> Option<T>,
+    P: FnOnce(&T),
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    if let Some(existing) = read_current() {
+        return Ok(existing);
     }
-    let mut store_guard = SHARED_LOCALSTORE.write();
-    if let Some(store) = store_guard.clone() {
-        return Ok(store);
+    let _serialized = creation_lock.lock().await;
+    // Double-check: the previous lock holder may have published while we
+    // waited, or the cell may have been cleared since — re-read either way.
+    if let Some(existing) = read_current() {
+        return Ok(existing);
     }
-    let localstore = create_localstore().await?;
-    *store_guard = Some(localstore.clone());
-    Ok(localstore)
+    let created = create().await?;
+    publish(&created);
+    Ok(created)
 }
 
 /// Construct the platform localstore: IndexedDB on wasm; cdk-redb at
@@ -1332,5 +1381,158 @@ mod redb_scoping_tests {
         assert!(!account.exists());
         assert!(!dir.join(LEGACY_REDB_ASIDE_NAME).exists());
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// `get_or_create_single_flight` lock discipline, exercised on a plain
+/// `Mutex<Option<T>>` stand-in for the signal (no Dioxus runtime needed).
+#[cfg(test)]
+mod localstore_single_flight_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// Stand-in for `SHARED_LOCALSTORE`: `None` until a creator publishes.
+    type Slot<T> = Arc<Mutex<Option<T>>>;
+
+    fn read_slot<T: Clone>(slot: &Slot<T>) -> Option<T> {
+        slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn publish_slot<T: Clone>(slot: &Slot<T>, value: &T) {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(value.clone());
+    }
+
+    /// Hand the executor one turn (runtime-agnostic `yield_now`): pending
+    /// on the first poll, ready on the next.
+    async fn yield_once() {
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if yielded {
+                return std::task::Poll::Ready(());
+            }
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn concurrent_callers_share_one_creation_and_reads_never_block() {
+        let slot: Slot<u32> = Arc::new(Mutex::new(None));
+        let creations = Arc::new(AtomicUsize::new(0));
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        let make_caller = || {
+            let slot = Arc::clone(&slot);
+            let creations = Arc::clone(&creations);
+            let lock = Arc::clone(&lock);
+            async move {
+                get_or_create_single_flight(
+                    &lock,
+                    || read_slot(&slot),
+                    |value| publish_slot(&slot, value),
+                    || {
+                        let slot = Arc::clone(&slot);
+                        let creations = Arc::clone(&creations);
+                        async move {
+                            creations.fetch_add(1, Ordering::SeqCst);
+                            // A slow platform open stays pending across
+                            // several executor turns, during which the other
+                            // callers are polled...
+                            for _ in 0..3 {
+                                yield_once().await;
+                            }
+                            // ...and the "signal" stays readable throughout:
+                            // no write guard is held across this await.
+                            assert_eq!(
+                                read_slot(&slot),
+                                None,
+                                "the cell must not be borrowed while creating"
+                            );
+                            Ok::<u32, String>(42)
+                        }
+                    },
+                )
+                .await
+            }
+        };
+
+        let results = futures::future::join_all((0..8).map(|_| make_caller())).await;
+        assert!(
+            results.iter().all(|r| r.as_ref() == Ok(&42)),
+            "every caller gets the same store: {results:?}"
+        );
+        assert_eq!(creations.load(Ordering::SeqCst), 1, "the creator runs once");
+        assert_eq!(read_slot(&slot), Some(42));
+
+        // Once published, callers take the fast path without re-entering.
+        assert_eq!(make_caller().await, Ok(42));
+        assert_eq!(creations.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_creation_publishes_nothing_and_lets_the_next_caller_retry() {
+        let slot: Slot<u32> = Arc::new(Mutex::new(None));
+        let lock = tokio::sync::Mutex::new(());
+
+        let first = get_or_create_single_flight(
+            &lock,
+            || read_slot(&slot),
+            |value| publish_slot(&slot, value),
+            || async { Err::<u32, String>("open failed".to_string()) },
+        )
+        .await;
+        assert_eq!(first, Err("open failed".to_string()));
+        assert_eq!(read_slot(&slot), None, "a failed creation publishes nothing");
+
+        let second = get_or_create_single_flight(
+            &lock,
+            || read_slot(&slot),
+            |value| publish_slot(&slot, value),
+            || async { Ok::<u32, String>(7) },
+        )
+        .await;
+        assert_eq!(second, Ok(7), "the lock was released after the failure");
+        assert_eq!(read_slot(&slot), Some(7));
+    }
+
+    #[tokio::test]
+    async fn clearing_the_cell_allows_a_fresh_creation() {
+        // Logout calls `clear_shared_localstore`; the native store is
+        // per-account, so a `OnceCell` would keep serving the previous
+        // account's database to the next login.
+        async fn run(
+            slot: &Slot<u32>,
+            lock: &tokio::sync::Mutex<()>,
+            creations: &AtomicUsize,
+            value: u32,
+        ) -> u32 {
+            get_or_create_single_flight(
+                lock,
+                || read_slot(slot),
+                |v| publish_slot(slot, v),
+                || async move {
+                    creations.fetch_add(1, Ordering::SeqCst);
+                    Ok::<u32, String>(value)
+                },
+            )
+            .await
+            .unwrap()
+        }
+
+        let slot: Slot<u32> = Arc::new(Mutex::new(None));
+        let lock = tokio::sync::Mutex::new(());
+        let creations = AtomicUsize::new(0);
+
+        assert_eq!(run(&slot, &lock, &creations, 1).await, 1);
+        assert_eq!(run(&slot, &lock, &creations, 2).await, 1, "published value wins");
+        assert_eq!(creations.load(Ordering::SeqCst), 1);
+
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert_eq!(run(&slot, &lock, &creations, 2).await, 2, "cleared cell re-creates");
+        assert_eq!(creations.load(Ordering::SeqCst), 2);
+        assert_eq!(read_slot(&slot), Some(2));
     }
 }

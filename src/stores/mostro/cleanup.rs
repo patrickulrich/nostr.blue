@@ -87,12 +87,25 @@ const ORPHAN_INTERVAL_SECS: u64 = 30;
 /// this window if the solver directed a slash.
 const ADMIN_CANCEL_BOND_GRACE_SECS: i64 = 60;
 
+/// Singleton latch for [`run_all_cleanup_loops`]: `run_post_login_init`
+/// spawns it with `spawn_forever` on every login, and each spawn used to
+/// add another pair of cleanup loops.
+static CLEANUP_LOOPS_FLIGHT: crate::stores::payto_targets_cache::SingleFlight =
+    crate::stores::payto_targets_cache::SingleFlight::new();
+
 /// Run both cleanup loops forever. Designed for `spawn_forever`.
 ///
 /// Each loop runs on its own interval so a slow orphan sweep can't delay
-/// the terminal GC (and vice versa).
+/// the terminal GC (and vice versa). A call while the loops are already
+/// running returns at once: the guard lives in this future, so the latch is
+/// released only when the loops are dropped (never, unless the task is
+/// cancelled).
 #[allow(dead_code)]
 pub async fn run_all_cleanup_loops() {
+    let Some(_flight) = CLEANUP_LOOPS_FLIGHT.acquire() else {
+        log::debug!("mostro: cleanup loops already running; not starting another");
+        return;
+    };
     loop {
         let _ = tokio::join!(
             run_terminal_gc_once(),

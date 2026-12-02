@@ -1369,6 +1369,14 @@ pub async fn check_relay_health(relays: &[String]) -> (Vec<String>, Vec<String>)
     (healthy, unhealthy)
 }
 
+/// Singleton latch for [`start_background_trade_monitor`]: the post-login
+/// init awaits it, and a second login (or a re-run of the init) used to
+/// park a second handle over the first — the earlier relay subscription was
+/// orphaned. The guard is held from entry until the consumer task ends, so
+/// the monitor is single-instance across the whole session.
+static TRADE_MONITOR_FLIGHT: crate::stores::payto_targets_cache::SingleFlight =
+    crate::stores::payto_targets_cache::SingleFlight::new();
+
 /// Start a background subscription that monitors all active trades'
 /// GiftWraps.  Unlike the page-level subscriptions on the P2P home and
 /// trade-detail pages, this listener is **always active** (as long as the
@@ -1391,12 +1399,26 @@ pub async fn check_relay_health(relays: &[String]) -> (Vec<String>, Vec<String>)
 /// efficient event fan-out. The subscription handles are parked in a
 /// session slot ([`unregister_monitors`]) so logout can tear them down.
 ///
+/// A call while the monitor is already running returns at once (the
+/// `TRADE_MONITOR_FLIGHT` latch; the dispute monitor is started from
+/// here, so it is covered by the same latch).
+///
 /// Phase 1.6 (M5): also runs a one-shot backfill covering the 3-day window
 /// before the subscription starts, so events that arrived while the app was
 /// closed are processed. The backfill uses `.since(last_sync - 3 days)` on
 /// a `fetch_events` call (NOT a subscription) — see `backfill_filter`'s doc
 /// for the gift-wrap randomization rationale.
 pub async fn start_background_trade_monitor() {
+    // Every early `return` below drops `flight` and frees the slot; only the
+    // consumer task keeps it, for as long as it runs.
+    let Some(flight) = TRADE_MONITOR_FLIGHT.acquire() else {
+        log::debug!("mostro: trade monitor already running; not starting another");
+        return;
+    };
+    // Captured for the subscribe retry loop below: a logout or newer login
+    // retires this attempt, which must not keep the latch while retrying
+    // against a client that no longer exists.
+    let session = crate::stores::auth_store::session_generation();
     // Phase 1.6 (M5): one-shot backfill FIRST so historical events land
     // before the live subscription starts streaming new ones. The dedup
     // LRU prevents double-application when the live subscription sees the
@@ -1428,6 +1450,10 @@ pub async fn start_background_trade_monitor() {
             match client.subscribe(filter.clone()).await {
                 Ok(output) => break output.value,
                 Err(e) => {
+                    if !crate::stores::auth_store::session_current(session) {
+                        log::info!("mostro: trade monitor subscribe abandoned — session superseded");
+                        return;
+                    }
                     attempts += 1;
                     if attempts >= 3 {
                         log::error!(
@@ -1457,6 +1483,10 @@ pub async fn start_background_trade_monitor() {
     // task below never runs. Dropping it would leak the subscription.
     park_monitor_handle(&TRADE_MONITOR_HANDLE, trade_handle, "trade");
     dioxus::prelude::spawn(async move {
+        // Holds the single-flight slot for the life of the consumer. It is
+        // released when `unregister_monitors` (logout) closes the channel
+        // and this loop ends, so the next session can start its monitor.
+        let _flight = flight;
         // Dedup against the global LRU (`dedup::SEEN_EVENTS`) rather than a
         // local HashSet. This bounds memory across long sessions and shares
         // dedup state with the one-shot backfill path. The LRU is sized to

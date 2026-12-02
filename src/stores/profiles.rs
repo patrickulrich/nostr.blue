@@ -1489,13 +1489,27 @@ pub async fn sweep_profiles() {
     }
 }
 
+/// Singleton latch for [`start_profile_sweep`]: the sweep task is started
+/// from `warmup_profiles_from_network`, which every login re-runs, and each
+/// start used to stack one more loop.
+static PROFILE_SWEEP_FLIGHT: crate::stores::payto_targets_cache::SingleFlight =
+    crate::stores::payto_targets_cache::SingleFlight::new();
+
 /// Start the periodic profile sweep safety net. Called once from
 /// `warmup_profiles_from_network` after the initial metadata backfill.
 /// Schedule: eager at 5s/15s/30s, then every 120s. Uses `spawn_forever` so
 /// it survives route changes.
+///
+/// A second call while the sweep is running is a no-op (the guard travels
+/// into the task, so the latch is released if that task is ever dropped).
 pub fn start_profile_sweep() {
     use dioxus::prelude::spawn;
+    let Some(flight) = PROFILE_SWEEP_FLIGHT.acquire() else {
+        log::debug!("profile sweep already running; not starting another");
+        return;
+    };
     spawn(async move {
+        let _flight = flight;
         // Eager phase: catch profiles missed during the initial load.
         for delay in [5u64, 10, 15] {
             crate::platform::timer::sleep(Duration::from_secs(delay)).await;
