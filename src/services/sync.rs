@@ -71,13 +71,12 @@ pub fn use_sync_service() {
             } else if next_due_at.map(|due| now >= due).unwrap_or(true) {
                 Some("interval")
             } else {
-                {
-                    let mut state = sync_store::SYNC_SERVICE_STATE.write();
-                    state.next_scheduled_at = next_due_at;
-                    if matches!(state.phase, SyncPhase::Idle) {
-                        state.phase = SyncPhase::Waiting;
-                        state.waiting_reason = Some("Waiting for next scheduled sync".to_string());
-                    }
+                // Between syncs the 1 s poll lands here on every tick. A
+                // signal write notifies every subscriber even when nothing
+                // changed, so edit a snapshot and write only on change.
+                let mut next = sync_store::SYNC_SERVICE_STATE.peek().clone();
+                if apply_between_syncs_tick(&mut next, next_due_at) {
+                    *sync_store::SYNC_SERVICE_STATE.write() = next;
                 }
                 None
             };
@@ -409,11 +408,124 @@ fn mark_target_skipped(target: SyncTarget) {
     stats.send_failure_count = 0;
 }
 
+/// Fold one "between syncs" poll tick into `state`: publish the next due
+/// time, and move a service that has never run (`Idle`) to `Waiting`.
+/// Returns whether anything changed — the poll lands here once a second,
+/// and a signal write notifies every subscriber even for an identical
+/// value, so the caller writes only on `true`. A finished cycle's
+/// `Succeeded`/`Failed` phase is deliberately left as it is.
+fn apply_between_syncs_tick(
+    state: &mut sync_store::SyncServiceState,
+    next_due_at: Option<u64>,
+) -> bool {
+    let mut changed = false;
+    if state.next_scheduled_at != next_due_at {
+        state.next_scheduled_at = next_due_at;
+        changed = true;
+    }
+    if matches!(state.phase, SyncPhase::Idle) {
+        state.phase = SyncPhase::Waiting;
+        state.waiting_reason = Some("Waiting for next scheduled sync".to_string());
+        changed = true;
+    }
+    changed
+}
+
+/// Fold one waiting tick into `state` and return whether anything changed
+/// (same write-only-on-change contract as [`apply_between_syncs_tick`]):
+/// the waiting branches of the poll re-assert the same reason every second.
+fn apply_waiting_state(
+    state: &mut sync_store::SyncServiceState,
+    reason: &str,
+    next_due_at: Option<u64>,
+) -> bool {
+    let mut changed = false;
+    if state.phase != SyncPhase::Waiting {
+        state.phase = SyncPhase::Waiting;
+        changed = true;
+    }
+    if state.active_target.is_some() {
+        state.active_target = None;
+        changed = true;
+    }
+    if state.progress.is_some() {
+        state.progress = None;
+        changed = true;
+    }
+    if state.waiting_reason.as_deref() != Some(reason) {
+        state.waiting_reason = Some(reason.to_string());
+        changed = true;
+    }
+    if state.next_scheduled_at != next_due_at {
+        state.next_scheduled_at = next_due_at;
+        changed = true;
+    }
+    changed
+}
+
 fn set_waiting_state(reason: &str, next_due_at: Option<u64>) {
-    let mut state = sync_store::SYNC_SERVICE_STATE.write();
-    state.phase = SyncPhase::Waiting;
-    state.active_target = None;
-    state.progress = None;
-    state.waiting_reason = Some(reason.to_string());
-    state.next_scheduled_at = next_due_at;
+    let mut next = sync_store::SYNC_SERVICE_STATE.peek().clone();
+    if apply_waiting_state(&mut next, reason, next_due_at) {
+        *sync_store::SYNC_SERVICE_STATE.write() = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tick that lands every second between two syncs is a no-op once
+    /// the due time is published — the state must not be written (and the
+    /// settings page re-rendered) for an unchanged value.
+    #[test]
+    fn between_syncs_tick_reports_no_change_once_published() {
+        let mut state = sync_store::SyncServiceState {
+            phase: SyncPhase::Succeeded,
+            ..Default::default()
+        };
+        assert!(
+            apply_between_syncs_tick(&mut state, Some(1_000)),
+            "the first tick publishes the due time"
+        );
+        assert_eq!(state.next_scheduled_at, Some(1_000));
+        assert!(
+            !apply_between_syncs_tick(&mut state, Some(1_000)),
+            "a repeated tick with the same due time writes nothing"
+        );
+        // A finished cycle keeps its phase.
+        assert_eq!(state.phase, SyncPhase::Succeeded);
+    }
+
+    /// A never-run service is moved to `Waiting` exactly once.
+    #[test]
+    fn between_syncs_tick_moves_idle_to_waiting_once() {
+        let mut state = sync_store::SyncServiceState::default();
+        assert_eq!(state.phase, SyncPhase::Idle);
+        assert!(apply_between_syncs_tick(&mut state, None));
+        assert_eq!(state.phase, SyncPhase::Waiting);
+        assert_eq!(
+            state.waiting_reason.as_deref(),
+            Some("Waiting for next scheduled sync")
+        );
+        assert!(!apply_between_syncs_tick(&mut state, None));
+    }
+
+    /// Re-asserting the same waiting reason every second reports no change;
+    /// only a new reason or due time does.
+    #[test]
+    fn waiting_state_reports_change_only_for_new_values() {
+        let mut state = sync_store::SyncServiceState::default();
+        assert!(apply_waiting_state(&mut state, "Waiting for relay connection", None));
+        assert!(!apply_waiting_state(&mut state, "Waiting for relay connection", None));
+        assert!(apply_waiting_state(&mut state, "Waiting for relay connection", Some(5)));
+        assert!(apply_waiting_state(&mut state, "Disabled in settings", Some(5)));
+        assert!(!apply_waiting_state(&mut state, "Disabled in settings", Some(5)));
+        // A running cycle's target/progress are cleared by a waiting tick,
+        // once.
+        state.active_target = Some(SyncTarget::FollowingFeed);
+        state.progress = Some(SyncProgressState { current: 1, total: 2 });
+        assert!(apply_waiting_state(&mut state, "Disabled in settings", Some(5)));
+        assert!(state.active_target.is_none() && state.progress.is_none());
+        assert!(!apply_waiting_state(&mut state, "Disabled in settings", Some(5)));
+    }
 }

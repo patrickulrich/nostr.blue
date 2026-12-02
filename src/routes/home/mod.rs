@@ -3326,8 +3326,34 @@ pub fn Home(list: String) -> Element {
                 loop {
                     crate::platform::timer::sleep_ms(300).await;
                     ticks_since_flush += 1;
-                    let engaged = use_viewport_engagement::ENGAGED_IDS.read().clone();
-                    let script = r#"
+                    // Skip the DOM scan when it cannot yield an unengaged
+                    // id: nothing is rendered yet (pending/loading/error/
+                    // empty), or every loaded item was already collected.
+                    // It ran every 300 ms regardless — a `querySelectorAll`
+                    // plus a `getBoundingClientRect` per card, 3×/s, for an
+                    // idle feed. Exact because each card's `data-event-id`
+                    // is its item's own event id (`FeedListBody`).
+                    // Untracked peeks: a background loop subscribes to
+                    // nothing, and the `ENGAGED_IDS` borrow ends before the
+                    // `extend` write below.
+                    let skip_scan = {
+                        let engaged = use_viewport_engagement::ENGAGED_IDS.peek();
+                        match &*feed_state.peek() {
+                            DataState::Loaded(items) => {
+                                !items.is_empty()
+                                    && engaged.len() >= items.len()
+                                    && items.iter().all(|item| {
+                                        engaged.contains(&item.event().id.to_string())
+                                    })
+                            }
+                            _ => true,
+                        }
+                    };
+                    let unengaged: Vec<String> = if skip_scan {
+                        Vec::new()
+                    } else {
+                        let engaged = use_viewport_engagement::ENGAGED_IDS.read().clone();
+                        let script = r#"
                         const els = document.querySelectorAll('[data-event-id]');
                         const vh = window.innerHeight;
                         const results = [];
@@ -3340,18 +3366,19 @@ pub fn Home(list: String) -> Element {
                         }
                         return JSON.stringify(results);
                     "#;
-                    let result = match document::eval(script).await {
-                        Ok(v) => v.as_str().unwrap_or_default().to_string(),
-                        Err(_) => continue,
+                        let result = match document::eval(script).await {
+                            Ok(v) => v.as_str().unwrap_or_default().to_string(),
+                            Err(_) => continue,
+                        };
+                        let visible_ids: Vec<String> = match serde_json::from_str(&result) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        visible_ids
+                            .into_iter()
+                            .filter(|id| !engaged.contains(id))
+                            .collect()
                     };
-                    let visible_ids: Vec<String> = match serde_json::from_str(&result) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
-                    let unengaged: Vec<String> = visible_ids
-                        .into_iter()
-                        .filter(|id| !engaged.contains(id))
-                        .collect();
                     if !unengaged.is_empty() {
                         use_viewport_engagement::ENGAGED_IDS
                             .write()

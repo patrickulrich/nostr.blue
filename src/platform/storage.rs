@@ -78,17 +78,27 @@ pub fn set_string(key: &str, value: &str) -> Result<(), String> {
 ///
 /// On Android, uses JNI to call `context.getFilesDir()` since `dirs::data_dir()` returns `None`.
 /// On desktop, delegates to `dirs::data_dir()` with a fallback to the current directory.
+///
+/// Resolved once per process and cached: the directory cannot change while
+/// the app runs, and on Android every call re-attached the calling thread
+/// to the JVM and issued two JNI method calls — a dozen call sites, some
+/// on per-download paths.
 #[cfg(feature = "native")]
 pub fn data_dir() -> std::path::PathBuf {
-    #[cfg(all(target_os = "android", feature = "mobile_platform"))]
-    {
-        get_android_files_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("/data/data/dev.dioxus.main/files"))
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        dirs::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."))
-    }
+    static DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DATA_DIR
+        .get_or_init(|| {
+            #[cfg(all(target_os = "android", feature = "mobile_platform"))]
+            {
+                get_android_files_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("/data/data/dev.dioxus.main/files"))
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                dirs::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."))
+            }
+        })
+        .clone()
 }
 
 #[cfg(all(target_os = "android", feature = "mobile_platform"))]
