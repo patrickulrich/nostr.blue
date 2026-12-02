@@ -153,3 +153,108 @@ except a revert, so the tag is **not** in this batch. To land it:
 3. Ship it first as a response header on the preview deployment
    (`Content-Security-Policy-Report-Only`) to collect violations, then as
    the meta tag once a release has passed without reports.
+
+## B6 — how far the crash class was verified
+
+* The plan asks for a release-mode desktop smoke. The release build of the
+  batch tip (`cargo build --release --no-default-features --features
+  desktop`: LTO, `panic = "abort"`) completes; the GUI binary was **not
+  launched** — a window opening from an unattended agent is not a
+  reasonable smoke test to run unasked. `cargo run --release
+  --no-default-features --features desktop` is the remaining step.
+* `InteractionStreamHandle`: the plan says "remove `Clone` and fix the
+  five call sites"; there were eight (three more in `routes/home/mod.rs`).
+  The struct no longer derives `Clone`; the task lives in a shared slot
+  and every call site `take()`s the handle.
+* `use_drop` audit: the plan names two hooks; the audit found 33 sites, of
+  which nine spawned scope-bound (never polled). All nine now use
+  `spawn_forever_catch_unwind`.
+* P5: `WsSubscription::drop` unsubscribes *its* subscription and closes the
+  mint's socket only when its last subscription goes — a mint-wide
+  `close_connection` from `Drop` would have killed concurrent same-mint
+  subscriptions (proof-state watch + melt quote). `#![allow(dead_code)]`
+  stays in `ws.rs`: `cashu/mod.rs` re-exports the zero-caller
+  `mint_supports_websocket`, and the native stubs never construct a handle.
+* P1 uses an async mutex, not a `OnceCell`: the store is per-account and
+  must be re-creatable after logout, which a `OnceCell` forbids.
+* P10(b): the drain loop in `nostr_client/mod.rs` still does
+  `mem::take`/`mem::swap`; `UnknownIds` is now a handle onto a shared
+  `Arc<Mutex<Core>>`, which makes that code inert by construction instead
+  of editing the caller. Its `client` parameter is now unused.
+* Landed by the integrator after the sub-agent's report:
+  `publish_queue/persistence.rs` held `SHARED_LOCALSTORE.read()` across its
+  awaits — the same "already borrowed" class as P1.
+
+## B7 — the Android bridge cannot be exercised in this environment
+
+* No device or emulator here. The JNI changes compile and lint on the
+  `mobile` and `playstore` targets, and their pure parts are unit-tested on
+  the host (12 tests under `--features mobile`); nothing ran against a JVM,
+  and the Kotlin side (`android/MainActivity.kt`) is untouched.
+* **JNI-nonce is staged, not closed.** `RESPONSE_NONCE_SUPPORTED = false`
+  in `platform/android_signer.rs`: the nonce is generated and validated in
+  Rust but not sent, and a response without one is accepted — the
+  stale-response misdelivery remains possible until `MainActivity.kt` gets
+  nonce-aware `launch*Intent` overloads (`putExtra("nb_nonce", nonce)`), a
+  `pollOperationNonce(context): String?`, and stores the nonce of the
+  request each result answers (robustly: `startActivityForResult` keyed to
+  the nonce, echoed from `onActivityResult`). Flip the constant in the same
+  change.
+* `Nip55Signer::request_public_key` (called from `auth_store.rs` on the UI
+  task) is still a synchronous IPC call; making it async needs an `.await`
+  at that call site.
+* Other JNI modules (`platform/pip.rs`, `android_health.rs`,
+  `android_media.rs`, `cloud_backup/android.rs`,
+  `nests_audio/android.rs`) still swallow JNI errors without clearing a
+  pending exception; they can call `platform::mobile::clear_pending_exception`.
+* Audio: the SPSC ring, the publish-start ordering and task replacement
+  are unit-tested on the host (including a two-thread, two-million-sample
+  in-order run); the cpal/moq/opus glue was reviewed, not run on a desktop
+  audio device.
+
+## B8 — deviations
+
+* **M4 placement.** The registry runs after `clear_auth()` and after the
+  publish-queue drain, not before `set_read_only` as the plan draws it: the
+  relay admission policy (`services/admission_policy.rs`) reads
+  `USER_RELAY_METADATA`/`INDEXER_RELAYS`/`BLOCKED_RELAYS` while a signer is
+  attached, and clearing them mid-drain would refuse NIP-42 AUTH on the
+  user's own write relays. The wallet signals and the per-pubkey cache
+  deletes therefore clear after the drain instead of before (safe: nothing
+  in between reads them, and the drain's web queue persistence now sees the
+  localstore).
+* **M4 scope, deliberately out of the registry.** The publish queue's
+  in-memory state — `PUBLISH_QUEUE` keeps the previous account's pending
+  signed events across logout (`load_from_storage` merges and
+  `process_once` has no account filter), so the next session can deliver
+  them. Not reset because pending events may be the only copy (web
+  persistence no-ops without the wallet localstore) and the `Undelivered`
+  notice is pushed after the drain; an owner decision. The logout-only
+  steps (`mostro::reset_all`, stories, radio favorites, shop/dms/search
+  caches, the NIP-78 settings/sidebar signals, `GOOGLE_BACKUP_STATE`,
+  `PASSWORD_PROMPT`, the `user_prefs` load-state signals) stay in
+  `logout`.
+* **M4 found a cross-account bug the plan does not list.**
+  `nip65::OWN_LIST_APPLIED_AT` was never reset, so after an account switch
+  the next account's NIP-51 lists were skipped as stale whenever they were
+  older than the previous account's. The registry resets it.
+* **M1 `PROFILE_QUEUE_VERSION`** only pays off once the app-shell drain
+  keys on it (`routes/mod.rs`), which also means `queue_profile_request`
+  must stop bumping the cache-content version — done; the plan leaves that
+  bump in place.
+* **M1 home engagement.** "Skip when `ENGAGED_IDS` is empty" would deadlock:
+  that loop is the set's only producer and it is empty at boot. The eval is
+  skipped when nothing rendered can yield work (nothing rendered, or every
+  loaded item already engaged).
+* **M2 `ndb/worker.rs`**: there is no `NdbRequest` wake variant to extend
+  (`commands.rs`), so a bridge thread forwards ingestion wakes; the 50 ms
+  heartbeat stays (idle wake-ups still occur at 20 Hz but do no work).
+* **M2 MPRIS**: `player/mod.rs`'s command handling was already gated on
+  `is_playing`; only the position publish was not.
+* **M3**: eviction is per-item *deletes*, not `put_lru_entry` loops — the
+  batch added is a batched delete over both stores.
+* **M5 clippy ratchet: no entry activated** — every remaining entry still
+  has raw sites outside the allowlisted modules; `clippy.toml` lists them
+  (file:line) for the owners. `publish_queue` and
+  `hooks/use_relay_subscription` are named in the old header but carry no
+  allow attribute.
