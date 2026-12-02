@@ -118,13 +118,12 @@ pub fn CommunityViewer(naddr: String) -> Element {
         if let Some(comm) = community.read().as_ref() {
             let community_clone = comm.clone();
             loading_posts.set(true);
-            if let Some(handle) = interaction_stream_handle.peek().clone() {
+            if let Some(handle) = interaction_stream_handle.write().take() {
                 spawn(async move {
                     log::info!("Cleaning up interaction stream due to refresh");
                     handle.unsubscribe().await;
                 });
             }
-            interaction_stream_handle.set(None);
             spawn(async move {
                 match fetch_community_posts(&community_clone, 50, false, None).await {
                     Ok(community_posts) => {

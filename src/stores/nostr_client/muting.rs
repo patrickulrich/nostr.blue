@@ -381,8 +381,13 @@ pub async fn report_post(
     // BUD-09: fan the signed report out to every configured Blossom server.
     if !blob_hashes.is_empty() {
         let report_event = event.clone();
+        // Snapshot the server list BEFORE spawning: `get_servers` reads a
+        // GlobalSignal, and a detached task (`spawn_local` / `tokio::spawn`)
+        // runs outside the Dioxus runtime — a GlobalSignal read there panics
+        // ("Must be called from inside a Dioxus runtime"). The closure below
+        // must only touch plain values.
+        let servers = crate::stores::media::blossom_store::get_servers();
         crate::platform::spawn::spawn_detached(async move {
-            let servers = crate::stores::media::blossom_store::get_servers();
             for server in servers {
                 let Ok(url) = nostr::types::Url::parse(&server) else {
                     continue;

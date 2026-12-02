@@ -70,17 +70,17 @@ pub fn use_unsaved_changes(content_hash: Memo<u64>) -> UseUnsavedChanges {
     let mut is_dirty = use_signal(|| false);
     let mut last_saved_hash = use_signal(|| None::<u64>);
     use_effect(move || {
+        // `content_hash` is the effect's one real dependency (tracked read).
+        // `last_saved_hash` is read UNTRACKED: the effect writes it on the
+        // first run, and a tracked read would subscribe the effect to the
+        // signal it writes — a redundant re-run on every baseline change.
         let current = *content_hash.read();
-        let saved_hash = *last_saved_hash.read();
-        match saved_hash {
-            Some(saved) => {
-                is_dirty.set(current != saved);
-            }
-            None => {
-                last_saved_hash.set(Some(current));
-                is_dirty.set(false);
-            }
+        let previous = *last_saved_hash.peek();
+        let (saved_hash, dirty) = dirty_transition(current, previous);
+        if previous != saved_hash {
+            last_saved_hash.set(saved_hash);
         }
+        is_dirty.set(dirty);
     });
     #[cfg(feature = "web")]
     {
@@ -90,7 +90,10 @@ pub fn use_unsaved_changes(content_hash: Memo<u64>) -> UseUnsavedChanges {
             // new one. Currently a no-op on first run (prev == 0), but if a
             // future edit makes this effect reactive, this prevents the prior
             // Closure from being dropped while JS still holds its function ref.
-            let prev = *closure_id.read();
+            // `closure_id` is read UNTRACKED (`peek`): this effect writes the
+            // signal on the next line, so a tracked read would subscribe the
+            // effect to its own output and re-register the handler forever.
+            let prev = *closure_id.peek();
             if prev != 0 {
                 unregister_beforeunload_id(prev);
             }
@@ -105,6 +108,22 @@ pub fn use_unsaved_changes(content_hash: Memo<u64>) -> UseUnsavedChanges {
     UseUnsavedChanges {
         is_dirty,
         last_saved_hash,
+    }
+}
+
+/// Result of [`dirty_transition`]: the saved baseline to store (always
+/// `Some` — the first observed hash becomes the baseline) and the dirty flag.
+type DirtyState = (Option<u64>, bool);
+
+/// Pure dirty-state transition for [`use_unsaved_changes`].
+///
+/// The first hash ever observed becomes the saved baseline (clean). From then
+/// on the baseline is kept as-is and the content is dirty exactly when its
+/// hash differs from the baseline.
+fn dirty_transition(current_hash: u64, saved_hash: Option<u64>) -> DirtyState {
+    match saved_hash {
+        Some(saved) => (Some(saved), current_hash != saved),
+        None => (Some(current_hash), false),
     }
 }
 /// Calculate hash for arbitrary content
@@ -244,5 +263,21 @@ mod tests {
         let hash3 = calculate_multi_hash(&["a", "b", "d"]);
         assert_eq!(hash1, hash2);
         assert_ne!(hash1, hash3);
+    }
+
+    /// First observed hash becomes the baseline and the form is clean.
+    #[test]
+    fn test_dirty_transition_first_run_adopts_baseline() {
+        assert_eq!(dirty_transition(42, None), (Some(42), false));
+    }
+
+    /// Once a baseline exists it never moves (only an explicit save does),
+    /// and the dirty flag tracks equality with it.
+    #[test]
+    fn test_dirty_transition_keeps_baseline_and_tracks_changes() {
+        assert_eq!(dirty_transition(42, Some(42)), (Some(42), false));
+        assert_eq!(dirty_transition(43, Some(42)), (Some(42), true));
+        // Editing back to the saved content is clean again.
+        assert_eq!(dirty_transition(42, Some(42)), (Some(42), false));
     }
 }

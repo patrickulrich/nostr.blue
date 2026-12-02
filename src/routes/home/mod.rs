@@ -2083,14 +2083,13 @@ pub fn Home(list: String) -> Element {
                 ).await;
             });
         }
-        if let Some(handle) = interaction_stream_handle.peek().clone() {
+        if let Some(handle) = interaction_stream_handle.write().take() {
             let reason = reload_reason;
             spawn(async move {
                 log::info!("Cleaning up interaction stream due to {reason}");
                 handle.unsubscribe().await;
             });
         }
-        interaction_stream_handle.set(None);
         pending_posts.set(Vec::new());
         crate::hooks::use_viewport_engagement::clear_engaged();
         // Only reset the realtime flag when this cleanup actually tore
@@ -2451,13 +2450,12 @@ pub fn Home(list: String) -> Element {
                 ).await;
             });
         }
-        if let Some(handle) = interaction_stream_handle.peek().clone() {
+        if let Some(handle) = interaction_stream_handle.write().take() {
             spawn(async move {
                 log::info!("Cleaning up interaction stream due to feed type change");
                 handle.unsubscribe().await;
             });
         }
-        interaction_stream_handle.set(None);
         if let Some(sub_id) = relay_feed_sub_id.peek().clone() {
             let ephemeral_urls = relay_feed_ephemeral_urls.peek().clone();
             spawn(async move {
@@ -2868,6 +2866,39 @@ pub fn Home(list: String) -> Element {
                 let rt_token_inner = rt_token;
                 crate::platform::spawn::spawn_catch_unwind("home_follows", async move {
                     let mut notifications = client_for_listener.notifications();
+
+                    // Native: register the nostrdb-backed following-feed
+                    // subscription BEFORE the listener loop. The loop only
+                    // exits once this task is stale or the stream ends, so
+                    // anything placed after it either never runs or runs with
+                    // retiring parameters. Stale-gated like the loop's first
+                    // check: a superseded task must not install its filters.
+                    #[cfg(feature = "native")]
+                    if !rt_stale_inner.is_stale(rt_token_inner) {
+                        let ndb_authors: Vec<PublicKey> = contacts
+                            .iter()
+                            .filter_map(|c| PublicKey::parse(c).ok())
+                            .collect();
+                        let ndb_filter = Filter::new()
+                            .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Comment])
+                            .authors(ndb_authors)
+                            .since(since_timestamp)
+                            .limit(0);
+                        let filter_jsons = crate::stores::ndb::queries::sdk_filters_to_ndb_jsons(
+                            &[ndb_filter],
+                        );
+                        if let Err(e) = crate::stores::ndb::subscriptions::subscribe(
+                            crate::stores::ndb::subscriptions::SubKey::FollowingFeed,
+                            filter_jsons,
+                        )
+                        .await
+                        {
+                            log::warn!("NDB subscription failed: {}", e);
+                        } else {
+                            log::info!("NDB subscription active for following feed");
+                        }
+                    }
+
                     loop {
                         if rt_stale_inner.is_stale(rt_token_inner) {
                             break;
@@ -2954,28 +2985,6 @@ pub fn Home(list: String) -> Element {
                                     );
                                 }
                             }
-                }
-            }
-
-            #[cfg(feature = "native")]
-            {
-                let ndb_authors: Vec<PublicKey> = contacts
-                    .iter()
-                    .filter_map(|c| PublicKey::parse(c).ok())
-                    .collect();
-                let ndb_filter = Filter::new()
-                    .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Comment])
-                    .authors(ndb_authors)
-                    .since(since_timestamp)
-                    .limit(0);
-                let filter_jsons = crate::stores::ndb::queries::sdk_filters_to_ndb_jsons(&[ndb_filter]);
-                if let Err(e) = crate::stores::ndb::subscriptions::subscribe(
-                    crate::stores::ndb::subscriptions::SubKey::FollowingFeed,
-                    filter_jsons,
-                ).await {
-                    log::warn!("NDB subscription failed: {}", e);
-                } else {
-                    log::info!("NDB subscription active for following feed");
                 }
             }
         });
@@ -3246,7 +3255,7 @@ pub fn Home(list: String) -> Element {
                 .await;
             });
         }
-        if let Some(handle) = interaction_stream_handle.peek().clone() {
+        if let Some(handle) = interaction_stream_handle.write().take() {
             crate::platform::spawn::spawn_forever_catch_unwind("home_unmount", async move {
                 log::info!("Cleaning up interaction stream on unmount");
                 handle.unsubscribe().await;

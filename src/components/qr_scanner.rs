@@ -382,6 +382,9 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
 
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
+        // The live `getUserMedia` stream, so teardown can stop its tracks
+        // without a DOM lookup (see the `use_drop` below).
+        let mut camera_stream: Signal<Option<web_sys::MediaStream>> = use_signal(|| None);
         use_effect(move || {
             let on_scan = props.on_scan;
             spawn(async move {
@@ -389,6 +392,7 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
                     &mut status,
                     &mut progress,
                     &mut done,
+                    &mut camera_stream,
                     on_scan,
                 )
                 .await
@@ -396,6 +400,31 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
                     live_error.set(Some(e));
                 }
             });
+        });
+        // Unmounting without the Close button (navigation, a parent closing
+        // the overlay, …) cancels the scope-bound scan task mid-loop, so its
+        // own teardown never runs and the camera stays on. Stop it here.
+        // Spawned on the ROOT scope via `spawn_forever_catch_unwind`: a
+        // scope-bound `spawn` inside `use_drop` is dropped before it is ever
+        // polled. The stream is snapshotted BEFORE spawning — by the time the
+        // task runs the `<video>` element is already gone from the DOM, so
+        // `stop_camera`'s element lookup alone would find nothing to stop.
+        use_drop(move || {
+            let stream = (*camera_stream.peek()).clone();
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "qr_live_scanner_stop_camera",
+                async move {
+                    use wasm_bindgen::JsCast;
+                    if let Some(stream) = stream {
+                        for track in stream.get_tracks() {
+                            if let Ok(track) = track.dyn_into::<web_sys::MediaStreamTrack>() {
+                                track.stop();
+                            }
+                        }
+                    }
+                    stop_camera();
+                },
+            );
         });
 
         rsx! {
@@ -465,6 +494,23 @@ pub fn QrLiveScanner(props: QrLiveScannerProps) -> Element {
             });
         }
         let close_handle = scan_handle;
+        // Unmounting without the Close button cancels the scope-bound scan
+        // task; the JS loop's `stop` flag is only set by a `"stop"` message,
+        // so without this the capture loop (and the camera) would run
+        // forever. Root-scoped spawn — a scope-bound `spawn` inside `use_drop`
+        // is never polled. The handle is snapshotted before spawning so the
+        // channel stays alive for the send.
+        use_drop(move || {
+            let handle = *scan_handle.peek();
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "qr_live_scanner_stop_camera",
+                async move {
+                    if let Some(handle) = handle {
+                        let _ = handle.send("stop");
+                    }
+                },
+            );
+        });
         rsx! {
             div {
                 class: "fixed inset-0 bg-black/80 z-50 flex flex-col items-center justify-center p-4 gap-3",
@@ -560,6 +606,7 @@ async fn run_live_scan(
     status: &mut Signal<String>,
     progress: &mut Signal<Option<(usize, Option<usize>)>>,
     done: &mut Signal<bool>,
+    camera_stream: &mut Signal<Option<web_sys::MediaStream>>,
     on_scan: EventHandler<String>,
 ) -> Result<(), String> {
     use wasm_bindgen::JsCast;
@@ -601,6 +648,9 @@ async fn run_live_scan(
             .await
             .map_err(|e| format!("camera permission denied or unavailable: {e:?}"))?,
     );
+    // Hand the stream to the component so its `use_drop` can stop the tracks
+    // even if this task is cancelled before its own teardown (below) runs.
+    camera_stream.set(Some(stream.clone()));
     video.set_src_object(Some(&stream));
     if let Ok(play_promise) = video.play() {
         // play() resolves once playback starts; a rejection (e.g. autoplay

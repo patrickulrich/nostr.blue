@@ -971,12 +971,21 @@ fn Layout() -> Element {
         sidebar_visible.len(),
         sidebar_slot_count,
     );
-    use_effect(move || {
-        let max_page = sidebar_total_pages.saturating_sub(1);
-        if *sidebar_page.read() > max_page {
-            *sidebar_page.write() = max_page;
-        }
-    });
+    // `sidebar_total_pages` is a render-time value: the component re-renders
+    // when the item list, slot count or auth state change (all read tracked
+    // above), but an effect only re-runs when a signal it READS changes —
+    // so a plain capture would leave the clamp keyed on `sidebar_page`
+    // alone. `use_reactive` turns the page count into a tracked dependency,
+    // and the clamp now also fires when the page count shrinks.
+    use_effect(use_reactive(
+        &sidebar_total_pages,
+        move |total_pages: usize| {
+            let max_page = total_pages.saturating_sub(1);
+            if *sidebar_page.read() > max_page {
+                *sidebar_page.write() = max_page;
+            }
+        },
+    ));
 
     // Drain PROFILE_REQUEST_QUEUE whenever a NoteCard enqueues a missing
     // pubkey. The `PROFILE_CACHE_VERSION` read both subscribes this effect to
@@ -1007,11 +1016,25 @@ fn Layout() -> Element {
     let current_route = use_route::<Route>();
     let navigator = navigator();
     let mut previous_route_key: Signal<Option<String>> = use_signal(|| None);
-    {
-        let route = current_route.clone();
-        use_effect(move || {
-            let route = route.clone();
-            let prev_key = previous_route_key.read().clone();
+    // One route-keyed effect does both halves of scroll restoration, in
+    // order, on every navigation:
+    //   1. save the scroll position of the route being left (`prev_key`),
+    //   2. apply the saved position of the route being entered (0 on a
+    //      forward navigation),
+    //   3. record the entered route as the new "previous" key.
+    // The key is derived from `use_route` at render time (that read is what
+    // re-renders `Layout` on navigation) and fed through `use_reactive` so
+    // the effect re-runs whenever the route changes. `previous_route_key` is
+    // read UNTRACKED (`peek`): a tracked read would subscribe the effect to
+    // the signal it writes in step 3 and spin. Previously this was two
+    // effects — the writer had no tracked dependency at all, so after the
+    // first mount neither half ran on navigation.
+    let current_route_key = format!("{:?}", current_route);
+    use_effect(use_reactive(
+        &current_route_key,
+        move |route_key: String| {
+            let prev_key = (*previous_route_key.peek()).clone();
+            previous_route_key.set(Some(route_key.clone()));
             spawn(async move {
                 if let Some(pk) = prev_key {
                     let y = crate::stores::ui::scroll_restore::get_tracked_scroll_y().await;
@@ -1020,7 +1043,6 @@ fn Layout() -> Element {
                     }
                 }
                 if crate::stores::ui::scroll_restore::was_popstate_nav().await {
-                    let route_key = format!("{:?}", route);
                     let target =
                         crate::stores::ui::scroll_restore::get_scroll(&route_key).unwrap_or(0.0);
                     *crate::stores::ui::scroll_restore::PENDING_SCROLL_TARGET.write() = Some(target);
@@ -1032,15 +1054,8 @@ fn Layout() -> Element {
                 crate::platform::timer::sleep_ms(100).await;
                 crate::stores::ui::scroll_restore::clear_popstate_flag().await;
             });
-        });
-    }
-    {
-        let route = current_route.clone();
-        use_effect(move || {
-            let key = format!("{:?}", route);
-            *previous_route_key.write() = Some(key);
-        });
-    }
+        },
+    ));
     #[cfg(feature = "mobile_platform")]
     let _android_back_poller = use_future(move || async move {
         let mut last_seen = 0;

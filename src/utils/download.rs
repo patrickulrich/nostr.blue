@@ -201,8 +201,29 @@ pub fn download_blob(filename: &str, content: &str, mime_type: &str) {
         click_fn.call0(&a).ok();
     }
 
-    // Clean up
-    revoke_object_url(&url);
+    // Clean up — deferred, see `revoke_object_url_later`.
+    revoke_object_url_later(url);
+}
+
+/// How long a blob URL outlives the `click()` that starts its download.
+///
+/// The browser begins the download asynchronously after the anchor click;
+/// revoking the URL in the same tick tears the blob down before the fetch
+/// starts, so the download silently never happens.
+#[cfg(feature = "web")]
+pub(crate) const OBJECT_URL_REVOKE_DELAY_MS: u32 = 1_000;
+
+/// Revoke a blob object URL once the download it feeds has had time to
+/// start (see [`OBJECT_URL_REVOKE_DELAY_MS`]).
+///
+/// The `Timeout` is forgotten on purpose: its `Drop` cancels the callback,
+/// so keeping it would defeat the deferral.
+#[cfg(feature = "web")]
+pub(crate) fn revoke_object_url_later(url: String) {
+    gloo_timers::callback::Timeout::new(OBJECT_URL_REVOKE_DELAY_MS, move || {
+        web_sys::Url::revoke_object_url(&url).ok();
+    })
+    .forget();
 }
 
 /// Open print dialog for PDF export
@@ -267,5 +288,19 @@ mod tests {
     fn test_title_added() {
         let result = asciidoc_to_markdown("My Wiki Page", "Some content here");
         assert!(result.starts_with("# My Wiki Page\n\n"));
+    }
+
+    /// The revoke delay must be long enough for the browser to start the
+    /// download (so never zero / same-tick) and short enough that blob
+    /// memory is actually reclaimed.
+    /// Compile-time-checked invariants (const block): clippy's
+    /// assertions_on_constants — fails the build, not just the test.
+    #[cfg(feature = "web")]
+    #[test]
+    fn test_object_url_revoke_delay_is_deferred_but_bounded() {
+        const {
+            assert!(OBJECT_URL_REVOKE_DELAY_MS >= 500);
+            assert!(OBJECT_URL_REVOKE_DELAY_MS <= 5_000);
+        }
     }
 }

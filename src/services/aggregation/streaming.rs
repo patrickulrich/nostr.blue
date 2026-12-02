@@ -13,12 +13,40 @@ use nostr::prelude::{
 use nostr_sdk::client::ClientNotification;
 use std::collections::{HashMap, HashSet};
 
-/// Subscription handle for cleanup
-#[derive(Clone, Debug)]
+/// Cancellation slot shared by every clone of an
+/// [`InteractionStreamHandle`]. Holds the stream task until something
+/// explicitly cancels it.
+#[derive(Debug)]
+struct TaskSlot(std::sync::Mutex<Option<dioxus::dioxus_core::Task>>);
+
+impl TaskSlot {
+    fn new(task: dioxus::dioxus_core::Task) -> Self {
+        Self(std::sync::Mutex::new(Some(task)))
+    }
+
+    fn cancel(&self) {
+        let mut guard = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(task) = guard.take() {
+            task.cancel();
+        }
+    }
+}
+
+/// Subscription handle for cleanup.
+///
+/// The task is cancelled by [`unsubscribe`](InteractionStreamHandle::unsubscribe)
+/// or when the **last** handle goes away — never by an intermediate clone
+/// being dropped. The handle is routinely cloned out of the signal that
+/// holds it (`peek().clone()` → spawn `unsubscribe` → `set(None)`), and with
+/// a per-handle `Drop` that `set(None)` cancelled the task a tick before the
+/// copy could run its relay-side unsubscribe. Clones share one
+/// [`TaskSlot`]; the drop below checks whether any other handle still holds
+/// it before cancelling.
+#[derive(Debug)]
 pub struct InteractionStreamHandle {
     pub subscription_id: SubscriptionId,
-    /// Task handle for cancellation (Dioxus pattern)
-    task: Option<dioxus::dioxus_core::Task>,
+    /// Task handle for cancellation (Dioxus pattern), shared with all clones.
+    task: Option<std::rc::Rc<TaskSlot>>,
 }
 
 /// Post-partition stream-delta recorder (R4 review). Receives
@@ -37,8 +65,13 @@ pub type StreamDeltaRecorder = std::sync::Arc<dyn Fn(&str, InteractionCounts)>;
 
 impl Drop for InteractionStreamHandle {
     fn drop(&mut self) {
-        if let Some(task) = self.task.as_ref() {
-            task.cancel();
+        let Some(slot) = self.task.take() else {
+            return;
+        };
+        // `slot` is the reference this handle held; every other live handle
+        // holds one more. Cancel only when this was the last.
+        if std::rc::Rc::strong_count(&slot) == 1 {
+            slot.cancel();
         }
     }
 }
@@ -47,8 +80,8 @@ impl InteractionStreamHandle {
     /// Cancel the background notification handler and unsubscribe
     /// nostr-sdk pattern: graceful shutdown via signal, then cleanup
     pub async fn unsubscribe(mut self) {
-        if let Some(task) = self.task.take() {
-            task.cancel();
+        if let Some(slot) = self.task.take() {
+            slot.cancel();
             log::debug!(
                 "Cancelled interaction stream task for {:?}",
                 self.subscription_id
@@ -491,7 +524,7 @@ pub async fn stream_interaction_counts_since(
     });
     Ok(InteractionStreamHandle {
         subscription_id,
-        task: Some(task),
+        task: Some(std::rc::Rc::new(TaskSlot::new(task))),
     })
 }
 
