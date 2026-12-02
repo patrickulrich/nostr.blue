@@ -49,6 +49,7 @@ pub use ui::sync_store;
 pub use ui::theme_store;
 
 pub mod chess;
+pub mod account_reset;
 pub mod auth_store;
 pub mod bible_store;
 pub mod quran_store;

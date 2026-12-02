@@ -392,6 +392,17 @@ pub fn dismiss_pinned_error() {
     *PINNED_SYNC_STATUS.write() = PinnedSyncStatus::Idle;
 }
 
+/// Reset the in-memory list for the logout registry
+/// (`stores::account_reset`): the optimistic signal, the sync status and the
+/// failed deltas — a change that failed for the account being logged out
+/// must not be retried, and so published, under the next account's key. The
+/// kind-10001 event on the relays is untouched; the next login reloads it.
+pub fn reset_pinned_notes() {
+    *PINNED_EVENTS.peek().data().write() = Vec::new();
+    *PINNED_SYNC_STATUS.write() = PinnedSyncStatus::Idle;
+    failed_deltas().clear();
+}
+
 /// Get the total number of pinned notes
 #[allow(dead_code)]
 pub fn get_pinned_count() -> usize {

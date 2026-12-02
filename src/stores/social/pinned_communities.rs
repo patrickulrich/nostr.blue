@@ -418,6 +418,17 @@ pub fn dismiss_pinned_communities_error() {
     *PINNED_COMMUNITIES_SYNC_STATUS.write() = PinnedCommunitiesSyncStatus::Idle;
 }
 
+/// Reset the in-memory list for the logout registry
+/// (`stores::account_reset`): the optimistic signal, the sync status and the
+/// failed deltas — a change that failed for the account being logged out
+/// must not be retried, and so published, under the next account's key. The
+/// kind-10004 event on the relays is untouched; the next login reloads it.
+pub fn reset_pinned_communities() {
+    *PINNED_COMMUNITIES.peek().data().write() = Vec::new();
+    *PINNED_COMMUNITIES_SYNC_STATUS.write() = PinnedCommunitiesSyncStatus::Idle;
+    failed_deltas().clear();
+}
+
 /// Get the total number of pinned communities
 #[allow(dead_code)]
 pub fn get_pinned_communities_count() -> usize {

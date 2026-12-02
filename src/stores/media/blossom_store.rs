@@ -1226,6 +1226,20 @@ pub fn set_servers(servers: Vec<String>) {
         current.extend(servers);
     }
 }
+/// Drop every in-memory, account-scoped piece of Blossom state for the
+/// logout registry (`stores::account_reset`): the user's kind-10063 server
+/// list (back to the default server), the "loaded" flag and the media
+/// listing. Nothing persistent is touched — the device-local server cache is
+/// deleted by `logout` and the published list stays on the relays; the next
+/// login re-fetches both.
+pub fn clear_in_memory_state() {
+    *BLOSSOM_SERVERS.peek().data().write() = vec![DEFAULT_SERVER.to_string()];
+    *SERVERS_LOADED.write() = false;
+    MEDIA_ITEMS.with_mut(|items| items.clear());
+    *MEDIA_LOADING.write() = false;
+    *MEDIA_ERROR.write() = None;
+    *LAST_FETCH_TIME.write() = 0;
+}
 /// Publish user's Blossom servers as kind 10063 (NIP-B7)
 pub async fn publish_user_servers() -> Result<String, String> {
     let _client = nostr_client::get_client().ok_or("Client not initialized")?;

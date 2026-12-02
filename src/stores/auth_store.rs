@@ -1545,6 +1545,9 @@ pub fn is_google_backup_user() -> bool {
 /// keep the user signed in and surface the failure.
 pub async fn logout() -> Result<(), String> {
     log::info!("Logging out...");
+    // Captured up front: the account-state registry (called after
+    // `clear_auth` below) needs the pubkey for its per-pubkey cache deletes.
+    let account = AUTH_STATE.read().pubkey.clone();
     let ai_chat_account_key = crate::stores::ai_chat_store::current_account_key();
     crate::stores::ai_chat_store::clear_chat_state(&ai_chat_account_key)
         .await
@@ -1573,39 +1576,13 @@ pub async fn logout() -> Result<(), String> {
     // must not be published under the next account's key.
     crate::stores::user_prefs::sidecar::flush_all().await;
     crate::stores::user_prefs::save::discard_pending();
-    #[cfg(feature = "cashu")]
-    crate::stores::cashu_cdk_bridge::clear_multi_wallet();
     crate::stores::shop_store::clear_caches();
     crate::stores::dms::clear_caches();
     crate::stores::ui::search_results_cache::invalidate_all();
     crate::stores::shop_store::reset_orders_loaded_flag();
-    #[cfg(feature = "cashu")]
-    {
-        crate::stores::cashu::internal::clear_seed_cache();
-        crate::stores::cashu::internal::clear_nip44_decrypt_cache();
-        // Reset every wallet signal (tokens, history, locks, pending ops and
-        // the shared localstore) so the next account starts from a clean
-        // wallet instead of the previous one's in-memory state.
-        crate::stores::cashu::signals::reset_wallet_state();
-    }
     spawn(async move {
         crate::services::search_relays::invalidate_search_relay_cache().await;
     });
-    // Clear per-pubkey caches before we lose the pubkey reference.
-    if let Some(ref pk) = AUTH_STATE.read().pubkey {
-        let cashu_cache_key = format!("cashu_terms_accepted/{pk}");
-        let _ = crate::platform::storage::delete(&cashu_cache_key);
-        // S8: the per-account unified-blob caches (decrypted NIP-78
-        // preferences and the Mostro sidecar) must not survive the account
-        // that owns them — the next login would briefly render them, and
-        // the sidecar's `carry_forward_archive_cursor` reads this cache.
-        for prefix in [
-            crate::stores::user_prefs::PREFS_CACHE_PREFIX,
-            crate::stores::user_prefs::MOSTRO_PREFS_CACHE_PREFIX,
-        ] {
-            let _ = crate::platform::storage::delete(&format!("{prefix}{pk}"));
-        }
-    }
     nostr_client::set_read_only()
         .await
         .map_err(|e| format!("Failed to set client to read-only during logout: {}", e))?;
@@ -1628,8 +1605,9 @@ pub async fn logout() -> Result<(), String> {
     // show the previous user's sidebar/reactions/settings. These keys are
     // global (not per-account); proper per-account namespacing arrives with
     // the unified prefs blob refactor (Phase 0).
-    // (The AI-provider credentials cache is cleared separately by
-    // `ai_provider_store::clear_local_credentials`, which also reaches the
+    // (The AI-provider credentials cache is cleared separately by the
+    // account-reset registry's async half —
+    // `ai_provider_store::clear_local_credentials` — which also reaches the
     // web IndexedDB record this key-value delete never covered.)
     for nip78_cache_key in [
         "nostr_blue_settings",
@@ -1653,6 +1631,14 @@ pub async fn logout() -> Result<(), String> {
     *crate::stores::ui::p2p_settings::MOSTRO_SETTINGS_STATE.write() =
         crate::stores::ui::sidebar_store::Nip78LoadState::default();
     clear_auth();
+    // Every account-scoped in-memory reset and the per-pubkey cache deletes,
+    // in one place (`stores::account_reset`). Runs in this sync span — after
+    // `clear_auth`, before the next `await` — so no reactive effect can
+    // re-populate the reset state while the account is still signed in. It
+    // must also stay after the publish-queue drain (inside `set_read_only`):
+    // the relay admission policy reads the relay-list signals this resets
+    // while a signer is attached.
+    crate::stores::account_reset::reset_all_account_state(account.as_deref());
     // Drop the app-level signer (`signer::CURRENT_SIGNER` / `SIGNER_INFO`)
     // and its persisted `signer_info`. `set_read_only` above only cleared
     // the nostr-sdk copy; until now the stale signer stayed reachable via
@@ -1660,15 +1646,13 @@ pub async fn logout() -> Result<(), String> {
     // preference-blob save or list decrypt could still prompt / sign with
     // the previous account.
     crate::stores::signer::clear_signer();
-    // S8: account-scoped state that used to survive logout. The Mostro
-    // admin (solver) key sat in storage for the next account to find, the
-    // background trade/dispute monitor subscriptions outlived their owner,
-    // and the AI-provider API keys lived on in the key-value cache and the
-    // web IndexedDB record.
-    crate::stores::mostro::admin_keys::clear();
+    // S8: the background trade/dispute monitor subscriptions must not outlive
+    // their owner.
     crate::stores::mostro::client::unregister_monitors().await;
     crate::stores::mostro::reset_all();
-    crate::stores::ui::ai_provider_store::clear_local_credentials().await;
+    // The registry's awaiting resets (the AI-provider credentials' IndexedDB
+    // delete on web).
+    crate::stores::account_reset::reset_all_account_state_async().await;
     #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
     {
         *GOOGLE_BACKUP_STATE.write() = crate::services::cloud_backup::GoogleBackupState::Idle;

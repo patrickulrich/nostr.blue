@@ -718,6 +718,14 @@ pub async fn publish_trusted_relays(
 /// fresher signal write.
 static OWN_LIST_APPLIED_AT: GlobalSignal<HashMap<u16, u64>> = Signal::global(HashMap::new);
 
+/// Forget the per-kind "newest applied" timestamps. Account-scoped: after an
+/// account switch the guard must not compare the next account's lists
+/// against the previous account's (an older list would be skipped as
+/// stale). Called from the central logout registry.
+pub fn reset_own_list_guard() {
+    OWN_LIST_APPLIED_AT.write().clear();
+}
+
 /// Write an own-list value with partial-read safety: authoritative
 /// (complete) reads always win — including a legitimate empty clear; partial
 /// reads (decrypt failed, e.g. an extension without NIP-44 support) only

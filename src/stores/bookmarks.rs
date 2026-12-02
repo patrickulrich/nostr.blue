@@ -401,6 +401,17 @@ pub fn dismiss_bookmark_error() {
     *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Idle;
 }
 
+/// Reset the in-memory list for the logout registry
+/// (`stores::account_reset`): the optimistic signal, the sync status and the
+/// failed deltas — a change that failed for the account being logged out
+/// must not be retried, and so published, under the next account's key. The
+/// kind-10003 event on the relays is untouched; the next login reloads it.
+pub fn reset_bookmarks() {
+    *BOOKMARKED_EVENTS.peek().data().write() = Vec::new();
+    *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Idle;
+    failed_deltas().clear();
+}
+
 /// Fetch bookmarked events with pagination support
 ///
 /// Only event-ID bookmarks are fetched; coordinate (`a`) bookmarks resolve

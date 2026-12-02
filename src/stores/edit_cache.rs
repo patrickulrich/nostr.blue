@@ -1,10 +1,20 @@
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
 use super::nostr_client::edits::KIND_NOTE_EDIT;
+
+/// Cap on cached originals. The cache is a session accelerator — edits are
+/// re-derived from the events a session processes — so a long scrolling
+/// session must not grow it without bound. Eviction is first-in/first-out.
+pub const MAX_CACHED_EDITS: usize = 500;
+
+/// Cap on the history kept for one original. Each entry carries the full
+/// edited content, so an author spamming kind-1010 edits of a single note
+/// must not grow one entry without bound; the newest edits are kept.
+pub const MAX_HISTORY_PER_NOTE: usize = 100;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditInfo {
@@ -25,6 +35,10 @@ pub struct EditHistoryEntry {
 
 struct EditCacheInner {
     edits: HashMap<String, EditInfo>,
+    /// Insertion order of `edits` keys, for first-in/first-out eviction at
+    /// [`MAX_CACHED_EDITS`]. A key is appended only when it first enters the
+    /// map; refreshing an existing entry keeps its place.
+    order: VecDeque<String>,
 }
 
 static EDIT_CACHE: OnceLock<Mutex<EditCacheInner>> = OnceLock::new();
@@ -33,8 +47,22 @@ fn get_cache() -> &'static Mutex<EditCacheInner> {
     EDIT_CACHE.get_or_init(|| {
         Mutex::new(EditCacheInner {
             edits: HashMap::new(),
+            order: VecDeque::new(),
         })
     })
+}
+
+/// Insert `info` for `key`, evicting the oldest entries once the map holds
+/// [`MAX_CACHED_EDITS`] originals.
+fn insert_edit(cache: &mut EditCacheInner, key: String, info: EditInfo) {
+    if cache.edits.insert(key.clone(), info).is_none() {
+        cache.order.push_back(key);
+        while cache.order.len() > MAX_CACHED_EDITS {
+            if let Some(evicted) = cache.order.pop_front() {
+                cache.edits.remove(&evicted);
+            }
+        }
+    }
 }
 
 pub static EDIT_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
@@ -59,6 +87,30 @@ pub fn get_edit_history(note_id: &str) -> Vec<EditHistoryEntry> {
         .unwrap_or_default()
 }
 
+/// Drop every cached edit and edit history (the logout registry). Edits are
+/// not account data, but the next account's session must not start from a
+/// cache derived under the previous one; it re-derives them from the events
+/// it processes. The version bump re-evaluates every mounted consumer.
+pub fn clear_edit_cache() {
+    let mut cache = get_cache().lock().unwrap_or_else(|p| p.into_inner());
+    cache.edits.clear();
+    cache.order.clear();
+    drop(cache);
+    EDIT_HISTORY.with_mut(|history| history.clear());
+    bump_version();
+}
+
+/// Number of originals whose latest edit is cached (the bound is observable
+/// by tests only).
+#[cfg(test)]
+pub fn edit_cache_size() -> usize {
+    get_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .edits
+        .len()
+}
+
 fn append_to_history(key: &str, event: &NostrEvent) {
     let entry = EditHistoryEntry {
         content: event.content.clone(),
@@ -67,12 +119,28 @@ fn append_to_history(key: &str, event: &NostrEvent) {
         author: event.pubkey,
     };
     let mut history = EDIT_HISTORY.write();
+    if !history.contains_key(key) && history.len() >= MAX_CACHED_EDITS {
+        // At the cap: forget the original whose newest edit is the oldest.
+        let stale = history
+            .iter()
+            .filter_map(|(k, entries)| entries.last().map(|e| (e.timestamp, k)))
+            .min_by_key(|(timestamp, _)| *timestamp)
+            .map(|(_, k)| k.clone());
+        if let Some(stale) = stale {
+            history.remove(&stale);
+        }
+    }
     let entries = history.entry(key.to_string()).or_default();
-    if let Some(_pos) = entries.iter().position(|e| e.event_id == entry.event_id) {
+    if entries.iter().any(|e| e.event_id == entry.event_id) {
         return;
     }
     entries.push(entry);
     entries.sort_by_key(|e| e.timestamp);
+    if entries.len() > MAX_HISTORY_PER_NOTE {
+        // Sorted ascending: drop the oldest so the newest are the ones kept.
+        let excess = entries.len() - MAX_HISTORY_PER_NOTE;
+        entries.drain(..excess);
+    }
 }
 
 /// Apply a kind-1010 edit to the cache.
@@ -106,7 +174,8 @@ pub fn process_edit_event(
     };
     if should_update {
         let edit_count = cache.edits.get(&key).map(|e| e.edit_count + 1).unwrap_or(1);
-        cache.edits.insert(
+        insert_edit(
+            &mut cache,
             key,
             EditInfo {
                 edited_content: edit_event.content.clone(),
@@ -159,7 +228,8 @@ pub fn apply_edits_to_event_map(
                 None => true,
             };
             if should_update {
-                cache.edits.insert(
+                insert_edit(
+                    &mut cache,
                     original_id_hex,
                     EditInfo {
                         edited_content: latest.content.clone(),
@@ -177,6 +247,11 @@ pub fn apply_edits_to_event_map(
         bump_version();
     }
 }
+
+/// Serializes the tests that read the process-wide `EDIT_CACHE` across
+/// test modules (see `kind_1010_from_a_non_author_is_not_applied`).
+#[cfg(test)]
+pub(crate) static EDIT_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -198,8 +273,13 @@ mod tests {
             .unwrap()
     }
 
+    /// `EDIT_CACHE` is a process-wide static shared with the logout-registry
+    /// test (`stores/account_reset.rs`), which clears it: every test that
+    /// reads the cache holds this lock so a clear cannot land between
+    /// another test's insert and its assertion.
     #[test]
     fn kind_1010_from_a_non_author_is_not_applied() {
+        let _lock = EDIT_CACHE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let (_vdom, _rt) = runtime();
         // Fresh id per run: the edit cache is a process-wide static.
         let original = EventId::from_slice(&[0xAB; 32]).unwrap();
@@ -219,5 +299,86 @@ mod tests {
             Some("fixed a typo".to_string())
         );
         assert_eq!(get_edit_history(&original.to_hex()).len(), 1);
+    }
+
+    /// A distinct 32-byte id per index (a byte pattern repeats, so only 256
+    /// ids would exist): the index is repeated as a big-endian u32.
+    fn original_id(index: usize) -> EventId {
+        EventId::from_slice(&(index as u32).to_be_bytes().repeat(8)).unwrap()
+    }
+
+    #[test]
+    fn edit_cache_is_bounded_and_evicts_first_in() {
+        let _lock = EDIT_CACHE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let (_vdom, _rt) = runtime();
+        clear_edit_cache();
+        let author = Keys::generate();
+
+        // One more original than the cap: the first one entered is evicted.
+        for index in 0..=MAX_CACHED_EDITS {
+            let original = original_id(index);
+            let edit = edit_event(&author, original, "edited");
+            process_edit_event(&original, &edit, author.public_key());
+        }
+        assert_eq!(edit_cache_size(), MAX_CACHED_EDITS);
+        assert_eq!(get_latest_edit(&original_id(0).to_hex()), None);
+        assert!(get_latest_edit(&original_id(1).to_hex()).is_some());
+        assert!(get_latest_edit(&original_id(MAX_CACHED_EDITS).to_hex()).is_some());
+
+        // Refreshing an entry that is already cached does not count as a new
+        // original: the cap holds and nothing else is evicted.
+        let again = original_id(MAX_CACHED_EDITS);
+        let edit = edit_event(&author, again, "edited again");
+        process_edit_event(&again, &edit, author.public_key());
+        assert_eq!(edit_cache_size(), MAX_CACHED_EDITS);
+        assert!(get_latest_edit(&original_id(1).to_hex()).is_some());
+
+        clear_edit_cache();
+    }
+
+    #[test]
+    fn history_keeps_only_the_newest_edits_per_note() {
+        let _lock = EDIT_CACHE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let (_vdom, _rt) = runtime();
+        clear_edit_cache();
+        let author = Keys::generate();
+        let original = EventId::from_slice(&[0xCD; 32]).unwrap();
+
+        for index in 0..=(MAX_HISTORY_PER_NOTE as u64) {
+            let mut edit = edit_event(&author, original, &format!("edit {index}"));
+            // Finalization stamps `created_at` with the wall clock, so the
+            // same second for every edit: order them explicitly.
+            edit.created_at = Timestamp::from(index + 1);
+            process_edit_event(&original, &edit, author.public_key());
+        }
+        let history = get_edit_history(&original.to_hex());
+        assert_eq!(history.len(), MAX_HISTORY_PER_NOTE);
+        // Ascending by time; the very first (oldest) edit is the one dropped.
+        assert_eq!(history[0].content, "edit 1");
+        assert_eq!(
+            history.last().map(|e| e.content.clone()),
+            Some(format!("edit {}", MAX_HISTORY_PER_NOTE))
+        );
+        clear_edit_cache();
+    }
+
+    #[test]
+    fn clear_edit_cache_drops_edits_and_history() {
+        let _lock = EDIT_CACHE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let (_vdom, _rt) = runtime();
+        let author = Keys::generate();
+        let original = EventId::from_slice(&[0xEF; 32]).unwrap();
+        let edit = edit_event(&author, original, "edited");
+        process_edit_event(&original, &edit, author.public_key());
+        assert!(get_latest_edit(&original.to_hex()).is_some());
+        assert_eq!(get_edit_history(&original.to_hex()).len(), 1);
+        let version_before = *EDIT_VERSION.read();
+
+        clear_edit_cache();
+
+        assert_eq!(get_latest_edit(&original.to_hex()), None);
+        assert!(get_edit_history(&original.to_hex()).is_empty());
+        assert_eq!(edit_cache_size(), 0);
+        assert!(*EDIT_VERSION.read() > version_before);
     }
 }

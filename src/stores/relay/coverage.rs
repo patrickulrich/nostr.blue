@@ -38,6 +38,21 @@ pub struct RelayCoverageMap {
     hints: std::collections::HashMap<String, Vec<String>>,
 }
 
+/// Per-map cap on tracked pubkeys. Each map is a session accelerator beside
+/// the SDK database (tier 2) and the network (tier 3), both of which refill
+/// an evicted pubkey on demand — so eviction is arbitrary (whichever key the
+/// iterator yields first) rather than least-recently-used.
+pub const MAX_TRACKED_PUBKEYS: usize = 5000;
+
+/// Make room for a new `key` in `map` when it is at [`MAX_TRACKED_PUBKEYS`].
+fn evict_if_at_cap(map: &mut std::collections::HashMap<String, Vec<String>>, key: &str) {
+    if !map.contains_key(key) && map.len() >= MAX_TRACKED_PUBKEYS {
+        if let Some(victim) = map.keys().next().cloned() {
+            map.remove(&victim);
+        }
+    }
+}
+
 pub static RELAY_COVERAGE: GlobalSignal<RelayCoverageMap> =
     Signal::global(RelayCoverageMap::default);
 
@@ -272,10 +287,9 @@ pub fn record_user_relays(pubkey: &str, relay_urls: &[String]) {
         .filter(|url| is_connectable_relay_url(url))
         .cloned()
         .collect();
-    RELAY_COVERAGE
-        .write()
-        .user_relays
-        .insert(pubkey.to_string(), connectable);
+    let mut coverage = RELAY_COVERAGE.write();
+    evict_if_at_cap(&mut coverage.user_relays, pubkey);
+    coverage.user_relays.insert(pubkey.to_string(), connectable);
 }
 
 /// Get relay URLs for a pubkey ONLY if we have actual NIP-65 data for them.
@@ -326,8 +340,8 @@ pub fn top_relays_by_author_coverage(authors: &[PublicKey], limit: usize) -> Vec
         .top_relays_by_author_coverage(authors, limit)
 }
 
-/// Clear the coverage map (on logout).
-#[allow(dead_code)]
+/// Clear the coverage map (the logout registry,
+/// `stores::account_reset::reset_account_signals`).
 pub fn clear_coverage() {
     let mut coverage = RELAY_COVERAGE.write();
     coverage.user_relays.clear();
@@ -366,6 +380,7 @@ pub fn known_coverage_urls() -> Vec<String> {
 /// Record event provenance: which relay delivered an event by this author.
 pub fn record_provenance(pubkey: &str, relay_url: &str) {
     let mut coverage = RELAY_COVERAGE.write();
+    evict_if_at_cap(&mut coverage.provenance, pubkey);
     let entry = coverage.provenance.entry(pubkey.to_string()).or_default();
     if !entry.contains(&relay_url.to_string()) {
         entry.push(relay_url.to_string());
@@ -388,6 +403,7 @@ pub fn record_relay_hint(pubkey: &str, relay_url: &str) {
         return;
     }
     let mut coverage = RELAY_COVERAGE.write();
+    evict_if_at_cap(&mut coverage.hints, pubkey);
     let entry = coverage.hints.entry(pubkey.to_string()).or_default();
     if !entry.contains(&url) {
         entry.push(url);
@@ -795,7 +811,9 @@ pub async fn prefetch_relay_lists_for_follows() {
                         .map(|u| u.to_string())
                         .filter(|url| is_connectable_relay_url(url))
                         .collect();
-                    coverage.user_relays.insert(pk.to_hex(), urls);
+                    let pk_hex = pk.to_hex();
+                    evict_if_at_cap(&mut coverage.user_relays, &pk_hex);
+                    coverage.user_relays.insert(pk_hex, urls);
                     count += 1;
                 }
             }
@@ -1023,5 +1041,59 @@ mod gossip_sweep_tests {
         }
         assert!(!is_dormant_gossip_relay(read_write, RelayStatus::Disconnected, false));
         assert!(!is_dormant_gossip_relay(gossip, RelayStatus::Disconnected, true), "in use");
+    }
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    /// `RELAY_COVERAGE` is a GlobalSignal: writes need a Dioxus runtime and a
+    /// current scope. The dom must outlive the guard: it owns the runtime.
+    fn with_root_scope(f: impl FnOnce()) {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus_core::ScopeId::ROOT, f);
+    }
+
+    /// A distinct 32-byte hex key per index.
+    fn hex_key(index: usize) -> String {
+        (index as u32)
+            .to_be_bytes()
+            .repeat(8)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn every_map_is_bounded_and_clear_empties_all_three() {
+        with_root_scope(|| {
+            clear_coverage();
+            // One more pubkey than the cap, through every record funnel.
+            for index in 0..=MAX_TRACKED_PUBKEYS {
+                let key = hex_key(index);
+                record_user_relays(&key, &["wss://relay.example".to_string()]);
+                record_provenance(&key, "wss://relay.example");
+                record_relay_hint(&key, "wss://relay.example");
+            }
+            {
+                let coverage = RELAY_COVERAGE.peek();
+                assert_eq!(coverage.user_relays.len(), MAX_TRACKED_PUBKEYS);
+                assert_eq!(coverage.provenance.len(), MAX_TRACKED_PUBKEYS);
+                assert_eq!(coverage.hints.len(), MAX_TRACKED_PUBKEYS);
+            }
+            // Arbitrary eviction: whichever key the iterator yielded went; the
+            // most recently recorded pubkey is present regardless.
+            assert_eq!(coverage_size(), MAX_TRACKED_PUBKEYS);
+            assert!(get_known_user_relays(&hex_key(MAX_TRACKED_PUBKEYS)).is_some());
+
+            // The logout reset empties all three maps.
+            clear_coverage();
+            assert_eq!(coverage_size(), 0);
+            assert!(known_coverage_urls().is_empty());
+            assert_eq!(get_known_user_relays(&hex_key(MAX_TRACKED_PUBKEYS)), None);
+        });
     }
 }
