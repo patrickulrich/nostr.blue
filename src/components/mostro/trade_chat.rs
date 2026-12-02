@@ -32,7 +32,7 @@ struct ChatEnvelope {
 /// - If no attachments: send plain text (both nostr.blue and reference
 ///   clients handle this).
 /// - If exactly one attachment: send the `AttachmentMeta` JSON directly
-///   as the message content (spec format, matches mostro-cli/mostrix/mobile).
+///   as the message content (spec format, matches the reference implementations).
 /// - If text + attachments: use the legacy `ChatEnvelope` wrapper (nostr.blue
 ///   format — other clients will see the JSON as text, but it's valid JSON
 ///   and not garbage). This case is rare (most messages have either text OR
@@ -59,7 +59,7 @@ pub fn encode_chat_content(text: &str, attachments: Vec<AttachmentMeta>) -> Stri
 ///
 /// Tries three formats in order:
 /// 1. **Spec single-attachment**: content parses as a single `AttachmentMeta`
-///    JSON (from mostro-cli/mostrix/mobile). Returns auto-generated text +
+///    JSON (from the reference implementations). Returns auto-generated text +
 ///    the attachment.
 /// 2. **Legacy nostr.blue envelope**: content parses as `ChatEnvelope { text,
 ///    attachments }`. Returns the text + attachments.
