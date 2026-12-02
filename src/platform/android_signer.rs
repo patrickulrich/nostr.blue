@@ -10,10 +10,13 @@ use std::fmt;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
+use jni::objects::{JClass, JObject, JString, JValue};
 use nostr::event::{AsyncSignEvent, Event, Signature, UnsignedEvent};
 use nostr::key::{AsyncGetPublicKey, PublicKey};
 use nostr::nips::nip04::AsyncNip04;
 use nostr::nips::nip44::AsyncNip44;
+
+use super::mobile::clear_pending_exception;
 
 /// Local signer error (0.45 removed `nostr::signer::SignerError`).
 #[derive(Debug)]
@@ -49,6 +52,36 @@ const SIGN_EVENT_REJECTED: &str = "NIP-55 signer rejected sign_event or not pre-
 const APPROVAL_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Class hosting the Kotlin side of the bridge; every JNI call below goes
+/// through one of its `@JvmStatic` methods.
+const MAIN_ACTIVITY_CLASS: &str = "dev.dioxus.main.MainActivity";
+
+/// Local references one bridge call may create (a class lookup, the
+/// context, one string per argument, the returned string). Every call runs
+/// inside a frame of this size, so references never pile up on a thread
+/// that stays attached to the VM.
+const LOCAL_FRAME_CAPACITY: i32 = 16;
+
+/// Intent extra carrying the per-operation nonce.
+const NONCE_INTENT_EXTRA: &str = "nb_nonce";
+/// Byte length of a per-operation nonce (128 bits).
+const OPERATION_NONCE_BYTES: usize = 16;
+const NONCE_MISMATCH: &str = "NIP-55 signer response nonce mismatch";
+const NONCE_MISSING: &str = "NIP-55 signer response is missing its nonce";
+/// Whether the responder echoes [`NONCE_INTENT_EXTRA`] back with each
+/// result: the Kotlin bridge must expose nonce-aware launch overloads
+/// (`launch<Op>Intent(context, pkg, …, nonce)` that `putExtra("nb_nonce",
+/// nonce)`), a `pollOperationNonce(context): String?`, and store the nonce
+/// of the request each result answers.
+///
+/// `false` until `android/MainActivity.kt` ships that. While `false` the
+/// nonce is not sent, `pollOperationNonce` is not called (invoking a method
+/// the bridge does not have raises `NoSuchMethodError` over JNI) and a
+/// response without a nonce is accepted — the pre-nonce behavior, so the
+/// build stays compatible. Flip it in the same change as the Kotlin side;
+/// from then on a response missing its nonce is rejected.
+const RESPONSE_NONCE_SUPPORTED: bool = false;
+
 /// Result of polling for a pending Intent result from the signer app.
 #[derive(Debug, Clone)]
 pub enum IntentPollResult {
@@ -69,6 +102,10 @@ pub enum OperationIntentPollResult {
         event: Option<String>,
         package: Option<String>,
         rejected: bool,
+        /// The `nb_nonce` the responder echoed back with this result: the
+        /// nonce of the request it answers. `None` when the responder does
+        /// not echo nonces (see [`RESPONSE_NONCE_SUPPORTED`]).
+        nonce: Option<String>,
     },
     InFlight,
     None,
@@ -78,7 +115,7 @@ pub enum OperationIntentPollResult {
 enum ForegroundOperation<'a> {
     SignEvent {
         unsigned: UnsignedEvent,
-        event_json: String,
+        event_json: &'a str,
         current_user: &'a str,
     },
     Nip04Encrypt {
@@ -121,6 +158,57 @@ impl fmt::Debug for Nip55Signer {
     }
 }
 
+/// A fresh per-operation nonce: 16 random bytes as lowercase hex.
+///
+/// It is a correlation id, not a secret — it travels in the Intent to the
+/// signer app and back — but 128 random bits make a stale response unable
+/// to match a later request by chance.
+fn generate_operation_nonce() -> Result<String, SignerError> {
+    let mut bytes = [0u8; OPERATION_NONCE_BYTES];
+    getrandom::getrandom(&mut bytes).map_err(SignerError::backend)?;
+    Ok(hex::encode(bytes))
+}
+
+/// Decide whether a polled response belongs to the request that sent
+/// `expected`.
+///
+/// The bridge keeps one in-flight flag and one result slot for every
+/// operation type, so a response left over from an earlier request can be
+/// polled by a later one (nip04/nip44 results carry nothing to validate
+/// against, unlike a signed event). The nonce is what tells them apart:
+///
+/// * a mismatching nonce is rejected — the responder echoed a nonce, but
+///   not ours;
+/// * a missing nonce is rejected only when `supported` says the responder
+///   echoes nonces, so a bridge that does not is still accepted;
+/// * a matching nonce is accepted.
+fn validate_response_nonce(
+    expected: &str,
+    echoed: Option<&str>,
+    supported: bool,
+) -> Result<(), SignerError> {
+    match echoed {
+        Some(echoed) if echoed != expected => Err(SignerError::from(NONCE_MISMATCH)),
+        Some(_) => Ok(()),
+        None if supported => Err(SignerError::from(NONCE_MISSING)),
+        None => Ok(()),
+    }
+}
+
+/// Pure: map the Kotlin launcher's status string. `Ok(true)` launched,
+/// `Ok(false)` another Intent is already pending, `Err` otherwise.
+fn classify_launch_result(result: &str) -> Result<bool, String> {
+    match result {
+        "launched" => Ok(true),
+        "already_in_flight" => Ok(false),
+        "no_instance" => Err("No Activity instance available".to_string()),
+        other if other.starts_with("error:") => {
+            Err(other.strip_prefix("error:").unwrap_or(other).to_string())
+        }
+        other => Err(format!("Unexpected result: {}", other)),
+    }
+}
+
 impl Nip55Signer {
     /// Default package name for Amber signer.
     pub fn default_package() -> &'static str {
@@ -160,6 +248,9 @@ impl Nip55Signer {
     ///
     /// Only succeeds if the user has previously approved this app in the signer.
     /// Returns `None` for first-time connections (Intent-based approval needed).
+    ///
+    /// Synchronous: a binder round trip into the signer's process, so callers
+    /// on the UI task should prefer the login Intent flow.
     pub fn request_public_key(signer_package: &str) -> Option<PublicKey> {
         let hex = call_content_resolver_simple("getPublicKeyViaContentResolver", signer_package)?;
         match PublicKey::parse(&hex) {
@@ -308,6 +399,13 @@ impl Nip55Signer {
         let package = call_static_string("pollOperationPackage");
         let rejected = call_static_string("pollOperationRejected")
             .and_then(|value| value.parse::<bool>().ok());
+        // Only asked of a responder that echoes it: an older bridge has no
+        // such method.
+        let nonce = if RESPONSE_NONCE_SUPPORTED {
+            call_static_string("pollOperationNonce")
+        } else {
+            None
+        };
 
         if result.is_some() || event.is_some() || package.is_some() || rejected.is_some() {
             return OperationIntentPollResult::Ready {
@@ -315,6 +413,7 @@ impl Nip55Signer {
                 event,
                 package,
                 rejected: rejected.unwrap_or(false),
+                nonce,
             };
         }
 
@@ -371,68 +470,92 @@ impl Nip55Signer {
         unsigned.add_signature(sig).map_err(SignerError::backend)
     }
 
-    fn launch_foreground_operation<'a>(
+    /// Launch the foreground approval Intent for `operation`, tagged with
+    /// `nonce` when the responder echoes nonces.
+    fn launch_foreground_operation(
         signer_package: &str,
-        operation: &ForegroundOperation<'a>,
+        operation: &ForegroundOperation<'_>,
+        nonce: &str,
     ) -> Result<bool, String> {
-        let result = match operation {
+        let (method, mut string_args): (&str, Vec<&str>) = match operation {
             ForegroundOperation::SignEvent {
                 event_json,
                 current_user,
                 ..
-            } => call_static_string_with_args(
+            } => (
                 "launchSignEventIntent",
-                &[signer_package, event_json, current_user],
+                vec![signer_package, event_json, current_user],
             ),
             ForegroundOperation::Nip04Encrypt {
                 content,
                 pubkey_hex,
                 current_user,
-            } => call_static_string_with_args(
+            } => (
                 "launchNip04EncryptIntent",
-                &[signer_package, content, pubkey_hex, current_user],
+                vec![signer_package, content, pubkey_hex, current_user],
             ),
             ForegroundOperation::Nip04Decrypt {
                 content,
                 pubkey_hex,
                 current_user,
-            } => call_static_string_with_args(
+            } => (
                 "launchNip04DecryptIntent",
-                &[signer_package, content, pubkey_hex, current_user],
+                vec![signer_package, content, pubkey_hex, current_user],
             ),
             ForegroundOperation::Nip44Encrypt {
                 content,
                 pubkey_hex,
                 current_user,
-            } => call_static_string_with_args(
+            } => (
                 "launchNip44EncryptIntent",
-                &[signer_package, content, pubkey_hex, current_user],
+                vec![signer_package, content, pubkey_hex, current_user],
             ),
             ForegroundOperation::Nip44Decrypt {
                 content,
                 pubkey_hex,
                 current_user,
-            } => call_static_string_with_args(
+            } => (
                 "launchNip44DecryptIntent",
-                &[signer_package, content, pubkey_hex, current_user],
+                vec![signer_package, content, pubkey_hex, current_user],
             ),
+        };
+        if RESPONSE_NONCE_SUPPORTED {
+            // Trailing argument of the nonce-aware Kotlin overload.
+            log::debug!(
+                "NIP-55: {} carries {}={}",
+                method,
+                NONCE_INTENT_EXTRA,
+                nonce
+            );
+            string_args.push(nonce);
         }
-        .unwrap_or_else(|| "error:JNI call failed".to_string());
 
-        match result.as_str() {
-            "launched" => Ok(true),
-            "already_in_flight" => Ok(false),
-            "no_instance" => Err("No Activity instance available".to_string()),
-            other if other.starts_with("error:") => {
-                Err(other.strip_prefix("error:").unwrap_or(other).to_string())
-            }
-            other => Err(format!("Unexpected result: {}", other)),
-        }
+        let result = call_static_string_variants(method, &string_args)
+            .unwrap_or_else(|| "error:JNI call failed".to_string());
+
+        classify_launch_result(&result)
     }
 
-    async fn wait_for_foreground_operation<'a>(
+    /// Launch `operation` for foreground approval under a fresh nonce and
+    /// wait for the response that carries that nonce back. `launch_error`
+    /// formats a launch failure for the calling operation.
+    async fn approve_foreground(
         &self,
-        operation: ForegroundOperation<'a>,
+        signer_package: &str,
+        operation: ForegroundOperation<'_>,
+        launch_error: impl FnOnce(String) -> String + Send,
+    ) -> Result<String, SignerError> {
+        let nonce = generate_operation_nonce()?;
+        Self::launch_foreground_operation(signer_package, &operation, &nonce)
+            .map_err(|e| SignerError::from(launch_error(e)))?;
+        self.wait_for_foreground_operation(operation, &nonce)
+            .await
+    }
+
+    async fn wait_for_foreground_operation(
+        &self,
+        operation: ForegroundOperation<'_>,
+        nonce: &str,
     ) -> Result<String, SignerError> {
         let start = Instant::now();
 
@@ -443,8 +566,36 @@ impl Nip55Signer {
                     event,
                     package,
                     rejected,
+                    nonce: echoed_nonce,
                 } => {
                     Self::clear_pending_result();
+
+                    // Correlation first: the result slot is shared by every
+                    // operation, so this may be a stale response to an
+                    // earlier request.
+                    if let Err(err) = validate_response_nonce(
+                        nonce,
+                        echoed_nonce.as_deref(),
+                        RESPONSE_NONCE_SUPPORTED,
+                    ) {
+                        if echoed_nonce.is_some() {
+                            // Another request's response (cleared above):
+                            // discard it and keep waiting for ours — under
+                            // the same approval deadline.
+                            log::warn!(
+                                "NIP-55: discarding a signer response to a stale request: {}",
+                                err
+                            );
+                            if start.elapsed() >= APPROVAL_TIMEOUT {
+                                return Err(SignerError::from(
+                                    "NIP-55 signer operation approval timed out",
+                                ));
+                            }
+                            tokio::time::sleep(APPROVAL_POLL_INTERVAL).await;
+                            continue;
+                        }
+                        return Err(err);
+                    }
 
                     if let Some(package) = package.as_deref() {
                         if package != self.signer_package {
@@ -545,7 +696,9 @@ impl AsyncSignEvent for Nip55Signer {
                 "signEventViaContentResolver",
                 &[&event_json, &current_user],
                 &package,
-            ) {
+            )
+            .await
+            {
                 return Self::validate_signed_event(&unsigned, &signed_json, &current_user);
             }
 
@@ -556,15 +709,17 @@ impl AsyncSignEvent for Nip55Signer {
 
             let operation = ForegroundOperation::SignEvent {
                 unsigned: unsigned.clone(),
-                event_json,
+                event_json: &event_json,
                 current_user: &current_user,
             };
 
-            Self::launch_foreground_operation(&package, &operation).map_err(|e| {
-                SignerError::from(format!("{} (kind {}): {}", SIGN_EVENT_REJECTED, kind, e))
-            })?;
-
-            let signed_json = self.wait_for_foreground_operation(operation).await?;
+            let signed_json = self
+                .approve_foreground(
+                    &package,
+                    operation,
+                    |e| format!("{} (kind {}): {}", SIGN_EVENT_REJECTED, kind, e),
+                )
+                .await?;
 
             Self::validate_signed_event(&unsigned, &signed_json, &current_user)
         })
@@ -589,7 +744,9 @@ impl AsyncNip04 for Nip55Signer {
                 "nip04EncryptViaContentResolver",
                 &[content, &pubkey_hex, &current_user],
                 &package,
-            ) {
+            )
+            .await
+            {
                 return Ok(ciphertext);
             }
 
@@ -599,14 +756,17 @@ impl AsyncNip04 for Nip55Signer {
                 current_user: &current_user,
             };
 
-            Self::launch_foreground_operation(&package, &operation).map_err(|e| {
-                SignerError::from(format!(
-                    "NIP-55 signer rejected nip04_encrypt or not pre-approved: {}",
-                    e
-                ))
-            })?;
-
-            self.wait_for_foreground_operation(operation).await
+            self.approve_foreground(
+                &package,
+                operation,
+                |e| {
+                    format!(
+                        "NIP-55 signer rejected nip04_encrypt or not pre-approved: {}",
+                        e
+                    )
+                },
+            )
+            .await
         })
     }
 
@@ -624,7 +784,9 @@ impl AsyncNip04 for Nip55Signer {
                 "nip04DecryptViaContentResolver",
                 &[encrypted_content, &pubkey_hex, &current_user],
                 &package,
-            ) {
+            )
+            .await
+            {
                 return Ok(plaintext);
             }
 
@@ -634,14 +796,17 @@ impl AsyncNip04 for Nip55Signer {
                 current_user: &current_user,
             };
 
-            Self::launch_foreground_operation(&package, &operation).map_err(|e| {
-                SignerError::from(format!(
-                    "NIP-55 signer rejected nip04_decrypt or not pre-approved: {}",
-                    e
-                ))
-            })?;
-
-            self.wait_for_foreground_operation(operation).await
+            self.approve_foreground(
+                &package,
+                operation,
+                |e| {
+                    format!(
+                        "NIP-55 signer rejected nip04_decrypt or not pre-approved: {}",
+                        e
+                    )
+                },
+            )
+            .await
         })
     }
 
@@ -664,7 +829,9 @@ impl AsyncNip44 for Nip55Signer {
                 "nip44EncryptViaContentResolver",
                 &[content, &pubkey_hex, &current_user],
                 &package,
-            ) {
+            )
+            .await
+            {
                 return Ok(ciphertext);
             }
 
@@ -674,14 +841,17 @@ impl AsyncNip44 for Nip55Signer {
                 current_user: &current_user,
             };
 
-            Self::launch_foreground_operation(&package, &operation).map_err(|e| {
-                SignerError::from(format!(
-                    "NIP-55 signer rejected nip44_encrypt or not pre-approved: {}",
-                    e
-                ))
-            })?;
-
-            self.wait_for_foreground_operation(operation).await
+            self.approve_foreground(
+                &package,
+                operation,
+                |e| {
+                    format!(
+                        "NIP-55 signer rejected nip44_encrypt or not pre-approved: {}",
+                        e
+                    )
+                },
+            )
+            .await
         })
     }
 
@@ -699,7 +869,9 @@ impl AsyncNip44 for Nip55Signer {
                 "nip44DecryptViaContentResolver",
                 &[payload, &pubkey_hex, &current_user],
                 &package,
-            ) {
+            )
+            .await
+            {
                 return Ok(plaintext);
             }
 
@@ -709,14 +881,17 @@ impl AsyncNip44 for Nip55Signer {
                 current_user: &current_user,
             };
 
-            Self::launch_foreground_operation(&package, &operation).map_err(|e| {
-                SignerError::from(format!(
-                    "NIP-55 signer rejected nip44_decrypt or not pre-approved: {}",
-                    e
-                ))
-            })?;
-
-            self.wait_for_foreground_operation(operation).await
+            self.approve_foreground(
+                &package,
+                operation,
+                |e| {
+                    format!(
+                        "NIP-55 signer rejected nip44_decrypt or not pre-approved: {}",
+                        e
+                    )
+                },
+            )
+            .await
         })
     }
 }
@@ -725,6 +900,95 @@ impl AsyncNip44 for Nip55Signer {
 // JNI bridge helpers
 // ---------------------------------------------------------------------------
 
+/// One ContentResolver IPC call, frozen into owned data so it can cross to
+/// the blocking thread.
+#[derive(Debug, Clone)]
+struct IpcRequest {
+    method: String,
+    /// `signEventViaContentResolver`: `[eventJson, currentUser]`;
+    /// `nip04/44Encrypt|DecryptViaContentResolver`:
+    /// `[content, pubkey, currentUser]`.
+    args: Vec<String>,
+    signer_package: String,
+}
+
+impl IpcRequest {
+    /// `None` for an arity no resolver method has — rejected before any
+    /// thread is touched.
+    fn new(method: &str, args: &[&str], signer_package: &str) -> Option<Self> {
+        if !matches!(args.len(), 2 | 3) {
+            return None;
+        }
+        Some(Self {
+            method: method.to_string(),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            signer_package: signer_package.to_string(),
+        })
+    }
+
+    /// Java strings after the `Context`, in call order: the signer package,
+    /// then the operation arguments.
+    fn string_args(&self) -> Vec<&str> {
+        std::iter::once(self.signer_package.as_str())
+            .chain(self.args.iter().map(String::as_str))
+            .collect()
+    }
+}
+
+/// Call a ContentResolver-based static method on MainActivity without
+/// blocking the async task's thread.
+///
+/// For sign_event: args = [eventJson, currentUser]
+/// For encrypt/decrypt: args = [content, pubkey, currentUser]
+///
+/// This is a binder round trip into the signer app's process, which answers
+/// as slowly as it pleases — it must not run on the Dioxus UI task that
+/// drives the approval UI. The JVM attach happens INSIDE the blocking task:
+/// an `AttachGuard` is `!Send` and never crosses a thread boundary.
+///
+/// `Some(result)` when the operation was pre-approved, `None` when it was
+/// not (or the call failed) — the caller then asks the user.
+async fn call_content_resolver(
+    method: &str,
+    args: &[&str],
+    signer_package: &str,
+) -> Option<String> {
+    let Some(request) = IpcRequest::new(method, args, signer_package) else {
+        log::error!(
+            "NIP-55 JNI: unexpected arg count {} for {}",
+            args.len(),
+            method
+        );
+        return None;
+    };
+    match tokio::task::spawn_blocking(move || call_content_resolver_attached(&request)).await {
+        Ok(result) => result,
+        Err(e) => {
+            log::error!(
+                "NIP-55 JNI: blocking task for {} failed: {}",
+                method,
+                e
+            );
+            None
+        }
+    }
+}
+
+/// Blocking body of a ContentResolver call: runs on a tokio blocking thread,
+/// which [`with_attached_env`] attaches to the JVM for the duration.
+fn call_content_resolver_attached(request: &IpcRequest) -> Option<String> {
+    call_static_string_variants(&request.method, &request.string_args())
+}
+
+/// JNI descriptor of a `static String` method on MainActivity that takes a
+/// `Context` followed by `string_arg_count` Java strings.
+fn static_string_descriptor(string_arg_count: usize) -> String {
+    format!(
+        "(Landroid/content/Context;{})Ljava/lang/String;",
+        "Ljava/lang/String;".repeat(string_arg_count)
+    )
+}
+
 /// Find an app class using the app classloader (works from native threads).
 ///
 /// `env.find_class()` uses the system classloader on native threads, which
@@ -732,15 +996,14 @@ impl AsyncNip44 for Nip55Signer {
 /// Android context and use `loadClass()`.
 fn find_app_class<'a>(
     env: &mut jni::JNIEnv<'a>,
-    context: &jni::objects::JObject<'a>,
+    context: &JObject<'a>,
     class_name: &str,
-) -> Option<jni::objects::JClass<'a>> {
-    use jni::objects::JValue;
-
+) -> Option<JClass<'a>> {
     let context_class = match env.get_object_class(context) {
         Ok(c) => c,
         Err(e) => {
             log::error!("NIP-55 JNI: get_object_class failed: {}", e);
+            clear_pending_exception(env);
             return None;
         }
     };
@@ -754,19 +1017,27 @@ fn find_app_class<'a>(
             Ok(l) => l,
             Err(e) => {
                 log::error!("NIP-55 JNI: getClassLoader .l() failed: {}", e);
+                clear_pending_exception(env);
                 return None;
             }
         },
         Err(e) => {
             log::error!("NIP-55 JNI: getClassLoader call failed: {}", e);
+            clear_pending_exception(env);
             return None;
         }
     };
+    let _ = env.delete_local_ref(context_class);
 
     let j_name = match env.new_string(class_name) {
         Ok(s) => s,
         Err(e) => {
-            log::error!("NIP-55 JNI: new_string('{}') failed: {}", class_name, e);
+            log::error!(
+                "NIP-55 JNI: new_string('{}') failed: {}",
+                class_name,
+                e
+            );
+            clear_pending_exception(env);
             return None;
         }
     };
@@ -784,659 +1055,333 @@ fn find_app_class<'a>(
                     class_name,
                     e
                 );
+                clear_pending_exception(env);
                 return None;
             }
         },
         Err(e) => {
-            log::error!("NIP-55 JNI: loadClass('{}') failed: {}", class_name, e);
+            log::error!(
+                "NIP-55 JNI: loadClass('{}') failed: {}",
+                class_name,
+                e
+            );
+            clear_pending_exception(env);
             return None;
         }
     };
+    // The lookup is done with these two; free them so the frame only ever
+    // holds the class this returns.
+    let _ = env.delete_local_ref(class_loader);
+    let _ = env.delete_local_ref(j_name);
 
     Some(loaded.into())
 }
 
-/// Call a static method on MainActivity that takes Context and returns String.
+/// Attach the calling thread to the JVM for `body` and run it inside a
+/// local-reference frame sized for one bridge call.
+///
+/// `body` receives the env and the application `Context`, and must return
+/// only owned data: every local reference dies with the frame. The attach is
+/// scoped the same way — the `AttachGuard` is `!Send` and never leaves this
+/// function — unless the thread was already attached, in which case it is a
+/// no-op.
+fn with_attached_env<T>(
+    method: &str,
+    body: impl for<'a> FnOnce(&mut jni::JNIEnv<'a>, &JObject<'a>) -> Option<T>,
+) -> Option<T> {
+    let ctx = ndk_context::android_context();
+    let vm = match unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) } {
+        Ok(v) => v,
+        Err(e) => {
+            log::error!(
+                "NIP-55 JNI: JavaVM::from_raw failed in {}: {}",
+                method,
+                e
+            );
+            return None;
+        }
+    };
+    let mut env = match vm.attach_current_thread() {
+        Ok(e) => e,
+        Err(e) => {
+            log::error!(
+                "NIP-55 JNI: attach_current_thread failed in {}: {}",
+                method,
+                e
+            );
+            return None;
+        }
+    };
+
+    // SAFETY: the context handle from ndk-context is a global reference
+    // that lives for the whole process; it is only read, never deleted.
+    let context: JObject<'static> = unsafe { JObject::from_raw(ctx.context().cast()) };
+
+    let outcome: Result<Option<T>, jni::errors::Error> =
+        env.with_local_frame(LOCAL_FRAME_CAPACITY, |env| Ok(body(env, &context)));
+    outcome.unwrap_or_else(|e| {
+        log::error!("NIP-55 JNI: local frame failed in {}: {}", method, e);
+        clear_pending_exception(&env);
+        None
+    })
+}
+
+/// Create a Java string per argument. Never logs an argument: they carry
+/// DM plaintext and event payloads.
+fn new_strings<'a>(
+    env: &mut jni::JNIEnv<'a>,
+    method: &str,
+    args: &[&str],
+) -> Option<Vec<JString<'a>>> {
+    let mut out = Vec::with_capacity(args.len());
+    for arg in args {
+        match env.new_string(arg) {
+            Ok(s) => out.push(s),
+            Err(e) => {
+                log::error!(
+                    "NIP-55 JNI: new_string for argument {} failed in {}: {}",
+                    out.len(),
+                    method,
+                    e
+                );
+                clear_pending_exception(env);
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Read a Java `String?` return value: `None` when Java returned null.
+fn read_java_string(
+    env: &mut jni::JNIEnv<'_>,
+    method: &str,
+    value: &JObject<'_>,
+) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    let jstr: &JString = value.into();
+    match env.get_string(jstr) {
+        Ok(s) => Some(s.to_string_lossy().into_owned()),
+        Err(e) => {
+            log::error!("NIP-55 JNI: get_string failed in {}: {}", method, e);
+            clear_pending_exception(env);
+            None
+        }
+    }
+}
+
+/// Call a `static String` method on MainActivity that takes a `Context`
+/// followed by `string_args` (in order). `None` for a null return or a
+/// failed call.
+fn call_static_string_variants(method: &str, string_args: &[&str]) -> Option<String> {
+    let descriptor = static_string_descriptor(string_args.len());
+    with_attached_env(method, |env, context| {
+        let class = find_app_class(env, context, MAIN_ACTIVITY_CLASS)?;
+        let j_args = new_strings(env, method, string_args)?;
+        let mut jvalues: Vec<JValue> = Vec::with_capacity(1 + j_args.len());
+        jvalues.push(JValue::Object(context));
+        for arg in &j_args {
+            jvalues.push(JValue::Object(arg));
+        }
+        let result = match env.call_static_method(class, method, descriptor.as_str(), &jvalues) {
+            Ok(v) => match v.l() {
+                Ok(l) => l,
+                Err(e) => {
+                    log::error!("NIP-55 JNI: {}.l() failed: {}", method, e);
+                    clear_pending_exception(env);
+                    return None;
+                }
+            },
+            Err(e) => {
+                log::error!("NIP-55 JNI: {} call failed: {}", method, e);
+                clear_pending_exception(env);
+                return None;
+            }
+        };
+        read_java_string(env, method, &result)
+    })
+}
+
+/// Call a static method on MainActivity that takes Context and returns String?.
 fn call_static_string(method_name: &str) -> Option<String> {
-    use jni::objects::JValue;
-
-    let ctx = ndk_context::android_context();
-    let vm = match unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) } {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: JavaVM::from_raw failed in {}: {}",
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: attach_current_thread failed in {}: {}",
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
-
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-
-    let class = find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")?;
-
-    let result = match env.call_static_method(
-        class,
-        method_name,
-        "(Landroid/content/Context;)Ljava/lang/String;",
-        &[JValue::Object(&context)],
-    ) {
-        Ok(v) => match v.l() {
-            Ok(l) => l,
-            Err(e) => {
-                log::error!("NIP-55 JNI: {}.l() failed: {}", method_name, e);
-                return None;
-            }
-        },
-        Err(e) => {
-            log::error!("NIP-55 JNI: {} call failed: {}", method_name, e);
-            return None;
-        }
-    };
-
-    if result.is_null() {
-        return None;
-    }
-
-    let ret = match env.get_string((&result).into()) {
-        Ok(jstr) => Some(jstr.to_string_lossy().into_owned()),
-        Err(e) => {
-            log::error!("NIP-55 JNI: get_string failed in {}: {}", method_name, e);
-            None
-        }
-    };
-    ret
+    call_static_string_variants(method_name, &[])
 }
 
-/// Call a static method on MainActivity that takes Context and String and returns String.
+/// Call a static method on MainActivity that takes Context and String and returns String?.
 fn call_static_string_with_arg(method_name: &str, arg: &str) -> Option<String> {
-    use jni::objects::{JObject, JValue};
-
-    let ctx = ndk_context::android_context();
-    let vm = match unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) } {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: JavaVM::from_raw failed in {}: {}",
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: attach_current_thread failed in {}: {}",
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
-
-    let context = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let class = find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")?;
-
-    let j_arg = match env.new_string(arg) {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: new_string('{}') failed in {}: {}",
-                arg,
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
-
-    let result = match env.call_static_method(
-        class,
-        method_name,
-        "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
-        &[JValue::Object(&context), JValue::Object(&j_arg)],
-    ) {
-        Ok(v) => match v.l() {
-            Ok(l) => l,
-            Err(e) => {
-                log::error!("NIP-55 JNI: {}.l() failed: {}", method_name, e);
-                return None;
-            }
-        },
-        Err(e) => {
-            log::error!("NIP-55 JNI: {} call failed: {}", method_name, e);
-            return None;
-        }
-    };
-
-    if result.is_null() {
-        return None;
-    }
-
-    let ret = match env.get_string((&result).into()) {
-        Ok(jstr) => Some(jstr.to_string_lossy().into_owned()),
-        Err(e) => {
-            log::error!("NIP-55 JNI: get_string failed in {}: {}", method_name, e);
-            None
-        }
-    };
-    ret
-}
-
-/// Call a static method on MainActivity that takes Context and N strings and returns String.
-fn call_static_string_with_args(method_name: &str, args: &[&str]) -> Option<String> {
-    use jni::objects::{JObject, JValue};
-
-    let ctx = ndk_context::android_context();
-    let vm = match unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) } {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: JavaVM::from_raw failed in {}: {}",
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: attach_current_thread failed in {}: {}",
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
-
-    let context = unsafe { JObject::from_raw(ctx.context().cast()) };
-    let class = find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")?;
-
-    match args.len() {
-        3 => {
-            let j_arg0 = env.new_string(args[0]).ok()?;
-            let j_arg1 = env.new_string(args[1]).ok()?;
-            let j_arg2 = env.new_string(args[2]).ok()?;
-
-            let result = match env.call_static_method(
-                class,
-                method_name,
-                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-                &[
-                    JValue::Object(&context),
-                    JValue::Object(&j_arg0),
-                    JValue::Object(&j_arg1),
-                    JValue::Object(&j_arg2),
-                ],
-            ) {
-                Ok(v) => match v.l() {
-                    Ok(l) => l,
-                    Err(e) => {
-                        log::error!("NIP-55 JNI: {}.l() failed: {}", method_name, e);
-                        return None;
-                    }
-                },
-                Err(e) => {
-                    log::error!("NIP-55 JNI: {} call failed: {}", method_name, e);
-                    return None;
-                }
-            };
-
-            if result.is_null() {
-                return None;
-            }
-
-            let ret = match env.get_string((&result).into()) {
-                Ok(jstr) => Some(jstr.to_string_lossy().into_owned()),
-                Err(e) => {
-                    log::error!("NIP-55 JNI: get_string failed in {}: {}", method_name, e);
-                    None
-                }
-            };
-            ret
-        }
-        4 => {
-            let j_arg0 = env.new_string(args[0]).ok()?;
-            let j_arg1 = env.new_string(args[1]).ok()?;
-            let j_arg2 = env.new_string(args[2]).ok()?;
-            let j_arg3 = env.new_string(args[3]).ok()?;
-
-            let result = match env.call_static_method(
-                class,
-                method_name,
-                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-                &[
-                    JValue::Object(&context),
-                    JValue::Object(&j_arg0),
-                    JValue::Object(&j_arg1),
-                    JValue::Object(&j_arg2),
-                    JValue::Object(&j_arg3),
-                ],
-            ) {
-                Ok(v) => match v.l() {
-                    Ok(l) => l,
-                    Err(e) => {
-                        log::error!("NIP-55 JNI: {}.l() failed: {}", method_name, e);
-                        return None;
-                    }
-                },
-                Err(e) => {
-                    log::error!("NIP-55 JNI: {} call failed: {}", method_name, e);
-                    return None;
-                }
-            };
-
-            if result.is_null() {
-                return None;
-            }
-
-            let ret = match env.get_string((&result).into()) {
-                Ok(jstr) => Some(jstr.to_string_lossy().into_owned()),
-                Err(e) => {
-                    log::error!("NIP-55 JNI: get_string failed in {}: {}", method_name, e);
-                    None
-                }
-            };
-            ret
-        }
-        _ => {
-            log::error!(
-                "NIP-55 JNI: unexpected arg count {} for {}",
-                args.len(),
-                method_name
-            );
-            None
-        }
-    }
+    call_static_string_variants(method_name, &[arg])
 }
 
 /// Call a ContentResolver method that takes (Context, String signerPackage) and returns String?.
 fn call_content_resolver_simple(method_name: &str, signer_package: &str) -> Option<String> {
-    use jni::objects::{JObject, JValue};
-
-    let ctx = ndk_context::android_context();
-    let vm = match unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) } {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: JavaVM::from_raw failed in {}: {}",
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: attach_current_thread failed in {}: {}",
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
-
-    let context = unsafe { JObject::from_raw(ctx.context().cast()) };
-
-    let class = find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")?;
-
-    let j_signer_package = match env.new_string(signer_package) {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: new_string('{}') failed in {}: {}",
-                signer_package,
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
-
-    let result = match env.call_static_method(
-        class,
-        method_name,
-        "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
-        &[JValue::Object(&context), JValue::Object(&j_signer_package)],
-    ) {
-        Ok(v) => match v.l() {
-            Ok(l) => l,
-            Err(e) => {
-                log::error!("NIP-55 JNI: {}.l() failed: {}", method_name, e);
-                return None;
-            }
-        },
-        Err(e) => {
-            log::error!("NIP-55 JNI: {} call failed: {}", method_name, e);
-            return None;
-        }
-    };
-
-    if result.is_null() {
-        return None;
-    }
-
-    let ret = match env.get_string((&result).into()) {
-        Ok(jstr) => Some(jstr.to_string_lossy().into_owned()),
-        Err(e) => {
-            log::error!("NIP-55 JNI: get_string failed in {}: {}", method_name, e);
-            None
-        }
-    };
-    ret
+    call_static_string_variants(method_name, &[signer_package])
 }
 
 /// Call a static boolean method on MainActivity companion object.
 fn call_static_bool(method_name: &str) -> Option<bool> {
-    use jni::objects::JValue;
-
-    let ctx = ndk_context::android_context();
-    let vm = match unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) } {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: JavaVM::from_raw failed in {}: {}",
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: attach_current_thread failed in {}: {}",
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
-
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-
-    let class = find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")?;
-
-    match env.call_static_method(
-        class,
-        method_name,
-        "(Landroid/content/Context;)Z",
-        &[JValue::Object(&context)],
-    ) {
-        Ok(v) => match v.z() {
-            Ok(b) => Some(b),
+    with_attached_env(method_name, |env, context| {
+        let class = find_app_class(env, context, MAIN_ACTIVITY_CLASS)?;
+        match env.call_static_method(
+            class,
+            method_name,
+            "(Landroid/content/Context;)Z",
+            &[JValue::Object(context)],
+        ) {
+            Ok(v) => match v.z() {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    log::error!("NIP-55 JNI: {}.z() failed: {}", method_name, e);
+                    None
+                }
+            },
             Err(e) => {
-                log::error!("NIP-55 JNI: {}.z() failed: {}", method_name, e);
+                log::error!("NIP-55 JNI: {} call failed: {}", method_name, e);
+                clear_pending_exception(env);
                 None
             }
-        },
-        Err(e) => {
-            log::error!("NIP-55 JNI: {} call failed: {}", method_name, e);
-            None
         }
-    }
+    })
 }
 
 /// Call a static void method on MainActivity that takes Context.
 fn call_static_void(method_name: &str) {
-    use jni::objects::JValue;
-
-    let ctx = ndk_context::android_context();
-    let vm = match unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) } {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: JavaVM::from_raw failed in {}: {}",
-                method_name,
-                e
-            );
-            return;
+    with_attached_env(method_name, |env, context| {
+        let class = find_app_class(env, context, MAIN_ACTIVITY_CLASS)?;
+        match env.call_static_method(
+            class,
+            method_name,
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(context)],
+        ) {
+            Ok(_) => {}
+            Err(e) => {
+                log::error!("NIP-55 JNI: {} call failed: {}", method_name, e);
+                clear_pending_exception(env);
+            }
         }
-    };
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: attach_current_thread failed in {}: {}",
-                method_name,
-                e
-            );
-            return;
-        }
-    };
-
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-
-    let class = match find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity") {
-        Some(c) => c,
-        None => return,
-    };
-
-    match env.call_static_method(
-        class,
-        method_name,
-        "(Landroid/content/Context;)V",
-        &[JValue::Object(&context)],
-    ) {
-        Ok(_) => {}
-        Err(e) => {
-            log::error!("NIP-55 JNI: {} call failed: {}", method_name, e);
-        }
-    }
+        Some(())
+    });
 }
 
-/// Call a ContentResolver-based static method on MainActivity companion object.
-///
-/// For sign_event: args = [eventJson, currentUser]
-/// For encrypt/decrypt: args = [content, pubkey, currentUser]
-fn call_content_resolver(method_name: &str, args: &[&str], signer_package: &str) -> Option<String> {
-    use jni::objects::{JObject, JValue};
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let ctx = ndk_context::android_context();
-    let vm = match unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) } {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: JavaVM::from_raw failed in {}: {}",
-                method_name,
-                e
+    #[test]
+    fn response_nonce_mismatch_is_rejected() {
+        for supported in [false, true] {
+            let err = validate_response_nonce("abc", Some("abd"), supported)
+                .expect_err("a response echoing another request's nonce must be rejected");
+            assert!(err.to_string().contains("nonce mismatch"));
+            // A malformed (empty) echo is a mismatch too.
+            assert!(validate_response_nonce("abc", Some(""), supported).is_err());
+        }
+    }
+
+    #[test]
+    fn response_nonce_missing_is_rejected_only_when_the_responder_echoes() {
+        assert!(validate_response_nonce("abc", None, /*supported=*/ true).is_err());
+        assert!(validate_response_nonce("abc", None, /*supported=*/ false).is_ok());
+    }
+
+    #[test]
+    fn response_nonce_match_is_accepted() {
+        for supported in [false, true] {
+            assert!(validate_response_nonce("abc", Some("abc"), supported).is_ok());
+        }
+    }
+
+    #[test]
+    fn operation_nonce_is_a_fresh_128_bit_lowercase_hex_string() {
+        let first = generate_operation_nonce().expect("entropy");
+        let second = generate_operation_nonce().expect("entropy");
+        assert_eq!(first.len(), OPERATION_NONCE_BYTES * 2);
+        assert!(first
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn string_descriptors_match_the_kotlin_signatures() {
+        // The descriptors the bridge used to hardcode, one per arity.
+        assert_eq!(
+            static_string_descriptor(0),
+            "(Landroid/content/Context;)Ljava/lang/String;"
+        );
+        assert_eq!(
+            static_string_descriptor(1),
+            "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;"
+        );
+        assert_eq!(
+            static_string_descriptor(2),
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+        );
+        assert_eq!(
+            static_string_descriptor(3),
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+        );
+        assert_eq!(
+            static_string_descriptor(4),
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+        );
+        // The nonce-aware overloads: one more string.
+        assert_eq!(
+            static_string_descriptor(5),
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+        );
+    }
+
+    #[test]
+    fn ipc_request_freezes_the_call_and_orders_its_java_arguments() {
+        let request = IpcRequest::new(
+            "signEventViaContentResolver",
+            &["{event}", "user"],
+            "app.signer",
+        )
+        .expect("2-arity is a resolver method");
+        assert_eq!(request.method, "signEventViaContentResolver");
+        assert_eq!(
+            request.string_args(),
+            vec!["app.signer", "{event}", "user"]
+        );
+
+        let request = IpcRequest::new(
+            "nip44DecryptViaContentResolver",
+            &["payload", "pk", "user"],
+            "app.signer",
+        )
+        .expect("3-arity is a resolver method");
+        assert_eq!(
+            request.string_args(),
+            vec!["app.signer", "payload", "pk", "user"]
+        );
+    }
+
+    #[test]
+    fn ipc_request_rejects_arities_no_resolver_method_has() {
+        for args in [&[][..], &["a"][..], &["a", "b", "c", "d"][..]] {
+            assert!(
+                IpcRequest::new("m", args, "pkg").is_none(),
+                "arity {} must not reach the JVM",
+                args.len()
             );
-            return None;
         }
-    };
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: attach_current_thread failed in {}: {}",
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
+    }
 
-    let context = unsafe { JObject::from_raw(ctx.context().cast()) };
-
-    let class = find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")?;
-
-    let j_signer_package = match env.new_string(signer_package) {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: new_string signer_package failed in {}: {}",
-                method_name,
-                e
-            );
-            return None;
-        }
-    };
-
-    // Build JNI signature and arguments based on method
-    match args.len() {
-        // sign_event: (Context, String signerPackage, String eventJson, String currentUser) -> String?
-        2 => {
-            let j_arg0 = match env.new_string(args[0]) {
-                Ok(s) => s,
-                Err(e) => {
-                    log::error!(
-                        "NIP-55 JNI: new_string arg0 failed in {}: {}",
-                        method_name,
-                        e
-                    );
-                    return None;
-                }
-            };
-            let j_arg1 = match env.new_string(args[1]) {
-                Ok(s) => s,
-                Err(e) => {
-                    log::error!(
-                        "NIP-55 JNI: new_string arg1 failed in {}: {}",
-                        method_name,
-                        e
-                    );
-                    return None;
-                }
-            };
-
-            let result = match env.call_static_method(
-                class,
-                method_name,
-                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-                &[
-                    JValue::Object(&context),
-                    JValue::Object(&j_signer_package),
-                    JValue::Object(&j_arg0),
-                    JValue::Object(&j_arg1),
-                ],
-            ) {
-                Ok(v) => match v.l() {
-                    Ok(l) => l,
-                    Err(e) => {
-                        log::error!("NIP-55 JNI: {}.l() failed: {}", method_name, e);
-                        return None;
-                    }
-                },
-                Err(e) => {
-                    log::error!("NIP-55 JNI: {} call failed: {}", method_name, e);
-                    return None;
-                }
-            };
-
-            if result.is_null() {
-                return None;
-            }
-
-            let ret = match env.get_string((&result).into()) {
-                Ok(jstr) => Some(jstr.to_string_lossy().into_owned()),
-                Err(e) => {
-                    log::error!("NIP-55 JNI: get_string failed in {}: {}", method_name, e);
-                    None
-                }
-            };
-            ret
-        }
-        // encrypt/decrypt: (Context, String signerPackage, String content, String pubkey, String currentUser) -> String?
-        3 => {
-            let j_arg0 = match env.new_string(args[0]) {
-                Ok(s) => s,
-                Err(e) => {
-                    log::error!(
-                        "NIP-55 JNI: new_string arg0 failed in {}: {}",
-                        method_name,
-                        e
-                    );
-                    return None;
-                }
-            };
-            let j_arg1 = match env.new_string(args[1]) {
-                Ok(s) => s,
-                Err(e) => {
-                    log::error!(
-                        "NIP-55 JNI: new_string arg1 failed in {}: {}",
-                        method_name,
-                        e
-                    );
-                    return None;
-                }
-            };
-            let j_arg2 = match env.new_string(args[2]) {
-                Ok(s) => s,
-                Err(e) => {
-                    log::error!(
-                        "NIP-55 JNI: new_string arg2 failed in {}: {}",
-                        method_name,
-                        e
-                    );
-                    return None;
-                }
-            };
-
-            let result = match env.call_static_method(
-                class,
-                method_name,
-                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-                &[
-                    JValue::Object(&context),
-                    JValue::Object(&j_signer_package),
-                    JValue::Object(&j_arg0),
-                    JValue::Object(&j_arg1),
-                    JValue::Object(&j_arg2),
-                ],
-            ) {
-                Ok(v) => match v.l() {
-                    Ok(l) => l,
-                    Err(e) => {
-                        log::error!("NIP-55 JNI: {}.l() failed: {}", method_name, e);
-                        return None;
-                    }
-                },
-                Err(e) => {
-                    log::error!("NIP-55 JNI: {} call failed: {}", method_name, e);
-                    return None;
-                }
-            };
-
-            if result.is_null() {
-                return None;
-            }
-
-            let ret = match env.get_string((&result).into()) {
-                Ok(jstr) => Some(jstr.to_string_lossy().into_owned()),
-                Err(e) => {
-                    log::error!("NIP-55 JNI: get_string failed in {}: {}", method_name, e);
-                    None
-                }
-            };
-            ret
-        }
-        _ => {
-            log::error!(
-                "NIP-55 JNI: unexpected arg count {} for {}",
-                args.len(),
-                method_name
-            );
-            None
-        }
+    #[test]
+    fn launch_results_are_classified() {
+        assert_eq!(classify_launch_result("launched"), Ok(true));
+        assert_eq!(classify_launch_result("already_in_flight"), Ok(false));
+        assert!(classify_launch_result("no_instance").is_err());
+        assert_eq!(
+            classify_launch_result("error:boom"),
+            Err("boom".to_string())
+        );
+        assert!(classify_launch_result("something else")
+            .unwrap_err()
+            .contains("Unexpected result"));
     }
 }
