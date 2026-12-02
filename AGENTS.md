@@ -28,7 +28,8 @@ cargo clippy --no-default-features --features mobile -- -D warnings
 cargo check --no-default-features --features playstore
 cargo clippy --no-default-features --features playstore -- -D warnings
 
-# Tests (104 inline #[cfg(test)] blocks across the codebase)
+# Tests (310+ inline #[cfg(test)] test modules across the codebase; ~1,830 #[test] fns —
+# count with: grep -rc '#\[test\]' src | awk -F: '{s+=$2} END {print s}')
 cargo test
 ```
 
@@ -66,7 +67,7 @@ sudo apt-get install -y cmake libasound2-dev libglib2.0-dev libgtk-3-dev libwebk
 
 ### Verify, Don't Guess
 
-Don't assert a diagnosis you haven't reproduced. This repo gives you cheap verification tools — `cargo test` (838 tests), `dx check --platform web`, and `dx serve` for live reload. If a claim is checkable in under a minute, check it before stating it: reproduce the failure first, then explain it. Read the actual SDK source under `/home/patrick/nostr` and Dioxus under `/home/patrick/dioxus` rather than assuming an API's behavior — relay flag semantics and connection lifecycle in particular are easy to get wrong from memory.
+Don't assert a diagnosis you haven't reproduced. This repo gives you cheap verification tools — `cargo test` (~1,830 inline tests), `dx check --platform web`, and `dx serve` for live reload. If a claim is checkable in under a minute, check it before stating it: reproduce the failure first, then explain it. Read the actual SDK source under `/home/patrick/nostr` and Dioxus under `/home/patrick/dioxus` rather than assuming an API's behavior — relay flag semantics and connection lifecycle in particular are easy to get wrong from memory.
 
 ### Dependency Licensing
 
@@ -84,7 +85,7 @@ No third-party client names anywhere in the repository — not in code, comments
 
 **nostr.blue** is a comprehensive Nostr social client built with Rust + Dioxus, compiled to WebAssembly for browsers, Android via WebView, and Linux Desktop. It is a full-featured social platform with **150+ routes** and **450+ component files**.
 
-**Stack**: Dioxus 0.7 (reactive UI), dioxus-stores (global state), rust-nostr SDK 0.45, CDK 0.16 (Cashu ecash), TailwindCSS 4
+**Stack**: Dioxus 0.7 (reactive UI), dioxus-stores (global state), rust-nostr SDK 0.45, CDK 0.18.3 (Cashu ecash; `cdk-redb` on native, IndexedDB on web), TailwindCSS 4
 
 **Platforms**: Web (WASM), Android (WebView), Linux Desktop (AppImage)
 
@@ -305,7 +306,7 @@ Defined in `Cargo.toml` with a feature hierarchy:
 | `playstore` | Same as `mobile` but uses `dioxus/mobile` flag | Play Store AAB |
 | `native` | `nostr-ndb`, `git2`, `rusqlite`, tokio MT | Shared native deps |
 | `cashu` | `cdk`, `cdk-common` | Cashu wallet core |
-| `cashu_native` | `cashu` + `cdk-sqlite` | Cashu with SQLite backend |
+| `cashu_native` | `cashu` + `cdk-redb` | Cashu with the pure-Rust Redb backend (`cdk-sqlite` is not used: its `rusqlite` pin conflicts with nostr-sqlite's via the `links = "sqlite3"` rule) |
 
 Gate code with: `#[cfg(feature = "cashu")]`, `#[cfg(feature = "native")]`, `#[cfg(feature = "mobile_platform")]`
 
@@ -376,6 +377,10 @@ let resource = use_nostr_resource(|| fetch_my_data(id));
 ### Publish Queue
 
 Events are published via `stores/publish_queue/` which handles enqueue, signing, relay publishing, and retry with coalescence of replaceable events.
+
+### Account-Scoped State Resets (logout)
+
+Every in-memory signal/static that belongs to the signed-in account is reset in ONE place: `stores/account_reset.rs` (`reset_all_account_state`, called from `auth_store::logout` right after `clear_auth`). A new account-scoped signal must be added to `reset_account_signals` AND to the `LISTED` contract in that file's test — the test seeds every listed signal, runs the reset, and fails if any survives. Keep the registry call after `clear_auth()` and after the publish-queue drain (inside `set_read_only`): the relay admission policy reads the relay-list signals while a signer is attached, and no reactive effect may run between the resets while the account is still signed in. Order-sensitive steps stay in `logout` itself (queue drain + client rebuild, prefs flush/stop, `signer::clear_signer`).
 
 ### Feed Caching
 
@@ -610,7 +615,7 @@ Live audio rooms powered by MoQ (Media over QUIC). Each Nest is a NIP-53 live ev
 
 ## Testing
 
-Tests are inline `#[cfg(test)]` blocks within source files (104 blocks total). Run with:
+Tests are inline `#[cfg(test)]` modules within source files (310+ modules, ~1,830 tests). Run with:
 
 ```bash
 cargo test                                    # Default (web feature)

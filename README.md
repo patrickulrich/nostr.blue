@@ -4,9 +4,9 @@ A multi-platform Nostr client built using **Rust + Dioxus + Nostr Dev Kit** with
 
 ![Version](https://img.shields.io/badge/version-0.8.24-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Rust](https://img.shields.io/badge/rust-1.82+-orange)
+![Rust](https://img.shields.io/badge/rust-1.95+-orange)
 ![Platforms](https://img.shields.io/badge/platforms-Web%20%7C%20Android%20%7C%20Desktop-blue)
-![CDK](https://img.shields.io/badge/CDK-0.16.0-purple)
+![CDK](https://img.shields.io/badge/CDK-0.18.3-purple)
 
 ## 🌟 Overview
 
@@ -76,7 +76,7 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
 - **[CDK](https://github.com/cashubtc/cdk)** - Cashu Development Kit for ecash wallet functionality
   - `cdk` - Core Cashu wallet implementation with mint/melt operations, quote management, and proof handling (with `auth` feature for NUT-21/22 protected mints)
   - `cdk-common` - Common types, database traits, and utilities for Cashu protocol
-  - `cdk-sqlite` - SQLite wallet database (native platforms)
+  - `cdk-redb` - Pure-Rust Redb wallet database (native platforms: desktop and Android)
   - Custom IndexedDB implementation of `WalletDatabase` trait for browser persistence
   - Atomic keyset counter management prevents "Blinded Message already signed" errors
 
@@ -110,7 +110,7 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
 
 ### Prerequisites (All Platforms)
 
-- **Rust 1.82+** (install via [rustup](https://rustup.rs/))
+- **Rust 1.95+** (install via [rustup](https://rustup.rs/))
 - **Node.js 18+** and **npm** (for TailwindCSS)
 - **Dioxus CLI 0.7.x** (development server and bundler)
 - **clang** - required even for web builds (dependency crates compile C code for wasm32 via `cc-rs`). Debian/Ubuntu: `sudo apt-get install -y clang`
