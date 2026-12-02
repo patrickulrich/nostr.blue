@@ -1738,7 +1738,7 @@ pub fn NoteViewer(
     use_drop(move || {
         back_navigation::clear_active_note_back_context(&note_id);
         if let Some(handle) = interaction_stream_handle.write().take() {
-            spawn(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("note_sub_cleanup", async move {
                 handle.unsubscribe().await;
             });
         }

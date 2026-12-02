@@ -117,7 +117,7 @@ pub fn use_composer_editor(config: ComposerConfig) -> UseComposerEditor {
                     let mentions_snapshot = mentions_clone.peek().clone();
                     if let Some(pk) = auth_store::get_pubkey() {
                         let ctx = ctx.clone();
-                        spawn(async move {
+                        crate::platform::spawn::spawn_forever_catch_unwind("draft_save", async move {
                             note_draft_store::save_note_draft(
                                 &pk,
                                 &ctx,

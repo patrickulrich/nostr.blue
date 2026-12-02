@@ -913,7 +913,7 @@ pub fn NestViewer(naddr: String) -> Element {
                 }
             }
             let pid = pid;
-            spawn(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("nest_leave_room", async move {
                 let _ = crate::hooks::use_nest_audio::leave_room(&pid).await;
             });
         });
