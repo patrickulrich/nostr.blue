@@ -336,6 +336,45 @@ pub fn upsert_message(msg: ConversationMessage, partner_pubkey: String) {
     convo.messages.sort_by_key(|m| m.created_at());
 }
 
+/// Build the optimistic conversation entry for a DM we just sent, from the
+/// pieces `send_dm` already holds: the kind-14 rumor and our own copy of the
+/// gift wrap. Returns the message and its conversation partner in the same
+/// shape [`upsert_raw_event`] produces when the relays later hand our copy
+/// back — both stores dedup by rumor id, so the live copy collapses into
+/// this one.
+///
+/// `None` when the pieces do not describe a DM to `recipient` (rumor is not
+/// kind 14, carries no id, is not ours, or its `p` tag is somebody else);
+/// the caller then falls back to the full `init_dms` refetch.
+fn build_sent_dm(
+    rumor: &UnsignedEvent,
+    sender_gift_wrap: Event,
+    sender: PublicKey,
+    recipient: PublicKey,
+) -> Option<(ConversationMessage, String)> {
+    if rumor.kind != Kind::PrivateDirectMessage || rumor.id.is_none() || rumor.pubkey != sender {
+        return None;
+    }
+    // Same partner derivation as `upsert_raw_event` / `init_dms`: the
+    // rumor's `p` tag, verbatim, checked against the intended recipient.
+    let p_tag = rumor
+        .tags
+        .iter()
+        .find(|tag| tag.kind() == "p")
+        .and_then(|tag| tag.content())?;
+    if PublicKey::parse(p_tag).ok() != Some(recipient) {
+        return None;
+    }
+    Some((
+        ConversationMessage::Nip17 {
+            gift_wrap: sender_gift_wrap,
+            rumor: rumor.clone(),
+            sender,
+        },
+        p_tag.to_string(),
+    ))
+}
+
 /// Classify an event (NIP-04 or NIP-17), unwrap the gift wrap if needed,
 /// upsert into `CONVERSATIONS`. Returns the partner pubkey on success
 /// (so the caller can route decryption to the active conversation).
@@ -679,9 +718,18 @@ pub async fn send_dm(recipient_pubkey: String, content: String) -> Result<Publis
         crate::stores::signer::gift_wrap(&*signer_arc, recipient_pk, rumor.clone())
             .await
             .map_err(|e| format!("Failed to create receiver gift wrap: {}", e))?;
-    let sender_gift_wrap = crate::stores::signer::gift_wrap(&*signer_arc, sender_pk, rumor)
-        .await
-        .map_err(|e| format!("Failed to create sender gift wrap: {}", e))?;
+    let sender_gift_wrap =
+        crate::stores::signer::gift_wrap(&*signer_arc, sender_pk, rumor.clone())
+            .await
+            .map_err(|e| format!("Failed to create sender gift wrap: {}", e))?;
+    // The optimistic entry needs the rumor and our own wrap — exactly what
+    // the relays will hand back later — before both move into the queue.
+    let optimistic = build_sent_dm(
+        &rumor,
+        sender_gift_wrap.clone(),
+        sender_pk,
+        recipient_pk,
+    );
     let receiver_event_id = receiver_gift_wrap.id.to_hex();
     crate::stores::publish_queue::enqueue_targeted(
         receiver_gift_wrap,
@@ -700,11 +748,26 @@ pub async fn send_dm(recipient_pubkey: String, content: String) -> Result<Publis
     .await
     .map_err(|e| format!("Could not queue your copy of the message: {e}"))?;
     log::info!("DM enqueued to inbox relays: {}", receiver_event_id);
-    if let Err(e) = init_dms().await {
-        log::error!(
-            "Failed to refresh DM conversations after sending message: {}",
-            e
-        );
+    // Show the message now: append it to the conversation and the decrypted
+    // view directly (both dedup by rumor id, so the relayed copy collapses
+    // into it) instead of refetching every conversation — the old
+    // `init_dms` here was three 10 s relay fetches plus an unwrap of every
+    // gift wrap per sent message, and it replaced the store with a snapshot
+    // that might not even contain the message yet. The refetch stays as the
+    // fallback for a message whose optimistic shape could not be built.
+    match optimistic {
+        Some((message, partner)) => {
+            upsert_message(message.clone(), partner.clone());
+            upsert_decrypted(partner, message, content);
+        }
+        None => {
+            if let Err(e) = init_dms().await {
+                log::error!(
+                    "Failed to refresh DM conversations after sending message: {}",
+                    e
+                );
+            }
+        }
     }
     Ok(PublishResult {
         event_id: receiver_event_id,
@@ -1033,5 +1096,55 @@ mod inbox_and_id_tests {
         );
         // Never before the epoch.
         assert_eq!(dm_fetch_since(Timestamp::from(60)).as_secs(), 0);
+    }
+
+    /// The optimistic entry `send_dm` appends is keyed by the rumor id —
+    /// what our own relayed copy unwraps to — so the live dedup collapses
+    /// the two, and it lands under the recipient's conversation exactly as
+    /// `upsert_raw_event` would place the relayed copy.
+    #[test]
+    fn sent_dm_builds_an_optimistic_entry_in_the_relayed_shape() {
+        let sender = Keys::generate();
+        let recipient = Keys::generate();
+        let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, "hello")
+            .tags([Tag::public_key(recipient.public_key())])
+            .finalize_unsigned(sender.public_key());
+        rumor.ensure_id();
+        // The wrap is an opaque encrypted container; any signed kind-1059
+        // event stands in for it here.
+        let wrap = EventBuilder::new(Kind::GiftWrap, "?")
+            .finalize(&Keys::generate())
+            .unwrap();
+
+        let (message, partner) = build_sent_dm(
+            &rumor,
+            wrap.clone(),
+            sender.public_key(),
+            recipient.public_key(),
+        )
+        .expect("a sent kind-14 rumor builds an optimistic entry");
+        assert_eq!(partner, recipient.public_key().to_string());
+        assert_eq!(message.id(), rumor.id.expect("id ensured"));
+        assert_eq!(message.sender(), sender.public_key());
+        assert_eq!(
+            match &message {
+                ConversationMessage::Nip17 { rumor, .. } => rumor.content.clone(),
+                _ => unreachable!("built as NIP-17"),
+            },
+            "hello"
+        );
+
+        // Pieces that do not describe a DM to `recipient` are refused, so
+        // the caller falls back to the refetch.
+        let someone_else = Keys::generate().public_key();
+        assert!(build_sent_dm(&rumor, wrap.clone(), sender.public_key(), someone_else).is_none());
+        assert!(build_sent_dm(&rumor, wrap.clone(), someone_else, recipient.public_key()).is_none());
+        let mut not_a_dm = EventBuilder::new(Kind::TextNote, "hi")
+            .tags([Tag::public_key(recipient.public_key())])
+            .finalize_unsigned(sender.public_key());
+        not_a_dm.ensure_id();
+        assert!(
+            build_sent_dm(&not_a_dm, wrap, sender.public_key(), recipient.public_key()).is_none()
+        );
     }
 }

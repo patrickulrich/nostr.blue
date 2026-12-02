@@ -201,9 +201,14 @@ impl Profile {
 pub static PROFILE_CACHE: GlobalSignal<LruCache<String, Profile>> =
     Signal::global(|| LruCache::new(NonZeroUsize::new(5000).unwrap()));
 /// Bumped every time a profile is inserted into `PROFILE_CACHE` (or a
-/// background batch completes). Components drive their `use_memo` re-runs off
-/// this signal so they react to cache mutations without polling or spawn
-/// chains. See `note_card.rs` for the consumer pattern.
+/// background batch completes). Components drive their memo/effect re-runs
+/// off this signal so they react to cache mutations without polling or
+/// spawn chains. See `note_card.rs` for the consumer pattern.
+///
+/// This is the *cache-content* version. Consumers that only render the
+/// request queue (pending-request indicators, the app-shell drain) should
+/// key on [`PROFILE_QUEUE_VERSION`] instead: this one moves with every
+/// profile insert, dozens of times per feed page.
 pub static PROFILE_CACHE_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 /// Pending pubkeys requested by components (e.g. NoteCards) that don't yet
 /// have a cached profile. Drained on a 200ms debounce by a top-level effect
@@ -212,6 +217,15 @@ pub static PROFILE_CACHE_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 /// batched REQ.
 pub static PROFILE_REQUEST_QUEUE: GlobalSignal<HashSet<String>> =
     Signal::global(HashSet::new);
+/// Bumped only when the *length* of `PROFILE_REQUEST_QUEUE` changes — a new
+/// pubkey enqueued, or the drain taking the batch — never on cache inserts.
+/// Queue-only consumers subscribe here and stay idle while
+/// [`PROFILE_CACHE_VERSION`] moves with every profile insert.
+///
+/// Every writer of the queue goes through [`queue_profile_request`] or
+/// [`take_profile_queue`]; a duplicate enqueue (already pending, or an
+/// exhausted pubkey) moves neither version.
+pub static PROFILE_QUEUE_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 /// Cooldown after which an exhausted pubkey becomes eligible for retry again.
 const PROFILE_EXHAUSTED_COOLDOWN: Duration = Duration::from_secs(300); // 5 min
 /// Max indexer-fetch attempts before a pubkey is considered exhausted.
@@ -228,11 +242,10 @@ pub static PROFILE_EXHAUSTED: GlobalSignal<HashMap<String, (u8, instant::Instant
 /// Pubkeys whose last batch lookup errored specifically because no indexer
 /// relay was connected yet (cold start racing the TLS handshakes). Kept so
 /// the recovery hook in `nip65::fetch_events_from_indexers` can re-enqueue
-/// them — and bump the cache version so mounted NoteCards re-run their
-/// memos — the moment an indexer connects. Without this, a fully-errored
-/// batch leaves those pubkeys with no retry trigger: the drain produces no
-/// cache inserts, so `PROFILE_CACHE_VERSION` never bumps again on quiet,
-/// single-note routes.
+/// them — the enqueue moves `PROFILE_QUEUE_VERSION`, which re-arms the
+/// app-shell drain — the moment an indexer connects. Without this, a
+/// fully-errored batch leaves those pubkeys with no retry trigger until the
+/// periodic sweep.
 pub static PROFILE_FETCH_ERRORED: GlobalSignal<HashSet<String>> =
     Signal::global(HashSet::new);
 /// The most recent set of feed-author pubkeys, updated by
@@ -281,6 +294,11 @@ const PROFILE_BATCH_NETWORK_BUDGET_MS: u32 = 5_000;
 pub fn bump_cache_version() {
     PROFILE_CACHE_VERSION.with_mut(|v| *v = v.wrapping_add(1));
 }
+/// Increment the queue version (same `with_mut` discipline as
+/// [`bump_cache_version`], for the same borrow-aliasing reason).
+pub fn bump_queue_version() {
+    PROFILE_QUEUE_VERSION.with_mut(|v| *v = v.wrapping_add(1));
+}
 /// Returns true if a pubkey is within its exhaustion cooldown (too many
 /// failed indexer fetches recently) and should not be re-queued.
 pub fn is_profile_exhausted(pubkey: &str) -> bool {
@@ -322,10 +340,16 @@ pub fn reset_profile_exhaustion() {
         log::info!("Reset {cleared} exhausted profile(s) after indexer state change");
     }
 }
-/// Enqueue a pubkey for batched metadata fetching. Bumps the cache version
-/// so the app-shell drain effect fires. Skips pubkeys that are within their
-/// exhaustion cooldown (recent repeated indexer misses) to avoid hammering the
-/// indexers for pubkeys that genuinely have no kind 0.
+/// Enqueue a pubkey for batched metadata fetching. Bumps
+/// `PROFILE_QUEUE_VERSION` only (the queue grew), which is what the
+/// app-shell drain effect (`routes/mod.rs`) keys on. The cache-content
+/// version is deliberately not moved here: an enqueue is not a cache
+/// mutation, and moving it re-ran every card subscribed to the cache — the
+/// enqueue-then-re-render-then-enqueue churn this split removes. Skips
+/// pubkeys that are within their exhaustion cooldown (recent repeated
+/// indexer misses) to avoid hammering the indexers for pubkeys that
+/// genuinely have no kind 0. A pubkey that is already pending is a no-op
+/// and bumps nothing.
 pub fn queue_profile_request(pubkey: String) {
     if is_profile_exhausted(&pubkey) {
         return;
@@ -333,7 +357,7 @@ pub fn queue_profile_request(pubkey: String) {
     let mut q = PROFILE_REQUEST_QUEUE.write();
     if q.insert(pubkey) {
         drop(q);
-        bump_cache_version();
+        bump_queue_version();
     }
 }
 /// Record pubkeys whose batch chunk errored with the indexers-not-connected
@@ -359,7 +383,8 @@ pub(crate) fn retry_profile_fetch_errors() {
     );
     for pk in errored {
         // `queue_profile_request` re-checks exhaustion (a no-op for
-        // suppressed pubkeys) and bumps the version once per new insert.
+        // suppressed pubkeys) and bumps the queue version once per new
+        // insert, which is what re-arms the app-shell drain.
         queue_profile_request(pk);
     }
 }
@@ -367,7 +392,7 @@ pub(crate) fn retry_profile_fetch_errors() {
 /// Called by the app-shell `use_effect` (see `src/routes/mod.rs`). Safe to
 /// call from anywhere; an empty queue is a no-op.
 pub async fn drain_profile_queue() {
-    let pending: HashSet<String> = std::mem::take(&mut *PROFILE_REQUEST_QUEUE.write());
+    let pending = take_profile_queue();
     if pending.is_empty() {
         return;
     }
@@ -384,6 +409,18 @@ pub async fn drain_profile_queue() {
         log::warn!("drain_profile_queue batch fetch failed: {e}");
     }
     bump_cache_version();
+}
+/// Take the whole pending batch out of the queue — the drain's first step.
+/// Bumps `PROFILE_QUEUE_VERSION` only when that changed the queue's length,
+/// so an empty drain (the common case once the 200 ms debounce fires behind
+/// another drain) moves no signal, and a drain effect keyed on the queue
+/// version cannot re-trigger itself.
+pub(crate) fn take_profile_queue() -> HashSet<String> {
+    let pending = std::mem::take(&mut *PROFILE_REQUEST_QUEUE.write());
+    if !pending.is_empty() {
+        bump_queue_version();
+    }
+    pending
 }
 /// Cache TTL in seconds (24 hours)
 /// Increased from 5 minutes to reduce network requests for stable profile data
@@ -1660,6 +1697,52 @@ mod tests {
         // Unknown pubkeys are a no-op (no panic, no phantom entry).
         mark_profile_revalidated("stamp-test-unknown");
         assert!(PROFILE_CACHE.read().peek("stamp-test-unknown").is_none());
+    }
+
+    #[test]
+    fn queue_version_moves_only_when_the_queue_length_changes() {
+        // GlobalSignal reads/writes require a Dioxus runtime; a throwaway
+        // VirtualDom provides one and isolates this thread's globals.
+        fn blank_runtime_app() -> Element {
+            rsx! {}
+        }
+        let vdom = VirtualDom::new(blank_runtime_app);
+        let _guard = dioxus::core::RuntimeGuard::new(vdom.runtime());
+        let cache_version = || *PROFILE_CACHE_VERSION.peek();
+        let queue_version = || *PROFILE_QUEUE_VERSION.peek();
+        assert!(PROFILE_REQUEST_QUEUE.peek().is_empty());
+        let (cache0, queue0) = (cache_version(), queue_version());
+
+        // A new pubkey grows the queue: the queue version moves once, and
+        // the cache-content version stays still (an enqueue is not a cache
+        // mutation; the drain keys on the queue version).
+        queue_profile_request("queue-test-a".to_string());
+        assert_eq!(queue_version(), queue0.wrapping_add(1));
+        assert_eq!(cache_version(), cache0);
+        assert!(PROFILE_REQUEST_QUEUE.peek().contains("queue-test-a"));
+
+        // An already-pending pubkey is a no-op for both versions.
+        queue_profile_request("queue-test-a".to_string());
+        assert_eq!(queue_version(), queue0.wrapping_add(1));
+        assert_eq!(cache_version(), cache0);
+
+        queue_profile_request("queue-test-b".to_string());
+        assert_eq!(queue_version(), queue0.wrapping_add(2));
+        assert_eq!(cache_version(), cache0);
+
+        // The drain takes the batch (length 2 → 0): one bump …
+        assert_eq!(take_profile_queue().len(), 2);
+        assert_eq!(queue_version(), queue0.wrapping_add(3));
+        // … and an empty drain — the debounce firing behind another drain —
+        // moves nothing, so a drain effect keyed on the queue version can
+        // never re-trigger itself.
+        assert!(take_profile_queue().is_empty());
+        assert_eq!(queue_version(), queue0.wrapping_add(3));
+
+        // A cache-content bump never touches the queue version.
+        bump_cache_version();
+        assert_eq!(cache_version(), cache0.wrapping_add(1));
+        assert_eq!(queue_version(), queue0.wrapping_add(3));
     }
 
     #[test]

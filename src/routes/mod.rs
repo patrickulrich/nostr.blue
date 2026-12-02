@@ -988,15 +988,16 @@ fn Layout() -> Element {
     ));
 
     // Drain PROFILE_REQUEST_QUEUE whenever a NoteCard enqueues a missing
-    // pubkey. The `PROFILE_CACHE_VERSION` read both subscribes this effect to
-    // cache mutations and re-runs the closure on every bump (the `queue_*`
-    // helpers bump the version). The closure fires one batched REQ after a
-    // 200ms debounce so a burst of NoteCards collapses to a single fetch.
-    // The version is read into a local first so the `ReadRef` is dropped
-    // before any effect polling that would call `bump_cache_version` (this
-    // guards against future refactors that switch `use_effect` to
-    // `use_memo`, which polls synchronously).
-    let drain_version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
+    // pubkey. The effect is keyed on `PROFILE_QUEUE_VERSION` (it moves only
+    // when the queue's length changes — an enqueue or the drain taking the
+    // batch), not on the cache-content version: the drain re-arms when work
+    // is enqueued and stays idle while profiles land in the cache. The
+    // closure fires one batched REQ after a 200ms debounce so a burst of
+    // NoteCards collapses to a single fetch. The version is read into a
+    // local first so the `ReadRef` is dropped before any effect polling
+    // that would bump a version (this guards against future refactors that
+    // switch `use_effect` to `use_memo`, which polls synchronously).
+    let drain_version = *crate::stores::profiles::PROFILE_QUEUE_VERSION.read();
     use_effect(use_reactive(
         &drain_version,
         move |_v: u64| {

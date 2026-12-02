@@ -40,24 +40,123 @@ use wasm_bindgen::JsCast;
 const INTERACTIVE_ELEMENT_SELECTOR: &str =
     "a, button, input, textarea, select, summary, [role='button'], [role='link']:not([data-embedded-note]), [contenteditable='true'], video, audio, iframe, [data-interactive]";
 
+/// How long a pubkey's relay-hint resolution — hit or miss — holds it out
+/// of a new one. A miss (no NIP-65 list found) is the negative cache: the
+/// resolver would otherwise fall through to a 5 s indexer fetch again on
+/// every cache-version bump while the profile stays unresolved.
+const RELAY_RESOLVE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Per-process ledger of relay-hint resolutions, keyed by pubkey hex: which
+/// pubkeys have a `resolve_user_relays` task in flight, and when each pubkey
+/// was last resolved. Pure state — the clock is passed in — so the rules
+/// are testable without a runtime or the network.
+#[derive(Debug, Default)]
+struct RelayResolveLedger {
+    in_flight: std::collections::HashSet<String>,
+    resolved_at: std::collections::HashMap<String, instant::Instant>,
+}
+
+impl RelayResolveLedger {
+    /// Claim `pubkey` for one resolve. `false` while one is already in
+    /// flight or the last resolution is younger than `cooldown`.
+    fn begin(
+        &mut self,
+        pubkey: &str,
+        now: instant::Instant,
+        cooldown: std::time::Duration,
+    ) -> bool {
+        if self.in_flight.contains(pubkey) {
+            return false;
+        }
+        if let Some(last) = self.resolved_at.get(pubkey) {
+            if now.saturating_duration_since(*last) < cooldown {
+                return false;
+            }
+        }
+        self.in_flight.insert(pubkey.to_string());
+        true
+    }
+
+    /// Settle a claim. Any outcome starts the cooldown (a hit is served from
+    /// the in-memory coverage tier, so re-resolving it buys nothing).
+    fn finish(&mut self, pubkey: &str, now: instant::Instant) {
+        self.in_flight.remove(pubkey);
+        self.resolved_at.insert(pubkey.to_string(), now);
+    }
+
+    /// Drop the claim without starting a cooldown — for a task cancelled
+    /// mid-resolve (component unmount), which learned nothing either way.
+    fn abandon(&mut self, pubkey: &str) {
+        self.in_flight.remove(pubkey);
+    }
+
+    /// Forget resolutions older than `cooldown` so the map stays bounded by
+    /// the pubkeys resolved in the last window rather than by the session.
+    fn prune(&mut self, now: instant::Instant, cooldown: std::time::Duration) {
+        self.resolved_at
+            .retain(|_, last| now.saturating_duration_since(*last) < cooldown);
+    }
+}
+
+/// The ledger. A std mutex (like the other in-flight sets): wasm is
+/// single-threaded and native callers only need the set membership check.
+static RELAY_RESOLVES: std::sync::LazyLock<std::sync::Mutex<RelayResolveLedger>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(RelayResolveLedger::default()));
+
+fn relay_resolve_ledger() -> std::sync::MutexGuard<'static, RelayResolveLedger> {
+    RELAY_RESOLVES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Membership token for one claimed resolve: dropping it (the task was
+/// cancelled by an unmount) releases the in-flight mark, so a pubkey can
+/// never be stranded as "in flight" and refused forever after.
+struct RelayResolveClaim(String);
+
+impl Drop for RelayResolveClaim {
+    fn drop(&mut self) {
+        relay_resolve_ledger().abandon(&self.0);
+    }
+}
+
+/// Try to claim `pubkey` for a background relay-hint resolve, pruning
+/// expired entries while the ledger is held.
+fn claim_relay_resolve(pubkey: &str) -> Option<RelayResolveClaim> {
+    let now = instant::Instant::now();
+    let mut ledger = relay_resolve_ledger();
+    ledger.prune(now, RELAY_RESOLVE_COOLDOWN);
+    ledger
+        .begin(pubkey, now, RELAY_RESOLVE_COOLDOWN)
+        .then(|| RelayResolveClaim(pubkey.to_string()))
+}
+
 #[component]
 pub fn MentionRenderer(mention: String) -> Element {
     let lower = mention.to_lowercase();
     let identifier = lower.strip_prefix("nostr:").unwrap_or(&lower);
+    // Relay hints from an nprofile mention are recorded in an effect, not
+    // during render (record_user_relays writes a signal).
+    let hinted_relays: Option<(String, Vec<String>)> = Nip19::from_bech32(identifier)
+        .ok()
+        .and_then(|nip19| match nip19 {
+            Nip19::Profile(profile) if !profile.relays.is_empty() => Some((
+                profile.public_key.to_hex(),
+                profile.relays.iter().map(|r| r.to_string()).collect(),
+            )),
+            _ => None,
+        });
+    use_effect(move || {
+        if let Some((pubkey, urls)) = hinted_relays.clone() {
+            crate::stores::relay::coverage::record_user_relays(&pubkey, &urls);
+        }
+    });
     let pubkey_result: Option<nostr::key::PublicKey> =
         Nip19::from_bech32(identifier)
             .ok()
             .and_then(|nip19| match nip19 {
                 Nip19::Pubkey(pk) => Some(pk),
-                Nip19::Profile(profile) => {
-                    if !profile.relays.is_empty() {
-                        let urls: Vec<String> = profile.relays.iter().map(|r| r.to_string()).collect();
-                        crate::stores::relay::coverage::record_user_relays(
-                            &profile.public_key.to_hex(), &urls,
-                        );
-                    }
-                    Some(profile.public_key)
-                }
+                Nip19::Profile(profile) => Some(profile.public_key),
                 _ => None,
             });
     let cached_metadata = pubkey_result
@@ -85,14 +184,29 @@ pub fn MentionRenderer(mention: String) -> Element {
             // of firing an individual `fetch_profile` REQ (N+1 problem).
             // The effect re-runs when the drain bumps PROFILE_CACHE_VERSION.
             profiles::queue_profile_request(pubkey_hex.clone());
-            // Still resolve relay hints in background for nprofile links.
+            // Still resolve relay hints in background for nprofile links —
+            // but one task per pubkey at a time, and none for a pubkey that
+            // resolved recently without a kind-10002 list: while the
+            // profile stays unresolved this effect re-runs on every cache
+            // bump (dozens per feed page), which used to stack a network
+            // resolve per bump per mention.
+            let Some(claim) = claim_relay_resolve(&pubkey_hex) else {
+                return;
+            };
             let pk_hex_bg = pubkey_hex;
             spawn(async move {
+                // The claim travels into the task so the in-flight mark is
+                // held exactly as long as the resolve (and released if the
+                // task is cancelled by an unmount).
+                let _claim = claim;
                 let _ = crate::stores::relay::coverage::resolve_user_relays(
                     &pk_hex_bg,
                     crate::stores::relay::coverage::RelayPurpose::Write,
                 )
                 .await;
+                // Any outcome starts the cooldown; the claim then drops as
+                // a no-op (already released).
+                relay_resolve_ledger().finish(&pk_hex_bg, instant::Instant::now());
             });
         }
     });
@@ -1205,5 +1319,71 @@ mod tests {
         let npub = test_pubkey().to_bech32().unwrap();
         assert!(parse_event_reference(&npub).is_none());
         assert!(parse_event_reference("not-bech32").is_none());
+    }
+
+    /// In-flight guard + negative cache: a second claim for the same pubkey
+    /// is refused while one is in flight, and a settle starts a cooldown
+    /// that keeps the cache-version bumps (which re-run the effect while
+    /// the profile is unresolved) from re-spawning the resolve.
+    #[test]
+    fn relay_resolve_ledger_guards_in_flight_and_cools_down_after_a_settle() {
+        let cooldown = std::time::Duration::from_secs(60);
+        let t0 = instant::Instant::now();
+        let mut ledger = RelayResolveLedger::default();
+
+        assert!(ledger.begin("pk-a", t0, cooldown), "first claim wins");
+        assert!(
+            !ledger.begin("pk-a", t0, cooldown),
+            "no second task while one is in flight"
+        );
+        assert!(ledger.begin("pk-b", t0, cooldown), "other pubkeys are independent");
+
+        ledger.finish("pk-a", t0);
+        assert!(!ledger.begin("pk-a", t0, cooldown), "cooldown just started");
+        assert!(
+            !ledger.begin("pk-a", t0 + cooldown - std::time::Duration::from_millis(1), cooldown),
+            "still inside the cooldown"
+        );
+        assert!(
+            ledger.begin("pk-a", t0 + cooldown, cooldown),
+            "eligible again once the cooldown lapses"
+        );
+    }
+
+    /// A cancelled task (claim dropped mid-resolve) learned nothing: the
+    /// pubkey is released with no cooldown, so the next effect run retries.
+    #[test]
+    fn relay_resolve_ledger_abandon_releases_without_a_cooldown() {
+        let cooldown = std::time::Duration::from_secs(60);
+        let t0 = instant::Instant::now();
+        let mut ledger = RelayResolveLedger::default();
+        assert!(ledger.begin("pk-a", t0, cooldown));
+        ledger.abandon("pk-a");
+        assert!(
+            ledger.begin("pk-a", t0, cooldown),
+            "no cooldown after a cancel"
+        );
+    }
+
+    /// Pruning forgets only resolutions older than the cooldown, so the
+    /// ledger is bounded by the pubkeys resolved in the last window.
+    #[test]
+    fn relay_resolve_ledger_prune_keeps_the_live_window() {
+        let cooldown = std::time::Duration::from_secs(60);
+        let t0 = instant::Instant::now();
+        let mut ledger = RelayResolveLedger::default();
+        ledger.begin("old", t0, cooldown);
+        ledger.finish("old", t0);
+        ledger.begin("new", t0 + cooldown, cooldown);
+        ledger.finish("new", t0 + cooldown);
+        ledger.prune(t0 + cooldown, cooldown);
+        assert!(
+            !ledger.begin("new", t0 + cooldown, cooldown),
+            "a settle inside the window survives the prune"
+        );
+        assert!(
+            ledger.begin("old", t0 + cooldown, cooldown),
+            "an expired entry is gone"
+        );
     }
 }
