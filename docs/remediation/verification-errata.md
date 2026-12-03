@@ -258,3 +258,35 @@ except a revert, so the tag is **not** in this batch. To land it:
   (file:line) for the owners. `publish_queue` and
   `hooks/use_relay_subscription` are named in the old header but carry no
   allow attribute.
+
+## Post-batch — the first web run
+
+* **Regression (fixed: `75f88874`).** F1's LNURL provider-key cache
+  stamped entries with `std::time::Instant::now()` and checked freshness
+  with `elapsed()`; on wasm32-unknown-unknown both panic ("time not
+  implemented on this platform", `std/src/sys/time/unsupported.rs`), so
+  the home feed's first zap-interaction batch
+  (`services/aggregation/counting.rs`, `utils/nips/nip57_verify.rs`)
+  aborted the signed-in web app. The validation ladder never saw it: it
+  compiles and lints on every target, and the native tests run on a host
+  where std has a clock. Fixed with `instant::Instant`. Every other clock
+  added by the batches was re-swept: all are `instant::`/
+  `platform::timestamp`-based or test/native/mobile-gated.
+* **P3 ratchet, activated in two halves (`2e7315c3`).** The plan asks for
+  a `clippy.toml` `disallowed-methods` entry. That works for
+  `std::time::SystemTime::now` (five non-test sites allowlisted with
+  reasons, three test modules). It cannot work for
+  `std::time::Instant::now`: on native targets `instant::Instant` is a
+  type alias for it, so the lint fires on every sanctioned
+  `instant::Instant::now()` — measured at 52 + 71 hits on the desktop
+  target before any allow. That class is guarded by a source-hygiene test
+  in `platform/timestamp.rs` (type, method and `use` spellings, outside
+  five sanctioned files and `#[cfg(test)]` modules), verified by
+  reintroducing the bug. Two ad-hoc clock reads
+  (`routes/music/radio.rs`, `components/virtual_list.rs`) now go through
+  `platform::timestamp` instead of being allowlisted.
+* **Not verified in a browser by the agent.** The fix is proven by
+  compile/lint/tests and the mechanism by the std source at the exact
+  rustc commit; the confirming run is a reload of the dev server. The
+  isomorphic-git bump (1.36.1 → 1.45.0, `be37c583`) rebuilt the NIP-34
+  git worker bundle; smoke the code-hosting feature once.
