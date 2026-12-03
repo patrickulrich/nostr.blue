@@ -58,21 +58,27 @@ jobs:
   wasm-conformance:
     name: Wasm IndexedDB Conformance
     runs-on: ubuntu-latest
+    # A cold-cache run (Cargo.lock churn) takes ~45m; fail loudly at a
+    # timeout instead of starving the runner into "lost communication".
+    timeout-minutes: 75
     env:
       # Browser mode is required: the suite exercises IndexedDB, which only
       # exists in a real browser context (the runner's default Node.js
       # environment has no `window`). Headless is the runner's default.
       WASM_BINDGEN_USE_BROWSER: "1"
       # The single rustc compiling nostrblue's TEST profile peaks at
-      # ~17.2 GB resident (measured locally; codegen-units and debuginfo
-      # don't move it — front-end/monomorphization dominated). The
-      # 16 GB runner OOMs mid-crate and systemd-oomd SIGTERMs the runner
-      # ("runner has received a shutdown signal", exit 143 — reproduced
-      # three times, always ~3.5 min into that crate). The swap step
-      # below provides headroom. The slim profiles additionally keep the
-      # on-disk build small: with default dev debuginfo the test binary
-      # alone links at ~1.9 GB (measured), which independently exhausts
-      # the ~14 GB runner volume.
+      # ~18.5 GB resident (re-measured after the 0.8.24 remediation added
+      # ~25k lines and ~300 tests; it was 17.2 GB when the swap below was
+      # first sized; codegen-units and debuginfo don't move it —
+      # front-end/monomorphization dominated). The 16 GB runner OOMs
+      # mid-crate and systemd-oomd SIGTERMs the runner ("runner has
+      # received a shutdown signal", exit 143 — reproduced three times,
+      # always ~3.5 min into that crate; at 18.5 GB the runner instead
+      # thrashes until GitHub reports "lost communication with the
+      # server"). The swap step below provides headroom. The slim profiles
+      # additionally keep the on-disk build small: with default dev
+      # debuginfo the test binary alone links at ~1.9 GB (measured), which
+      # independently exhausts the ~14 GB runner volume.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -88,12 +94,30 @@ jobs:
       - name: Add swap for the test-profile rustc
         run: |
           echo "== swap before =="; swapon --show || true; free -h
+          # Free the image's stock swapfile first — writing an active
+          # swapfile fails ETXTBSY ("Text file busy", observed on the
+          # ubuntu-24.04 image).
           sudo swapoff /swapfile 2>/dev/null || true
           sudo rm -f /swapfile
-          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          # The test-profile rustc peaks at ~18.5 GB (measured after the
+          # 0.8.24 remediation; 17.2 GB when this was sized at 8G). Prefer
+          # /mnt — the runner's large scratch disk — so the swapfile stops
+          # competing with the cold-cache target/ build for the ~14 GB
+          # workspace volume, and paging hits a different disk than the
+          # build itself.
+          SWAP_FILE=/mnt/swapfile
+          SWAP_SIZE=16G
+          SWAP_COUNT=16384
+          AVAIL_GB=$(df --output=avail -BG /mnt 2>/dev/null | tail -1 | tr -dc '0-9')
+          if [ -z "$AVAIL_GB" ] || [ "$AVAIL_GB" -lt 20 ]; then
+            SWAP_FILE=/swapfile
+            SWAP_SIZE=8G
+            SWAP_COUNT=8192
+          fi
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_FILE" || sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count=$SWAP_COUNT
+          sudo chmod 600 "$SWAP_FILE"
+          sudo mkswap "$SWAP_FILE"
+          sudo swapon "$SWAP_FILE"
           echo "== swap after =="; swapon --show; free -h
 
       - name: Setup Rust
@@ -131,6 +155,9 @@ jobs:
   native-checks:
     name: Native Checks
     runs-on: ubuntu-latest
+    # Five feature targets + the host test suite; a cold-cache run is
+    # ~40-50m. Fail loudly at a timeout instead of starving the runner.
+    timeout-minutes: 90
     env:
       # Same memory math as the wasm-conformance job: the rustc compiling
       # nostrblue's test profile peaks at ~17.2 GB resident (measured),
@@ -155,12 +182,30 @@ jobs:
       - name: Add swap for the test-profile rustc
         run: |
           echo "== swap before =="; swapon --show || true; free -h
+          # Free the image's stock swapfile first — writing an active
+          # swapfile fails ETXTBSY ("Text file busy", observed on the
+          # ubuntu-24.04 image).
           sudo swapoff /swapfile 2>/dev/null || true
           sudo rm -f /swapfile
-          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          # The test-profile rustc peaks at ~18.5 GB (measured after the
+          # 0.8.24 remediation; 17.2 GB when this was sized at 8G). Prefer
+          # /mnt — the runner's large scratch disk — so the swapfile stops
+          # competing with the cold-cache target/ build for the ~14 GB
+          # workspace volume, and paging hits a different disk than the
+          # build itself.
+          SWAP_FILE=/mnt/swapfile
+          SWAP_SIZE=16G
+          SWAP_COUNT=16384
+          AVAIL_GB=$(df --output=avail -BG /mnt 2>/dev/null | tail -1 | tr -dc '0-9')
+          if [ -z "$AVAIL_GB" ] || [ "$AVAIL_GB" -lt 20 ]; then
+            SWAP_FILE=/swapfile
+            SWAP_SIZE=8G
+            SWAP_COUNT=8192
+          fi
+          sudo fallocate -l "$SWAP_SIZE" "$SWAP_FILE" || sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count=$SWAP_COUNT
+          sudo chmod 600 "$SWAP_FILE"
+          sudo mkswap "$SWAP_FILE"
+          sudo swapon "$SWAP_FILE"
           echo "== swap after =="; swapon --show; free -h
 
       - name: Setup Rust
@@ -194,6 +239,9 @@ jobs:
       - name: Build CSS and JS assets
         run: npm run build:all
 
+      # System Opus: audiopus_sys links via pkg-config when present and skips
+      # its vendored libopus cmake build, which CMake >= 4 rejects (libopus's
+      # cmake_minimum_required predates 3.5).
       - name: Install Linux desktop dependencies
         run: |
           sudo apt-get update
@@ -209,9 +257,6 @@ jobs:
             libayatana-appindicator3-dev \
             libxdo-dev \
             libasound2-dev \
-            # System Opus: audiopus_sys links via pkg-config when present and
-            # skips its vendored libopus cmake build, which CMake >= 4 rejects
-            # (libopus's cmake_minimum_required predates 3.5).
             libopus-dev \
             libudev-dev \
             libatk1.0-dev \
