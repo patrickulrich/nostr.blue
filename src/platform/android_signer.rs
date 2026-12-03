@@ -8,7 +8,9 @@
 
 use std::fmt;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use instant::Instant;
 
 use jni::objects::{JClass, JObject, JString, JValue};
 use nostr::event::{AsyncSignEvent, Event, Signature, UnsignedEvent};

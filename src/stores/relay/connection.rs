@@ -526,7 +526,7 @@ pub async fn reconnect(client: &Client) -> bool {
     }
     #[cfg(not(feature = "web"))]
     {
-        let start = std::time::Instant::now();
+        let start = instant::Instant::now();
         let timeout = Duration::from_millis(TIMEOUT_MS);
         loop {
             let relays = client.relays().await;

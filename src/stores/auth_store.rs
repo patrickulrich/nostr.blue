@@ -1869,7 +1869,7 @@ pub async fn login_with_android_signer_auto() -> Result<AndroidSignerAutoResult,
         const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(500);
         const LOGIN_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 
-        let start = std::time::Instant::now();
+        let start = instant::Instant::now();
         loop {
             crate::platform::timer::sleep(LOGIN_POLL_INTERVAL).await;
             match Nip55Signer::poll_intent_result() {

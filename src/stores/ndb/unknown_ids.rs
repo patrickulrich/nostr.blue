@@ -21,7 +21,9 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use instant::Instant;
 
 const MIN_SEND_INTERVAL: Duration = Duration::from_secs(2);
 
