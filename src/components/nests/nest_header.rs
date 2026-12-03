@@ -136,13 +136,15 @@ pub fn NestHeader(props: NestHeaderProps) -> Element {
                 }
                 if props.space.status == RoomStatus::Closed {
                     if let Some(ref recording_url) = props.space.recording {
-                        a {
-                            href: "{recording_url}",
-                            target: "_blank",
-                            rel: "noopener noreferrer",
-                            class: "inline-flex items-center gap-1.5 mt-3 px-3 py-1.5 bg-muted hover:bg-accent rounded-lg text-sm transition",
-                            ExternalLinkIcon { class: "w-3.5 h-3.5".to_string() }
-                            "Watch Recording"
+                        if let Some(href) = crate::utils::validation::safe_external_href(recording_url) {
+                            a {
+                                href: "{href}",
+                                target: "_blank",
+                                rel: "noopener noreferrer",
+                                class: "inline-flex items-center gap-1.5 mt-3 px-3 py-1.5 bg-muted hover:bg-accent rounded-lg text-sm transition",
+                                ExternalLinkIcon { class: "w-3.5 h-3.5".to_string() }
+                                "Watch Recording"
+                            }
                         }
                     }
                 }

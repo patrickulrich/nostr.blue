@@ -1,6 +1,7 @@
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -9,7 +10,11 @@ use super::ConnectionState;
 const SAMPLE_RATE: u32 = 48000;
 const OPUS_FRAME_SIZE: usize = 960;
 const MAX_DECODE_SAMPLES: usize = 5760;
+/// Playback latency cap, in samples (0.5 s at 48 kHz): audio buffered
+/// beyond this is dropped from the front by the output callback.
 const RING_BUFFER_MAX_SAMPLES: usize = 24000;
+/// `start_publishing` without a MoQ track to publish into.
+const NO_TRACK_ERROR: &str = "No track available";
 /// Duration of one Opus frame (960 samples @ 48 kHz) in microseconds.
 const FRAME_DURATION_US: u64 = 20_000;
 /// Number of consecutive Opus frames packed into a single moq-lite group
@@ -20,12 +25,12 @@ const FRAME_DURATION_US: u64 = 20_000;
 /// The nostrnests production relay's per-subscriber forward pipeline
 /// sustains ≈ 40 streams/sec; at one frame per group (50 streams/sec) it
 /// stops forwarding to a subscriber entirely after 6–14 s of sustained
-/// speech. Amethyst's two-phone field tests on the same relay
-/// (`claude/fix-nests-audio-receiver-HCgOY`) additionally showed smaller
-/// batches (5/10) hitting a separate listener-side cliff after ~13-16 s,
-/// while 50 has headroom; their production build ships 50. Their
-/// cross-stack interop harness against a local `moq-relay 0.10.25` needed
-/// ≤5 — a regime this app does not target by default. Trade-off: a late
+/// speech. Two-phone field tests on the same relay additionally showed
+/// smaller batches (5/10) hitting a separate listener-side cliff after
+/// ~13-16 s, while 50 has headroom; the reference listener's production
+/// build ships 50. Its cross-stack interop harness against a local
+/// `moq-relay 0.10.25` needed ≤5 — a regime this app does not target by
+/// default. Trade-off: a late
 /// joiner waits ≤ 1 group boundary (1 s) for their first frame, and a
 /// stream RST loses ≤ 1 s of audio.
 const FRAMES_PER_GROUP: usize = 50;
@@ -37,7 +42,7 @@ const FRAMES_PER_GROUP: usize = 50;
 /// the kixelated/moq `hang` "legacy" container layout is
 /// `varint(timestamp_us) ++ raw_opus_packet` per frame
 /// (`rs/hang/src/container/frame.rs`). Every speaker in the ecosystem
-/// (Amethyst, NestsUI web, nostr.blue web) emits it; listeners (including
+/// (nostr.blue web among them) emits it; listeners (including
 /// WebCodecs-based web watchers, which schedule playback off the
 /// timestamp) depend on it being present.
 fn encode_quic_varint(v: u64) -> Vec<u8> {
@@ -67,8 +72,8 @@ fn encode_quic_varint(v: u64) -> Vec<u8> {
 }
 
 /// Strip the leading RFC 9000 §16 varint from a nest audio frame, returning
-/// the bare Opus payload. Mirrors Amethyst's
-/// `MoqLiteNestsListener.stripLegacyTimestampPrefix`: the varint length is
+/// the bare Opus payload, following the reference listener's
+/// legacy-prefix stripper: the varint length is
 /// encoded in the top 2 bits of the first byte (`00`→1, `01`→2, `10`→4,
 /// `11`→8 bytes). Returns the frame unchanged when the varint header would
 /// overrun the payload (malformed frame — surface upstream rather than
@@ -174,6 +179,182 @@ impl GroupPacer {
     }
 }
 
+/// Whether the native engine may open the microphone right now. Pure, so
+/// the mute rule is unit-testable without cpal.
+///
+/// The rule is fail-closed: the input device is never opened while muted —
+/// a muted speaker does not merely drop the frames, the microphone is not
+/// touched at all — and it is opened only for an armed publisher (`StartPublishing`
+/// was accepted), at most once. A speaker who starts muted gets their input
+/// stream from the first unmute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MicDecision {
+    OpenInput,
+    KeepClosed,
+}
+
+fn decide_open_input(is_muted: bool, armed: bool, input_stream_open: bool) -> MicDecision {
+    if is_muted || !armed || input_stream_open {
+        MicDecision::KeepClosed
+    } else {
+        MicDecision::OpenInput
+    }
+}
+
+/// What `do_start_publishing` does before touching the capture device.
+/// Pure, so the ordering is unit-testable without cpal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishStart {
+    /// Not connected to a track: an error, and the microphone stays closed.
+    MissingTrack,
+    /// Armed with a track, but muted: the first unmute opens the input.
+    KeepMicClosed,
+    /// Open the input and start encoding.
+    OpenInput,
+}
+
+/// The track is checked FIRST: without one there is nothing to publish into,
+/// and the capture device must never be opened to find that out.
+fn decide_publish_start(has_track: bool, is_muted: bool, armed: bool) -> PublishStart {
+    if !has_track {
+        PublishStart::MissingTrack
+    } else {
+        match decide_open_input(is_muted, armed, /*input_stream_open=*/ false) {
+            MicDecision::KeepClosed => PublishStart::KeepMicClosed,
+            MicDecision::OpenInput => PublishStart::OpenInput,
+        }
+    }
+}
+
+/// Store `value` under `key`, handing the entry it displaces to
+/// `on_displaced` (which is never called for an absent key).
+fn replace_entry<T>(
+    map: &mut HashMap<String, T>,
+    key: &str,
+    value: T,
+    on_displaced: impl FnOnce(T),
+) {
+    if let Some(previous) = map.insert(key.to_string(), value) {
+        on_displaced(previous);
+    }
+}
+
+/// Lock-free single-producer / single-consumer FIFO of samples between the
+/// decode task (producer) and the cpal output callback (consumer).
+///
+/// The callback runs on the audio thread, where it may not block, allocate
+/// or take a lock — the previous `Mutex<VecDeque>` was contended with the
+/// decode task, which held the lock across its own `drain`. Storage is
+/// allocated once; [`push_slice`](Self::push_slice) and
+/// [`drain_into`](Self::drain_into) only move two atomic indices.
+///
+/// Soundness of the `unsafe impl Sync` below rests on the SPSC contract:
+///
+/// * exactly one producer thread stores `tail` and writes slots; exactly one
+///   consumer thread stores `head` and reads slots;
+/// * the producer writes slot `tail & mask` only after observing (Acquire on
+///   `head`) that the slot was consumed, and publishes `tail` (Release) only
+///   after the data is written;
+/// * the consumer reads slot `head & mask` only after observing (Acquire on
+///   `tail`) that it was written, and publishes `head` (Release) only after
+///   the data is read.
+struct SpscSampleRing {
+    slots: UnsafeCell<Box<[f32]>>,
+    /// `capacity - 1`; the capacity is a power of two.
+    mask: usize,
+    /// Index of the oldest sample not yet read (consumer-owned).
+    head: AtomicUsize,
+    /// Index one past the newest written sample (producer-owned).
+    tail: AtomicUsize,
+}
+
+unsafe impl Sync for SpscSampleRing {}
+
+impl SpscSampleRing {
+    /// A ring holding at least `min_samples` samples (rounded up to a power
+    /// of two so the index wrap is a mask).
+    fn with_capacity_samples(min_samples: usize) -> Self {
+        let capacity = min_samples.max(2).next_power_of_two();
+        Self {
+            slots: UnsafeCell::new(vec![0.0; capacity].into_boxed_slice()),
+            mask: capacity - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.mask + 1
+    }
+
+    /// Samples written but not yet read: exact for the consumer, a lower
+    /// bound for the producer (it may not have seen the latest `head`).
+    fn len(&self) -> usize {
+        self.tail
+            .load(Ordering::Relaxed)
+            .wrapping_sub(self.head.load(Ordering::Relaxed))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn is_full(&self) -> bool {
+        self.len() >= self.capacity()
+    }
+
+    /// Producer: append `samples`, returning how many were accepted. Samples
+    /// beyond the free space are dropped — never blocks, never allocates.
+    fn push_slice(&self, samples: &[f32]) -> usize {
+        let tail = self.tail.load(Ordering::Relaxed);
+        // Pairs with the consumer's `head` Release store.
+        let head = self.head.load(Ordering::Acquire);
+        let free = self.capacity() - tail.wrapping_sub(head);
+        let accepted = samples.len().min(free);
+        let slots = unsafe { &mut *self.slots.get() };
+        for (i, &sample) in samples.iter().take(accepted).enumerate() {
+            slots[tail.wrapping_add(i) & self.mask] = sample;
+        }
+        // Publishes the writes above to the consumer.
+        self.tail
+            .store(tail.wrapping_add(accepted), Ordering::Release);
+        accepted
+    }
+
+    /// Consumer: discard the oldest samples until at most `max_buffered`
+    /// remain, then fill `out` with what is left (zero-filling any
+    /// shortfall). Returns how many samples of `out` came from the ring.
+    ///
+    /// The cap keeps playback from drifting behind live audio when the
+    /// speaker's capture clock runs faster than this device's playback
+    /// clock. Only the consumer may advance `head`, so the cap lives here
+    /// rather than where the old buffer applied it (the producer's
+    /// post-`extend` drain).
+    fn drain_into(&self, out: &mut [f32], max_buffered: usize) -> usize {
+        let mut head = self.head.load(Ordering::Relaxed);
+        // Pairs with the producer's `tail` Release store.
+        let tail = self.tail.load(Ordering::Acquire);
+        let excess = tail.wrapping_sub(head).saturating_sub(max_buffered);
+        if excess > 0 {
+            head = head.wrapping_add(excess);
+            // Frees the skipped slots for the producer.
+            self.head.store(head, Ordering::Release);
+        }
+        let available = tail.wrapping_sub(head).min(out.len());
+        let slots = unsafe { &*self.slots.get() };
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = if i < available {
+                slots[head.wrapping_add(i) & self.mask]
+            } else {
+                0.0
+            };
+        }
+        self.head
+            .store(head.wrapping_add(available), Ordering::Release);
+        available
+    }
+}
+
 enum NativeCmd {
     Connect {
         relay_url: String,
@@ -243,7 +424,11 @@ impl NativeBridge {
             participant_levels: participant_levels.clone(),
         }));
         let shared_clone = shared.clone();
-        let is_muted = Arc::new(AtomicBool::new(false));
+        // The microphone starts muted. This flag outlives individual
+        // publish sessions on the bridge, so a session that begins without
+        // an explicit unmute (a speaker promotion, a session recycle) must
+        // never inherit an open mic from whatever came before.
+        let is_muted = Arc::new(AtomicBool::new(true));
         let is_muted_clone = is_muted.clone();
         let encoding_shutdown = Arc::new(AtomicBool::new(false));
         let encoding_shutdown_clone = encoding_shutdown.clone();
@@ -274,6 +459,7 @@ impl NativeBridge {
                     encoding_shutdown: encoding_shutdown_clone,
                     mic_level: mic_level_clone,
                     participant_levels: participant_levels_clone,
+                    publishing_armed: false,
                 };
                 engine.run().await;
             });
@@ -412,6 +598,10 @@ struct Engine {
     subscribers: HashMap<String, SubState>,
     is_muted: Arc<AtomicBool>,
     encoding_shutdown: Arc<AtomicBool>,
+    /// `StartPublishing` was accepted and nothing has stopped it since.
+    /// Together with `is_muted` this decides whether a mute toggle may open
+    /// the input device (see [`decide_open_input`]).
+    publishing_armed: bool,
     /// Shared with the encoding thread and `SharedState.last_mic_level`.
     /// Updated per-frame with the peak amplitude of the PCM input.
     /// Stores `f32::to_bits()` in an `AtomicU32` (std has no `AtomicF32`).
@@ -425,6 +615,23 @@ struct Engine {
 struct SubState {
     _output_stream: cpal::Stream,
     _decode_task: tokio::task::AbortHandle,
+}
+
+impl SubState {
+    /// Stop this subscription's decode task; the output stream closes when
+    /// `self` drops. An `AbortHandle` does nothing when merely dropped, so
+    /// every retirement path has to call this.
+    fn abort(self) {
+        self._decode_task.abort();
+    }
+}
+
+/// Track `new` as the subscription for `pubkey`, aborting the one it
+/// replaces. A re-subscribe used to overwrite the entry alone, which left
+/// the previous decode task (and its output stream) running until the
+/// remote track ended.
+fn replace_subscriber(subscribers: &mut HashMap<String, SubState>, pubkey: &str, new: SubState) {
+    replace_entry(subscribers, pubkey, new, SubState::abort);
 }
 
 impl Engine {
@@ -446,16 +653,35 @@ impl Engine {
                 let _ = reply.send(self.do_connect(&relay_url, &namespace, &jwt, &my_pubkey).await);
             }
             NativeCmd::StartPublishing { reply } => {
+                self.publishing_armed = true;
                 let _ = reply.send(self.do_start_publishing());
             }
             NativeCmd::StopPublishing { reply } => {
+                self.publishing_armed = false;
                 self.encoding_shutdown.store(true, Ordering::Relaxed);
                 self.input_stream = None;
                 let _ = reply.send(Ok(()));
             }
             NativeCmd::SetMuted { muted, reply } => {
                 self.is_muted.store(muted, Ordering::Relaxed);
-                let _ = reply.send(Ok(()));
+                // Unmuting an armed publisher that started muted opens the
+                // input stream here; everything else leaves the device alone.
+                let result =
+                    match decide_open_input(muted, self.publishing_armed, self.input_stream.is_some())
+                    {
+                        MicDecision::OpenInput => match self.open_input_stream() {
+                            Ok(()) => Ok(()),
+                            Err(e) => {
+                                // The microphone could not be opened: stay
+                                // muted so the flag never claims an open
+                                // microphone that does not exist.
+                                self.is_muted.store(true, Ordering::Relaxed);
+                                Err(e)
+                            }
+                        },
+                        MicDecision::KeepClosed => Ok(()),
+                    };
+                let _ = reply.send(result);
             }
             NativeCmd::SubscribeToParticipant { pubkey, reply } => {
                 let _ = reply.send(self.do_subscribe(&pubkey).await);
@@ -544,7 +770,47 @@ impl Engine {
     }
 
     fn do_start_publishing(&mut self) -> Result<(), String> {
+        match decide_publish_start(
+            self.track.is_some(),
+            self.is_muted.load(Ordering::Relaxed),
+            self.publishing_armed,
+        ) {
+            // Decided before the device is touched: without a track there
+            // is nothing to publish into, and the microphone must not open.
+            PublishStart::MissingTrack => Err(NO_TRACK_ERROR.to_string()),
+            // A (re)start always builds a fresh stream, so an existing one
+            // does not count as open here. While muted the microphone stays
+            // closed: the first unmute (`SetMuted`) opens it.
+            PublishStart::KeepMicClosed => {
+                log::info!("Nests: publishing armed muted; the microphone stays closed until unmute");
+                Ok(())
+            }
+            PublishStart::OpenInput => self.open_input_stream(),
+        }
+    }
+
+    /// Open the capture device and spawn the encoding thread. Only reached
+    /// through [`decide_open_input`] — never while muted.
+    fn open_input_stream(&mut self) -> Result<(), String> {
+        let result = self.open_input_stream_inner();
+        if result.is_err() {
+            // Never leave a capture stream open without its encoding thread.
+            self.encoding_shutdown.store(true, Ordering::Relaxed);
+            self.input_stream = None;
+        }
+        result
+    }
+
+    fn open_input_stream_inner(&mut self) -> Result<(), String> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+        // Before the capture device is touched: the encoding thread needs a
+        // track to publish into, and the unmute path (`SetMuted`) reaches
+        // this function without going through `do_start_publishing`.
+        let track = self
+            .track
+            .clone()
+            .ok_or_else(|| NO_TRACK_ERROR.to_string())?;
 
         self.encoding_shutdown.store(false, Ordering::Relaxed);
 
@@ -586,11 +852,6 @@ impl Engine {
 
         self.input_stream = Some(stream);
 
-        let track = self
-            .track
-            .clone()
-            .ok_or_else(|| "No track available".to_string())?;
-
         let encoding_shutdown = self.encoding_shutdown.clone();
         let mic_level = self.mic_level.clone();
         let is_muted = self.is_muted.clone();
@@ -618,12 +879,12 @@ impl Engine {
             // silence. A send-time wall clock would drift forward of the
             // actual capture time whenever `write_frame` blocks on transport
             // backpressure, and WebCodecs listeners schedule playback off
-            // this value. Mirrors Amethyst's `nextFrameIndex`.
+            // this value (a monotonically increasing frame index).
             let mut frame_index: u64 = 0;
             // Mute-edge latch: FIN the open group exactly once per
             // unmuted→muted transition so listeners see a clean group
             // boundary instead of a half-delivered group that never
-            // completes (Amethyst's web watchers render a "stalled"
+            // completes (web watchers render a "stalled"
             // indicator on the latter).
             let mut was_muted = false;
             // Batched group state: FRAMES_PER_GROUP consecutive frames share
@@ -751,8 +1012,12 @@ impl Engine {
             buffer_size: cpal::BufferSize::Default,
         };
 
-        let ring_buf: Arc<StdMutex<std::collections::VecDeque<f32>>> =
-            Arc::new(StdMutex::new(std::collections::VecDeque::with_capacity(9600)));
+        // Playback buffer: the decode task produces into it, the cpal output
+        // callback consumes from it. Lock-free, so the audio thread never
+        // waits on the decoder (which used to hold the shared mutex across
+        // its own drain).
+        let ring_buf: Arc<SpscSampleRing> =
+            Arc::new(SpscSampleRing::with_capacity_samples(RING_BUFFER_MAX_SAMPLES));
 
         let err_fn = |err: cpal::StreamError| {
             log::error!("Audio output error: {}", err);
@@ -763,10 +1028,10 @@ impl Engine {
             .build_output_stream(
                 &stream_config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    let mut buf = ring_buf_out.lock().unwrap_or_else(|e| e.into_inner());
-                    for sample in data.iter_mut() {
-                        *sample = buf.pop_front().unwrap_or(0.0);
-                    }
+                    // Real-time context: no lock, no allocation. Applies the
+                    // latency cap, then fills from what is buffered (silence
+                    // for any shortfall).
+                    ring_buf_out.drain_into(data, RING_BUFFER_MAX_SAMPLES);
                 },
                 err_fn,
                 None,
@@ -796,9 +1061,9 @@ impl Engine {
                     Ok(Some(frame)) => {
                         // Decode with a bare-Opus fallback: conforming
                         // speakers send `varint(timestamp_us) ++
-                        // opus_packet` (Amethyst, NestsUI web, nostr.blue
-                        // web — mirrors Amethyst's
-                        // `MoqLiteNestsListener.stripLegacyTimestampPrefix`),
+                        // opus_packet` (nostr.blue web among them — the
+                        // reference listener's legacy-prefix stripper
+                        // expects it),
                         // but old nostr.blue desktop builds published bare
                         // Opus packets, whose TOC byte the stripper eats.
                         // (Desktop playback is ring-buffer based, so the
@@ -815,12 +1080,16 @@ impl Engine {
                                 if let Ok(mut map) = levels_map.lock() {
                                     map.insert(pubkey_for_level.clone(), peak);
                                 }
-                                let mut buf =
-                                    ring_buf_dec.lock().unwrap_or_else(|e| e.into_inner());
-                                buf.extend(&output[..len]);
-                                let excess = buf.len().saturating_sub(RING_BUFFER_MAX_SAMPLES);
-                                if excess > 0 {
-                                    buf.drain(..excess);
+                                // Produced into the lock-free ring; the
+                                // output callback drains it (and applies the
+                                // latency cap) from the audio thread. Only a
+                                // stalled consumer makes this drop samples.
+                                let accepted = ring_buf_dec.push_slice(&output[..len]);
+                                if accepted < len {
+                                    log::debug!(
+                                        "Nests: playback ring full, dropped {} samples",
+                                        len - accepted
+                                    );
                                 }
                             }
                             Err(e) => {
@@ -837,8 +1106,12 @@ impl Engine {
             }
         });
 
-        self.subscribers.insert(
-            pubkey.to_string(),
+        // A re-subscribe replaces the previous subscription AND aborts its
+        // decode task: overwriting the entry alone left the old decode
+        // loop running for the life of the remote track.
+        replace_subscriber(
+            &mut self.subscribers,
+            pubkey,
             SubState {
                 _output_stream: output_stream,
                 _decode_task: decode_task.abort_handle(),
@@ -850,6 +1123,7 @@ impl Engine {
 
     fn do_disconnect(&mut self) {
         self.input_stream = None;
+        self.publishing_armed = false;
         self.track = None;
         self.broadcast = None;
         for sub in self.subscribers.values() {
@@ -868,9 +1142,103 @@ impl Engine {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Bridge registry
+// ---------------------------------------------------------------------------
+
+/// Live bridges by publisher id.
+///
+/// `mod.rs`'s `get_bridge` creates a bridge — and spawns the
+/// bridge's engine thread and runtime — on every miss, so a read-only poll
+/// for a publisher that never connected (or was disconnected and removed)
+/// leaks one engine per polled id. Read-only pollers must use
+/// [`bridge_or_none`]; mutating entry points may use [`bridge_or_create`].
+static BRIDGES: OnceLock<StdMutex<HashMap<String, NativeBridge>>> = OnceLock::new();
+
+fn bridges() -> &'static StdMutex<HashMap<String, NativeBridge>> {
+    BRIDGES.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// The bridge for `publisher_id`, created on first use.
+pub(crate) fn bridge_or_create(publisher_id: &str) -> NativeBridge {
+    bridges()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(publisher_id.to_string())
+        .or_insert_with(NativeBridge::new)
+        .clone()
+}
+
+/// The bridge for `publisher_id` if one was ever created — `None` otherwise.
+/// The lookup for read-only pollers: it never spawns an engine.
+pub(crate) fn bridge_or_none(publisher_id: &str) -> Option<NativeBridge> {
+    bridges()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(publisher_id)
+        .cloned()
+}
+
+/// Forget the bridge for `publisher_id` (after a disconnect).
+pub(crate) fn remove_bridge(publisher_id: &str) {
+    bridges()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(publisher_id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mic_is_never_opened_while_muted() {
+        // A publisher that starts muted (the default) arms without touching
+        // the input device — whatever else is true.
+        assert_eq!(
+            decide_open_input(/*is_muted=*/ true, /*armed=*/ true, /*input_stream_open=*/ false),
+            MicDecision::KeepClosed
+        );
+        assert_eq!(decide_open_input(true, false, false), MicDecision::KeepClosed);
+        assert_eq!(decide_open_input(true, true, true), MicDecision::KeepClosed);
+    }
+
+    #[test]
+    fn first_unmute_opens_the_mic_for_an_armed_publisher() {
+        // StartPublishing while muted left `publishing_armed` set with no
+        // stream; the user's unmute is what opens the device.
+        assert_eq!(decide_open_input(false, true, false), MicDecision::OpenInput);
+    }
+
+    #[test]
+    fn unmute_leaves_the_device_alone_for_listeners_and_open_streams() {
+        // Not armed: a listener unmuting, or a publisher after
+        // StopPublishing / Disconnect.
+        assert_eq!(decide_open_input(false, false, false), MicDecision::KeepClosed);
+        // Mid-session mute → unmute: the stream is already open and the
+        // encoding thread resumes on the flag; no second stream.
+        assert_eq!(decide_open_input(false, true, true), MicDecision::KeepClosed);
+    }
+
+    #[test]
+    fn input_opens_exactly_when_unmuted_armed_and_closed() {
+        for is_muted in [false, true] {
+            for armed in [false, true] {
+                for input_stream_open in [false, true] {
+                    let expected = if !is_muted && armed && !input_stream_open {
+                        MicDecision::OpenInput
+                    } else {
+                        MicDecision::KeepClosed
+                    };
+                    assert_eq!(
+                        decide_open_input(is_muted, armed, input_stream_open),
+                        expected,
+                        "is_muted={is_muted} armed={armed} open={input_stream_open}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn quic_varint_encode_known_vectors() {
@@ -908,19 +1276,19 @@ mod tests {
             );
         }
         // Malformed: varint header would overrun the payload — pass through
-        // unchanged (surface rather than mask), matching Amethyst's stripper.
+        // unchanged (surface rather than mask), as the reference stripper does.
         assert_eq!(strip_quic_varint_prefix(&[0x80, 0x00]), &[0x80, 0x00]);
         assert_eq!(strip_quic_varint_prefix(&[0xC0]), &[0xC0]);
         assert_eq!(strip_quic_varint_prefix(&[]), &[] as &[u8]);
     }
 
     #[test]
-    fn quic_varint_strip_matches_amethyst_reference_logic() {
-        // Port of Amethyst's `MoqLiteNestsListener.stripLegacyTimestampPrefix`
-        // (the reference listener's frame stripping, including its Kotlin
+    fn quic_varint_strip_matches_reference_logic() {
+        // Port of the reference listener's legacy-prefix stripper
+        // (its frame stripping, including its Kotlin
         // sign-extension semantics for the 2-bit length tag). Our stripper
         // must agree with it on every leading byte value.
-        fn amethyst_strip(payload: &[u8]) -> &[u8] {
+        fn reference_strip(payload: &[u8]) -> &[u8] {
             if payload.is_empty() {
                 return payload;
             }
@@ -939,7 +1307,7 @@ mod tests {
             frame.extend_from_slice(&opus);
             assert_eq!(
                 strip_quic_varint_prefix(&frame),
-                amethyst_strip(&frame),
+                reference_strip(&frame),
                 "divergence on leading byte 0x{first_byte:02X}"
             );
         }
@@ -1057,5 +1425,221 @@ mod tests {
         let before_mute = frame_index_after(50);
         let after_mute = frame_index_after(50 + 150); // +3 s of muted frames
         assert_eq!(after_mute - before_mute, 150 * FRAME_DURATION_US);
+    }
+
+    #[test]
+    fn publish_start_checks_the_track_before_anything_else() {
+        // No track: an error for every mute/armed combination — never a
+        // muted "armed" success, and never an open microphone.
+        for is_muted in [false, true] {
+            for armed in [false, true] {
+                assert_eq!(
+                    decide_publish_start(/*has_track=*/ false, is_muted, armed),
+                    PublishStart::MissingTrack,
+                    "is_muted={is_muted} armed={armed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn publish_start_opens_the_mic_only_for_an_unmuted_armed_publisher() {
+        assert_eq!(decide_publish_start(true, true, true), PublishStart::KeepMicClosed);
+        assert_eq!(decide_publish_start(true, false, true), PublishStart::OpenInput);
+        assert_eq!(decide_publish_start(true, false, false), PublishStart::KeepMicClosed);
+        assert_eq!(decide_publish_start(true, true, false), PublishStart::KeepMicClosed);
+    }
+
+    #[test]
+    fn replace_entry_hands_the_displaced_value_over_exactly_once() {
+        let mut map: HashMap<String, usize> = HashMap::new();
+        let mut displaced: Vec<usize> = Vec::new();
+        replace_entry(&mut map, "pk", 1, |old| displaced.push(old));
+        assert!(displaced.is_empty(), "nothing to displace on a first insert");
+        replace_entry(&mut map, "pk", 2, |old| displaced.push(old));
+        replace_entry(&mut map, "other", 3, |old| displaced.push(old));
+        assert_eq!(displaced, vec![1], "only the entry under the same key");
+        assert_eq!(map["pk"], 2);
+        assert_eq!(map["other"], 3);
+    }
+
+    #[test]
+    fn replacing_a_tracked_task_aborts_the_displaced_one() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime");
+        let _entered = rt.enter();
+
+        let (finished, mut finished_rx) = mpsc::unbounded_channel::<&'static str>();
+        let spawn_waiter = |name: &'static str| {
+            let finished = finished.clone();
+            let join = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                let _ = finished.send(name);
+            });
+            let abort = join.abort_handle();
+            (join, abort)
+        };
+
+        let mut tasks: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
+        let (first_join, first) = spawn_waiter("first");
+        replace_entry(&mut tasks, "pk", first, |displaced| displaced.abort());
+
+        // The same publisher subscribes again: the displaced task is
+        // aborted (a dropped handle would have left it running) and the
+        // entry tracks the replacement.
+        let (_second_join, second) = spawn_waiter("second");
+        replace_entry(&mut tasks, "pk", second, |displaced| displaced.abort());
+        assert!(!tasks["pk"].is_finished());
+
+        rt.block_on(async {
+            let err = first_join
+                .await
+                .expect_err("an aborted task cannot run to completion");
+            assert!(err.is_cancelled());
+            // The sleeper was cancelled and the replacement is still
+            // sleeping: nothing reported completion.
+            assert!(finished_rx.try_recv().is_err());
+        });
+    }
+
+    #[test]
+    fn spsc_ring_is_fifo_across_wraparound() {
+        let ring = SpscSampleRing::with_capacity_samples(8);
+        assert_eq!(ring.capacity(), 8);
+        let mut out = [0.0f32; 4];
+        // Empty: nothing to read, shortfall zero-filled.
+        assert!(ring.is_empty());
+        assert_eq!(ring.drain_into(&mut out, 8), 0);
+        assert_eq!(out, [0.0; 4]);
+
+        // Three in, three out per pass: both indices wrap several times.
+        let mut next_pushed = 0.0f32;
+        let mut next_expected = 1.0f32;
+        for _ in 0..20 {
+            let frame = [next_pushed + 1.0, next_pushed + 2.0, next_pushed + 3.0];
+            next_pushed += 3.0;
+            assert_eq!(ring.push_slice(&frame), 3);
+            let got = ring.drain_into(&mut out, 8);
+            assert_eq!(got, 3);
+            for slot in &out[..got] {
+                assert_eq!(*slot, next_expected);
+                next_expected += 1.0;
+            }
+            assert!(ring.is_empty());
+        }
+        assert_eq!(next_expected, next_pushed + 1.0);
+    }
+
+    #[test]
+    fn spsc_ring_rejects_beyond_capacity_and_recovers() {
+        let ring = SpscSampleRing::with_capacity_samples(4);
+        assert_eq!(ring.capacity(), 4);
+        assert_eq!(ring.push_slice(&[1.0, 2.0, 3.0]), 3);
+        // One slot free: the rest of the frame is dropped, immediately.
+        assert_eq!(ring.push_slice(&[4.0, 5.0, 6.0]), 1);
+        assert!(ring.is_full());
+        assert_eq!(ring.push_slice(&[7.0]), 0, "a full ring accepts nothing");
+
+        let mut out = [0.0f32; 3];
+        assert_eq!(ring.drain_into(&mut out, 4), 3);
+        assert_eq!(out, [1.0, 2.0, 3.0]);
+        // The one sample left is read alone; the shortfall is zero-filled.
+        assert_eq!(ring.drain_into(&mut out, 4), 1);
+        assert_eq!(out, [4.0, 0.0, 0.0]);
+        assert!(ring.is_empty());
+        // Room again.
+        assert_eq!(ring.push_slice(&[8.0, 9.0]), 2);
+    }
+
+    #[test]
+    fn spsc_ring_cap_drops_the_oldest_audio() {
+        let ring = SpscSampleRing::with_capacity_samples(16);
+        assert_eq!(ring.push_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), 6);
+        let mut out = [0.0f32; 6];
+        // Buffered above the cap: the front goes so playback stays near live.
+        assert_eq!(ring.drain_into(&mut out, 4), 4);
+        assert_eq!(out, [3.0, 4.0, 5.0, 6.0, 0.0, 0.0]);
+        assert!(ring.is_empty());
+        // Under the cap nothing is dropped.
+        assert_eq!(ring.push_slice(&[7.0, 8.0]), 2);
+        assert_eq!(ring.drain_into(&mut out, 4), 2);
+        assert_eq!(out, [7.0, 8.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn spsc_ring_load_loop_keeps_order_and_bounds() {
+        let ring = SpscSampleRing::with_capacity_samples(RING_BUFFER_MAX_SAMPLES);
+        assert_eq!(ring.capacity(), 32_768);
+        // The real cadence: 960-sample frames in (50/s), 480-sample pulls
+        // out (100/s). The buffer fills to the cap, the cap then sheds the
+        // front — and the producer is never blocked, never panics.
+        let mut frame = [0.0f32; OPUS_FRAME_SIZE];
+        let mut out = [0.0f32; OPUS_FRAME_SIZE / 2];
+        let mut next_value = 0.0f32;
+        let mut last_read = 0.0f32;
+        for _ in 0..2_000 {
+            for slot in frame.iter_mut() {
+                next_value += 1.0;
+                *slot = next_value;
+            }
+            let accepted = ring.push_slice(&frame);
+            assert!(accepted <= OPUS_FRAME_SIZE);
+            let got = ring.drain_into(&mut out, RING_BUFFER_MAX_SAMPLES);
+            assert!(got <= out.len());
+            for slot in &out[..got] {
+                assert!(*slot > last_read, "samples must come out in order");
+                last_read = *slot;
+            }
+            assert!(ring.len() <= ring.capacity());
+        }
+        // The cap engaged (otherwise ~960k samples would be buffered, far
+        // more than the capacity) and every sample read was still in order.
+        assert_eq!(next_value, 2_000.0 * OPUS_FRAME_SIZE as f32);
+        assert!(last_read > 0.0);
+    }
+
+    #[test]
+    fn spsc_ring_across_threads_delivers_every_sample_in_order() {
+        const TOTAL: usize = 2_000_000;
+        let ring = Arc::new(SpscSampleRing::with_capacity_samples(9600));
+        let producer_ring = Arc::clone(&ring);
+
+        let producer = std::thread::spawn(move || {
+            let mut frame = [0.0f32; OPUS_FRAME_SIZE];
+            let mut value = 0.0f32;
+            let mut sent = 0usize;
+            while sent < TOTAL {
+                let frame_len = OPUS_FRAME_SIZE.min(TOTAL - sent);
+                for slot in &mut frame[..frame_len] {
+                    value += 1.0;
+                    *slot = value;
+                }
+                // Wait for room instead of dropping, so every sample must
+                // arrive (`len()` is the producer's conservative view).
+                while producer_ring.capacity() - producer_ring.len() < frame_len {
+                    std::thread::yield_now();
+                }
+                assert_eq!(producer_ring.push_slice(&frame[..frame_len]), frame_len);
+                sent += frame_len;
+            }
+        });
+        let consumer = std::thread::spawn(move || {
+            // 240 does not divide 960: reads straddle frame boundaries.
+            let mut out = [0.0f32; 240];
+            let mut expected = 0.0f32;
+            let mut received = 0usize;
+            while received < TOTAL {
+                let got = ring.drain_into(&mut out, usize::MAX);
+                for slot in &out[..got] {
+                    expected += 1.0;
+                    assert_eq!(*slot, expected, "a sample was lost, duplicated or reordered");
+                }
+                received += got;
+            }
+        });
+        producer.join().expect("producer thread");
+        consumer.join().expect("consumer thread");
     }
 }

@@ -8,5 +8,8 @@ pub mod web;
 #[cfg(all(target_os = "android", feature = "mobile_platform"))]
 pub mod android;
 
-pub use manager::{backup_to_cloud, delete_cloud_backup, google_sign_in, list_cloud_backups, restore_from_cloud};
+pub use manager::{
+    backup_to_cloud_with_passphrase, delete_cloud_backup, google_sign_in, list_cloud_backups,
+    restore_from_cloud_with_passphrase,
+};
 pub use types::{BackupEntry, GoogleAuthResult, GoogleBackupState};

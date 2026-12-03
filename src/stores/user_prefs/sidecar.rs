@@ -19,19 +19,24 @@
 //! device), it is decrypted and applied to the existing GlobalSignals via
 //! `apply_blob_to_signals`. Self-published events are skipped via
 //! `LAST_PUBLISHED_EVENT_ID` to prevent phantom-decrypt prompts on
-//! NIP-07/46/55.
+//! NIP-07/46/55, and already-applied event ids are skipped so the relay's
+//! replay at subscription open is a no-op. Wired into
+//! `auth_store::run_post_login_init` / `logout` via [`start_subscriptions`]
+//! / [`stop_subscriptions`].
 
 use std::time::Duration;
 
 use dioxus::prelude::*;
 
 use crate::stores::relay::wait_for_user_relays;
+use crate::stores::ui::sidebar_store::Nip78LoadState;
 use crate::stores::user_prefs::blob::UserPrefsBlob;
 use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use crate::stores::user_prefs::save;
 use crate::stores::user_prefs::{
-    LAST_PUBLISHED_EVENT_ID, LAST_PUBLISHED_MOSTRO_EVENT_ID, MOSTRO_PREFS_D_TAG, MOSTRO_PREFS_EVENT_ID,
-    MOSTRO_PREFS_LOAD_STATE, PREFS_D_TAG, USER_PREFS_EVENT_ID, USER_PREFS_STATE,
+    LAST_PUBLISHED_EVENT_ID, LAST_PUBLISHED_MOSTRO_EVENT_ID, MAX_RECENT_TRADES, MOSTRO_PREFS_D_TAG,
+    MOSTRO_PREFS_EVENT_ID, MOSTRO_PREFS_LOAD_STATE, PREFS_D_TAG, USER_PREFS_EVENT_ID,
+    USER_PREFS_STATE,
 };
 
 // ─── Subscription state ─────────────────────────────────────────────────
@@ -45,6 +50,13 @@ static MOSTRO_PREFS_SUB: GlobalSignal<
 
 // ─── Snapshot (read GlobalSignals → build blob) ─────────────────────────
 
+/// localStorage key of the AI provider state cache. Mirrors the private
+/// `ai_provider_store::STORAGE_KEY` (and the logout cleanup list in
+/// `auth_store`); every write path keeps it current — the settings panels
+/// call `cache_provider_state` before queuing a save, and the relay load
+/// caches the decrypted state before publishing it to the UI.
+const AI_PROVIDER_STATE_CACHE_KEY: &str = "nostr_blue_ai_provider_state";
+
 /// Snapshot current GlobalSignals into a [`UserPrefsBlob`].
 pub fn snapshot_main_blob() -> UserPrefsBlob {
     let settings = crate::stores::settings_store::SETTINGS.read().clone();
@@ -52,7 +64,7 @@ pub fn snapshot_main_blob() -> UserPrefsBlob {
         crate::stores::ui::sidebar_store::SidebarPreferencesData {
             items_order: crate::stores::sidebar_store::SIDEBAR_ITEMS.read().clone(),
             items_per_page: *crate::stores::sidebar_store::SIDEBAR_SLOT_COUNT.read(),
-            version: settings.version,
+            version: crate::stores::user_prefs::SIDEBAR_SCHEMA_VERSION,
         };
     let reactions = crate::stores::reactions_store::PREFERRED_REACTIONS.read().clone();
     let notifications_checked_at =
@@ -80,12 +92,10 @@ pub fn snapshot_mostro_blob() -> MostroPrefsBlob {
     let node_config = crate::stores::mostro::node_config::MOSTRO_NODE_CONFIG
         .read()
         .clone();
-    let recent_trades = crate::stores::mostro::trade_store::TRADES
-        .read()
-        .iter()
-        .take(crate::stores::user_prefs::MAX_RECENT_TRADES)
-        .cloned()
-        .collect();
+    // Clone the whole store and let `bound_trades` sort + cap: taking the
+    // first [`MAX_RECENT_TRADES`] entries in storage order (as before) can
+    // drop the newest trades when the store is not sorted.
+    let recent_trades = crate::stores::mostro::trade_store::TRADES.read().clone();
     let creation_ledger = crate::stores::mostro::creation_ledger::CREATION_LEDGER
         .read()
         .clone();
@@ -95,18 +105,88 @@ pub fn snapshot_mostro_blob() -> MostroPrefsBlob {
         settings,
         node_config,
         recent_trades,
-        archive_cursor: None,
+        archive_cursor: carry_forward_archive_cursor(),
         creation_ledger,
     };
-    blob.bound_trades();
+    // Newest-first, capped at the UI-visible `MAX_RECENT_TRADES`. The
+    // spillover is not archived yet (nothing publishes the archive d-tag).
+    let _spillover = blob.bound_trades();
+    debug_assert!(blob.recent_trades.len() <= MAX_RECENT_TRADES);
     blob
 }
 
+/// Pick the archival-spillover cursor to write into a fresh snapshot.
+///
+/// `archive_cursor` is wire-format-only today: nothing publishes
+/// `nostr.blue/p2p/trades-archive`, so there is no signal to read. Rather
+/// than resetting it to `None` on every save (which would clobber a cursor
+/// another client set), carry forward the value from the last relay-loaded
+/// blob — `load_mostro_prefs` caches it per pubkey.
+fn carry_forward_archive_cursor() -> Option<String> {
+    let pubkey = crate::stores::nostr_client::get_cached_pubkey().ok()?;
+    let cache_key = format!("{}{pubkey}", crate::stores::user_prefs::MOSTRO_PREFS_CACHE_PREFIX);
+    archive_cursor_from_cache(crate::platform::storage::get::<String>(&cache_key).ok())
+}
+
+/// Pure: extract `archive_cursor` from a cached blob JSON (if any).
+pub(crate) fn archive_cursor_from_cache(cached_json: Option<String>) -> Option<String> {
+    cached_json
+        .and_then(|json| serde_json::from_str::<MostroPrefsBlob>(&json).ok())
+        .and_then(|blob| blob.archive_cursor)
+}
+
+/// The actual AI provider state / credentials, from the local cache.
+///
+/// The snapshot used to write `AiProviderState::default()` here, so every
+/// unified-blob save recorded "no custom providers, no keys" — a device
+/// restoring from that blob would come up with the AI chat logged out.
 fn snapshot_ai_state() -> crate::stores::ui::ai_provider_store::AiProviderState {
-    // Read from cache — the in-memory provider state may not be directly
-    // accessible from here (it's in a Mutex behind pub(crate)). Use the
-    // cached version from localStorage/IDB if available, otherwise default.
-    crate::stores::ui::ai_provider_store::AiProviderState::default()
+    ai_state_from_cache(
+        crate::platform::storage::get::<crate::stores::ui::ai_provider_store::AiProviderState>(
+            AI_PROVIDER_STATE_CACHE_KEY,
+        )
+        .ok(),
+    )
+}
+
+/// Pure: the cached AI state, or defaults when nothing is cached yet
+/// (fresh install, storage unavailable, or post-logout — `logout` deletes
+/// the key, so a logged-out snapshot can never carry stale credentials).
+pub(crate) fn ai_state_from_cache(
+    cached: Option<crate::stores::ui::ai_provider_store::AiProviderState>,
+) -> crate::stores::ui::ai_provider_store::AiProviderState {
+    cached.unwrap_or_default()
+}
+
+/// Whether a version-watcher effect (the app-shell effects that persist the
+/// Mostro creation ledger / mnemonic into the unified blobs) may snapshot
+/// and enqueue.
+///
+/// Those watchers fire on boot-time bumps and on bumps that land while the
+/// unified blob is still loading. Snapshotting then publishes the EMPTY
+/// pre-load signals over the user's remote blob. Only a `Loaded` state proves
+/// the signals hold the remote blob; `LoadedDefaults` and `Failed` are
+/// deliberately excluded because both can be produced by a fetch that gave
+/// up before the relay holding the blob answered.
+pub fn version_watcher_allowed(
+    version: u64,
+    authenticated: bool,
+    state: &Nip78LoadState,
+    which: &str,
+) -> bool {
+    if version == 0 {
+        log::debug!("user_prefs watcher: {which} skipped (version 0, nothing changed)");
+        return false;
+    }
+    if !authenticated {
+        log::debug!("user_prefs watcher: {which} skipped (not authenticated)");
+        return false;
+    }
+    if !matches!(state, Nip78LoadState::Loaded) {
+        log::debug!("user_prefs watcher: {which} skipped (blob load state {state:?}, not Loaded)");
+        return false;
+    }
+    true
 }
 
 fn snapshot_cashu_terms() -> Option<u32> {
@@ -178,7 +258,7 @@ async fn debounce_and_publish_main() {
         if !wait_for_signer_before_publish("main").await {
             return; // Logged out: flush_all (or nothing) owns the queue now.
         }
-        if let Some(blob) = save::take_main().await {
+        if let Some((blob, _in_flight)) = save::take_main().await {
             if let Err(e) = save::publish_main(&blob).await {
                 log::warn!("user_prefs sidecar: main publish failed: {e}");
             }
@@ -196,7 +276,7 @@ async fn debounce_and_publish_mostro() {
         if !wait_for_signer_before_publish("mostro").await {
             return;
         }
-        if let Some(blob) = save::take_mostro().await {
+        if let Some((blob, _in_flight)) = save::take_mostro().await {
             if let Err(e) = save::publish_mostro(&blob).await {
                 log::warn!("user_prefs sidecar: mostro publish failed: {e}");
             }
@@ -231,8 +311,14 @@ async fn wait_for_signer_before_publish(which: &str) -> bool {
 
 /// Flush both pending saves immediately (bypassing the debounce).
 /// Call from Layout's use_drop (route-leave) and from logout().
+///
+/// Also resets both queues' `in_flight` flags: a debounce task that exited
+/// via the logged-out path leaves the flag set by design, and the flush
+/// path has no drain loop to clear it — without the reset the next
+/// session's first enqueue would never start a debounce task.
 pub async fn flush_all() {
     save::flush_all().await;
+    save::reset_in_flight();
 }
 
 // ─── Persistent subscription ────────────────────────────────────────────
@@ -243,13 +329,17 @@ pub async fn flush_all() {
 /// NIP-65 outbox relays. Events from other devices are decrypted and applied
 /// via `apply_blob_to_signals`.
 ///
-/// Call from `run_post_login_init` after the initial load completes.
+/// Called from `run_post_login_init` once the initial load has completed.
+/// A restart (re-login over a live session) must call [`stop_subscriptions`]
+/// first: the guards here keep an existing subscription, and that one is
+/// bound to the previous session's client.
 pub async fn start_subscriptions() {
     start_user_prefs_subscription().await;
     start_mostro_prefs_subscription().await;
 }
 
-/// Stop both persistent subscriptions. Call from `logout()`.
+/// Stop both persistent subscriptions. Call from `logout()` and before a
+/// re-login's [`start_subscriptions`]. Idempotent.
 pub async fn stop_subscriptions() {
     stop_user_prefs_subscription().await;
     stop_mostro_prefs_subscription().await;
@@ -312,12 +402,37 @@ async fn start_user_prefs_subscription() {
 }
 
 /// Decrypt + apply a live `nostr.blue/prefs` blob event.
+///
+/// Goes through `apply::check_and_lock` — event-id dedup, phantom-self skip
+/// and the apply mutex — exactly like the bootstrap load. Without the dedup,
+/// the relay's replay of the already-applied blob at subscription open would
+/// decrypt again (a NIP-07/46/55 prompt on every login) and re-apply the
+/// remote blob over local edits made since the load.
 fn apply_prefs_live_event(event: &nostr::event::Event) {
     let content = event.content.clone();
     let event_id = event.id;
     // Spawn the async decrypt+apply; the sync callback wrapper keeps
     // the dispatcher listener non-blocking.
     dioxus::prelude::spawn(async move {
+        let Some(guard) = crate::stores::user_prefs::apply::check_and_lock(
+            event_id,
+            crate::stores::user_prefs::apply::BlobSource::LiveSubscription,
+            &USER_PREFS_EVENT_ID,
+            &LAST_PUBLISHED_EVENT_ID,
+        )
+        .await
+        else {
+            return;
+        };
+        // Re-check under the apply mutex: `check_and_lock` tests the dedup
+        // signal *before* locking, so two deliveries of the same event (the
+        // SDK emits both `Event` and `Message` notifications) can both pass
+        // it and would otherwise both prompt the signer. `mark_applied`
+        // records the id while still holding the mutex, so this read is
+        // authoritative once the lock is ours.
+        if USER_PREFS_EVENT_ID.peek().as_ref() == Some(&event_id) {
+            return;
+        }
         match crate::stores::user_prefs::encrypt::decrypt_from_self_signer(&content, event_id)
             .await
         {
@@ -326,9 +441,11 @@ fn apply_prefs_live_event(event: &nostr::event::Event) {
                     &blob,
                     crate::stores::user_prefs::apply::BlobSource::LiveSubscription,
                 );
-                *USER_PREFS_EVENT_ID.write() = Some(event_id);
-                *USER_PREFS_STATE.write() =
-                    crate::stores::ui::sidebar_store::Nip78LoadState::Loaded;
+                crate::stores::user_prefs::apply::mark_applied(
+                    guard,
+                    &USER_PREFS_EVENT_ID,
+                    &USER_PREFS_STATE,
+                );
             }
             Err(e) => {
                 log::debug!("user_prefs live: decrypt failed: {e}");
@@ -375,6 +492,12 @@ async fn start_mostro_prefs_subscription() {
                 if LAST_PUBLISHED_MOSTRO_EVENT_ID.peek().as_ref() == Some(&event.id) {
                     return;
                 }
+                // Event-id dedup: the relay replays the already-applied blob
+                // when the subscription opens; re-applying it would merge a
+                // stale trade list / ledger over newer local state.
+                if MOSTRO_PREFS_EVENT_ID.peek().as_ref() == Some(&event.id) {
+                    return;
+                }
                 match crate::stores::user_prefs::encrypt::decrypt_from_self_mostro::<MostroPrefsBlob>(
                     &event.content,
                 ) {
@@ -418,5 +541,75 @@ async fn stop_mostro_prefs_subscription() {
     let sub = MOSTRO_PREFS_SUB.write().take();
     if let Some(sub) = sub {
         sub.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ─── Version-watcher gate ───────────────────────────────────────────
+
+    #[test]
+    fn watcher_skips_version_zero_even_when_loaded() {
+        assert!(!version_watcher_allowed(0, true, &Nip78LoadState::Loaded, "t"));
+    }
+
+    #[test]
+    fn watcher_requires_authenticated() {
+        assert!(!version_watcher_allowed(3, false, &Nip78LoadState::Loaded, "t"));
+    }
+
+    #[test]
+    fn watcher_requires_loaded_state() {
+        for state in [
+            Nip78LoadState::Pending,
+            Nip78LoadState::Loading,
+            Nip78LoadState::LoadedDefaults,
+            Nip78LoadState::Failed("timeout".into()),
+        ] {
+            assert!(
+                !version_watcher_allowed(3, true, &state, "t"),
+                "{state:?} must not publish a pre-load snapshot"
+            );
+        }
+        assert!(version_watcher_allowed(3, true, &Nip78LoadState::Loaded, "t"));
+    }
+
+    // ─── Snapshot placeholders ──────────────────────────────────────────
+
+    #[test]
+    fn ai_state_comes_from_the_cache_not_defaults() {
+        use crate::stores::ui::ai_provider_store::{AiProviderState, CustomAiProvider};
+        let cached = AiProviderState {
+            selected_provider_id: "custom-a".to_string(),
+            custom_providers: vec![CustomAiProvider {
+                id: "custom-a".to_string(),
+                name: "Custom A".to_string(),
+                base_url: "https://example.com/v1".to_string(),
+                api_key: "secret-a".to_string(),
+                provider_kind: crate::stores::ui::ai_provider_store::AiProviderKind::OpenAiCompatible,
+                default_model: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(ai_state_from_cache(Some(cached.clone())), cached);
+        // No cache (fresh install / post-logout) → defaults, never stale.
+        assert_eq!(ai_state_from_cache(None), AiProviderState::default());
+    }
+
+    #[test]
+    fn archive_cursor_is_carried_forward_from_the_cached_blob() {
+        let blob = MostroPrefsBlob {
+            archive_cursor: Some("1700000000:abc".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&blob).expect("serialize");
+        assert_eq!(
+            archive_cursor_from_cache(Some(json)),
+            Some("1700000000:abc".to_string())
+        );
+        assert_eq!(archive_cursor_from_cache(Some("not json".to_string())), None);
+        assert_eq!(archive_cursor_from_cache(None), None);
     }
 }

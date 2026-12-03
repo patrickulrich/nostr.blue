@@ -3,7 +3,7 @@
 //! Functions for muting posts, blocking users, and reporting content (NIP-51, NIP-56).
 use super::fetching::{fetch_events_aggregated, get_client};
 use super::signals::HAS_SIGNER;
-use super::types::{extract_mute_list_tags, rebuild_mute_list_tags, MuteListTags};
+use crate::stores::replaceable_publish::{ListMutation, publish_verified_replaceable};
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
 use std::collections::HashSet;
@@ -68,32 +68,59 @@ pub async fn get_muted_posts() -> std::result::Result<Vec<String>, String> {
         None => Ok(Vec::new()),
     }
 }
-/// Combined mute list data for single-fetch optimization
-/// Instead of calling get_muted_posts() and get_blocked_users() separately
-/// (which each call fetch_mute_list()), use this to fetch once.
+/// Get muted posts, blocked users and muted words in a single fetch.
+///
+/// NIP-51 lets part or all of a mute list live in the event's `content` as
+/// tags encrypted to the user. Those are decrypted and honored too — a
+/// private mute used to be invisible here, so content muted by another of
+/// the user's clients was still shown.
 #[derive(Clone, Debug, Default)]
 pub struct MuteListData {
     pub muted_posts: HashSet<String>,
     pub blocked_users: HashSet<String>,
     pub muted_words: HashSet<String>,
 }
-/// Get muted posts AND blocked users in a single fetch
-/// This avoids the double fetch_mute_list() call that happens when
-/// get_muted_posts() and get_blocked_users() are called separately.
+
+/// Fold one mute-list tag into `data`.
+fn absorb_tag(data: &mut MuteListData, tag: &nostr::event::Tag) {
+    match tag.kind() {
+        "e" => {
+            if let Some(id) = tag.content().and_then(|id| nostr::event::EventId::parse(id).ok()) {
+                data.muted_posts.insert(id.to_hex());
+            }
+        }
+        "p" => {
+            if let Some(pk) = tag.content().and_then(|pk| nostr::key::PublicKey::parse(pk).ok()) {
+                data.blocked_users.insert(pk.to_hex());
+            }
+        }
+        "word" => {
+            if let Some(word) = tag.content() {
+                data.muted_words.insert(word.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
 pub async fn get_mute_list_data() -> std::result::Result<MuteListData, String> {
     match fetch_mute_list(false).await {
         Ok(Some(event)) => {
-            let muted_posts: HashSet<String> =
-                event.tags.event_ids().map(|id| id.to_hex()).collect();
-            let blocked_users: HashSet<String> =
-                event.tags.public_keys().map(|pk| pk.to_hex()).collect();
-            let tags = extract_mute_list_tags(&event);
-            let muted_words: HashSet<String> = tags.words.into_iter().collect();
-            Ok(MuteListData {
-                muted_posts,
-                blocked_users,
-                muted_words,
-            })
+            let mut data = MuteListData::default();
+            for tag in event.tags.iter() {
+                absorb_tag(&mut data, tag);
+            }
+            if !event.content.trim().is_empty() {
+                match crate::utils::list_encryption::decrypt_private_tags(&event).await {
+                    Ok(private) => {
+                        for tag in &private {
+                            absorb_tag(&mut data, tag);
+                        }
+                    }
+                    Err(e) => log::debug!("Mute list content is not a readable private list: {e}"),
+                }
+            }
+            Ok(data)
         }
         Ok(None) => Ok(MuteListData::default()),
         Err(e) => {
@@ -128,83 +155,69 @@ pub async fn is_post_muted(event_id: String) -> std::result::Result<bool, String
     let muted_posts = get_muted_posts().await?;
     Ok(muted_posts.contains(&normalized))
 }
+/// The user's mute list kind (NIP-51).
+const MUTE_LIST_KIND: nostr::event::Kind = nostr::event::Kind::MuteList;
+
+/// Apply one change to the user's mute list through the verified-publish
+/// helper: the change is applied to the newest version of the list, every
+/// tag it does not name and the `content` are kept verbatim, and nothing is
+/// published when the current version cannot be established.
+async fn mutate_mute_list(mutation: ListMutation) -> std::result::Result<(), String> {
+    publish_verified_replaceable(
+        MUTE_LIST_KIND,
+        None,
+        mutation,
+        crate::stores::publish_queue::types::QueueEventType::Mute,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())?;
+    super::signals::invalidate_mute_block_cache();
+    Ok(())
+}
+
+fn tag_names_event(tag: &nostr::event::Tag, target: &nostr::event::EventId) -> bool {
+    tag.kind() == "e"
+        && tag
+            .content()
+            .and_then(|id| nostr::event::EventId::parse(id).ok())
+            .is_some_and(|id| id == *target)
+}
+
+fn tag_names_pubkey(tag: &nostr::event::Tag, target: &nostr::key::PublicKey) -> bool {
+    tag.kind() == "p"
+        && tag
+            .content()
+            .and_then(|pk| nostr::key::PublicKey::parse(pk).ok())
+            .is_some_and(|pk| pk == *target)
+}
+
+fn tag_names_word(tag: &nostr::event::Tag, word: &str) -> bool {
+    tag.kind() == "word" && tag.content().is_some_and(|w| w.eq_ignore_ascii_case(word))
+}
+
 /// Mute a post (add to mute list kind 10000)
 /// NIP-51: https://github.com/nostr-protocol/nips/blob/master/51.md
 pub async fn mute_post(event_id: String) -> std::result::Result<(), String> {
-    let _client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
     log::info!("Muting post: {}", event_id);
     let target_event_id =
         nostr::event::EventId::parse(&event_id).map_err(|e| format!("Invalid event ID: {}", e))?;
-    let mute_event = fetch_mute_list(true).await?;
-    let (mut tags, existing_content) = match mute_event {
-        Some(event) => {
-            let content = event.content.clone();
-            (extract_mute_list_tags(&event), content)
-        }
-        None => (MuteListTags::default(), String::new()),
-    };
-    if tags.event_ids.contains(&target_event_id) {
-        log::debug!("Post already muted, skipping publish");
-        return Ok(());
-    }
-    tags.event_ids.push(target_event_id);
-    let all_tags = rebuild_mute_list_tags(&tags);
-    let builder =
-        nostr::event::EventBuilder::new(nostr::event::Kind::from(10000), existing_content).tags(all_tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign mute list: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Mute,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
-    super::signals::invalidate_mute_block_cache();
-    log::info!("Post muted successfully");
-    Ok(())
+    mutate_mute_list(ListMutation::add(nostr::event::Tag::event(target_event_id))).await
 }
 /// Unmute a post (remove from mute list)
 pub async fn unmute_post(event_id: String) -> std::result::Result<(), String> {
-    let _client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
     log::info!("Unmuting post: {}", event_id);
     let target_event_id =
         nostr::event::EventId::parse(&event_id).map_err(|e| format!("Invalid event ID: {}", e))?;
-    let mute_event = match fetch_mute_list(true).await? {
-        Some(event) => event,
-        None => {
-            log::debug!("No mute list found, nothing to unmute");
-            return Ok(());
-        }
-    };
-    let existing_content = mute_event.content.clone();
-    let mut tags = extract_mute_list_tags(&mute_event);
-    if !tags.event_ids.contains(&target_event_id) {
-        log::debug!("Post not in mute list, nothing to unmute");
-        return Ok(());
-    }
-    tags.event_ids.retain(|eid| *eid != target_event_id);
-    let all_tags = rebuild_mute_list_tags(&tags);
-    let builder =
-        nostr::event::EventBuilder::new(nostr::event::Kind::from(10000), existing_content).tags(all_tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+    // Nothing is published when the post is not in the list.
+    mutate_mute_list(ListMutation::remove_where(move |tag| tag_names_event(tag, &target_event_id)))
         .await
-        .map_err(|e| format!("Failed to sign mute list: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Mute,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
-    super::signals::invalidate_mute_block_cache();
-    log::info!("Post unmuted successfully");
-    Ok(())
 }
 /// Get all blocked user pubkeys
 pub async fn get_blocked_users() -> std::result::Result<Vec<String>, String> {
@@ -231,10 +244,8 @@ pub async fn is_user_blocked(pubkey: String) -> std::result::Result<bool, String
     let blocked_users = get_blocked_users().await?;
     Ok(blocked_users.contains(&normalized_pubkey))
 }
-/// Block a user (add to mute list kind 10000)
-/// NIP-51: https://github.com/nostr-protocol/nips/blob/master/51.md
+/// Block a user (adds to mute list and publishes)
 pub async fn block_user(pubkey: String) -> std::result::Result<(), String> {
-    let _client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
@@ -242,38 +253,10 @@ pub async fn block_user(pubkey: String) -> std::result::Result<(), String> {
     log::info!("Blocking user: {}", normalized_pubkey);
     let target_pubkey = nostr::key::PublicKey::from_hex(&normalized_pubkey)
         .map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let mute_event = fetch_mute_list(true).await?;
-    let (mut tags, existing_content) = match mute_event {
-        Some(event) => {
-            let content = event.content.clone();
-            (extract_mute_list_tags(&event), content)
-        }
-        None => (MuteListTags::default(), String::new()),
-    };
-    if tags.pubkeys.contains(&target_pubkey) {
-        log::debug!("User already blocked, skipping publish");
-        return Ok(());
-    }
-    tags.pubkeys.push(target_pubkey);
-    let all_tags = rebuild_mute_list_tags(&tags);
-    let builder =
-        nostr::event::EventBuilder::new(nostr::event::Kind::from(10000), existing_content).tags(all_tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign mute list: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Mute,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
-    super::signals::invalidate_mute_block_cache();
-    log::info!("User blocked successfully");
-    Ok(())
+    mutate_mute_list(ListMutation::add(nostr::event::Tag::public_key(target_pubkey))).await
 }
 /// Unblock a user (remove from mute list)
 pub async fn unblock_user(pubkey: String) -> std::result::Result<(), String> {
-    let _client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
@@ -281,44 +264,11 @@ pub async fn unblock_user(pubkey: String) -> std::result::Result<(), String> {
     log::info!("Unblocking user: {}", normalized_pubkey);
     let target_pubkey = nostr::key::PublicKey::from_hex(&normalized_pubkey)
         .map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let mute_event = match fetch_mute_list(true).await? {
-        Some(event) => event,
-        None => {
-            log::debug!("No mute list found, nothing to unblock");
-            return Ok(());
-        }
-    };
-    let existing_content = mute_event.content.clone();
-    let mut tags = extract_mute_list_tags(&mute_event);
-    if !tags.pubkeys.contains(&target_pubkey) {
-        log::debug!("User not in block list, nothing to unblock");
-        return Ok(());
-    }
-    tags.pubkeys.retain(|pk| *pk != target_pubkey);
-    let all_tags = rebuild_mute_list_tags(&tags);
-    let builder =
-        nostr::event::EventBuilder::new(nostr::event::Kind::from(10000), existing_content).tags(all_tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+    mutate_mute_list(ListMutation::remove_where(move |tag| tag_names_pubkey(tag, &target_pubkey)))
         .await
-        .map_err(|e| format!("Failed to sign mute list: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Mute,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
-    super::signals::invalidate_mute_block_cache();
-    log::info!("User unblocked successfully");
-    Ok(())
 }
 pub async fn get_muted_words() -> std::result::Result<Vec<String>, String> {
-    match fetch_mute_list(false).await? {
-        Some(event) => {
-            let tags = extract_mute_list_tags(&event);
-            Ok(tags.words)
-        }
-        None => Ok(Vec::new()),
-    }
+    Ok(get_mute_list_data().await?.muted_words.into_iter().collect())
 }
 
 #[allow(dead_code)]
@@ -329,8 +279,8 @@ pub fn is_word_muted(word: &str, muted_words: &HashSet<String>) -> bool {
         .any(|w| w.to_lowercase() == word_lower)
 }
 
+/// Mute a word or phrase (NIP-51 `word` tag)
 pub async fn mute_word(word: String) -> std::result::Result<(), String> {
-    let _client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
@@ -339,39 +289,11 @@ pub async fn mute_word(word: String) -> std::result::Result<(), String> {
         return Err("Word cannot be empty".to_string());
     }
     log::info!("Muting word: {}", word);
-    let mute_event = fetch_mute_list(true).await?;
-    let (mut tags, existing_content) = match mute_event {
-        Some(event) => {
-            let content = event.content.clone();
-            (extract_mute_list_tags(&event), content)
-        }
-        None => (MuteListTags::default(), String::new()),
-    };
-    if tags.words.iter().any(|w| w.to_lowercase() == word.to_lowercase()) {
-        log::debug!("Word already muted, skipping publish");
-        return Ok(());
-    }
-    tags.words.push(word);
-    let all_tags = rebuild_mute_list_tags(&tags);
-    let builder =
-        nostr::event::EventBuilder::new(nostr::event::Kind::from(10000), existing_content).tags(all_tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign mute list: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Mute,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
-    super::signals::invalidate_mute_block_cache();
-    log::info!("Word muted successfully");
-    Ok(())
+    mutate_mute_list(ListMutation::add(nostr::event::Tag::custom("word", vec![word]))).await
 }
 
+/// Unmute a word or phrase
 pub async fn unmute_word(word: String) -> std::result::Result<(), String> {
-    let _client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
@@ -380,38 +302,7 @@ pub async fn unmute_word(word: String) -> std::result::Result<(), String> {
         return Err("Word cannot be empty".to_string());
     }
     log::info!("Unmuting word: {}", word);
-    let mute_event = match fetch_mute_list(true).await? {
-        Some(event) => event,
-        None => {
-            log::debug!("No mute list found, nothing to unmute");
-            return Ok(());
-        }
-    };
-    let existing_content = mute_event.content.clone();
-    let mut tags = extract_mute_list_tags(&mute_event);
-    let original_len = tags.words.len();
-    tags.words
-        .retain(|w| w.to_lowercase() != word.to_lowercase());
-    if tags.words.len() == original_len {
-        log::debug!("Word not in mute list, nothing to unmute");
-        return Ok(());
-    }
-    let all_tags = rebuild_mute_list_tags(&tags);
-    let builder =
-        nostr::event::EventBuilder::new(nostr::event::Kind::from(10000), existing_content).tags(all_tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign mute list: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Mute,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
-    super::signals::invalidate_mute_block_cache();
-    log::info!("Word unmuted successfully");
-    Ok(())
+    mutate_mute_list(ListMutation::remove_where(move |tag| tag_names_word(tag, &word))).await
 }
 
 /// NIP-56 report types
@@ -490,8 +381,13 @@ pub async fn report_post(
     // BUD-09: fan the signed report out to every configured Blossom server.
     if !blob_hashes.is_empty() {
         let report_event = event.clone();
+        // Snapshot the server list BEFORE spawning: `get_servers` reads a
+        // GlobalSignal, and a detached task (`spawn_local` / `tokio::spawn`)
+        // runs outside the Dioxus runtime — a GlobalSignal read there panics
+        // ("Must be called from inside a Dioxus runtime"). The closure below
+        // must only touch plain values.
+        let servers = crate::stores::media::blossom_store::get_servers();
         crate::platform::spawn::spawn_detached(async move {
-            let servers = crate::stores::media::blossom_store::get_servers();
             for server in servers {
                 let Ok(url) = nostr::types::Url::parse(&server) else {
                     continue;

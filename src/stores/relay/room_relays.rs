@@ -14,10 +14,39 @@
 //! All URLs are normalized to strings; invalid URLs and non-wss schemes
 //! are dropped so a malformed hint can't widen the subscription to an
 //! insecure transport.
+//!
+//! # Subscription-target relays
+//!
+//! Room relays are one instance of a general shape: a relay the app adds to
+//! the pool only to REQ from it (room relays, relay-feed relays, ephemeral
+//! profile relays, marketplace relays) is never a relay the user publishes
+//! to. Such relays are added with the `GOSSIP` capability and nothing else:
+//!
+//! * targeted calls reach them (`can_read()` includes `GOSSIP`; targeted
+//!   subscribe/fetch bypass capability checks for pool members), while
+//!   default `client.relays()` snapshots (a `READ | WRITE` filter) and the
+//!   auto-fanout REQs built from them never include them;
+//! * a component that adds one tracks **only the URLs it actually inserted**
+//!   (`add_relay` returns `Ok(true)` only for a new insertion — `Ok(false)`
+//!   means a pre-existing member or an admission-policy rejection) and
+//!   force-removes exactly those on cleanup, so the user's own relays are
+//!   never collaterally removed;
+//! * a GOSSIP-only member nobody owns any more is evictable by
+//!   `coverage::cleanup_gossip_relays`. Relays an active view still depends
+//!   on must be exempt from that sweep — [`active_room_relay_urls`] is this
+//!   module's exemption registry (the active nest room), consumed by the
+//!   sweep alongside `EPHEMERAL_IN_USE`.
+//!
+//! Pure pieces of that contract live here: [`diff_pool_membership]] (which
+//! URLs a caller must add), [`is_gossip_only`]/[`is_ephemeral_subscription_relay`]
+//! (capability predicates) and [`normalize_relay_url_set`] (registry URL form).
 
 use super::signals::{RelayPoolStoreStoreExt, RelaySource, RELAY_POOL};
 use dioxus::prelude::ReadableExt;
 use futures::StreamExt;
+use nostr_sdk::relay::RelayCapabilities;
+use nostr::types::url::RelayUrl;
+use std::collections::HashSet;
 use std::time::Duration;
 
 /// Relays added to the pool for the duration of a nest room view.
@@ -82,12 +111,27 @@ pub async fn ensure_room_relays(client: &nostr_sdk::client::Client, urls: &[Stri
         return RoomRelayMembership::default();
     }
 
+    // Track only the URLs THIS call inserted: `add_relay` returns `Ok(true)`
+    // only for a new insertion. `Ok(false)` means another task won the race
+    // for the URL (that owner tracks it) or the admission policy rejected it
+    // (it is not in the pool) — either way it is not ours to force-remove on
+    // unmount, so it must stay out of `newly_added` (and therefore out of
+    // the active-room registry the gossip sweep consults).
+    let mut newly_added: Vec<String> = Vec::with_capacity(to_add.len());
     for url in &to_add {
-        let _ = client
+        match client
             .add_relay(url.as_str())
-            .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
+            .capabilities(RelayCapabilities::GOSSIP)
             .reconnect(true)
-            .await;
+            .await
+        {
+            Ok(true) => newly_added.push(url.to_string()),
+            Ok(false) => log::debug!(
+                "Room relay {} already in pool or rejected; not tracked for cleanup",
+                url
+            ),
+            Err(e) => log::warn!("Could not add room relay {}: {}", url, e),
+        }
     }
 
     // Connect with bounded concurrency (mirrors connect_ephemeral_relays).
@@ -115,7 +159,7 @@ pub async fn ensure_room_relays(client: &nostr_sdk::client::Client, urls: &[Stri
         .await;
     log::info!(
         "Room-scoped relays: {} added to pool, {}/{} connected",
-        to_add.len(),
+        newly_added.len(),
         connected.len(),
         to_add.len()
     );
@@ -123,23 +167,18 @@ pub async fn ensure_room_relays(client: &nostr_sdk::client::Client, urls: &[Stri
     // Canonical Url form (trailing "/" on bare hosts) so cleanup's
     // force_remove matches the pool keys — same convention as
     // connect_ephemeral_relays.
-    RoomRelayMembership {
-        newly_added: to_add.iter().map(|u| u.to_string()).collect(),
-    }
+    RoomRelayMembership { newly_added }
 }
 
 /// Remove room-scoped relays added by [`ensure_room_relays`] when the room
-/// viewer unmounts. Only force-removes relays that are still GOSSIP-only —
-/// if the user adopted one as their own mid-session (READ/WRITE flags), it
-/// is left alone.
+/// viewer unmounts. Only force-removes relays that are still GOSSIP-only
+/// ([`is_gossip_only`]) — if the user adopted one as their own mid-session
+/// (READ/WRITE flags), it is left alone.
 pub async fn cleanup_room_relays(client: &nostr_sdk::client::Client, urls: &[String]) {
     let all = client.relays().all().await;
-    let gossip_only: std::collections::HashSet<String> = all
+    let gossip_only: HashSet<String> = all
         .iter()
-        .filter(|(_, relay)| {
-            let caps = relay.capabilities();
-            caps.has_gossip() && !(caps.has_read() || caps.has_write() || caps.has_discovery())
-        })
+        .filter(|(_, relay)| is_gossip_only(&relay.capabilities().load()))
         .map(|(url, _)| url.as_str().to_string())
         .collect();
     for url in urls {
@@ -147,6 +186,117 @@ pub async fn cleanup_room_relays(client: &nostr_sdk::client::Client, urls: &[Str
             let _ = client.remove_relay(url.as_str()).force().await;
         }
     }
+}
+
+/// Pure capability predicate: `GOSSIP` and nothing else.
+///
+/// The shape [`ensure_room_relays`] (and every other subscription-target
+/// add) creates, and the shape `coverage::cleanup_gossip_relays` evicts. A
+/// relay that still carries READ, WRITE or DISCOVERY belongs to the user or
+/// to a directory service and is never swept.
+pub fn is_gossip_only(caps: &RelayCapabilities) -> bool {
+    caps.has_all(RelayCapabilities::GOSSIP)
+        && !caps.has_any(
+            RelayCapabilities::READ | RelayCapabilities::WRITE | RelayCapabilities::DISCOVERY,
+        )
+}
+
+/// Pure predicate for the profile-viewer reset: is this pool member an
+/// ephemeral relay (`coverage::connect_ephemeral_relays` shape) that is
+/// still in use?
+///
+/// `in_use` is the `EPHEMERAL_IN_USE` claim and is the discriminator: a
+/// GOSSIP-only member nobody has claimed belongs to another owner (feed,
+/// room, outbox routing) and is left alone. The capability part checks the
+/// shape those relays are actually created with — `GOSSIP` without
+/// `DISCOVERY` — so directory/indexer members are never force-removed by a
+/// profile change even if a stale claim pointed at one.
+pub fn is_ephemeral_subscription_relay(caps: &RelayCapabilities, in_use: bool) -> bool {
+    in_use && caps.has_all(RelayCapabilities::GOSSIP) && !caps.has_all(RelayCapabilities::DISCOVERY)
+}
+
+/// Registry of the relay URLs the active nest room added to the pool — the
+/// set `coverage::cleanup_gossip_relays` must skip while the room view is
+/// mounted, so the sweep never yanks a GOSSIP-only relay a live room
+/// subscription (presence, room updates, admin, chat) still targets.
+///
+/// Sourced read-only from `NEST_ROOM.pool_added_relays`, which the nest
+/// viewer records from [`ensure_room_relays`] and clears on unmount; a
+/// room switch or unmount therefore shrinks the registry before its relays
+/// become sweepable. Empty when no room is open.
+///
+/// URLs are in canonical `Url::to_string()` form; normalize the pool key
+/// with `crate::utils::relay::normalize_known_relay_url` (the
+/// `EPHEMERAL_IN_USE` convention) before testing membership. Must be called
+/// on the Dioxus runtime thread (it reads a global store) — the health-poll
+/// sweep already is. A transient borrow conflict reads as an empty registry
+/// (logged) rather than panicking inside the health-poll loop, which would
+/// end polling for the session.
+// Consumed by `coverage::cleanup_gossip_relays` (R5 sweep exemption); drop
+// this allow once that call site lands.
+pub fn active_room_relay_urls() -> HashSet<String> {
+    let registry = &crate::stores::social::nest_room_store::NEST_ROOM;
+    let tracked: Vec<String> = match registry.try_peek() {
+        Ok(state) => state.pool_added_relays.clone(),
+        Err(e) => {
+            log::warn!(
+                "Active-room relay registry unreadable ({}); sweep sees no room relays",
+                e
+            );
+            Vec::new()
+        }
+    };
+    normalize_relay_url_set(&tracked)
+}
+
+/// Pure core of [`active_room_relay_urls`]: canonicalize and deduplicate a
+/// list of tracked relay URLs, dropping blanks. Unparseable entries pass
+/// through unchanged so a malformed entry still matches an identically
+/// malformed pool key.
+pub fn normalize_relay_url_set(urls: &[String]) -> HashSet<String> {
+    urls.iter()
+        .filter(|url| !url.trim().is_empty())
+        .map(|url| crate::utils::relay::normalize_known_relay_url(url))
+        .collect()
+}
+
+/// Result of [`diff_pool_membership`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoolMembershipDiff {
+    /// Every parseable URL as a `RelayUrl`, deduplicated (the trailing slash
+    /// is irrelevant — `RelayUrl` compares the parsed URL), input order
+    /// preserved. Use as the targeted subscription/fetch targets.
+    pub targets: Vec<RelayUrl>,
+    /// The subset of `targets` absent from `members` — the candidates for
+    /// `add_relay`. Only URLs whose `add_relay` then returns `Ok(true)` are
+    /// really new, and only those are tracked for cleanup.
+    pub to_add: Vec<RelayUrl>,
+}
+
+/// Decide which of `urls` are already pool members and which a caller has to
+/// add — the pure counterpart of a subscription-target add loop.
+///
+/// `members` must be the FULL pool (`client.relays().all()`), not the default
+/// `client.relays()` snapshot: the default filters to READ|WRITE members and
+/// hides GOSSIP-only and DISCOVERY-only ones, which turns every feed switch
+/// into a redundant `add_relay` that stamps GOSSIP onto a relay that is not
+/// ours (an indexer, another view's target).
+pub fn diff_pool_membership(urls: &[String], members: &HashSet<RelayUrl>) -> PoolMembershipDiff {
+    let mut seen: HashSet<RelayUrl> = HashSet::with_capacity(urls.len());
+    let mut diff = PoolMembershipDiff::default();
+    for raw in urls {
+        let Ok(parsed) = RelayUrl::parse(raw) else {
+            continue;
+        };
+        if !seen.insert(parsed.clone()) {
+            continue;
+        }
+        if !members.contains(&parsed) {
+            diff.to_add.push(parsed.clone());
+        }
+        diff.targets.push(parsed);
+    }
+    diff
 }
 
 /// Compute the effective relay set for a room from its component sources.
@@ -256,5 +406,163 @@ mod tests {
             result,
             vec!["wss://user.com", "wss://hint.com", "wss://room.com"]
         );
+    }
+
+    fn relay_url(s: &str) -> RelayUrl {
+        RelayUrl::parse(s).expect("valid relay url")
+    }
+
+    fn members(urls: &[&str]) -> HashSet<RelayUrl> {
+        urls.iter().map(|u| relay_url(u)).collect()
+    }
+
+    #[test]
+    fn test_diff_only_non_members_are_added() {
+        // `wss://b.com` is already a pool member (whatever its capabilities
+        // — the caller passes the FULL pool), so only `a` must be added.
+        let diff = diff_pool_membership(
+            &["wss://a.com".into(), "wss://b.com".into()],
+            &members(&["wss://b.com"]),
+        );
+        assert_eq!(diff.to_add, vec![relay_url("wss://a.com")]);
+        assert_eq!(
+            diff.targets,
+            vec![relay_url("wss://a.com"), relay_url("wss://b.com")]
+        );
+    }
+
+    #[test]
+    fn test_diff_trailing_slash_is_not_a_new_relay() {
+        // Pool key was inserted in canonical Url form ("wss://b.com/"); the
+        // feed lists the same relay without the slash. `RelayUrl` equality
+        // is by parsed URL, so this must NOT be scheduled for `add_relay`
+        // (which would otherwise stamp GOSSIP onto a relay we don't own).
+        let diff = diff_pool_membership(&["wss://b.com".into()], &members(&["wss://b.com/"]));
+        assert!(diff.to_add.is_empty());
+        assert_eq!(diff.targets, vec![relay_url("wss://b.com/")]);
+    }
+
+    #[test]
+    fn test_diff_dedups_and_skips_unparseable() {
+        let diff = diff_pool_membership(
+            &[
+                "wss://a.com".into(),
+                "wss://a.com/".into(),
+                "https://x.com".into(),
+                "relay.example.com".into(),
+                String::new(),
+            ],
+            &HashSet::new(),
+        );
+        assert_eq!(diff.targets, vec![relay_url("wss://a.com")]);
+        assert_eq!(diff.to_add, diff.targets);
+    }
+
+    #[test]
+    fn test_diff_preserves_input_order() {
+        let diff = diff_pool_membership(
+            &[
+                "wss://c.com".into(),
+                "wss://a.com".into(),
+                "wss://b.com".into(),
+            ],
+            &members(&["wss://b.com"]),
+        );
+        assert_eq!(
+            diff.to_add,
+            vec![relay_url("wss://c.com"), relay_url("wss://a.com")]
+        );
+        assert_eq!(
+            diff.targets,
+            vec![
+                relay_url("wss://c.com"),
+                relay_url("wss://a.com"),
+                relay_url("wss://b.com")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_diff_empty_inputs() {
+        assert_eq!(
+            diff_pool_membership(&[], &HashSet::new()),
+            PoolMembershipDiff::default()
+        );
+    }
+
+    #[test]
+    fn test_gossip_only_predicate() {
+        assert!(is_gossip_only(&RelayCapabilities::GOSSIP));
+        // User relay / default add_relay shape.
+        assert!(!is_gossip_only(&RelayCapabilities::default()));
+        assert!(!is_gossip_only(&RelayCapabilities::READ));
+        assert!(!is_gossip_only(&RelayCapabilities::WRITE));
+        // Directory/indexer shape.
+        assert!(!is_gossip_only(&RelayCapabilities::DISCOVERY));
+        assert!(!is_gossip_only(&RelayCapabilities::NONE));
+        // Adopted by the user mid-session, or a discovery relay that
+        // received a stray GOSSIP flag.
+        assert!(!is_gossip_only(
+            &(RelayCapabilities::GOSSIP | RelayCapabilities::READ)
+        ));
+        assert!(!is_gossip_only(
+            &(RelayCapabilities::GOSSIP | RelayCapabilities::WRITE)
+        ));
+        assert!(!is_gossip_only(
+            &(RelayCapabilities::GOSSIP | RelayCapabilities::DISCOVERY)
+        ));
+    }
+
+    #[test]
+    fn test_ephemeral_subscription_relay_predicate() {
+        // The shape `connect_ephemeral_relays` creates, still claimed.
+        assert!(is_ephemeral_subscription_relay(
+            &RelayCapabilities::GOSSIP,
+            true
+        ));
+        // Same shape, claim released: owned by somebody else now.
+        assert!(!is_ephemeral_subscription_relay(
+            &RelayCapabilities::GOSSIP,
+            false
+        ));
+        // Directory/indexer members are never ephemeral targets, claimed or not.
+        assert!(!is_ephemeral_subscription_relay(
+            &RelayCapabilities::DISCOVERY,
+            true
+        ));
+        assert!(!is_ephemeral_subscription_relay(
+            &(RelayCapabilities::GOSSIP | RelayCapabilities::DISCOVERY),
+            true
+        ));
+        // No GOSSIP flag: a user relay or a capability-less member, even if a
+        // stale claim pointed at it.
+        assert!(!is_ephemeral_subscription_relay(
+            &RelayCapabilities::default(),
+            true
+        ));
+        assert!(!is_ephemeral_subscription_relay(
+            &RelayCapabilities::NONE,
+            true
+        ));
+    }
+
+    #[test]
+    fn test_normalize_relay_url_set() {
+        let set = normalize_relay_url_set(&[
+            "wss://a.com".into(),
+            "wss://a.com/".into(),
+            "   ".into(),
+            "wss://b.com/".into(),
+        ]);
+        assert_eq!(
+            set,
+            HashSet::from(["wss://a.com/".to_string(), "wss://b.com/".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_normalize_relay_url_set_keeps_unparseable_verbatim() {
+        let set = normalize_relay_url_set(&["not a url".into()]);
+        assert_eq!(set, HashSet::from(["not a url".to_string()]));
     }
 }

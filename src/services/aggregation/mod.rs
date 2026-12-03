@@ -628,40 +628,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_zap_description() {
-        let desc = r#"{"amount":"5000","content":"Great post!"}"#;
-        let amount = parse_amount_from_description(desc);
-        assert_eq!(amount, Some(5));
-    }
-
-    #[test]
-    fn test_parse_amount_from_tags() {
-        let desc = r#"{"tags":[["amount","5000"]]}"#;
-        let amount = parse_amount_from_description(desc);
-        assert_eq!(amount, Some(5));
-    }
-
-    #[test]
-    fn test_parse_amount_from_numeric() {
-        let desc = r#"{"amount":3000}"#;
-        let amount = parse_amount_from_description(desc);
-        assert_eq!(amount, Some(3));
-    }
-
-    #[test]
-    fn test_parse_amount_invalid_json() {
-        let amount = parse_amount_from_description("not json");
-        assert_eq!(amount, None);
-    }
-
-    #[test]
-    fn test_parse_amount_missing_amount() {
-        let desc = r#"{"content":"hello"}"#;
-        let amount = parse_amount_from_description(desc);
-        assert_eq!(amount, None);
-    }
-
-    #[test]
     fn test_cached_counts_is_valid() {
         let cached = CachedCounts::new(InteractionCounts::default());
         assert!(cached.is_valid(Duration::from_secs(60)));

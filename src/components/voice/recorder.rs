@@ -10,6 +10,109 @@ enum RecorderState {
     Stopped { duration: f64 },
     Error { message: String },
 }
+/// Stop the JS recorder, wait for its final result, then transition
+/// `state` and (on success) create the preview blob URL.
+///
+/// The single stop path for BOTH the Stop button and the max-duration
+/// auto-stop. The auto-stop used to only evaluate `stopRecording`: the UI
+/// stayed in `Recording`, no `getResult` poll ran and the blob was never
+/// collected — the recording was lost at the 60 s mark.
+async fn stop_and_collect(
+    recorder_id: String,
+    duration: f64,
+    mut state: Signal<RecorderState>,
+    mut blob_url_cache: Signal<Option<String>>,
+) {
+    let stop_script = format!(
+        "window.voiceRecorderManager.stopRecording('{}')",
+        recorder_id,
+    );
+    match js_sys::eval(&stop_script) {
+        Ok(_) => {
+            log::info!("Stop recording requested");
+            let mut attempts = 0;
+            const MAX_ATTEMPTS: u32 = 50;
+            loop {
+                crate::platform::timer::sleep_ms(200).await;
+                attempts += 1;
+                if attempts > MAX_ATTEMPTS {
+                    log::error!("Timeout waiting for recording result");
+                    state.set(RecorderState::Error {
+                        message: "Timeout waiting for recording".to_string(),
+                    });
+                    break;
+                }
+                let get_result_script = format!(
+                    "window.voiceRecorderManager.getResult('{}')",
+                    recorder_id,
+                );
+                if let Ok(result) = js_sys::eval(&get_result_script) {
+                    if !result.is_null() && !result.is_undefined() {
+                        if let Ok(success) = Reflect::get(&result, &JsValue::from_str("success")) {
+                            if success.as_bool().unwrap_or(false) {
+                                let dur = if let Ok(dur_val) =
+                                    Reflect::get(&result, &JsValue::from_str("duration"))
+                                {
+                                    dur_val.as_f64().unwrap_or(duration)
+                                } else {
+                                    duration
+                                };
+                                log::info!("Recording completed: {}s", dur);
+                                state.set(RecorderState::Stopped { duration: dur });
+                                let create_blob_script = format!(
+                                    r#"
+                                    (function() {{
+                                        const result = window.voiceRecorderManager.getResult('{}');
+                                        if (result && result.bytes) {{
+                                            const blob = new Blob([result.bytes], {{ type: result.mimeType || 'audio/webm' }});
+                                            const url = URL.createObjectURL(blob);
+                                            console.log('[VoiceRecorder] Created blob URL for preview:', url);
+                                            return url;
+                                        }}
+                                        console.warn('[VoiceRecorder] No result or bytes available for preview');
+                                        return null;
+                                    }})()
+                                    "#,
+                                    recorder_id,
+                                );
+                                if let Ok(url_val) = js_sys::eval(&create_blob_script) {
+                                    if let Some(url) = url_val.as_string() {
+                                        // A manual Stop racing the 60 s mark
+                                        // can run this path twice; never leak
+                                        // the previous preview URL.
+                                        if let Some(previous) = (*blob_url_cache.peek()).clone() {
+                                            let _ = js_sys::eval(&format!(
+                                                "URL.revokeObjectURL('{}')",
+                                                previous
+                                            ));
+                                        }
+                                        blob_url_cache.set(Some(url));
+                                    }
+                                }
+                                break;
+                            } else if let Ok(error) =
+                                Reflect::get(&result, &JsValue::from_str("error"))
+                            {
+                                let error_msg = error
+                                    .as_string()
+                                    .unwrap_or_else(|| "Unknown error".to_string());
+                                log::error!("Recording error: {}", error_msg);
+                                state.set(RecorderState::Error { message: error_msg });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            log::error!("Failed to stop recording: {:?}", e);
+            state.set(RecorderState::Error {
+                message: format!("Failed to stop recording: {:?}", e),
+            });
+        }
+    }
+}
 #[component]
 pub fn VoiceRecorder(
     on_recording_complete: EventHandler<(Vec<u8>, f64, Vec<u8>, String)>,
@@ -78,6 +181,7 @@ pub fn VoiceRecorder(
                                 let monitor_recorder_id = recorder_id.clone();
                                 let mut monitor_current_time = current_time;
                                 let monitor_state = state;
+                                let monitor_blob_url_cache = blob_url_cache;
                                 let monitor_is_mounted = is_mounted;
                                 spawn(async move {
                                     let started_at =
@@ -108,16 +212,17 @@ pub fn VoiceRecorder(
                                                 log::info!(
                                                     "Max duration reached, stopping recording"
                                                 );
-                                                let stop_script = format!(
-                                                    "window.voiceRecorderManager.stopRecording('{}')",
-                                                    monitor_recorder_id,
-                                                );
-                                                match js_sys::eval(&stop_script) {
-                                                    Ok(_) => log::debug!("Auto-stop requested"),
-                                                    Err(e) => {
-                                                        log::error!("Failed to auto-stop: {:?}", e)
-                                                    }
-                                                }
+                                                // Same path as the Stop button:
+                                                // request the stop, wait for the
+                                                // result, transition the state
+                                                // and collect the preview blob.
+                                                stop_and_collect(
+                                                    monitor_recorder_id.clone(),
+                                                    elapsed,
+                                                    monitor_state,
+                                                    monitor_blob_url_cache,
+                                                )
+                                                .await;
                                                 break;
                                             }
                                         } else {
@@ -150,89 +255,7 @@ pub fn VoiceRecorder(
             let recorder_id = recorder_id.clone();
             let duration = *current_time.read();
             spawn(async move {
-                let stop_script = format!(
-                    "window.voiceRecorderManager.stopRecording('{}')",
-                    recorder_id,
-                );
-                match js_sys::eval(&stop_script) {
-                    Ok(_) => {
-                        log::info!("Stop recording requested");
-                        let mut attempts = 0;
-                        const MAX_ATTEMPTS: u32 = 50;
-                        loop {
-                            crate::platform::timer::sleep_ms(200).await;
-                            attempts += 1;
-                            if attempts > MAX_ATTEMPTS {
-                                log::error!("Timeout waiting for recording result");
-                                state.set(RecorderState::Error {
-                                    message: "Timeout waiting for recording".to_string(),
-                                });
-                                break;
-                            }
-                            let get_result_script = format!(
-                                "window.voiceRecorderManager.getResult('{}')",
-                                recorder_id,
-                            );
-                            if let Ok(result) = js_sys::eval(&get_result_script) {
-                                if !result.is_null() && !result.is_undefined() {
-                                    if let Ok(success) =
-                                        Reflect::get(&result, &JsValue::from_str("success"))
-                                    {
-                                        if success.as_bool().unwrap_or(false) {
-                                            let dur = if let Ok(dur_val) = Reflect::get(
-                                                &result,
-                                                &JsValue::from_str("duration"),
-                                            ) {
-                                                dur_val.as_f64().unwrap_or(duration)
-                                            } else {
-                                                duration
-                                            };
-                                            log::info!("Recording completed: {}s", dur);
-                                            state.set(RecorderState::Stopped { duration: dur });
-                                            let create_blob_script = format!(
-                                                r#"
-                                                (function() {{
-                                                    const result = window.voiceRecorderManager.getResult('{}');
-                                                    if (result && result.bytes) {{
-                                                        const blob = new Blob([result.bytes], {{ type: result.mimeType || 'audio/webm' }});
-                                                        const url = URL.createObjectURL(blob);
-                                                        console.log('[VoiceRecorder] Created blob URL for preview:', url);
-                                                        return url;
-                                                    }}
-                                                    console.warn('[VoiceRecorder] No result or bytes available for preview');
-                                                    return null;
-                                                }})()
-                                                "#,
-                                                recorder_id,
-                                            );
-                                            if let Ok(url_val) = js_sys::eval(&create_blob_script) {
-                                                if let Some(url) = url_val.as_string() {
-                                                    blob_url_cache.set(Some(url));
-                                                }
-                                            }
-                                            break;
-                                        } else if let Ok(error) =
-                                            Reflect::get(&result, &JsValue::from_str("error"))
-                                        {
-                                            let error_msg = error
-                                                .as_string()
-                                                .unwrap_or_else(|| "Unknown error".to_string());
-                                            log::error!("Recording error: {}", error_msg);
-                                            state.set(RecorderState::Error { message: error_msg });
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("Failed to stop recording: {:?}", e);
-                        state.set(RecorderState::Error {
-                            message: format!("Failed to stop recording: {:?}", e),
-                        });
-                    }
-                }
+                stop_and_collect(recorder_id, duration, state, blob_url_cache).await;
             });
         }
     };

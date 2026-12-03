@@ -95,6 +95,20 @@ async fn collect_zap_relays(relay_hints: Option<&Vec<String>>) -> Vec<RelayUrl> 
     relays
 }
 
+/// Re-check the zap invoice against what the user approved right before any
+/// money moves: mainnet, unexpired, exactly `amount_msats`, and bound by its
+/// description hash to the zap request the signer produced. The LNURL
+/// service validates the `pr` it returns, but the modal also hands the
+/// invoice to a WebLN extension and a QR code, and an NWC attempt can follow
+/// a prompt that took minutes — so the check is repeated at each pay site.
+fn check_zap_invoice(pr: &str, amount_msats: u64, zap_request_json: &str) -> Result<(), String> {
+    crate::utils::bolt11::validate_invoice(
+        pr,
+        crate::utils::bolt11::InvoiceExpectation::for_zap(amount_msats, zap_request_json),
+    )
+    .map(|_| ())
+}
+
 #[derive(Props, Clone, PartialEq)]
 pub struct ZapModalProps {
     pub recipient_pubkey: String,
@@ -377,6 +391,14 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 }
             };
             let inv_clone = inv.clone();
+            // Never show or pay an invoice that is not exactly what was
+            // approved. This guards the WebLN and QR paths below as well.
+            let zap_request_json = zap_request.as_json();
+            if let Err(e) = check_zap_invoice(&inv_clone, amount_msats, &zap_request_json) {
+                error_msg.set(Some(format!("Refusing to pay: {}", e)));
+                loading.set(false);
+                return;
+            }
             let payment_preference = settings_store::SETTINGS
                 .read()
                 .payment_method_preference
@@ -482,6 +504,11 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                         log::info!("Non-public zap; skipping nutzap in favor of Lightning");
                     }
                     if nwc_available {
+                        if let Err(e) = check_zap_invoice(&inv_clone, amount_msats, &zap_request_json) {
+                            error_msg.set(Some(format!("Refusing to pay: {}", e)));
+                            loading.set(false);
+                            return;
+                        }
                         match nwc_store::pay_invoice(inv_clone.clone()).await {
                             Ok(_) => {
                                 loading.set(false);
@@ -505,6 +532,11 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 }
                 "nwc_first" if nwc_available => {
                     log::info!("Attempting payment with NWC");
+                    if let Err(e) = check_zap_invoice(&inv_clone, amount_msats, &zap_request_json) {
+                        error_msg.set(Some(format!("Refusing to pay: {}", e)));
+                        loading.set(false);
+                        return;
+                    }
                     match nwc_store::pay_invoice(inv_clone.clone()).await {
                         Ok(_) => {
                             log::info!("NWC payment successful");
@@ -538,6 +570,13 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 _ => {
                     if nwc_available {
                         log::info!("Attempting payment with NWC");
+                        if let Err(e) =
+                            check_zap_invoice(&inv_clone, amount_msats, &zap_request_json)
+                        {
+                            error_msg.set(Some(format!("Refusing to pay: {}", e)));
+                            loading.set(false);
+                            return;
+                        }
                         match nwc_store::pay_invoice(inv_clone.clone()).await {
                             Ok(_) => {
                                 log::info!("NWC payment successful");
@@ -590,6 +629,11 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 }
                 if payment_preference == "webln_first" && nwc_available {
                     log::info!("WebLN failed, trying NWC as fallback");
+                    if let Err(e) = check_zap_invoice(&inv_clone, amount_msats, &zap_request_json) {
+                        error_msg.set(Some(format!("Refusing to pay: {}", e)));
+                        loading.set(false);
+                        return;
+                    }
                     match nwc_store::pay_invoice(inv_clone.clone()).await {
                         Ok(_) => {
                             log::info!("NWC fallback payment successful");

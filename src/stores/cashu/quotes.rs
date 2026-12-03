@@ -256,6 +256,7 @@ pub fn get_quote_stats() -> QuoteStats {
     }
 }
 #[cfg(all(test, not(feature = "web")))]
+#[allow(clippy::disallowed_methods, reason = "test-only: runs on the host, where std has a clock")]
 mod tests {
     use super::*;
 

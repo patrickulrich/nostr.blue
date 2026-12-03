@@ -269,9 +269,13 @@ pub fn DMs() -> Element {
     //   - NIP-17 (kind 1059): sent + received (sender's own copy has #p=sender)
     //   - NIP-04 (kind 4): received only (author != us)
     // Use a 2-day back-window for gift wraps to handle NIP-59's
-    // randomized timestamps and relay re-broadcasts.
-    let two_days_ago = nostr::types::time::Timestamp::now()
-        - std::time::Duration::from_secs(2 * 24 * 60 * 60);
+    // randomized timestamps and relay re-broadcasts. Computed once per
+    // mount: recomputed per render it drifted every time, and since the
+    // subscription hook tracks its filter by `PartialEq`, every re-render
+    // of this component resubscribed both DM filters.
+    let two_days_ago = use_hook(|| {
+        nostr::types::time::Timestamp::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60)
+    });
     // If we're not authenticated yet, use an empty filter that
     // matches nothing — the hooks still get called (rules of hooks)
     // but the subscription is a no-op until pubkey is available.

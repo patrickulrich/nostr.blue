@@ -2,13 +2,14 @@ use super::*;
 
 use crate::stores::nostr_client::{fetch_events_from_connected_relays_with_client, get_client};
 use crate::stores::signer::SIGNER_INFO;
-use crate::utils::bolt11::parse_bolt11_amount;
+use crate::services::payments::lnurl::{self, LnurlPubkeyLookup};
+use crate::utils::nips::nip57_verify::{self, VerifiedZap, ZapError, ZapExpectation};
+use futures::FutureExt;
 use dioxus::prelude::ReadableExt;
 use futures::join;
 use instant::{Duration, Instant};
 use nostr::nips::nip10::Nip10Tag;
 use nostr::prelude::SingleLetterTag;
-use nostr_sdk::relay::{SyncDirection, SyncOptions};
 use nostr_sdk::client::Client;
 use nostr::prelude::{Event, EventId, Filter, Kind, Timestamp};
 use std::collections::{HashMap, HashSet};
@@ -49,8 +50,8 @@ const ZAP_MAX_TOTAL: usize = 2_500;
 /// span stacking was gone (max 2 open count_fetch spans) but the one big
 /// coalesced round (66 anchors, ≤150 events) parsing beside a coincident
 /// micro batch still blocked the loop 2-3s at scroll pauses. Truncated
-/// counts converge via the live stream (Amethyst does not bulk-fetch
-/// counts at all — local DB + live stream).
+/// counts converge via the live stream (no bulk-fetch at all —
+/// local DB + live stream).
 const INTERACTION_PAGINATION_PAGE_LIMIT: usize = 50;
 const INTERACTION_PAGINATION_MAX_PAGES: usize = 2;
 const INTERACTION_PAGINATION_MAX_TOTAL: usize = 100;
@@ -83,7 +84,7 @@ pub(crate) fn interaction_pagination_limits() -> (usize, usize, usize) {
 }
 
 /// Phase 2 escalation switch — FLIPPED (v2 boot-stail plan, pre-authorized):
-/// the first-load bulk backfill is disabled entirely — the Amethyst model,
+/// the first-load bulk backfill is disabled entirely — the local-first model,
 /// where counts come from the local DB (`fetch_local_db_counts` counts each
 /// kind via db.count) plus the live since-now stream and nothing is
 /// bulk-fetched at paint time. The `98630372` smoke traced the boot burst to
@@ -93,7 +94,7 @@ pub(crate) fn interaction_pagination_limits() -> (usize, usize, usize) {
 pub const COUNTS_FIRST_LOAD_BACKFILL: bool = false;
 /// Full kind set (replies included) — pagination, polls and AI-tool
 /// callers. Kind 16 (NIP-18 generic repost) is included alongside kind 6
-/// and counted as a repost (Amethyst parity): reshares of non-text notes
+/// and counted as a repost: reshares of non-text notes
 /// only exist as kind 16, so excluding it under-counts reshares.
 const ALL_COUNT_KINDS: [Kind; 7] = [
     Kind::TextNote,
@@ -444,8 +445,8 @@ async fn fetch_paginated_interaction_events(
     .await
 }
 
-/// Quote-repost pass (Amethyst parity: `FilterRepliesAndReactionsToNotes`
-/// carries a dedicated `#q` filter arm): NIP-18 `q`-tag quotes of the
+/// Quote-repost pass (the engagement filter set carries a dedicated `#q`
+/// filter arm): NIP-18 `q`-tag quotes of the
 /// anchors, counted as reshares. Same pagination bounds as the e-tag pass.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_paginated_quote_events(
@@ -593,6 +594,7 @@ async fn fetch_zap_receipt_counts(
         None,
     )
     .await?;
+    prime_zap_recipient_keys(&events).await;
     let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
         .read()
         .as_ref()
@@ -600,15 +602,12 @@ async fn fetch_zap_receipt_counts(
     let mut counts = InteractionCounts::default();
 
     for event in events {
-        counts.zaps += 1;
-        if let Some(amount) = extract_zap_amount(&event) {
-            counts.zap_amount_sats += amount;
-        }
-        if let Some(sender) = extract_zap_sender(&event) {
-            if current_user_pk
-                .map(|pk| sender == pk.to_hex())
-                .unwrap_or(false)
-            {
+        // Only receipts whose zap request references this note count.
+        // Only receipts whose zap request references this note count.
+        if let Some(zap) = verified_zap(&event, Some(event_id)) {
+            counts.zaps += 1;
+            counts.zap_amount_sats += zap.amount_sats();
+            if current_user_pk == zap.sender {
                 counts.user_zapped = Some(true);
             }
         }
@@ -917,7 +916,7 @@ async fn fetch_interaction_counts_batch_with_limits(
             event_map.insert(event.id, event);
         }
     }
-    // NIP-18 `#q` quote pass (Amethyst parity): quotes are reshares — the
+    // NIP-18 `#q` quote pass: quotes are reshares — the
     // e-tag dimensions above can never see them. Same chunking + bounds;
     // serialized behind the e-tag pages by the COUNT_FETCH_GATE.
     let quote_futures: Vec<_> = uncached_ids
@@ -983,6 +982,9 @@ async fn fetch_interaction_counts_batch_with_limits(
         "Processing {} total interaction events (DB + relay, deduplicated)",
         events.len()
     );
+    // Zap receipts can only be verified once their recipients' LNURL
+    // provider keys are known: resolve them before counting.
+    prime_zap_recipient_keys(&events).await;
     let edit_events: Vec<Event> = events
         .iter()
         .filter(|e| e.kind.as_u16() == 1010)
@@ -1072,146 +1074,6 @@ async fn fetch_interaction_counts_batch_with_limits(
     })
 }
 
-/// Sync interaction counts using negentropy set reconciliation
-///
-/// This is more efficient than full fetch for subsequent refreshes:
-/// - Uses negentropy to determine which events are missing locally
-/// - Only fetches new events that appeared since last sync
-/// - Incrementally updates cached counts without refetching everything
-///
-/// # When to use
-/// - First load: Use `fetch_interaction_counts_batch` (no local data to reconcile)
-/// - Subsequent refreshes: Use `sync_interaction_counts` (incremental updates)
-///
-/// # Fallback
-/// If sync fails, silently falls back to full fetch behavior.
-///
-/// Retained for the `COUNTS_FIRST_LOAD_BACKFILL` re-enable path but
-/// currently unwired: its only caller (the home feed's settle pass) now
-/// enqueues into the idle-deferred count queue instead — a full
-/// negentropy counts sync here measured a ~12s main-thread ingest stall
-/// on wasm (every reconciled event parses + verifies inline).
-#[allow(dead_code)]
-pub async fn sync_interaction_counts(
-    event_ids: Vec<EventId>,
-    timeout: Duration,
-) -> Result<HashMap<String, InteractionCounts>, String> {
-    if event_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let client = get_client().ok_or("Client not initialized")?;
-    let filter = Filter::new()
-        .kinds(vec![
-            Kind::TextNote,
-            Kind::Comment,
-            Kind::Reaction,
-            Kind::Repost,
-            Kind::ZapReceipt,
-            Kind::Custom(1010),
-        ])
-        .events(event_ids.clone());
-    let sync_opts = SyncOptions::default()
-        .direction(SyncDirection::Down)
-        .initial_timeout(timeout);
-    // Phase 1 attribution: refresh-path negentropy reconcile over the pool.
-    let _span = crate::platform::perf::begin("counts_sync");
-    let sync_result = client.sync(filter.clone()).opts(sync_opts).await;
-    match sync_result {
-        Ok(output) => {
-            let reconciliation = output.value;
-            let new_event_count = reconciliation.received.len();
-            if new_event_count == 0 {
-                log::info!("Negentropy sync: no new interaction events found");
-                let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
-                    log::warn!("Counts cache mutex was poisoned, recovering");
-                    poisoned.into_inner()
-                });
-                return Ok(cache.get_batch(&event_ids));
-            }
-            log::info!(
-                "Negentropy sync: {} new interaction events to process",
-                new_event_count
-            );
-            let mut new_events = Vec::new();
-            for event_id in reconciliation.received.keys() {
-                if let Ok(Some(event)) = client.database().event_by_id(event_id).await {
-                    new_events.push(event);
-                }
-            }
-            new_events.sort_by_key(|right| std::cmp::Reverse(right.created_at));
-            let sync_edit_events: Vec<Event> = new_events
-                .iter()
-                .filter(|e| e.kind.as_u16() == 1010)
-                .cloned()
-                .collect();
-            let mut result = {
-                let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
-                    log::warn!("Counts cache mutex was poisoned, recovering");
-                    poisoned.into_inner()
-                });
-                cache.get_batch(&event_ids)
-            };
-            for event_id in &event_ids {
-                let hex = event_id.to_hex();
-                result.entry(hex).or_insert_with(InteractionCounts::default);
-            }
-            let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
-                .read()
-                .as_ref()
-                .and_then(|info| nostr::key::PublicKey::from_hex(&info.public_key).ok());
-            let requested_ids: std::collections::HashSet<String> =
-                event_ids.iter().map(|id| id.to_hex()).collect();
-            let mut user_reactions_seen: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            for event in new_events {
-                let refs = attribute_referenced_events(&event, &requested_ids);
-                if refs.is_empty() {
-                    continue;
-                }
-                for referenced in refs {
-                    let event_key = referenced.id.to_hex();
-                    let counts = result.entry(event_key.clone()).or_default();
-                    apply_count_for_reference(
-                        &event,
-                        referenced.quote,
-                        counts,
-                        &mut user_reactions_seen,
-                        &event_key,
-                        current_user_pk,
-                    );
-                }
-            }
-            {
-                if !sync_edit_events.is_empty() {
-                    let mut original_author_map: HashMap<nostr::event::EventId, nostr::key::PublicKey> = HashMap::new();
-                    for event_id in &event_ids {
-                        if let Ok(Some(orig_event)) = client.database().event_by_id(event_id).await {
-                            original_author_map.insert(*event_id, orig_event.pubkey);
-                        }
-                    }
-                    crate::stores::edit_cache::process_edit_events_batch(&sync_edit_events, &original_author_map);
-                }
-            }
-            {
-                let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
-                    log::warn!("Counts cache mutex was poisoned, recovering");
-                    poisoned.into_inner()
-                });
-                cache.insert_batch(result.clone());
-            }
-            log::info!(
-                "Negentropy sync complete: updated {} interaction counts",
-                result.len()
-            );
-            Ok(result)
-        }
-        Err(e) => {
-            log::debug!("Negentropy sync failed, falling back to full fetch: {}", e);
-            fetch_interaction_counts_batch(event_ids, timeout).await
-        }
-    }
-}
-
 /// Extract the event ID being referenced by an interaction event
 /// Only returns the event ID if it matches one of the requested IDs
 /// If requested_ids is empty, returns the first 'e' tag found (for trending/all events)
@@ -1238,15 +1100,14 @@ pub(super) fn extract_referenced_event(
 pub(crate) struct ReferencedEvent {
     pub id: EventId,
     /// The reference came from a NIP-18 `q` tag (a quote) — it counts as a
-    /// reshare, never a reply (Amethyst boost parity: `addQuoteBoosts`).
+    /// reshare, never a reply (the NIP-18 quote rule).
     pub quote: bool,
 }
 
 /// Marker-aware, multi-id attribution of an interaction event to a set of
 /// requested anchor ids — the counting twin of the thread-tree builder
 /// (`get_parent_id`), so count badges and rendered comments finally agree.
-/// Mirrors Amethyst's `computeReplyTo` + `tagsWithoutCitations` +
-/// `addQuoteBoosts` (quartz `BaseThreadedEvent`):
+/// The rule set (reply attribution, citation exclusion, quote-as-boost):
 ///
 /// * Reply attribution: every marked `root`/`reply` e tag (the "certain"
 ///   set) — or, when none are marked, the positional (unmarked) e tags
@@ -1265,9 +1126,8 @@ pub(crate) struct ReferencedEvent {
 ///   that parent as a CERTAIN reference (R5 review) — per the spec the
 ///   parent `e` MUST point at the parent, an explicit reference rather
 ///   than a positional guess, so it survives the certain-wins discard and
-///   is exempt from q-subtraction (mirrors quartz's
-///   `CommentEvent.markedReplyTos()` = root + parent ids with
-///   `unmarkedReplyTos()` = empty). `Nip10Tag` rejects the shape as an
+///   is exempt from q-subtraction (marked reply-tos are the root +
+///   parent ids, and there are no unmarked ones). `Nip10Tag` rejects the shape as an
 ///   invalid marker (see `thread_tree::nip22_parent_e_tag_id`), so without
 ///   this the parent would miss the reply count entirely.
 /// * `q`-tag citations attribute to every requested id they cite as
@@ -1322,7 +1182,7 @@ pub(super) fn attribute_referenced_events(
             // certain-wins discard, is exempt from q-subtraction, and only
             // a comment that q-cites its own parent still counts it once —
             // as a reply (the `seen` dedup below makes reply win over
-            // quote, matching quartz's never-subtract-the-certain-set).
+            // quote — the certain set is never subtracted).
             Some("e") if event.kind == Kind::Comment => {
                 if let Some(id) =
                     crate::utils::parsing::thread_tree::nip22_parent_e_tag_id(tag)
@@ -1397,8 +1257,8 @@ fn apply_count_for_reference(
 ) {
     let is_current_user = current_user_pk.is_some_and(|pk| event.pubkey == pk);
     if is_quote {
-        // NIP-18 q-tag quote: a reshare, never a reply (Amethyst boost
-        // parity). No user-state: undoing a quote means deleting the note.
+        // NIP-18 q-tag quote: a reshare, never a reply (the
+        // quote rule). No user-state: undoing a quote means deleting the note.
         counts.reposts += 1;
         return;
     }
@@ -1447,106 +1307,95 @@ fn apply_count_for_reference(
         }
         Kind::ZapReceipt => {
             counts.zaps += 1;
-            if let Some(amount) = extract_zap_amount(event) {
-                counts.zap_amount_sats += amount;
-            }
-            if extract_zap_sender(event).is_some_and(|sender| {
-                current_user_pk.is_some_and(|pk| sender == pk.to_hex())
-            }) {
-                counts.user_zapped = Some(true);
+            // The receipt's zap request must reference the note being counted.
+            let target = EventId::parse(event_key).ok();
+            if let Some(zap) = verified_zap(event, target.as_ref()) {
+                counts.zap_amount_sats += zap.amount_sats();
+                if zap.sender.is_some_and(|sender| current_user_pk == Some(sender)) {
+                    counts.user_zapped = Some(true);
+                }
+            } else {
+                // Still warm the recipient's provider key so the next
+                // evaluation can count this receipt.
+                if let Some(recipient) = nip57_verify::zap_receipt_recipient(event) {
+                    lnurl::request_lnurl_pubkey_resolution(&recipient);
+                }
             }
         }
         _ => {}
     }
 }
 
-/// Extract the zap sender's pubkey from a zap receipt event (kind 9735)
+/// Verify a kind-9735 zap receipt and return its bound data, or `None` when
+/// it does not verify (see `utils::nips::nip57_verify`).
 ///
-/// Checks uppercase `P` tag first (standard), then falls back to
-/// parsing the `description` tag JSON for the `pubkey` field.
-pub(super) fn extract_zap_sender(event: &Event) -> Option<String> {
-    // Try uppercase P tag first (zap sender)
-    if let Some(sender) = event.tags.iter().find_map(|tag| {
-        let slice = tag.as_slice();
-        if slice.len() >= 2 && slice.first()?.as_str() == "P" {
-            Some(slice.get(1)?.as_str().to_string())
-        } else {
+/// The shared entry point for every synchronous consumer of zap receipts
+/// (counting, notifications, zap goals, pin boards, search engagement):
+/// receipt data is remote input, and the amount and the zapper are only
+/// taken from a receipt whose invoice matches its zap request and which is
+/// signed by the recipient's LNURL provider. When `target` is given the
+/// request must reference that note.
+///
+/// A receipt whose recipient is not resolved yet is rejected and the
+/// provider key is looked up in the background so the next evaluation can
+/// accept it; reactive callers should read
+/// [`crate::services::payments::lnurl::LNURL_PUBKEY_VERSION`] to re-run when
+/// a key becomes known. A receipt is never accepted unverified.
+pub fn verified_zap(event: &Event, target: Option<&EventId>) -> Option<VerifiedZap> {
+    let expected = ZapExpectation {
+        target_event: target,
+        target_pubkey: None,
+    };
+    match nip57_verify::verify_zap_receipt(event, &expected) {
+        Ok(zap) => Some(zap),
+        Err(ZapError::UnboundSigner) => {
+            if let Some(recipient) = nip57_verify::zap_receipt_recipient(event) {
+                lnurl::request_lnurl_pubkey_resolution(&recipient);
+            }
             None
         }
-    }) {
-        return Some(sender);
+        Err(_) => None,
     }
-    // Fall back to description tag JSON pubkey
-    event.tags.iter().find_map(|tag| {
-        let slice = tag.as_slice();
-        if slice.first()?.as_str() == "description" {
-            let zap_request_json = slice.get(1)?.as_str();
-            if let Ok(zap_request) = serde_json::from_str::<serde_json::Value>(zap_request_json) {
-                return zap_request
-                    .get("pubkey")
-                    .and_then(|p| p.as_str())
-                    .map(|s| s.to_string());
-            }
-        }
-        None
-    })
 }
 
-/// Extract zap amount in satoshis from a zap event (kind 9735)
+/// The zap amount in whole satoshis from a verified kind-9735 receipt.
+///
+/// `None` when the receipt does not verify. The bolt11 invoice is the only
+/// source of the amount; the former fallback that read `amount` out of the
+/// receipt's `description` JSON let a forged receipt inflate any total.
 pub fn extract_zap_amount(event: &Event) -> Option<u64> {
-    if let Some(bolt11_tag) = event.tags.iter().find(|tag| {
-        tag.as_slice()
-            .first()
-            .map(|k| k.as_str() == "bolt11")
-            .unwrap_or(false)
-    }) {
-        if let Some(bolt11) = bolt11_tag.as_slice().get(1) {
-            if let Some(amount) = parse_bolt11_amount(bolt11.as_str()) {
-                return Some(amount);
-            }
-        }
-    }
-    if let Some(description_tag) = event.tags.iter().find(|tag| {
-        tag.as_slice()
-            .first()
-            .map(|k| k.as_str() == "description")
-            .unwrap_or(false)
-    }) {
-        if let Some(desc) = description_tag.as_slice().get(1) {
-            return parse_amount_from_description(desc.as_str());
-        }
-    }
-    None
+    verified_zap(event, None).map(|zap| zap.amount_sats())
 }
 
-/// Parse amount from zap request description
-pub(super) fn parse_amount_from_description(description: &str) -> Option<u64> {
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(description) {
-        if let Some(tags) = json.get("tags").and_then(|t| t.as_array()) {
-            for tag in tags {
-                if let Some(tag_vals) = tag.as_array() {
-                    if tag_vals.first().and_then(|v| v.as_str()) == Some("amount") {
-                        if let Some(amount_str) = tag_vals.get(1).and_then(|v| v.as_str()) {
-                            if let Ok(millisats) = amount_str.parse::<u64>() {
-                                return Some(millisats / 1000);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(amount) = json.get("amount") {
-            if let Some(amount_str) = amount.as_str() {
-                if let Ok(millisats) = amount_str.parse::<u64>() {
-                    return Some(millisats / 1000);
-                }
-            } else if let Some(amount_num) = amount.as_u64() {
-                return Some(amount_num / 1000);
-            }
-        }
+/// Resolve the LNURL provider keys of every zap recipient in `events` before
+/// the receipts are counted, so they can be verified in this pass. Bounded:
+/// the wait ends after `LNURL_KEY_PRIME_BUDGET` regardless of how many
+/// recipients remain unresolved (their receipts then stay uncounted until
+/// the keys are cached, and the lookup continues in the background).
+pub async fn prime_zap_recipient_keys(events: &[Event]) {
+    let mut recipients: Vec<nostr::key::PublicKey> = events
+        .iter()
+        .filter(|event| event.kind == Kind::ZapReceipt)
+        .filter_map(nip57_verify::zap_receipt_recipient)
+        .collect();
+    recipients.sort();
+    recipients.dedup();
+    let pending: Vec<nostr::key::PublicKey> = recipients
+        .into_iter()
+        .filter(|recipient| !matches!(lnurl::cached_lnurl_pubkey(recipient), LnurlPubkeyLookup::Known(_)))
+        .collect();
+    if pending.is_empty() {
+        return;
     }
-    None
+    let lookups = futures::future::join_all(pending.iter().map(lnurl::resolve_lnurl_pubkey)).fuse();
+    tokio::pin!(lookups);
+    let budget = crate::platform::timer::sleep(LNURL_KEY_PRIME_BUDGET).fuse();
+    tokio::pin!(budget);
+    futures::future::select(lookups, budget).await;
 }
+
+/// How long a count fetch waits for provider-key lookups before counting.
+const LNURL_KEY_PRIME_BUDGET: Duration = Duration::from_secs(3);
 
 /// Fetch interaction counts for a time range (useful for trending/popular feeds)
 ///
@@ -1633,6 +1482,7 @@ pub async fn fetch_local_db_counts(
     let quote_events: Vec<Event> = quotes
         .map(|e| e.into_iter().collect())
         .unwrap_or_default();
+    prime_zap_recipient_keys(&events).await;
 
     let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
         .read()
@@ -1729,6 +1579,7 @@ pub async fn fetch_trending_interactions(
     )
     .await
     .map_err(|e| format!("Failed to fetch trending interactions: {}", e))?;
+    prime_zap_recipient_keys(&events).await;
     let mut counts_map: HashMap<String, InteractionCounts> = HashMap::new();
     let empty_filter = std::collections::HashSet::new();
     for event in events {
@@ -1745,9 +1596,13 @@ pub async fn fetch_trending_interactions(
             }
             Kind::Repost | Kind::GenericRepost => counts.reposts += 1,
             Kind::ZapReceipt => {
-                counts.zaps += 1;
-                if let Some(amount) = extract_zap_amount(&event) {
-                    counts.zap_amount_sats += amount;
+                // Only receipts whose zap request references this note count.
+                match verified_zap(&event, Some(&referenced_event_id)) {
+                    Some(zap) => {
+                        counts.zaps += 1;
+                        counts.zap_amount_sats += zap.amount_sats();
+                    }
+                    None => continue,
                 }
             }
             _ => {}
@@ -1933,8 +1788,8 @@ mod tests {
     }
 
     /// When marked tags exist, positional tags are discarded entirely and
-    /// mention tags stay excluded (Amethyst `tagsWithoutCitations`: the
-    /// certain set wins).
+    /// mention tags stay excluded (citations are never subtracted
+    /// from the certain set).
     #[test]
     fn attribution_certain_set_wins() {
         let (_, root) = attribution::anchor();
@@ -1983,8 +1838,8 @@ mod tests {
         );
     }
 
-    /// Self-quotes never attribute (mirrors Amethyst's `quoted != note`
-    /// guard). A cryptographically valid self-quote is unconstructible (the
+    /// Self-quotes never attribute (the `quoted != note` guard).
+    /// A cryptographically valid self-quote is unconstructible (the
     /// id hashes the tags), so this exercises the guard by asserting a
     /// quote whose id merely differs attributes while the guard's equality
     /// path is covered by the empty-refs cases above.
@@ -2089,8 +1944,7 @@ mod tests {
     /// comment embedding its own parent as a nostr: link must still count
     /// the parent as a REPLY, never as a reshare. q-subtraction only
     /// applies to the positional fallback; certain references are trusted
-    /// (mirrors quartz's `tagsWithoutCitations`, which never subtracts
-    /// citations from the certain set).
+    /// (citations are never subtracted from the certain set).
     #[test]
     fn attribution_nip22_parent_q_cited_counts_once_as_reply() {
         let (parent_keys, parent) = attribution::anchor();

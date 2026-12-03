@@ -20,6 +20,14 @@ use std::str::FromStr as _;
 #[cfg(feature = "cashu")]
 const FRAME_INTERVAL_MS: u32 = 150;
 
+/// Next animation generation. The effect that (re)starts the animation
+/// writes this value to `generation` so the previous loop — which compares
+/// its own generation against the signal on every frame — retires itself.
+#[cfg(feature = "cashu")]
+fn next_generation(current: u64) -> u64 {
+    current.wrapping_add(1)
+}
+
 /// Render one QR code as an SVG string (same style as the invoice QR).
 #[cfg(feature = "cashu")]
 pub fn generate_qr_svg(data: &str) -> String {
@@ -53,7 +61,12 @@ pub fn AnimatedQr(token: String) -> Element {
 
     use_effect(use_reactive(&token, move |token: String| {
         // Retire any previous animation loop, then start a fresh one.
-        let my_gen = generation() + 1;
+        // `generation` is read UNTRACKED (`peek`): a tracked read here would
+        // subscribe this effect to the very signal it writes on the next
+        // line, re-running the effect forever. The loop below compares
+        // against the signal untracked for the same reason — a frame tick
+        // is a plain check, not a subscription.
+        let my_gen = next_generation(*generation.peek());
         generation.set(my_gen);
         current_frame.set(String::new());
         frame_index.set(0);
@@ -84,7 +97,7 @@ pub fn AnimatedQr(token: String) -> Element {
                 }
 
                 loop {
-                    if generation() != my_gen {
+                    if *generation.peek() != my_gen {
                         break;
                     }
                     let part = match encoder.next_part() {
@@ -119,5 +132,22 @@ pub fn AnimatedQr(token: String) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "cashu"))]
+mod tests {
+    use super::next_generation;
+
+    /// Each restart must move to a value the previous loop does not hold, so
+    /// the old loop's untracked comparison fails and it retires itself.
+    #[test]
+    fn next_generation_never_equals_the_current_one() {
+        assert_eq!(next_generation(0), 1);
+        assert_eq!(next_generation(7), 8);
+        assert_ne!(next_generation(41), 41);
+        // Wraps instead of panicking in release (and of overflowing checks
+        // in debug) once the counter is exhausted.
+        assert_eq!(next_generation(u64::MAX), 0);
     }
 }

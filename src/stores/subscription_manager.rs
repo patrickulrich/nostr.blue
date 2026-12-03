@@ -6,7 +6,10 @@
 //! - `subscribe_for_events` - Wait for specific number of events
 //! - `spawn_subscription` - Dispatcher-backed subscription with a stale
 //!   guard and a shutdown handle (replaces the hand-rolled
-//!   `spawn + notifications() + loop` boilerplate)
+//!   `spawn + notifications() + loop` boilerplate); the listener is attached
+//!   BEFORE the REQ goes out (register-first, see `spawn_subscription_opts`)
+//! - `subscribe_tracked` - Listener-less REQ that only warms the shared event
+//!   database, returned behind the same leak-safe guard
 //! - `FilterDiffTracker` - skip-when-unchanged diffing for re-targeting
 use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
 use nostr_sdk::prelude::{Client, Filter, SubscriptionId};
@@ -158,6 +161,11 @@ pub async fn unsubscribe_all(client: &Client, subscription_ids: &[SubscriptionId
 pub enum SubTarget {
     /// Pool-auto routing (READ relays, gossip-augmented).
     Auto(Filter),
+    /// Pool-auto routing with several OR'd filters in ONE REQ (NIP-01: a
+    /// REQ's filter list is a union, while a single `Filter` ANDs its
+    /// fields — so "replies OR quotes" needs two filters, not one filter
+    /// with both `#e` and `#q`).
+    AutoMulti(Vec<Filter>),
     /// Explicit per-relay filters.
     #[allow(dead_code)] // consumed as remaining notification loops migrate (plan phase 3)
     Targeted(Vec<(RelayUrl, Vec<Filter>)>),
@@ -172,9 +180,25 @@ pub struct SpawnedSubscription {
     client: Arc<Client>,
     sub_id: SubscriptionId,
     handle: Option<crate::stores::notification_dispatcher::DispatcherHandle>,
+    /// Raw-stream fallback lifeline (dispatcher not yet up): that listener
+    /// ends when this sender drops, so it must live exactly as long as the
+    /// subscription — kept here and released by `shutdown`/`Drop`.
+    fallback_cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl SpawnedSubscription {
+    /// Wrap an already-issued, listener-less subscription in the leak-safe
+    /// guard — for REQs that warm the shared event database and are read
+    /// through it (or through the dispatcher by id) rather than a callback.
+    pub fn track(client: Arc<Client>, sub_id: SubscriptionId) -> Self {
+        Self {
+            client,
+            sub_id,
+            handle: None,
+            fallback_cancel: None,
+        }
+    }
+
     /// Close the subscription everywhere (dispatcher unlisten + relay CLOSE).
     /// Idempotent-best-effort: safe to call more than once.
     pub async fn shutdown(mut self) {
@@ -183,6 +207,10 @@ impl SpawnedSubscription {
         }
         let _ = self.client.unsubscribe(&self.sub_id).await;
         log::debug!("spawn_subscription: closed {:?}", self.sub_id);
+        // Release the fallback lifeline explicitly: dropping the sender ends
+        // the raw-stream listener and fires its `OnEnd` hook, exactly like
+        // the dispatcher path does on `unregister`.
+        drop(self.fallback_cancel.take());
     }
 
     #[allow(dead_code)] // consumed as remaining notification loops migrate (plan phase 3)
@@ -219,23 +247,37 @@ impl Drop for SpawnedSubscription {
 /// current pool member — a relay that disconnects between the caller's
 /// snapshot and the subscribe would otherwise kill the whole REQ. This
 /// intersects the targets with current pool membership and retries, degrading
-/// to pool-auto routing only when nothing survives. Shared by
-/// [`spawn_subscription_opts`] and the aggregation interaction streamer.
+/// to pool-auto routing only when nothing survives. Shared by the
+/// aggregation interaction streamer and [`subscribe_target_with_id`] (and
+/// through it [`spawn_subscription_opts`]).
 pub async fn subscribe_target(
     client: &Client,
     target: SubTarget,
     close_opts: Option<SubscribeAutoCloseOptions>,
 ) -> Result<nostr_sdk::client::Output<SubscriptionId>, nostr_sdk::error::Error> {
+    subscribe_target_with_id(client, target, close_opts, SubscriptionId::generate()).await
+}
+
+/// [`subscribe_target`] with a caller-chosen [`SubscriptionId`]: the id rides
+/// on every REQ this issues — the first attempt, the pool-membership retry
+/// and the pool-wide fallback alike — so `output.value` is always `id`. This
+/// is what lets a caller register its dispatcher entry BEFORE the REQ goes
+/// out (see [`spawn_subscription_opts`]).
+pub async fn subscribe_target_with_id(
+    client: &Client,
+    target: SubTarget,
+    close_opts: Option<SubscribeAutoCloseOptions>,
+    id: SubscriptionId,
+) -> Result<nostr_sdk::client::Output<SubscriptionId>, nostr_sdk::error::Error> {
     match target {
         SubTarget::Auto(filter) => {
-            let mut req = client.subscribe(filter);
-            if let Some(opts) = close_opts {
-                req = req.close_on(opts);
-            }
-            req.await
+            subscribe_auto_with_id(client, vec![filter], close_opts, id).await
+        }
+        SubTarget::AutoMulti(filters) => {
+            subscribe_auto_with_id(client, filters, close_opts, id).await
         }
         SubTarget::Targeted(targets) => {
-            match targeted_subscribe(client, targets.clone(), close_opts).await {
+            match targeted_subscribe(client, targets.clone(), close_opts, id.clone()).await {
                 Ok(output) => Ok(output),
                 Err(e) => {
                     // Targeted subscriptions hard-fail the ENTIRE call if any
@@ -292,17 +334,13 @@ pub async fn subscribe_target(
                             "spawn_subscription: no targeted URLs in pool; broadcasting {} merged filter(s) pool-wide (per-relay scoping lost)",
                             union.len()
                         );
-                        let mut req = client.subscribe(union);
-                        if let Some(opts) = close_opts {
-                            req = req.close_on(opts);
-                        }
-                        req.await
+                        subscribe_auto_with_id(client, union, close_opts, id).await
                     } else {
                         let retry: Vec<(RelayUrl, Vec<Filter>)> = targets
                             .into_iter()
                             .filter(|(u, _)| members.contains(u.as_str()))
                             .collect();
-                        targeted_subscribe(client, retry, close_opts).await
+                        targeted_subscribe(client, retry, close_opts, id).await
                     }
                 }
             }
@@ -310,16 +348,63 @@ pub async fn subscribe_target(
     }
 }
 
-async fn targeted_subscribe(
+/// Pool-auto REQ with an explicit id (one REQ, OR'd filters).
+async fn subscribe_auto_with_id(
     client: &Client,
-    targets: Vec<(RelayUrl, Vec<Filter>)>,
+    filters: Vec<Filter>,
     close_opts: Option<SubscribeAutoCloseOptions>,
+    id: SubscriptionId,
 ) -> Result<nostr_sdk::client::Output<SubscriptionId>, nostr_sdk::error::Error> {
-    let mut req = client.subscribe(targets);
+    let mut req = client.subscribe(filters).with_id(id);
     if let Some(opts) = close_opts {
         req = req.close_on(opts);
     }
     req.await
+}
+
+async fn targeted_subscribe(
+    client: &Client,
+    targets: Vec<(RelayUrl, Vec<Filter>)>,
+    close_opts: Option<SubscribeAutoCloseOptions>,
+    id: SubscriptionId,
+) -> Result<nostr_sdk::client::Output<SubscriptionId>, nostr_sdk::error::Error> {
+    let mut req = client.subscribe(targets).with_id(id);
+    if let Some(opts) = close_opts {
+        req = req.close_on(opts);
+    }
+    req.await
+}
+
+/// Issue a listener-less, tracked subscription (see
+/// [`SpawnedSubscription::track`]): one pool-auto REQ with OR'd filters whose
+/// events land in the shared SDK database (and reach any dispatcher
+/// subscriber by id). The id is pre-generated; the returned guard closes the
+/// REQ on `shutdown`/drop.
+pub async fn subscribe_tracked(
+    client: Arc<Client>,
+    filters: Vec<Filter>,
+    close_opts: Option<SubscribeAutoCloseOptions>,
+) -> Result<SpawnedSubscription, String> {
+    if filters.is_empty() {
+        return Err("subscribe_tracked: no filters".to_string());
+    }
+    let sub_id = SubscriptionId::generate();
+    let output = subscribe_target_with_id(
+        &client,
+        SubTarget::AutoMulti(filters),
+        close_opts,
+        sub_id.clone(),
+    )
+    .await
+    .map_err(|e| format!("subscribe_tracked: subscribe failed: {e}"))?;
+    if output.success.is_empty() {
+        log::debug!(
+            "subscribe_tracked: {:?} accepted by no relay ({} refused)",
+            sub_id,
+            output.failed.len()
+        );
+    }
+    Ok(SpawnedSubscription::track(client, sub_id))
 }
 
 /// Callback + stale-check types: mirror the proven `use_relay_subscription`
@@ -378,6 +463,15 @@ pub async fn spawn_subscription_forever_with_end(
 /// dispatcher (with a raw-notifications fallback), replacing the hand-rolled
 /// `spawn + notifications() + loop + sub-id match + stale-check` boilerplate.
 ///
+/// Register-first ordering: the `SubscriptionId` is pre-generated and the
+/// listener — dispatcher entry, or the raw-stream fallback while the
+/// dispatcher is not yet up — is attached BEFORE the REQ goes out. The
+/// previous subscribe-then-register order left a window in which relayed
+/// events had no subscriber for that id yet and were dropped; a fresh id per
+/// call also keeps the SDK's duplicate-REQ-id check happy across re-arms.
+/// Nothing is left subscribed when the subscribe fails: the registration is
+/// released again (which ends the listener and fires `on_end`).
+///
 /// - `is_stale`: checked before every callback; once true the listener stops
 ///   (the REQ itself closes on [`SpawnedSubscription::shutdown`] — typically
 ///   from the effect re-run that already unsubscribes old ids).
@@ -402,11 +496,20 @@ async fn spawn_subscription_opts(
     fn run_stale_check(is_stale: &StaleCheck) -> bool {
         is_stale.lock().map(|f| f()).unwrap_or(true)
     }
+    fn spawn_listener(
+        forever: bool,
+        scoped_name: &'static str,
+        forever_name: &'static str,
+        listener: impl std::future::Future<Output = ()> + 'static,
+    ) {
+        if forever {
+            crate::platform::spawn::spawn_forever_catch_unwind(forever_name, listener);
+        } else {
+            crate::platform::spawn::spawn_catch_unwind(scoped_name, listener);
+        }
+    }
 
-    let output = subscribe_target(&client, target, close_opts)
-        .await
-        .map_err(|e| format!("spawn_subscription: subscribe failed: {e}"))?;
-    let sub_id = output.value;
+    let sub_id = SubscriptionId::generate();
 
     if let Some((handle, mut rx)) =
         crate::stores::notification_dispatcher::DispatcherHandle::create(sub_id.clone())
@@ -422,30 +525,45 @@ async fn spawn_subscription_opts(
             }
             run_end_hook(&on_end);
         };
-        if forever {
-            crate::platform::spawn::spawn_forever_catch_unwind("sub_dispatch_forever", listener);
-        } else {
-            crate::platform::spawn::spawn_catch_unwind("sub_dispatch", listener);
+        spawn_listener(forever, "sub_dispatch", "sub_dispatch_forever", listener);
+        if let Err(e) =
+            subscribe_target_with_id(&client, target, close_opts, sub_id.clone()).await
+        {
+            handle.unregister().await;
+            return Err(format!("spawn_subscription: subscribe failed: {e}"));
         }
         Ok(SpawnedSubscription {
             client,
             sub_id,
             handle: Some(handle),
+            fallback_cancel: None,
         })
     } else {
         // Dispatcher unavailable (pre-init): raw notifications fallback,
         // consuming BOTH event shapes (first-seen + already-DB-cached
         // Message(Event) — see notification_dispatcher for why) with the
         // same bounded dedup the dispatcher applies — without it the same
-        // event fires `on_event` twice here (once per shape).
+        // event fires `on_event` twice here (once per shape). The listener
+        // is attached before the REQ and runs until the guard's lifeline
+        // (`fallback_cancel`) drops — or a failed subscribe cancels it.
         let fallback_client = client.clone();
         let fallback_sub = sub_id.clone();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let fallback = async move {
+            use futures::FutureExt;
             use futures::StreamExt;
             let mut notifications = fallback_client.notifications();
             let mut recent = crate::stores::notification_dispatcher::RecentEvents::new();
+            let cancel = cancel_rx.fuse();
+            futures::pin_mut!(cancel);
             loop {
-                match notifications.next().await {
+                let next = notifications.next().fuse();
+                futures::pin_mut!(next);
+                let notification = futures::select! {
+                    n = next => n,
+                    _ = cancel => break,
+                };
+                match notification {
                     Some(nostr_sdk::client::ClientNotification::Event {
                         subscription_id,
                         event,
@@ -486,15 +604,18 @@ async fn spawn_subscription_opts(
             }
             run_end_hook(&on_end);
         };
-        if forever {
-            crate::platform::spawn::spawn_forever_catch_unwind("sub_fallback_forever", fallback);
-        } else {
-            crate::platform::spawn::spawn_catch_unwind("sub_fallback", fallback);
+        spawn_listener(forever, "sub_fallback", "sub_fallback_forever", fallback);
+        if let Err(e) =
+            subscribe_target_with_id(&client, target, close_opts, sub_id.clone()).await
+        {
+            let _ = cancel_tx.send(());
+            return Err(format!("spawn_subscription: subscribe failed: {e}"));
         }
         Ok(SpawnedSubscription {
             client,
             sub_id,
             handle: None,
+            fallback_cancel: Some(cancel_tx),
         })
     }
 }
@@ -523,7 +644,7 @@ pub enum SubscriptionDiff {
 
 /// Skip-when-unchanged tracker for one subscription's per-relay filter map.
 ///
-/// The per-relay granularity Amethyst gets from owning its transport is not
+/// The per-relay granularity a client gets from owning its transport is not
 /// exposed by nostr-sdk 0.45 (duplicate sub ids per relay error; unsubscribe
 /// is all-relays), so the diff here is used to SKIP the churn, not to send
 /// per-relay deltas.
@@ -663,5 +784,65 @@ mod tests {
         t.applied(&desired);
         t.clear();
         assert!(matches!(t.diff(&desired), SubscriptionDiff::Changed { .. }));
+    }
+
+    // ---- Register-before-subscribe ordering (R8) ----
+
+    #[test]
+    fn pre_generated_subscription_ids_are_unique() {
+        // A fresh id per subscribe is what lets the dispatcher entry be
+        // registered ahead of the REQ without tripping the SDK's
+        // duplicate-REQ-id check across re-arms.
+        let a = SubscriptionId::generate();
+        let b = SubscriptionId::generate();
+        assert_ne!(a, b);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn subscribe_tracked_rejects_empty_filters_without_a_req() {
+        let client = Arc::new(Client::default());
+        let err = subscribe_tracked(client, Vec::new(), None)
+            .await
+            .err()
+            .expect("empty filters must be rejected");
+        assert!(err.contains("no filters"), "{err}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn subscribe_target_with_id_puts_the_pre_generated_id_on_the_wire() {
+        let relay = nostr_sdk::local_relay::MockRelay::run().await.unwrap();
+        let client = Client::default();
+        client.add_relay(relay.url().await).await.unwrap();
+        client.connect().await;
+
+        let id = SubscriptionId::new("pre-generated-id");
+        // OR'd filters in one REQ (NIP-01): a `SubTarget::AutoMulti` REQ
+        // must carry both filters under the caller's id.
+        let filters = vec![
+            Filter::new().kind(nostr::event::Kind::TextNote).limit(1),
+            Filter::new().kind(nostr::event::Kind::Reaction).limit(1),
+        ];
+        let output = subscribe_target_with_id(
+            &client,
+            SubTarget::AutoMulti(filters),
+            None,
+            id.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(output.value, id, "the caller's id is honoured, not replaced");
+        assert!(output.failed.is_empty(), "{:?}", output.failed);
+        assert!(
+            client.subscriptions().await.contains_key(&id),
+            "REQ registered under the pre-generated id"
+        );
+        let _ = client.unsubscribe(&id).await;
+        assert!(
+            !client.subscriptions().await.contains_key(&id),
+            "long-lived REQ closes on unsubscribe"
+        );
     }
 }

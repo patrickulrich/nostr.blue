@@ -746,7 +746,11 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                                 .join_url()
                                 .map(|s| s.to_string())
                                 .or_else(|| parent_space_url.read().clone());
-                            if let Some(join_url) = effective_join_url {
+                            // Only an absolute http(s) URL becomes a link.
+                            if let Some(join_url) = effective_join_url
+                                .as_deref()
+                                .and_then(crate::utils::validation::safe_external_href)
+                            {
                                 rsx! {
                                     div { class: "mb-4",
                                         a {

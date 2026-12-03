@@ -152,10 +152,12 @@ pub fn EditPostView(
                 Ok(result) => {
                     if result.publish.is_success() {
                         log::info!("Edit published: {}", result.publish.event_id);
+                        // The stored original supplies the author the edit
+                        // must be checked against.
                         edit_cache::process_edit_event(
                             &original_event_clone.id,
                             &result.event,
-                            None,
+                            original_event_clone.pubkey,
                         );
                         editor.clear();
                         uploaded_media.set(Vec::new());

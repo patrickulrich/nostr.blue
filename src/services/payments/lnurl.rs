@@ -1,8 +1,15 @@
 use crate::platform::http::http_client;
+// `instant`, NOT `std::time`: wasm32-unknown-unknown has no std clock
+// (`std::time::Instant::now` panics there with "time not implemented on
+// this platform"); the `instant` crate polyfills to `performance.now()` on
+// web and is a plain alias for `std::time::Instant` on native.
+use instant::Instant;
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip57::ZapRequestData;
 use nostr_sdk::prelude::{Event, EventBuilder, EventId, IntoEventBuilder, PublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use url::Url;
 /// LNURL Pay Response
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,59 +86,32 @@ pub(crate) fn validate_url(url: &str) -> Result<(), LnUrlError> {
     }
     let parsed = url::Url::parse(url)
         .map_err(|e| LnUrlError::InvalidUrl(format!("Failed to parse URL: {}", e)))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| LnUrlError::InvalidUrl("URL has no host".to_string()))?;
-    let host_lower = host.to_lowercase();
-    if let Some(url::Host::Ipv6(addr)) = parsed.host() {
-        if addr.is_loopback() {
-            return Err(LnUrlError::UntrustedDomain(format!(
-                "Private/local addresses not allowed: {}",
-                host
-            )));
-        }
-        let segments = addr.segments();
-        if (segments[0] & 0xffc0) == 0xfe80 {
-            return Err(LnUrlError::UntrustedDomain(format!(
-                "Private/local addresses not allowed: {}",
-                host
-            )));
-        }
-        if (segments[0] & 0xfe00) == 0xfc00 {
-            return Err(LnUrlError::UntrustedDomain(format!(
-                "Private/local addresses not allowed: {}",
-                host
-            )));
-        }
-    }
-    if host_lower == "localhost"
-        || host_lower.starts_with("127.")
-        || host_lower.starts_with("10.")
-        || host_lower.starts_with("192.168.")
-        || host_lower.starts_with("169.254.")
-        || host_lower.starts_with("172.16.")
-        || host_lower.starts_with("172.17.")
-        || host_lower.starts_with("172.18.")
-        || host_lower.starts_with("172.19.")
-        || host_lower.starts_with("172.20.")
-        || host_lower.starts_with("172.21.")
-        || host_lower.starts_with("172.22.")
-        || host_lower.starts_with("172.23.")
-        || host_lower.starts_with("172.24.")
-        || host_lower.starts_with("172.25.")
-        || host_lower.starts_with("172.26.")
-        || host_lower.starts_with("172.27.")
-        || host_lower.starts_with("172.28.")
-        || host_lower.starts_with("172.29.")
-        || host_lower.starts_with("172.30.")
-        || host_lower.starts_with("172.31.")
-    {
+    // Host rules live in `utils::validation::is_public_host` (loopback,
+    // unspecified, private, CGNAT, link-local, IPv4-mapped IPv6). The prefix
+    // list that used to live here missed `0.0.0.0`, `100.64/10` and
+    // `::ffff:127.0.0.1`.
+    if !crate::utils::validation::is_public_host(&parsed) {
         return Err(LnUrlError::UntrustedDomain(format!(
             "Private/local addresses not allowed: {}",
-            host
+            parsed.host_str().unwrap_or("<no host>")
         )));
     }
     Ok(())
+}
+
+/// Check the `pr` an LNURL callback returned before any caller can pay it.
+///
+/// The callback is the payee's, so the invoice string is attacker-controlled:
+/// it must be a mainnet, unexpired invoice for exactly the requested amount
+/// and, for zaps, bound by its description hash to the zap request that was
+/// sent (see [`crate::utils::bolt11::validate_invoice`]).
+fn check_returned_invoice(
+    pr: &str,
+    expected: crate::utils::bolt11::InvoiceExpectation<'_>,
+) -> Result<(), LnUrlError> {
+    crate::utils::bolt11::validate_invoice(pr, expected)
+        .map(|_| ())
+        .map_err(LnUrlError::ParseError)
 }
 impl std::error::Error for LnUrlError {}
 
@@ -227,6 +207,33 @@ pub fn create_zap_request_unsigned(
     }
     data.into_event_builder()
 }
+/// Build an LNURL callback request URL, appending `params` to whatever
+/// query string the callback already carries.
+///
+/// The callback is remote-controlled (it comes from the payee's LNURL
+/// metadata) and may already contain parameters such as `?k1=`; appending a
+/// second `?` produced a malformed URL that dropped the server's own
+/// parameters. `Url::query_pairs_mut` merges and percent-encodes instead.
+pub fn build_callback_url(
+    callback_url: &str,
+    params: &[(&str, &str)],
+) -> Result<Url, LnUrlError> {
+    let mut url = Url::parse(callback_url)
+        .map_err(|e| LnUrlError::InvalidUrl(format!("Invalid LNURL callback URL: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(LnUrlError::InvalidUrl(format!(
+            "Unsupported LNURL callback scheme: {}",
+            url.scheme()
+        )));
+    }
+    {
+        let mut query = url.query_pairs_mut();
+        for (key, value) in params {
+            query.append_pair(key, value);
+        }
+    }
+    Ok(url)
+}
 /// Request a zap invoice from LNURL callback
 pub async fn request_zap_invoice(
     callback_url: &str,
@@ -236,18 +243,20 @@ pub async fn request_zap_invoice(
 ) -> Result<LnUrlInvoiceResponse, LnUrlError> {
     validate_url(callback_url)?;
     let zap_request_json = zap_request_event.as_json();
-    let nostr_param = urlencoding::encode(&zap_request_json);
-    let mut url = format!(
-        "{}?amount={}&nostr={}",
-        callback_url, amount_msats, nostr_param,
-    );
+    let amount = amount_msats.to_string();
+    // Values are passed raw: `query_pairs_mut` percent-encodes each pair.
+    let mut params: Vec<(&str, &str)> = vec![
+        ("amount", amount.as_str()),
+        ("nostr", zap_request_json.as_str()),
+    ];
     if let Some(lnurl_value) = lnurl {
-        url.push_str(&format!("&lnurl={}", urlencoding::encode(lnurl_value)));
+        params.push(("lnurl", lnurl_value));
     }
+    let url = build_callback_url(callback_url, &params)?;
     let client = http_client()
         .map_err(|e| LnUrlError::FetchError(format!("HTTP client init failed: {}", e)))?;
     let response = client
-        .get(&url)
+        .get(url.as_str())
         .send()
         .await
         .map_err(|e| LnUrlError::FetchError(e.to_string()))?;
@@ -256,6 +265,13 @@ pub async fn request_zap_invoice(
         .json()
         .await
         .map_err(|e| LnUrlError::ParseError(e.to_string()))?;
+    check_returned_invoice(
+        &invoice.pr,
+        crate::utils::bolt11::InvoiceExpectation {
+            expected_msats: Some(amount_msats),
+            zap_request_json: Some(&zap_request_json),
+        },
+    )?;
     Ok(invoice)
 }
 /// Get LNURL pay info and return callback details for zap
@@ -267,7 +283,9 @@ pub async fn prepare_zap(
     if amount_sats == 0 {
         return Err(LnUrlError::InvalidAmount);
     }
-    let amount_msats = amount_sats * 1000;
+    let amount_msats = amount_sats
+        .checked_mul(1000)
+        .ok_or(LnUrlError::InvalidAmount)?;
     let pay_info = get_lnurl_pay_info(lud16, lud06).await?;
     if amount_msats < pay_info.min_sendable || amount_msats > pay_info.max_sendable {
         return Err(LnUrlError::InvalidAmount);
@@ -300,14 +318,16 @@ pub async fn request_simple_invoice(
     comment: Option<&str>,
 ) -> Result<LnUrlInvoiceResponse, LnUrlError> {
     validate_url(callback_url)?;
-    let mut url = format!("{}?amount={}", callback_url, amount_msats);
+    let amount = amount_msats.to_string();
+    let mut params: Vec<(&str, &str)> = vec![("amount", amount.as_str())];
     if let Some(c) = comment {
-        url.push_str(&format!("&comment={}", urlencoding::encode(c)));
+        params.push(("comment", c));
     }
+    let url = build_callback_url(callback_url, &params)?;
     let client = http_client()
         .map_err(|e| LnUrlError::FetchError(format!("HTTP client init failed: {}", e)))?;
     let response = client
-        .get(&url)
+        .get(url.as_str())
         .send()
         .await
         .map_err(|e| LnUrlError::FetchError(e.to_string()))?;
@@ -316,6 +336,13 @@ pub async fn request_simple_invoice(
         .json()
         .await
         .map_err(|e| LnUrlError::ParseError(e.to_string()))?;
+    check_returned_invoice(
+        &invoice.pr,
+        crate::utils::bolt11::InvoiceExpectation {
+            expected_msats: Some(amount_msats),
+            zap_request_json: None,
+        },
+    )?;
     Ok(invoice)
 }
 /// Get a Lightning invoice from a lud16 address for a specific amount
@@ -330,7 +357,9 @@ pub async fn get_invoice_from_lud16(
     }
     let url = lud16_to_url(lud16)?;
     let pay_info = fetch_lnurl_pay_info_simple(&url).await?;
-    let amount_msats = amount_sats * 1000;
+    let amount_msats = amount_sats
+        .checked_mul(1000)
+        .ok_or(LnUrlError::InvalidAmount)?;
     if amount_msats < pay_info.min_sendable || amount_msats > pay_info.max_sendable {
         return Err(LnUrlError::InvalidAmount);
     }
@@ -346,4 +375,338 @@ pub async fn check_lud16_reachable(lud16: &str) -> Result<(), String> {
     let url = lud16_to_url(lud16).map_err(|e| e.to_string())?;
     fetch_lnurl_pay_info_simple(&url).await.map_err(|e| e.to_string())?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// LNURL provider keys for zap-receipt verification (NIP-57)
+// ---------------------------------------------------------------------------
+//
+// A kind-9735 zap receipt is only trustworthy when it is signed by the
+// zapped profile's LNURL provider (`nostrPubkey` in that provider's pay
+// metadata). The verifier in `utils::nips::nip57_verify` runs synchronously
+// inside relay-stream tasks and render paths, so it reads this plain
+// process-wide cache; the cache is filled asynchronously because resolving a
+// key needs the recipient's kind-0 `lud16`/`lud06` plus one HTTP round trip.
+
+/// Positive and definitive-negative resolutions are kept as long as the
+/// NIP-05 status cache.
+const LNURL_PUBKEY_TTL: std::time::Duration = std::time::Duration::from_secs(8 * 60 * 60);
+/// A failed resolution (profile not cached yet, transport error) is retried
+/// sooner so receipts start counting as soon as the data is available.
+const LNURL_PUBKEY_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LnurlPubkeyState {
+    /// Resolved from the provider's pay metadata. `None` means the recipient
+    /// has no LNURL or their provider publishes no `nostrPubkey`: no receipt
+    /// can then be valid for this recipient.
+    Provider(Option<PublicKey>),
+    /// Resolution attempted and failed; eligible for another attempt after
+    /// [`LNURL_PUBKEY_RETRY`].
+    Unresolved,
+}
+
+struct LnurlNostrPubkeyEntry {
+    state: LnurlPubkeyState,
+    /// `instant::Instant`: both the stamp and the freshness check
+    /// (`elapsed()`) must work on wasm, where std has no clock.
+    checked_at: Instant,
+}
+
+/// Outcome of a provider-key lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LnurlPubkeyLookup {
+    /// Resolved: `Some(key)` when the provider publishes a `nostrPubkey`,
+    /// `None` when it does not.
+    Known(Option<PublicKey>),
+    /// Not resolved yet.
+    Unknown,
+}
+
+static LNURL_PUBKEY_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<PublicKey, LnurlNostrPubkeyEntry>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+/// Recipients with a resolution attempt in flight (deduplicates callers).
+static LNURL_PUBKEY_IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<HashSet<PublicKey>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn entry_is_fresh(entry: &LnurlNostrPubkeyEntry) -> bool {
+    let ttl = match entry.state {
+        LnurlPubkeyState::Provider(_) => LNURL_PUBKEY_TTL,
+        LnurlPubkeyState::Unresolved => LNURL_PUBKEY_RETRY,
+    };
+    entry.checked_at.elapsed() < ttl
+}
+
+/// Synchronous lookup used by the zap-receipt verifier.
+pub fn cached_lnurl_pubkey(recipient: &PublicKey) -> LnurlPubkeyLookup {
+    match lock(&LNURL_PUBKEY_CACHE).get(recipient) {
+        Some(entry) if entry_is_fresh(entry) => match entry.state {
+            LnurlPubkeyState::Provider(key) => LnurlPubkeyLookup::Known(key),
+            LnurlPubkeyState::Unresolved => LnurlPubkeyLookup::Unknown,
+        },
+        _ => LnurlPubkeyLookup::Unknown,
+    }
+}
+
+/// True when `recipient` has no fresh resolution and no attempt in flight.
+fn resolution_due(recipient: &PublicKey) -> bool {
+    if lock(&LNURL_PUBKEY_IN_FLIGHT).contains(recipient) {
+        return false;
+    }
+    match lock(&LNURL_PUBKEY_CACHE).get(recipient) {
+        Some(entry) => !entry_is_fresh(entry),
+        None => true,
+    }
+}
+
+fn begin_resolution(recipient: &PublicKey) -> bool {
+    lock(&LNURL_PUBKEY_IN_FLIGHT).insert(*recipient)
+}
+
+fn finish_resolution(recipient: &PublicKey, state: LnurlPubkeyState) {
+    lock(&LNURL_PUBKEY_CACHE).insert(
+        *recipient,
+        LnurlNostrPubkeyEntry {
+            state,
+            checked_at: Instant::now(),
+        },
+    );
+    lock(&LNURL_PUBKEY_IN_FLIGHT).remove(recipient);
+}
+
+/// One fetch attempt for `recipient`'s provider key.
+async fn fetch_provider_key(recipient: &PublicKey) -> LnurlPubkeyState {
+    let hex = recipient.to_hex();
+    let metadata = match crate::stores::profiles::get_profile(&hex) {
+        Some(metadata) => metadata,
+        None => {
+            // Ask the profile pipeline for the kind-0 so the next attempt
+            // (triggered by the next receipt for this recipient) can succeed.
+            crate::stores::profiles::queue_profile_request(hex);
+            return LnurlPubkeyState::Unresolved;
+        }
+    };
+    let lud16 = metadata.lud16.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let lud06 = metadata.lud06.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if lud16.is_none() && lud06.is_none() {
+        // No LNURL at all: nothing can issue a valid receipt for this profile.
+        return LnurlPubkeyState::Provider(None);
+    }
+    match get_lnurl_pay_info(lud16, lud06).await {
+        Ok(info) => LnurlPubkeyState::Provider(
+            info.nostr_pubkey
+                .as_deref()
+                .and_then(|key| PublicKey::parse(key).ok()),
+        ),
+        Err(e) => {
+            log::debug!("LNURL provider key lookup failed for {hex}: {e}");
+            LnurlPubkeyState::Unresolved
+        }
+    }
+}
+
+/// Resolve `recipient`'s provider key unless it is already cached. At most
+/// one attempt is made per call; concurrent callers for the same recipient
+/// collapse into the first attempt.
+pub async fn resolve_lnurl_pubkey(recipient: &PublicKey) -> LnurlPubkeyLookup {
+    if let known @ LnurlPubkeyLookup::Known(_) = cached_lnurl_pubkey(recipient) {
+        return known;
+    }
+    if begin_resolution(recipient) {
+        let state = fetch_provider_key(recipient).await;
+        finish_resolution(recipient, state);
+    }
+    cached_lnurl_pubkey(recipient)
+}
+
+/// Schedule a background resolution for synchronous callers (the live
+/// relay stream and display paths). Deduplicated and rate-limited by
+/// [`LNURL_PUBKEY_RETRY`]; bumps [`LNURL_PUBKEY_VERSION`] when a key
+/// becomes known so reactive display paths can re-evaluate their receipts.
+pub fn request_lnurl_pubkey_resolution(recipient: &PublicKey) {
+    if !resolution_due(recipient) {
+        return;
+    }
+    let recipient = *recipient;
+    crate::platform::spawn::spawn_forever_catch_unwind("lnurl_pubkey_resolution", async move {
+        let before = cached_lnurl_pubkey(&recipient);
+        let after = resolve_lnurl_pubkey(&recipient).await;
+        if before != after {
+            *LNURL_PUBKEY_VERSION.write() += 1;
+        }
+    });
+}
+
+/// Seed the cache with a known provider key (or a definitive `None`).
+/// Test-only: production code fills the cache through
+/// [`resolve_lnurl_pubkey`].
+#[cfg(test)]
+pub(crate) fn remember_lnurl_pubkey_for_tests(recipient: PublicKey, key: Option<PublicKey>) {
+    lock(&LNURL_PUBKEY_CACHE).insert(
+        recipient,
+        LnurlNostrPubkeyEntry {
+            state: LnurlPubkeyState::Provider(key),
+            checked_at: Instant::now(),
+        },
+    );
+}
+
+/// Drop a recipient's cache entry. Test-only.
+#[cfg(test)]
+pub(crate) fn forget_lnurl_pubkey_for_tests(recipient: &PublicKey) {
+    lock(&LNURL_PUBKEY_CACHE).remove(recipient);
+}
+
+/// Bumped whenever a provider key becomes known. Display paths that verify
+/// receipts synchronously read this so a receipt that was pending resolution
+/// is re-evaluated once its recipient's key is cached.
+pub static LNURL_PUBKEY_VERSION: dioxus::prelude::GlobalSignal<u64> =
+    dioxus::prelude::Signal::global(|| 0);
+
+#[cfg(test)]
+mod callback_url_tests {
+    use super::*;
+
+    fn pairs(url: &Url) -> Vec<(String, String)> {
+        url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect()
+    }
+
+    #[test]
+    fn callback_with_existing_query_keeps_both_parameters() {
+        let url = build_callback_url(
+            "https://lnurl.example/callback?k1=abc123",
+            &[("amount", "21000"), ("nostr", r#"{"kind":9734}"#)],
+        )
+        .unwrap();
+        assert_eq!(url.path(), "/callback");
+        assert_eq!(
+            pairs(&url),
+            vec![
+                ("k1".to_string(), "abc123".to_string()),
+                ("amount".to_string(), "21000".to_string()),
+                ("nostr".to_string(), r#"{"kind":9734}"#.to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn callback_without_query_gets_a_single_question_mark() {
+        let url = build_callback_url("https://lnurl.example/callback", &[("amount", "1000")]).unwrap();
+        assert_eq!(url.as_str(), "https://lnurl.example/callback?amount=1000");
+    }
+
+    #[test]
+    fn values_are_percent_encoded_and_round_trip() {
+        let zap_request = r#"{"content":"zap & \"tip\" é","tags":[["p","abc"]]}"#;
+        let url = build_callback_url(
+            "https://lnurl.example/cb",
+            &[("nostr", zap_request), ("lnurl", "lnurl1dpjk")],
+        )
+        .unwrap();
+        let decoded = pairs(&url);
+        // The `&` inside the content must stay encoded: exactly two pairs.
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0], ("nostr".to_string(), zap_request.to_string()));
+        assert_eq!(decoded[1], ("lnurl".to_string(), "lnurl1dpjk".to_string()));
+    }
+
+    #[test]
+    fn non_http_schemes_and_garbage_are_rejected() {
+        assert!(build_callback_url("ws://relay.example/x", &[("amount", "1")]).is_err());
+        assert!(build_callback_url("javascript:alert(1)", &[("amount", "1")]).is_err());
+        assert!(build_callback_url("not a url", &[("amount", "1")]).is_err());
+        assert!(build_callback_url("http://plain.example/cb", &[("amount", "1")]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod validate_url_tests {
+    use super::*;
+
+    #[test]
+    fn public_http_hosts_are_accepted() {
+        assert!(validate_url("https://lnurl.example/.well-known/lnurlp/alice").is_ok());
+        assert!(validate_url("http://lnurl.example/cb").is_ok());
+        // Just outside the private ranges is public.
+        assert!(validate_url("https://172.15.0.1/cb").is_ok());
+        assert!(validate_url("https://172.32.0.1/cb").is_ok());
+        assert!(validate_url("https://100.63.0.1/cb").is_ok());
+        assert!(validate_url("https://100.128.0.1/cb").is_ok());
+    }
+
+    #[test]
+    fn non_http_schemes_are_rejected_before_any_request_is_made() {
+        assert!(matches!(validate_url("ws://relay.example/x"), Err(LnUrlError::InvalidUrl(_))));
+        assert!(matches!(validate_url("javascript:alert(1)"), Err(LnUrlError::InvalidUrl(_))));
+        assert!(matches!(validate_url("not a url"), Err(LnUrlError::InvalidUrl(_))));
+    }
+
+    #[test]
+    fn private_local_shared_and_mapped_hosts_are_rejected() {
+        let rejected = [
+            "https://localhost/cb",
+            "https://LOCALHOST/cb",
+            "https://127.0.0.1/cb",
+            "https://127.8.8.8/cb",
+            "https://[::1]/cb",
+            // Missed by the prefix list that used to live here.
+            "https://0.0.0.0/cb",
+            "https://100.64.0.1/cb",
+            "https://100.127.255.254/cb",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[::ffff:10.0.0.1]/cb",
+            "https://[::ffff:172.16.0.1]/cb",
+            "https://[::ffff:192.168.0.1]/cb",
+            "https://[::ffff:169.254.1.1]/cb",
+            "https://[::ffff:100.64.1.1]/cb",
+            "https://[::ffff:0.0.0.0]/cb",
+            // Already covered by the old list; must stay covered.
+            "https://10.0.0.1/cb",
+            "https://172.16.0.1/cb",
+            "https://172.31.255.255/cb",
+            "https://192.168.1.1/cb",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[fe80::1]/cb",
+            "https://[fd12:3456:789a::1]/cb",
+        ];
+        for url in rejected {
+            assert!(
+                matches!(validate_url(url), Err(LnUrlError::UntrustedDomain(_))),
+                "{url} must be rejected"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod returned_invoice_tests {
+    use super::*;
+
+    #[test]
+    fn an_invoice_that_fails_validation_surfaces_as_a_parse_error() {
+        // Whatever `validate_invoice` rejects (here: not an invoice at all)
+        // never reaches the caller as `Ok`.
+        assert!(matches!(
+            check_returned_invoice(
+                "not an invoice",
+                crate::utils::bolt11::InvoiceExpectation {
+                    expected_msats: Some(21_000),
+                    zap_request_json: None,
+                },
+            ),
+            Err(LnUrlError::ParseError(_))
+        ));
+        assert!(matches!(
+            check_returned_invoice(
+                "",
+                crate::utils::bolt11::InvoiceExpectation::default(),
+            ),
+            Err(LnUrlError::ParseError(_))
+        ));
+    }
 }

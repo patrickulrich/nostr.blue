@@ -45,6 +45,17 @@ fn get_seed_cache() -> &'static Mutex<Option<ZeroizedSeed>> {
     CACHED_SEED.get_or_init(|| Mutex::new(None))
 }
 
+/// Seed the cache with a seed persisted in the wallet event, so the local
+/// database key and the backup phrase derive from it instead of a
+/// per-session challenge (see `init::WalletEvent`).
+pub(crate) fn remember_wallet_seed(seed: &[u8; 64]) {
+    let mut guard = get_seed_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().map(|cached| cached.0 != *seed).unwrap_or(true) {
+        log::info!("Using wallet seed persisted in the wallet event");
+    }
+    *guard = Some(ZeroizedSeed(*seed));
+}
+
 pub fn clear_seed_cache() {
     let cache = get_seed_cache();
     let mut guard = cache
@@ -109,22 +120,71 @@ pub(crate) async fn nip44_decrypt_cached(
     }
 }
 
+/// Serializes localstore creation: exactly one caller holds this across the
+/// `create_localstore().await`; everyone else queues on it and then finds the
+/// store already published. An async mutex rather than a `OnceCell` because
+/// the cell could not be reset from `clear_shared_localstore` (logout), and
+/// the native store is per-account — a stale cell would hand the next
+/// account the previous account's database file.
+static LOCALSTORE_CREATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Get or create the shared wallet localstore
 ///
-/// Uses double-checked locking to prevent race conditions where multiple
-/// concurrent calls could create duplicate localstore instances.
+/// Double-checked single flight: the signal is read first (fast path), then
+/// again under the creation lock. `SHARED_LOCALSTORE` is a Dioxus signal —
+/// a `RefCell` — so its write guard is taken only for the synchronous
+/// store-after-await. The previous version held that guard across
+/// `create_localstore().await`, and any concurrent signal access during the
+/// await (the publish-queue persistence reads it) panicked with "already
+/// borrowed" — the wallet init race.
 pub(crate) async fn get_shared_localstore(
 ) -> Result<crate::stores::wallet_database::SharedLocalstore, String> {
-    if let Some(store) = SHARED_LOCALSTORE.read().clone() {
-        return Ok(store);
+    get_or_create_single_flight(
+        &LOCALSTORE_CREATION_LOCK,
+        // Reads clone out and drop the signal guard before returning.
+        || SHARED_LOCALSTORE.read().clone(),
+        |store| *SHARED_LOCALSTORE.write() = Some(store.clone()),
+        create_localstore,
+    )
+    .await
+}
+
+/// Create-once-publish with a read/publish pair instead of a concrete cell,
+/// so the lock discipline can be exercised without a Dioxus runtime.
+///
+/// Invariants:
+/// - `read_current` and `publish` are synchronous; neither borrow outlives
+///   the call, so nothing is held across the `create().await`.
+/// - Only the caller that acquires `creation_lock` with nothing published
+///   runs `create`; concurrent callers block on the lock, then return the
+///   published value from the double-check.
+/// - A failed `create` publishes nothing and releases the lock, so the next
+///   caller retries.
+async fn get_or_create_single_flight<T, R, P, F, Fut>(
+    creation_lock: &tokio::sync::Mutex<()>,
+    mut read_current: R,
+    publish: P,
+    create: F,
+) -> Result<T, String>
+where
+    T: Clone,
+    R: FnMut() -> Option<T>,
+    P: FnOnce(&T),
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    if let Some(existing) = read_current() {
+        return Ok(existing);
     }
-    let mut store_guard = SHARED_LOCALSTORE.write();
-    if let Some(store) = store_guard.clone() {
-        return Ok(store);
+    let _serialized = creation_lock.lock().await;
+    // Double-check: the previous lock holder may have published while we
+    // waited, or the cell may have been cleared since — re-read either way.
+    if let Some(existing) = read_current() {
+        return Ok(existing);
     }
-    let localstore = create_localstore().await?;
-    *store_guard = Some(localstore.clone());
-    Ok(localstore)
+    let created = create().await?;
+    publish(&created);
+    Ok(created)
 }
 
 /// Construct the platform localstore: IndexedDB on wasm; cdk-redb at
@@ -162,8 +222,13 @@ async fn create_localstore() -> Result<crate::stores::wallet_database::SharedLoc
     #[cfg(feature = "cashu_native")]
     {
         // `data_dir()` is Android-aware (JNI getFilesDir) and falls back to
-        // `dirs::data_dir()` on desktop.
-        let path = crate::platform::storage::data_dir().join("wallet.redb");
+        // `dirs::data_dir()` on desktop. One database per account, so a
+        // shared device never opens one account's wallet under another.
+        let data_dir = crate::platform::storage::data_dir();
+        let pubkey_hex = auth_store::get_pubkey()
+            .and_then(|pubkey| crate::utils::nip19::normalize_pubkey(&pubkey).ok());
+        let path = account_redb_path(&data_dir, pubkey_hex.as_deref());
+        migrate_legacy_redb(&data_dir, &path);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 format!(
@@ -322,6 +387,72 @@ pub(crate) async fn create_ephemeral_wallet(
     }
     Ok(wallet)
 }
+/// The redb file name for the signed-in account: `wallet_<first 16 hex chars
+/// of the pubkey>.redb`. Without a known pubkey the legacy shared name is
+/// kept (the wallet is only opened for a signed-in user).
+#[cfg(feature = "cashu_native")]
+fn account_redb_path(data_dir: &std::path::Path, pubkey_hex: Option<&str>) -> std::path::PathBuf {
+    match pubkey_hex.map(|hex| hex.get(..16).filter(|prefix| prefix.len() == 16)) {
+        Some(Some(prefix)) => data_dir.join(format!("wallet_{prefix}.redb")),
+        _ => data_dir.join(LEGACY_REDB_NAME),
+    }
+}
+
+/// File name of the pre-scoping shared wallet database.
+#[cfg(feature = "cashu_native")]
+const LEGACY_REDB_NAME: &str = "wallet.redb";
+/// Where the legacy shared database is set aside to.
+#[cfg(feature = "cashu_native")]
+const LEGACY_REDB_ASIDE_NAME: &str = "wallet_legacy.redb";
+
+/// Bring a pre-scoping installation onto per-account wallet files.
+///
+/// The legacy shared `wallet.redb` is renamed aside once (`wallet_legacy.redb`,
+/// retained — never deleted by this migration), and the first account to open
+/// its wallet on this device claims its contents by copying the aside file to
+/// the account's own path when that path does not exist yet. Later accounts
+/// start from an empty file and re-derive from mint-side proofs and their
+/// wallet seed, mirroring how the IndexedDB migration attributes legacy data.
+/// Every step is idempotent; a failure leaves the legacy file in place and is
+/// logged (NIP-60 events remain the recovery path).
+#[cfg(feature = "cashu_native")]
+fn migrate_legacy_redb(data_dir: &std::path::Path, account_path: &std::path::Path) {
+    let legacy = data_dir.join(LEGACY_REDB_NAME);
+    let aside = data_dir.join(LEGACY_REDB_ASIDE_NAME);
+    if legacy.exists() && !aside.exists() {
+        if let Err(e) = std::fs::rename(&legacy, &aside) {
+            log::warn!(
+                "Could not set the legacy wallet database aside ({} -> {}): {e}",
+                legacy.display(),
+                aside.display()
+            );
+            return;
+        }
+        log::info!(
+            "Legacy shared wallet database set aside at {}",
+            aside.display()
+        );
+    }
+    if aside.exists() && !account_path.exists() && account_path != aside {
+        if let Some(parent) = account_path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                log::warn!("Could not create wallet data dir {}: {e}", parent.display());
+                return;
+            }
+        }
+        match std::fs::copy(&aside, account_path) {
+            Ok(_) => log::info!(
+                "Claimed the legacy wallet database for this account at {}",
+                account_path.display()
+            ),
+            Err(e) => log::warn!(
+                "Could not copy the legacy wallet database to {}: {e}",
+                account_path.display()
+            ),
+        }
+    }
+}
+
 /// Derive deterministic wallet seed from Nostr private key or signer
 ///
 /// Works on every platform: the nsec branch is pure SHA-256 crypto, and the
@@ -385,6 +516,8 @@ pub(crate) async fn derive_wallet_seed() -> Result<[u8; 64], String> {
     seed.zeroize();
     Ok(result)
 }
+use crate::utils::format::safe_slice;
+
 pub(crate) use super::errors::{
     is_insufficient_funds_error_string, is_p2pk_unlock_error, is_token_already_spent_error,
     is_token_spent_error_string,
@@ -479,10 +612,28 @@ pub(crate) async fn validate_proofs_with_mint(
 ///
 /// Checks proof states with mint and removes spent/reserved/pending proofs.
 /// Returns (count_cleaned, sats_cleaned).
+/// The original token events a cleanup may ask relays to delete (NIP-09):
+/// exactly those whose every proof the mint confirmed spent.
+///
+/// An original that still carries a live proof — kept because the mint
+/// reports it pending, or merely reserved — is superseded through the new
+/// token event's `del` list instead, never deleted: a deletion would ask
+/// relays to drop an event whose proofs are still payable.
+fn fully_spent_event_ids(
+    event_secrets: &[(String, Vec<String>)],
+    spent_secrets: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    event_secrets
+        .iter()
+        .filter(|(_, secrets)| !secrets.is_empty() && secrets.iter().all(|secret| spent_secrets.contains(secret)))
+        .map(|(event_id, _)| event_id.clone())
+        .collect()
+}
+
 pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usize, u64), String> {
     use nostr::prelude::{EventId, Kind, PublicKey};
     log::info!("Checking for spent proofs on {}", mint_url);
-    let (cdk_proofs, event_ids_to_delete, all_mint_proofs) = {
+    let (cdk_proofs, event_secrets, all_mint_proofs, unit) = {
         let store = WALLET_TOKENS.read();
         let data = store.data();
         let tokens = data.read();
@@ -494,7 +645,17 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
             log::info!("No proofs to check");
             return Ok((0, 0));
         }
-        let event_ids: Vec<String> = mint_tokens.iter().map(|t| t.event_id.clone()).collect();
+        // Per original token event: the secrets it carries, so the cleanup can
+        // tell originals that are fully spent from ones still holding live proofs.
+        let event_secrets: Vec<(String, Vec<String>)> = mint_tokens
+            .iter()
+            .map(|t| {
+                (
+                    t.event_id.clone(),
+                    t.proofs.iter().map(|p| p.secret.clone()).collect(),
+                )
+            })
+            .collect();
         let all_proofs: Vec<ProofData> = mint_tokens
             .iter()
             .flat_map(|t| &t.proofs)
@@ -502,8 +663,14 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
             .collect();
         let cdk_proofs: Result<Vec<_>, _> =
             all_proofs.iter().map(proof_data_to_cdk_proof).collect();
-        (cdk_proofs?, event_ids, all_proofs)
+        let unit = mint_tokens.first().map(|t| t.unit.clone());
+        (cdk_proofs?, event_secrets, all_proofs, unit)
     };
+    // Every original is superseded by the new token event (its `del` list)
+    // and replaced in the local store. The republished event carries the
+    // tokens' own unit (one mint, one unit) rather than assuming sats.
+    let all_event_ids: Vec<String> = event_secrets.iter().map(|(id, _)| id.clone()).collect();
+    let token_unit: String = unit.unwrap_or_else(|| "sat".to_string());
     let wallet = create_ephemeral_wallet(mint_url, vec![]).await?;
     let states = wallet
         .check_proofs_spent(cdk_proofs.clone())
@@ -511,15 +678,35 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
         .map_err(|e| format!("Failed to check proof states: {}", e))?;
     let mut unavailable_secrets = std::collections::HashSet::new();
     let mut unavailable_amount = 0u64;
+    // Secrets the mint has confirmed spent. Only these may cost a proof its
+    // place in the wallet and its original event a NIP-09 deletion.
+    let mut spent_secrets = std::collections::HashSet::new();
     for ((state, proof), local_proof) in states
         .iter()
         .zip(cdk_proofs.iter())
         .zip(all_mint_proofs.iter())
     {
         match state.state {
-            State::Spent | State::Pending => {
+            State::Spent => {
+                spent_secrets.insert(proof.secret.to_string());
                 unavailable_secrets.insert(proof.secret.to_string());
                 unavailable_amount += u64::from(proof.amount);
+            }
+            State::Pending => {
+                // In flight at the mint: the spend may still fail and the
+                // proof return to spendable, so the proof is kept and tracked
+                // in the registry the recovery path uses (so it is held back
+                // until the mint settles). It used to be purged — and its
+                // original event deleted — exactly like a spent proof, which
+                // destroyed still-payable tokens whenever a payment failed.
+                let secret = proof.secret.to_string();
+                if !super::proofs::is_proof_pending_at_mint(&secret) {
+                    super::proofs::register_proofs_pending_at_mint(std::slice::from_ref(&secret));
+                    log::debug!(
+                        "Proof {} pending at mint, kept and registered",
+                        safe_slice(&secret, 8)
+                    );
+                }
             }
             State::Reserved => {
                 if local_proof.transaction_id.is_none() {
@@ -575,9 +762,9 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
             .collect();
         let token_event_data = ExtendedTokenEvent {
             mint: mint_url.to_string(),
-            unit: "sat".to_string(),
+            unit: token_unit.clone(),
             proofs: extended_proofs,
-            del: event_ids_to_delete.clone(),
+            del: all_event_ids.clone(),
         };
         let json_content = serde_json::to_string(&token_event_data)
             .map_err(|e| format!("Failed to serialize token event: {}", e))?;
@@ -622,6 +809,11 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
             }
         }
     }
+    // A NIP-09 deletion asks relays to drop the event, so it is only correct
+    // for originals whose every proof the mint confirmed spent. Originals that
+    // still hold live proofs (kept or pending) are superseded through the new
+    // token event's `del` list instead, which names every original.
+    let event_ids_to_delete = fully_spent_event_ids(&event_secrets, &spent_secrets);
     let allow_deletion = available_proofs.is_empty() || new_event_id.is_some();
     let mut deletion_recorded = !allow_deletion || event_ids_to_delete.is_empty();
     if allow_deletion && !event_ids_to_delete.is_empty() {
@@ -680,7 +872,7 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
         vec![super::types::TokenData {
             event_id: event_id.clone(),
             mint: mint_url.to_string(),
-            unit: "sat".to_string(),
+            unit: token_unit.clone(),
             proofs: available_proofs,
             created_at: chrono::Utc::now().timestamp() as u64,
         }]
@@ -697,7 +889,7 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
         vec![super::types::TokenData {
             event_id: synthetic_id,
             mint: mint_url.to_string(),
-            unit: "sat".to_string(),
+            unit: token_unit.clone(),
             proofs: available_proofs,
             created_at: chrono::Utc::now().timestamp() as u64,
         }]
@@ -708,7 +900,7 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
         || !tokens_to_add.is_empty()
         || (available_proofs_is_empty && deletion_recorded);
     if can_replace_locally {
-        if let Err(e) = super::signals::atomic_token_replace(tokens_to_add, &event_ids_to_delete) {
+        if let Err(e) = super::signals::atomic_token_replace(tokens_to_add, &all_event_ids) {
             log::error!("Failed atomic token replacement during cleanup: {}", e);
         } else {
             super::proofs::rebuild_proof_event_map();
@@ -1105,5 +1297,242 @@ pub(crate) async fn try_swap_or_recover(
             }
             Err(err_str)
         }
+    }
+}
+
+#[cfg(test)]
+mod cleanup_selection_tests {
+    use super::*;
+
+    fn secrets(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn only_fully_spent_originals_are_deleted() {
+        let events = vec![
+            ("all-spent".to_string(), secrets(&["a", "b"])),
+            ("one-live".to_string(), secrets(&["b", "live"])),
+            ("all-live".to_string(), secrets(&["live", "pending"])),
+        ];
+        let spent: std::collections::HashSet<String> = secrets(&["a", "b"]).into_iter().collect();
+        assert_eq!(fully_spent_event_ids(&events, &spent), vec!["all-spent".to_string()]);
+    }
+
+    #[test]
+    fn empty_originals_are_never_selected() {
+        let events = vec![("empty".to_string(), vec![])];
+        assert!(fully_spent_event_ids(&events, &Default::default()).is_empty());
+    }
+
+    #[test]
+    fn nothing_spent_means_no_deletions() {
+        let events = vec![("e".to_string(), secrets(&["a"]))];
+        assert!(fully_spent_event_ids(&events, &Default::default()).is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "cashu_native"))]
+mod redb_scoping_tests {
+    use super::*;
+
+    #[test]
+    fn account_path_uses_the_first_16_hex_chars_of_the_pubkey() {
+        let dir = std::path::Path::new("/data");
+        let hex = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a";
+        assert_eq!(
+            account_redb_path(dir, Some(hex)),
+            dir.join("wallet_63fe6318dc5856c0.redb")
+        );
+        // No (or a too-short) pubkey keeps the legacy shared name.
+        assert_eq!(account_redb_path(dir, None), dir.join(LEGACY_REDB_NAME));
+        assert_eq!(account_redb_path(dir, Some("abc")), dir.join(LEGACY_REDB_NAME));
+    }
+
+    #[test]
+    fn migration_sets_the_legacy_file_aside_and_the_first_account_claims_it() {
+        let dir = std::env::temp_dir().join(format!("nostrblue-redb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join(LEGACY_REDB_NAME);
+        std::fs::write(&legacy, b"legacy-bytes").unwrap();
+        let account = dir.join("wallet_0123456789abcdef.redb");
+
+        migrate_legacy_redb(&dir, &account);
+        assert!(!legacy.exists(), "legacy file is renamed aside");
+        assert!(dir.join(LEGACY_REDB_ASIDE_NAME).exists(), "aside copy is retained");
+        assert_eq!(std::fs::read(&account).unwrap(), b"legacy-bytes", "first account claims the data");
+
+        // Idempotent, and a second account with its own file does not overwrite it.
+        let second = dir.join("wallet_fedcba9876543210.redb");
+        std::fs::write(&second, b"second").unwrap();
+        migrate_legacy_redb(&dir, &second);
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
+        assert!(dir.join(LEGACY_REDB_ASIDE_NAME).exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn migration_without_a_legacy_file_is_a_no_op() {
+        let dir = std::env::temp_dir().join(format!("nostrblue-redb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let account = dir.join("wallet_0123456789abcdef.redb");
+        migrate_legacy_redb(&dir, &account);
+        assert!(!account.exists());
+        assert!(!dir.join(LEGACY_REDB_ASIDE_NAME).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// `get_or_create_single_flight` lock discipline, exercised on a plain
+/// `Mutex<Option<T>>` stand-in for the signal (no Dioxus runtime needed).
+#[cfg(test)]
+mod localstore_single_flight_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// Stand-in for `SHARED_LOCALSTORE`: `None` until a creator publishes.
+    type Slot<T> = Arc<Mutex<Option<T>>>;
+
+    fn read_slot<T: Clone>(slot: &Slot<T>) -> Option<T> {
+        slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn publish_slot<T: Clone>(slot: &Slot<T>, value: &T) {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(value.clone());
+    }
+
+    /// Hand the executor one turn (runtime-agnostic `yield_now`): pending
+    /// on the first poll, ready on the next.
+    async fn yield_once() {
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if yielded {
+                return std::task::Poll::Ready(());
+            }
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn concurrent_callers_share_one_creation_and_reads_never_block() {
+        let slot: Slot<u32> = Arc::new(Mutex::new(None));
+        let creations = Arc::new(AtomicUsize::new(0));
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        let make_caller = || {
+            let slot = Arc::clone(&slot);
+            let creations = Arc::clone(&creations);
+            let lock = Arc::clone(&lock);
+            async move {
+                get_or_create_single_flight(
+                    &lock,
+                    || read_slot(&slot),
+                    |value| publish_slot(&slot, value),
+                    || {
+                        let slot = Arc::clone(&slot);
+                        let creations = Arc::clone(&creations);
+                        async move {
+                            creations.fetch_add(1, Ordering::SeqCst);
+                            // A slow platform open stays pending across
+                            // several executor turns, during which the other
+                            // callers are polled...
+                            for _ in 0..3 {
+                                yield_once().await;
+                            }
+                            // ...and the "signal" stays readable throughout:
+                            // no write guard is held across this await.
+                            assert_eq!(
+                                read_slot(&slot),
+                                None,
+                                "the cell must not be borrowed while creating"
+                            );
+                            Ok::<u32, String>(42)
+                        }
+                    },
+                )
+                .await
+            }
+        };
+
+        let results = futures::future::join_all((0..8).map(|_| make_caller())).await;
+        assert!(
+            results.iter().all(|r| r.as_ref() == Ok(&42)),
+            "every caller gets the same store: {results:?}"
+        );
+        assert_eq!(creations.load(Ordering::SeqCst), 1, "the creator runs once");
+        assert_eq!(read_slot(&slot), Some(42));
+
+        // Once published, callers take the fast path without re-entering.
+        assert_eq!(make_caller().await, Ok(42));
+        assert_eq!(creations.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_creation_publishes_nothing_and_lets_the_next_caller_retry() {
+        let slot: Slot<u32> = Arc::new(Mutex::new(None));
+        let lock = tokio::sync::Mutex::new(());
+
+        let first = get_or_create_single_flight(
+            &lock,
+            || read_slot(&slot),
+            |value| publish_slot(&slot, value),
+            || async { Err::<u32, String>("open failed".to_string()) },
+        )
+        .await;
+        assert_eq!(first, Err("open failed".to_string()));
+        assert_eq!(read_slot(&slot), None, "a failed creation publishes nothing");
+
+        let second = get_or_create_single_flight(
+            &lock,
+            || read_slot(&slot),
+            |value| publish_slot(&slot, value),
+            || async { Ok::<u32, String>(7) },
+        )
+        .await;
+        assert_eq!(second, Ok(7), "the lock was released after the failure");
+        assert_eq!(read_slot(&slot), Some(7));
+    }
+
+    #[tokio::test]
+    async fn clearing_the_cell_allows_a_fresh_creation() {
+        // Logout calls `clear_shared_localstore`; the native store is
+        // per-account, so a `OnceCell` would keep serving the previous
+        // account's database to the next login.
+        async fn run(
+            slot: &Slot<u32>,
+            lock: &tokio::sync::Mutex<()>,
+            creations: &AtomicUsize,
+            value: u32,
+        ) -> u32 {
+            get_or_create_single_flight(
+                lock,
+                || read_slot(slot),
+                |v| publish_slot(slot, v),
+                || async move {
+                    creations.fetch_add(1, Ordering::SeqCst);
+                    Ok::<u32, String>(value)
+                },
+            )
+            .await
+            .unwrap()
+        }
+
+        let slot: Slot<u32> = Arc::new(Mutex::new(None));
+        let lock = tokio::sync::Mutex::new(());
+        let creations = AtomicUsize::new(0);
+
+        assert_eq!(run(&slot, &lock, &creations, 1).await, 1);
+        assert_eq!(run(&slot, &lock, &creations, 2).await, 1, "published value wins");
+        assert_eq!(creations.load(Ordering::SeqCst), 1);
+
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert_eq!(run(&slot, &lock, &creations, 2).await, 2, "cleared cell re-creates");
+        assert_eq!(creations.load(Ordering::SeqCst), 2);
+        assert_eq!(read_slot(&slot), Some(2));
     }
 }

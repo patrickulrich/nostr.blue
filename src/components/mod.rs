@@ -72,8 +72,10 @@ pub mod sensitive_content;
 pub mod shared_states;
 pub mod sheet;
 pub mod shop;
-pub mod threaded_comment;
-pub mod text_with_links;
+pub mod stories;
+// The stories rail renders above the photos feed.
+pub use stories::StoriesRail;
+pub mod threaded_comment;pub mod text_with_links;
 #[cfg(feature = "cashu")]
 pub mod token_list;
 #[cfg(feature = "cashu")]
@@ -133,8 +135,7 @@ pub use search_input::SearchInput;
 #[allow(unused_imports)]
 pub use sensitive_content::SensitiveContent;
 #[allow(unused_imports)]
-pub use sheet::{
-    Sheet, SheetClose, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetSide,
+pub use sheet::{    Sheet, SheetClose, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetSide,
     SheetTitle,
 };
 pub use threaded_comment::ThreadedComment;

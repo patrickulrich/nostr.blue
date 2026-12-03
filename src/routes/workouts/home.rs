@@ -75,8 +75,7 @@ pub fn WorkoutsHome() -> Element {
         oldest_timestamp.set(None);
         last_event_id.set(None);
         has_more.set(true);
-        let old_handles = interaction_stream_handles.peek().clone();
-        interaction_stream_handles.set(Vec::new());
+        let old_handles = std::mem::take(&mut *interaction_stream_handles.write());
         interaction_counts.set(HashMap::new());
         all_streamed_ids.set(HashSet::new());
         request_id.with_mut(|v| *v = v.wrapping_add(1));

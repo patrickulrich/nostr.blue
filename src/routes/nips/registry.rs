@@ -98,6 +98,10 @@ pub struct SupportedSpec {
     /// Optional naddr of a relay-hosted custom NIP promoted to the supported grid.
     /// When `Some`, the detail page renders live relay content instead of `notes`.
     pub naddr: Option<&'static str>,
+    /// Address of the addressable event that holds the spec's current text.
+    /// Reference data; nothing fetches it at runtime.
+    #[allow(dead_code)] // reference data; read by the registry tests
+    pub event: Option<&'static str>,
 }
 
 impl SupportedSpec {
@@ -135,6 +139,7 @@ const fn nip_entry(num: &'static str, title: &'static str, notes: Option<&'stati
         upstream_url: NIP_URL_BASE,
         notes,
         naddr: None,
+        event: None,
     }
 }
 
@@ -147,6 +152,7 @@ const fn nut_entry(num: &'static str, title: &'static str, notes: Option<&'stati
         upstream_url: NUT_URL_BASE,
         notes,
         naddr: None,
+        event: None,
     }
 }
 
@@ -159,6 +165,7 @@ const fn bud_entry(num: &'static str, title: &'static str, notes: Option<&'stati
         upstream_url: BUD_URL_BASE,
         notes,
         naddr: None,
+        event: None,
     }
 }
 
@@ -171,6 +178,7 @@ const fn dip_entry(num: &'static str, title: &'static str, notes: Option<&'stati
         upstream_url: DIP_URL_BASE,
         notes,
         naddr: None,
+        event: None,
     }
 }
 
@@ -201,6 +209,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
     nip_entry("28", "Public Chat", Some(include_str!("content/nip_28.md"))),
     nip_entry("29", "Relay-based Groups", Some(include_str!("content/nip_29.md"))),
     nip_entry("30", "Custom Emoji", Some(include_str!("content/nip_30.md"))),
+    nip_entry("32", "Labeling", Some(include_str!("content/nip_32.md"))),
     nip_entry("34", "Git stuff", Some(include_str!("content/nip_34.md"))),
     nip_entry("36", "Sensitive Content", Some(include_str!("content/nip_36.md"))),
     nip_entry("37", "Draft Events", Some(include_str!("content/nip_37.md"))),
@@ -262,6 +271,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         upstream_url: "",
         notes: Some(include_str!("content/nip_101e.md")),
         naddr: None,
+        event: None,
     },
     nip_entry("A0", "Voice Messages", Some(include_str!("content/nip_A0.md"))),
     SupportedSpec {
@@ -272,6 +282,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         upstream_url: NIP_URL_BASE,
         notes: Some(include_str!("content/nip_A3.md")),
         naddr: None,
+        event: None,
     },
     nip_entry("B0", "Web Bookmarks", Some(include_str!("content/nip_B0.md"))),
     nip_entry("B7", "Blossom", Some(include_str!("content/nip_B7.md"))),
@@ -284,6 +295,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         upstream_url: NIP_URL_BASE,
         notes: Some(include_str!("content/nip_5A.md")),
         naddr: None,
+        event: None,
     },
     // NIP-F4 Podcasts. nostr.blue reads both the official NIP-F4 kinds and the
     // legacy custom-NIP scheme ("podcast-episodes-and-trailers", kinds 30054 +
@@ -297,6 +309,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         upstream_url: NIP_URL_BASE,
         notes: Some(include_str!("content/nip_F4.md")),
         naddr: None,
+        event: None,
     },
     // Custom NIP promoted to the supported grid: content is fetched live from
     // the naddr event (kind 30067/39067 pinboard system), so no embedded notes.
@@ -310,6 +323,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         naddr: Some(
             "naddr1qqyhq6twvfhkzunywvpzqr6k8l3vlhccpjcsgkrtjkrnx7dqc87ul0psr2qvsf2lx0g47quaqvzqqqrcvy6s9gd8",
         ),
+        event: None,
     },
     // The meta-spec for custom NIPs itself (kind 30817 "NIPs on Nostr").
     // Defines the community-authored NIP format; content is fetched live.
@@ -323,6 +337,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         naddr: Some(
             "naddr1qvzqqqrcvypzqprpljlvcnpnw3pejvkkhrc3y6wvmd7vjuad0fg2ud3dky66gaxaqqxku6tswvkk7m3ddehhxarjqk4nmy",
         ),
+        event: None,
     },
     // nostr.blue music specs (community NIPs defining the music kinds below).
     SupportedSpec {
@@ -335,6 +350,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         naddr: Some(
             "naddr1qqxx6atnd93j6arjv93kkuczyqduwzspfzelx9k6x0lrez0j8cl8rtz0lxvqylk8z2ustnfy76jpzqcyqqq8scgyxv0z4",
         ),
+        event: None,
     },
     SupportedSpec {
         spec_type: SpecType::Nip,
@@ -346,6 +362,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         naddr: Some(
             "naddr1qqsx6atnd93j6urvv9ukc6tnw3ej6amfw35z6urr95erqtt8w45kguczyrmey2s2mvl6fhd9am92vtm00mnpt8ml2hsgqdngd35wpquzcdrcsqcyqqq8scg50w9jj",
         ),
+        event: None,
     },
     // --- NUTs (Cashu) ---
     nut_entry("00", "Notation and Encoding", Some(include_str!("content/nut_00.md"))),
@@ -416,54 +433,72 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         number: "01",
         title: "Curated Publications",
         kinds: Some("30040, 30041"),
-        upstream_url: "https://nostr.blue/wiki/nkbip-01",
+        upstream_url: "https://github.com/limina1/NKBIPs",
         notes: Some(include_str!("content/nkbip_01.md")),
         naddr: None,
+        event: Some(
+            "naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqy2hwumn8ghj7un9d3shjtnyd968gmewwp6kyqghwaehxw309aex2mrp0yhxgun9v9kkjarg9e6x7qqgde4ky6ts95crzcsyn4q",
+        ),
     },
     SupportedSpec {
         spec_type: SpecType::Nkbip,
         number: "02",
         title: "Vector Embeddings",
         kinds: Some("1987"),
-        upstream_url: "https://nostr.blue/wiki/nkbip-02",
+        upstream_url: "https://github.com/limina1/NKBIPs",
         notes: Some(include_str!("content/nkbip_02.md")),
         naddr: None,
+        event: Some(
+            "naddr1qqyxu6mzd9cz6vpjqgs06gywary09qmcp2249ztwfq3ue8wxhl2yyp3c39thzp55plvj0sgrqsqqq7rz2zsdd8",
+        ),
     },
     SupportedSpec {
         spec_type: SpecType::Nkbip,
         number: "03",
         title: "Citations",
         kinds: Some("30, 31, 32, 33"),
-        upstream_url: "https://nostr.blue/wiki/nkbip-03",
+        upstream_url: "https://github.com/limina1/NKBIPs",
         notes: Some(include_str!("content/nkbip_03.md")),
         naddr: None,
+        event: Some(
+            "naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqy2hwumn8ghj7un9d3shjtnyd968gmewwp6kyqghwaehxw309aex2mrp0yhxgun9v9kkjarg9e6x7qqgde4ky6ts95crxh6x466",
+        ),
     },
     SupportedSpec {
         spec_type: SpecType::Nkbip,
         number: "04",
         title: "Directory System",
         kinds: Some("30042-30045"),
-        upstream_url: "https://nostr.blue/wiki/nkbip-04",
+        upstream_url: "https://github.com/limina1/NKBIPs",
         notes: Some(include_str!("content/nkbip_04.md")),
         naddr: None,
+        event: Some(
+            "naddr1qvzqqqrcvypzplfq3m5v3u5r0q9f255fdeyz8nyac6lagssx8zy4wugxjs8ajf7pqy2hwumn8ghj7un9d3shjtnyd968gmewwp6kyqghwaehxw309aex2mrp0yhxgun9v9kkjarg9e6x7qqgde4ky6ts95crg4ppucs",
+        ),
     },
     SupportedSpec {
         spec_type: SpecType::Nkbip,
         number: "06",
         title: "Nostr MIME Types",
         kinds: Some("M tag"),
-        upstream_url: "https://nostr.blue/wiki/nkbip-06",
+        upstream_url: "https://github.com/limina1/NKBIPs",
         notes: Some(include_str!("content/nkbip_06.md")),
         naddr: None,
+        event: Some(
+            "naddr1qqyxu6mzd9cz6vpkqgs06gywary09qmcp2249ztwfq3ue8wxhl2yyp3c39thzp55plvj0sgrqsqqq7rzl4h0rj",
+        ),
     },
     SupportedSpec {
         spec_type: SpecType::Nkbip,
         number: "08",
         title: "Book Wikilinks",
         kinds: Some("book:: macro"),
-        upstream_url: "https://nostr.blue/wiki/nkbip-08",
+        upstream_url: "https://github.com/limina1/NKBIPs",
         notes: Some(include_str!("content/nkbip_08.md")),
         naddr: None,
+        event: Some(
+            "naddr1qqyxu6mzd9cz6vpcqgs06gywary09qmcp2249ztwfq3ue8wxhl2yyp3c39thzp55plvj0sgrqsqqq7rzh6fgk6",
+        ),
     },
     // --- DIPs (Damus Improvement Proposals) ---
     dip_entry("03", "Private Zaps", Some(include_str!("content/dip_03.md"))),
@@ -476,6 +511,7 @@ pub const SUPPORTED_SPECS: &[SupportedSpec] = &[
         upstream_url: "https://github.com/GammaMarkets/market-spec",
         notes: Some(include_str!("content/market_spec.md")),
         naddr: None,
+        event: None,
     },
 ];
 
@@ -507,8 +543,10 @@ pub fn find(id: &str) -> Option<&'static SupportedSpec> {
 ///
 /// Used by the spec-link rewriter (`spec_links::rewrite_spec_link_html`) to route
 /// cross-references to unsupported specs out to their authoritative source:
-/// GitHub for NIPs/NUTs/BUDs, the nostr.blue wiki for NKBIPs, and the market-spec
-/// repo for the marketplace spec.
+/// GitHub for NIPs/NUTs/BUDs, the nostr.blue wiki for NKBIPs (unchanged
+/// routing), and the market-spec repo for the marketplace spec. For NKBIPs the
+/// wiki link stays the upstream URL; [`SupportedSpec::event`] separately
+/// records the addressable event that holds a supported spec's current text.
 pub fn upstream_url_for(spec_type: SpecType, number: &str) -> String {
     match spec_type {
         SpecType::Nip => format!("{NIP_URL_BASE}{number}.md"),
@@ -559,6 +597,41 @@ mod tests {
     fn test_find_nkbip_carries_kinds() {
         let s = find("nkbip-01").expect("NKBIP-01 registered");
         assert_eq!(s.kinds, Some("30040, 30041"));
+    }
+
+    #[test]
+    fn test_nkbip_event_references_decode() {
+        use nostr::event::Kind;
+        use nostr::nips::nip19::{FromBech32, Nip19, Nip19Coordinate};
+
+        // Every `event` reference decodes to a kind 30817/30818 coordinate
+        // whose identifier matches the spec's number. Reference data only —
+        // nothing fetches these at runtime.
+        let mut checked = 0;
+        for spec in SUPPORTED_SPECS.iter().filter(|s| s.event.is_some()) {
+            let reference = spec.event.unwrap();
+            match Nip19::from_bech32(reference) {
+                Ok(Nip19::Coordinate(Nip19Coordinate { coordinate, .. })) => {
+                    assert!(
+                        coordinate.kind == Kind::Custom(30817) || coordinate.kind == Kind::Custom(30818),
+                        "{}: unexpected kind {:?}",
+                        spec.number,
+                        coordinate.kind
+                    );
+                    assert_eq!(
+                        coordinate.identifier,
+                        format!("nkbip-{}", spec.number),
+                        "{}: identifier mismatch",
+                        spec.number
+                    );
+                }
+                other => panic!("{}: expected a coordinate, got {:?}", spec.number, other),
+            }
+            assert_eq!(spec.spec_type, SpecType::Nkbip);
+            assert!(spec.upstream_url.contains("limina1/NKBIPs"), "{}: series origin", spec.number);
+            checked += 1;
+        }
+        assert_eq!(checked, 6, "expected six NKBIP event references");
     }
 
     #[test]

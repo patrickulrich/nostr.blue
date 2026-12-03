@@ -72,12 +72,35 @@ pub struct UseReaction {
     /// Function to react with a specific emoji (standard, custom, or like/unlike)
     pub react_with: EventHandler<ReactionEmoji>,
 }
+/// Plain value snapshot of a [`UseReaction`]'s four signals — what its
+/// `PartialEq` compares.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReactionSnapshot {
+    pub is_liked: bool,
+    pub like_count: usize,
+    pub state: ReactionState,
+    pub user_reaction: Option<ReactionEmoji>,
+}
+impl UseReaction {
+    /// Snapshot the signals into plain values, reading each UNTRACKED.
+    ///
+    /// This runs inside the *parent's* render (`PartialEq` on props). A
+    /// tracked `.read()` there subscribed the parent to every child's
+    /// reaction signals, re-rendering it on any like-count change of any
+    /// note — a subscription leak with no UI benefit, since the child's own
+    /// reads already drive its re-render.
+    pub fn snapshot(&self) -> ReactionSnapshot {
+        ReactionSnapshot {
+            is_liked: *self.is_liked.peek(),
+            like_count: *self.like_count.peek(),
+            state: (*self.state.peek()).clone(),
+            user_reaction: (*self.user_reaction.peek()).clone(),
+        }
+    }
+}
 impl PartialEq for UseReaction {
     fn eq(&self, other: &Self) -> bool {
-        *self.is_liked.read() == *other.is_liked.read()
-            && *self.like_count.read() == *other.like_count.read()
-            && *self.state.read() == *other.state.read()
-            && *self.user_reaction.read() == *other.user_reaction.read()
+        self.snapshot() == other.snapshot()
     }
 }
 
@@ -411,5 +434,46 @@ pub fn format_count(count: usize) -> String {
         count.to_string()
     } else {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ReactionEmoji, ReactionSnapshot, ReactionState};
+
+    fn sample() -> ReactionSnapshot {
+        ReactionSnapshot {
+            is_liked: true,
+            like_count: 2,
+            state: ReactionState::Idle,
+            user_reaction: Some(ReactionEmoji::Like),
+        }
+    }
+
+    /// Props comparison is by value: identical signal contents are equal,
+    /// and any single differing field makes them differ — no signal reads
+    /// (and no runtime) involved.
+    #[test]
+    fn reaction_snapshot_compares_by_value() {
+        assert_eq!(sample(), sample());
+
+        let mut changed = sample();
+        changed.like_count += 1;
+        assert_ne!(sample(), changed);
+
+        let mut changed = sample();
+        changed.is_liked = false;
+        assert_ne!(sample(), changed);
+
+        let mut changed = sample();
+        changed.state = ReactionState::Pending;
+        assert_ne!(sample(), changed);
+
+        let mut changed = sample();
+        changed.user_reaction = None;
+        assert_ne!(sample(), changed);
+        let mut changed = sample();
+        changed.user_reaction = Some(ReactionEmoji::Standard("👍".to_string()));
+        assert_ne!(sample(), changed);
     }
 }

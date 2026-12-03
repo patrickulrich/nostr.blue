@@ -47,8 +47,9 @@ const MIN_COLLECT_SECS: u64 = 2;
 ///
 /// `Client::fetch_events` waits for EVERY read relay to EOSE (or the full
 /// timeout) — one dead relay pins the whole fetch. This helper manually
-/// subscribes, counts per-relay EOSE (deduped by relay URL: NIP-42
-/// re-authentication can emit a second EOSE per relay), and exits as soon as
+/// subscribes, counts per-relay answers (EOSE or CLOSED, deduped by relay
+/// URL: NIP-42 re-authentication can emit a second EOSE per relay), and
+/// exits as soon as
 /// [`crate::stores::nostr_client::eose::fetch_quorum_threshold`] of the relays
 /// the REQ reached have EOSE'd — with two guards against the empty-relay race
 /// (relays holding ZERO matching events EOSE instantly and would otherwise
@@ -63,15 +64,100 @@ const MIN_COLLECT_SECS: u64 = 2;
 /// Interactive-tier semantics (no min-collect floor); use
 /// [`fetch_events_quorum_multi`] directly for floored backfills.
 ///
-/// The subscription is always closed before returning. Events that arrive
-/// after the quorum break are still auto-persisted to the SDK database by
-/// the pool, so follow-up DB queries see them.
+/// The subscription is always closed before returning, and also when the
+/// future is dropped mid-flight (see [`UnsubscribeOnDrop`]). Events that
+/// arrive after the quorum break are still auto-persisted to the SDK database
+/// by the pool, so follow-up DB queries see them.
 pub async fn fetch_events_quorum(
     client: &Client,
     filter: Filter,
     timeout: Duration,
 ) -> std::result::Result<Vec<nostr::event::Event>, String> {
     fetch_events_quorum_multi(client, vec![filter], timeout, usize::MAX, Duration::ZERO).await
+}
+
+/// Closes a pool REQ when the fetch future is dropped before it completes
+/// (R9). `fetch_events_quorum_multi` has half a dozen `await` points; if the
+/// caller is cancelled at any of them (Dioxus task drop on unmount, resource
+/// re-run, `select!` loser), the `client.unsubscribe` on the normal path
+/// never runs and the REQ stays open on every relay it reached. The guard
+/// disarms on normal completion; otherwise its `Drop` spawns the CLOSE
+/// (the same pattern as `user_prefs::fetch::UnsubscribeOnDrop`).
+struct UnsubscribeOnDrop {
+    client: Option<Client>,
+    sub_id: SubscriptionId,
+}
+
+impl UnsubscribeOnDrop {
+    fn new(client: &Client, sub_id: SubscriptionId) -> Self {
+        Self {
+            client: Some(client.clone()),
+            sub_id,
+        }
+    }
+
+    /// The owner closed the REQ itself; do nothing on drop.
+    fn disarm(&mut self) {
+        self.client = None;
+    }
+}
+
+impl Drop for UnsubscribeOnDrop {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            let sub_id = self.sub_id.clone();
+            log::debug!(
+                "fetch_events_quorum: cancelled mid-flight, closing REQ {sub_id:?}"
+            );
+            crate::platform::spawn::spawn_detached(async move {
+                let _ = client.unsubscribe(&sub_id).await;
+            });
+        }
+    }
+}
+
+/// R9: can the collector still be satisfied by waiting? `false` when the REQ
+/// reached no relay (`target == 0`: `fetch_quorum_threshold(0)` is 1 and no
+/// relay exists to answer it, so the fetch would park for the whole timeout)
+/// and when every reached relay has already answered (`answered >= target`:
+/// nothing more can arrive for this REQ).
+pub(crate) fn quorum_reachable(target: usize, answered: usize) -> bool {
+    target > 0 && answered < target
+}
+
+/// R9: a `CLOSED` notice for our subscription completes the sending relay.
+/// Merged into the answered set (deduped per relay, like EOSE), so a relay
+/// that refuses the REQ — blocked, rate-limited, NIP-42 `auth-required` —
+/// counts toward the quorum instead of holding the fetch until the deadline.
+/// Returns `true` when this is the relay's first answer.
+pub(crate) fn closed_completes_relay(
+    relay_url: &RelayUrl,
+    answered: &mut std::collections::HashSet<String>,
+) -> bool {
+    answered.insert(relay_url.to_string())
+}
+
+/// R9: may the collector break now that `answered` relays (EOSE ∪ CLOSED)
+/// have responded? Requires the quorum (`answered >= threshold`) and the
+/// min-collect floor. The empty-result guard (`has_events || 2s elapsed`)
+/// — which exists because a *quorum* can be met while other relays still
+/// stream — does not apply once EVERY reached relay has answered: nothing
+/// can still arrive, so an empty negative lookup exits immediately.
+pub(crate) fn quorum_break(
+    answered: usize,
+    target: usize,
+    threshold: usize,
+    floor_elapsed: bool,
+    has_events: bool,
+    elapsed_ms: u64,
+) -> bool {
+    if answered < threshold || !floor_elapsed {
+        return false;
+    }
+    if !quorum_reachable(target, answered) {
+        return true;
+    }
+    has_events || elapsed_ms >= MIN_COLLECT_SECS * 1_000
 }
 
 /// Multi-filter variant used by the facade: subscribes with the whole filter
@@ -89,6 +175,12 @@ pub async fn fetch_events_quorum(
 /// re-evaluates the quorum when the floor elapses (without it the fetch
 /// would always run to the full timeout). `Duration::ZERO` restores the
 /// un-floored interactive-tier behavior.
+///
+/// Termination (R9): a relay is *answered* once it sent EOSE or CLOSED for
+/// this REQ; the fetch breaks at the quorum of answered relays (subject to
+/// the floor and [`quorum_break`]) and returns `Ok(vec![])` at once when the
+/// REQ reached no relay. The REQ is closed on every exit path, including
+/// cancellation ([`UnsubscribeOnDrop`]).
 pub async fn fetch_events_quorum_multi(
     client: &Client,
     filters: Vec<Filter>,
@@ -107,17 +199,29 @@ pub async fn fetch_events_quorum_multi(
         .await
         .map_err(|e| format!("subscribe: {e}"))?;
     let sub_id = sub_output.value;
+    // From here on the REQ exists on the pool: every exit path must close it.
+    let mut guard = UnsubscribeOnDrop::new(client, sub_id.clone());
     // `success` is the set of relays the REQ was queued to — the exact
     // quorum denominator (vs. counting pool members that are disconnected).
     let target = sub_output.success.len();
     let threshold = super::eose::fetch_quorum_threshold(target);
+    // R9: no relay reached — the quorum is unreachable (threshold 1 with
+    // nobody to answer it); don't park until the deadline.
+    if !quorum_reachable(target, 0) {
+        log::debug!("fetch_events_quorum: REQ reached no relay, returning empty");
+        guard.disarm();
+        let _ = client.unsubscribe(&sub_id).await;
+        return Ok(Vec::new());
+    }
     let start = now_ms();
     let result = {
-        let sub_id = sub_id.clone();
         let mut events: Vec<nostr::event::Event> = Vec::new();
         let mut seen_ids: std::collections::HashSet<nostr::event::EventId> =
             std::collections::HashSet::new();
-        let mut eose_relays: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Relays that answered this REQ: EOSE ∪ CLOSED (deduped by relay URL:
+        // NIP-42 re-authentication can emit a second EOSE per relay).
+        let mut answered_relays: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let deadline = crate::platform::timer::sleep(timeout);
         tokio::pin!(deadline);
         // Min-collect floor state. `floor_elapsed` flips once the floor
@@ -145,18 +249,18 @@ pub async fn fetch_events_quorum_multi(
             tokio::select! {
                 _ = &mut deadline => {
                     log::debug!(
-                        "fetch_events_quorum: timeout (eose {}/{target} of threshold {threshold}, {} events)",
-                        eose_relays.len(),
+                        "fetch_events_quorum: timeout (answered {}/{target} of threshold {threshold}, {} events)",
+                        answered_relays.len(),
                         events.len()
                     );
                     break;
                 }
                 _ = &mut floor_timer, if !floor_elapsed => {
                     floor_elapsed = true;
-                    if eose_relays.len() >= threshold {
+                    if answered_relays.len() >= threshold {
                         log::debug!(
                             "fetch_events_quorum: min-collect floor elapsed with quorum met ({}/{target}), {} events",
-                            eose_relays.len(),
+                            answered_relays.len(),
                             events.len()
                         );
                         break;
@@ -169,10 +273,10 @@ pub async fn fetch_events_quorum_multi(
                     // Mirrors the EOSE guard's 2s arm for the empty-result
                     // case; `floor_elapsed` keeps tiers with a longer floor
                     // (Backfill: 3s) on their own schedule.
-                    if floor_elapsed && eose_relays.len() >= threshold {
+                    if floor_elapsed && answered_relays.len() >= threshold {
                         log::debug!(
                             "fetch_events_quorum: min-collect window elapsed with quorum met ({}/{target}), {} events",
-                            eose_relays.len(),
+                            answered_relays.len(),
                             events.len()
                         );
                         break;
@@ -195,12 +299,15 @@ pub async fn fetch_events_quorum_multi(
                             }
                         }
                         Some(nostr_sdk::client::ClientNotification::Message { relay_url, message }) => {
-                            // Raw relay messages. TWO shapes matter here:
+                            // Raw relay messages. THREE shapes matter here:
                             //
                             // 1. EOSE — quorum counting (deduped by relay URL:
                             //    NIP-42 re-authentication can emit a second EOSE
                             //    per relay).
-                            // 2. `Event`-wrapped messages — the SDK only emits
+                            // 2. CLOSED — the relay refused the REQ (blocked,
+                            //    rate-limited, auth-required). It is done
+                            //    answering: count it and move on (R9).
+                            // 3. `Event`-wrapped messages — the SDK only emits
                             //    `ClientNotification::Event` the FIRST time an
                             //    event is seen; events already persisted (e.g.
                             //    by a previous `send_event`, or fetched on an
@@ -221,21 +328,51 @@ pub async fn fetch_events_quorum_multi(
                                         break;
                                     }
                                 }
-                                RelayMessage::EndOfStoredEvents(id)
-                                    if **id == sub_id
-                                        && eose_relays.insert(relay_url.to_string())
-                                        && eose_relays.len() >= threshold
-                                        && floor_elapsed
-                                        && (!events.is_empty()
-                                            || now_ms().saturating_sub(start)
-                                                >= MIN_COLLECT_SECS * 1_000) =>
+                                RelayMessage::EndOfStoredEvents(id) if **id == sub_id => {
+                                    if answered_relays.insert(relay_url.to_string())
+                                        && quorum_break(
+                                            answered_relays.len(),
+                                            target,
+                                            threshold,
+                                            floor_elapsed,
+                                            !events.is_empty(),
+                                            now_ms().saturating_sub(start),
+                                        )
+                                    {
+                                        log::debug!(
+                                            "fetch_events_quorum: quorum reached ({}/{target}), {} events",
+                                            answered_relays.len(),
+                                            events.len()
+                                        );
+                                        break;
+                                    }
+                                }
+                                RelayMessage::Closed { subscription_id, message }
+                                    if **subscription_id == sub_id =>
                                 {
-                                    log::debug!(
-                                        "fetch_events_quorum: quorum reached ({}/{target}), {} events",
-                                        eose_relays.len(),
-                                        events.len()
-                                    );
-                                    break;
+                                    if closed_completes_relay(&relay_url, &mut answered_relays) {
+                                        log::debug!(
+                                            "fetch_events_quorum: relay {relay_url} refused the REQ (\"{}\") — {}/{} answered",
+                                            message.trim(),
+                                            answered_relays.len(),
+                                            target
+                                        );
+                                    }
+                                    if quorum_break(
+                                        answered_relays.len(),
+                                        target,
+                                        threshold,
+                                        floor_elapsed,
+                                        !events.is_empty(),
+                                        now_ms().saturating_sub(start),
+                                    ) {
+                                        log::debug!(
+                                            "fetch_events_quorum: quorum reached after CLOSED ({}/{target}), {} events",
+                                            answered_relays.len(),
+                                            events.len()
+                                        );
+                                        break;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -250,6 +387,7 @@ pub async fn fetch_events_quorum_multi(
         }
         Ok(events)
     };
+    guard.disarm();
     let _ = client.unsubscribe(&sub_id).await;
     result
 }
@@ -258,6 +396,7 @@ pub async fn fetch_events_quorum_multi(
 /// non-wasm32 targets when its wasm-bindgen backend is compiled in (unit
 /// tests run the `web` feature on a host), so use std on native and the JS
 /// clock on wasm (every wasm32 build of this crate has the `web` feature).
+#[allow(clippy::disallowed_methods, reason = "the platform clock split: this branch is cfg'd out of wasm32, which reads the JS clock")]
 fn now_ms() -> u64 {
     #[cfg(target_arch = "wasm32")]
     {
@@ -751,16 +890,28 @@ pub async fn fetch_events_from_relays(
 ///
 /// This function waits for user relay lists (kind 10002) to be applied before
 /// fetching, ensuring gossip routing uses the correct relays for signed-in users.
+///
+/// Ordering (R7): the readiness wait runs BEFORE the client is acquired. A
+/// login/logout during the wait rebuilds `NOSTR_CLIENT`; reading it first
+/// would leave the fetch on the old, shut-down client.
 pub async fn fetch_events_aggregated_outbox(
     filter: Filter,
     timeout: Duration,
 ) -> std::result::Result<Vec<nostr::event::Event>, String> {
+    crate::stores::relay::wait_for_user_relays(
+        Duration::from_millis(500),
+        "fetch_events_aggregated_outbox",
+    )
+    .await;
     let client = get_client().ok_or("Client not initialized")?;
     fetch_events_aggregated_outbox_with_client(&client, filter, timeout).await
 }
 /// Internal: Fetch events using gossip with provided client (avoids re-reading NOSTR_CLIENT)
 ///
 /// Dioxus pattern: Get client once, pass same instance through all async operations.
+/// Callers hold an explicit `client`, so the readiness wait below cannot
+/// re-target it at a rebuilt client — the global wrapper
+/// ([`fetch_events_aggregated_outbox`]) performs the wait before acquisition.
 pub(crate) async fn fetch_events_aggregated_outbox_with_client(
     client: &std::sync::Arc<Client>,
     filter: Filter,
@@ -1003,9 +1154,9 @@ async fn fetch_events_from_connected_relays_inner(
 }
 
 /// Count-backfill relay budget (3c-8). The interaction-count backfill is
-/// background data — Amethyst-style it only needs to sweep the space
-/// eventually, not watch all of it at once (its per-note engagement REQs
-/// go to the author's inbox + seen-on relays; its background sweeps cap
+/// background data — it only needs to sweep the space
+/// eventually, not watch all of it at once (per-note engagement REQs
+/// go to the author's inbox + seen-on relays; background sweeps cap
 /// fan-out at `RELAYS_PER_PASS = 5`). A broadcast here sends the same
 /// filter to every connected relay (~7-8), and their EOSE pages land
 /// together: ~50/page × N relays raw parse+verify+save on the single
@@ -1779,6 +1930,262 @@ mod tests {
         assert_eq!(fetch_quorum_threshold(5), 3);
         assert_eq!(fetch_quorum_threshold(10), 5);
         assert_eq!(fetch_quorum_threshold(15), 8);
+    }
+
+    // ---- R9: quorum-EOSE termination (pure helpers) ----
+
+    mod quorum_termination {
+        use super::super::{closed_completes_relay, quorum_break, quorum_reachable};
+        use nostr::types::url::RelayUrl;
+        use std::collections::HashSet;
+
+        fn url(s: &str) -> RelayUrl {
+            RelayUrl::parse(s).unwrap()
+        }
+
+        /// (3) Zero reached relays: `fetch_quorum_threshold(0)` is 1 and no
+        /// relay exists to answer it, so the fetch can only park until the
+        /// timeout. The caller must exit instead.
+        #[test]
+        fn zero_targets_is_unreachable() {
+            assert!(!quorum_reachable(0, 0));
+            assert!(quorum_reachable(1, 0));
+            assert!(quorum_reachable(3, 2));
+            // Every reached relay answered: nothing is left to wait for.
+            assert!(!quorum_reachable(3, 3));
+            assert!(!quorum_reachable(1, 1));
+            assert!(!quorum_reachable(2, 5), "answered can only exceed target through miscounting; treated as done");
+        }
+
+        /// (2) A CLOSED completes its relay exactly once, and never
+        /// double-counts a relay that already EOSE'd (or vice versa).
+        #[test]
+        fn closed_completes_relay_once() {
+            let mut answered = HashSet::new();
+            let a = url("wss://a.example");
+            let b = url("wss://b.example");
+            assert!(closed_completes_relay(&a, &mut answered));
+            assert!(!closed_completes_relay(&a, &mut answered), "duplicate CLOSED is ignored");
+            // b EOSE'd first, then (after a NIP-42 resubscribe) CLOSED: still one.
+            assert!(answered.insert(b.to_string()));
+            assert!(!closed_completes_relay(&b, &mut answered));
+            assert_eq!(answered.len(), 2);
+        }
+
+        #[test]
+        fn break_requires_quorum_and_floor() {
+            // target 3 → threshold 2; 2s empty-result guard.
+            assert!(!quorum_break(1, 3, 2, true, false, 10_000), "quorum unmet");
+            assert!(!quorum_break(2, 3, 2, false, true, 10_000), "floor not elapsed");
+            // Quorum met, one relay still streaming: the empty guard applies.
+            assert!(!quorum_break(2, 3, 2, true, false, 1_999));
+            assert!(quorum_break(2, 3, 2, true, false, 2_000));
+            assert!(quorum_break(2, 3, 2, true, true, 0));
+        }
+
+        /// Every reached relay answered (EOSE ∪ CLOSED): nothing more can
+        /// arrive, so an empty result is final without the 2s guard.
+        #[test]
+        fn all_answered_exits_without_the_empty_guard() {
+            assert!(quorum_break(3, 3, 2, true, false, 0));
+            assert!(quorum_break(1, 1, 1, true, false, 0));
+            // A refusing relay alone is a complete answer when it was the only
+            // target — the "one relay CLOSED holds the fetch" regression.
+            assert!(quorum_break(1, 1, 1, true, false, 0));
+            // ... but the floor still applies.
+            assert!(!quorum_break(3, 3, 2, false, false, 10_000));
+        }
+
+        /// A single CLOSED among three targets does not by itself end the
+        /// fetch (threshold 2): the other two still get their chance.
+        #[test]
+        fn single_closed_does_not_end_a_three_relay_fetch() {
+            assert!(!quorum_break(1, 3, 2, true, false, 10_000));
+            // CLOSED + one EOSE = quorum.
+            assert!(quorum_break(2, 3, 2, true, false, 2_000));
+        }
+    }
+
+    // ---- R9: termination against mock relays (native-only: `local-relay`) ----
+
+    // Native-only twice over: `local-relay` is native, and the `web`
+    // feature (the host `cargo test` default) routes sleeps through
+    // wasm-bindgen imports. Runs under the desktop/mobile test targets.
+    #[cfg(all(not(target_arch = "wasm32"), not(feature = "web")))]
+    mod quorum_termination_mock {
+        use super::super::fetch_events_quorum_multi;
+        use nostr::filter::Filter;
+        use nostr_sdk::client::Client;
+        use nostr_sdk::local_relay::{
+            LocalRelay, LocalRelayBuilder, QueryPolicy, QueryPolicyResult,
+        };
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::time::Duration;
+
+        /// Answers every REQ with `CLOSED <id> "error: ..."` — the shape of a
+        /// relay refusing the subscription (blocked / rate-limited).
+        #[derive(Debug)]
+        struct RefuseAllQueries;
+
+        impl QueryPolicy for RefuseAllQueries {
+            fn admit_query<'a>(
+                &'a self,
+                _query: &'a mut Filter,
+                _addr: &'a std::net::SocketAddr,
+            ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
+                Box::pin(async {
+                    QueryPolicyResult::reject(
+                        nostr::message::MachineReadablePrefix::Error,
+                        "too many subscriptions",
+                    )
+                })
+            }
+        }
+
+        /// Never answers a REQ: the fetch parks on its deadline, which is
+        /// what a cancellation test needs.
+        #[derive(Debug)]
+        struct NeverAnswers;
+
+        impl QueryPolicy for NeverAnswers {
+            fn admit_query<'a>(
+                &'a self,
+                _query: &'a mut Filter,
+                _addr: &'a std::net::SocketAddr,
+            ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        async fn refusing_relay_client() -> Client {
+            let relay = LocalRelay::builder().query_policy(RefuseAllQueries).build();
+            relay.run().await.unwrap();
+            let client = Client::default();
+            client
+                .add_relay(relay.url().await)
+                .and_connect()
+                .await
+                .unwrap();
+            client
+        }
+
+        /// Poll the relay's live subscription count until `pred` holds (for
+        /// at most ~5s); returns whether it ever did.
+        async fn wait_subscriptions(
+            relay: &nostr_sdk::relay::Relay,
+            pred: impl Fn(usize) -> bool,
+        ) -> bool {
+            for _ in 0..250 {
+                if pred(relay.subscriptions().await.len()) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            pred(relay.subscriptions().await.len())
+        }
+
+        /// (3) A REQ that reached no relay returns immediately instead of
+        /// parking for the whole timeout on an unreachable threshold. Here the
+        /// only READ relay refuses the queue (`Banned`): the SDK still returns
+        /// `Ok` with an empty `success` set, so `target == 0`, threshold 1,
+        /// and nobody ever to answer it.
+        #[tokio::test]
+        async fn no_reached_relay_returns_empty_immediately() {
+            let relay = LocalRelay::builder().build();
+            relay.run().await.unwrap();
+            let url = relay.url().await;
+            let client = Client::default();
+            // Member of the pool (READ capability) but never operational.
+            client.add_relay(url.clone()).await.unwrap();
+            client.relays().await.get(&url).cloned().unwrap().ban();
+
+            let started = std::time::Instant::now();
+            let events = fetch_events_quorum_multi(
+                &client,
+                vec![Filter::new().kind(nostr::event::Kind::TextNote)],
+                Duration::from_secs(10),
+                10,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+            assert!(events.is_empty());
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "must not wait for the timeout ({:?})",
+                started.elapsed()
+            );
+        }
+
+        /// (2) A relay that refuses the REQ is done answering: with it as the
+        /// only target the fetch completes at once (threshold 1 is met by the
+        /// CLOSED) instead of holding until the deadline.
+        #[tokio::test]
+        async fn closed_relay_completes_the_fetch() {
+            let client = refusing_relay_client().await;
+            let started = std::time::Instant::now();
+            let events = fetch_events_quorum_multi(
+                &client,
+                vec![Filter::new().kind(nostr::event::Kind::TextNote)],
+                Duration::from_secs(10),
+                10,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+            assert!(events.is_empty());
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "CLOSED must end the fetch before the deadline ({:?})",
+                started.elapsed()
+            );
+        }
+
+        /// (1) Dropping the fetch future mid-flight closes the REQ: the SDK
+        /// side forgets the subscription (the CLOSE is what the normal path
+        /// would have sent).
+        #[tokio::test]
+        async fn dropping_the_fetch_closes_the_req() {
+            let relay = LocalRelay::builder().query_policy(NeverAnswers).build();
+            relay.run().await.unwrap();
+            let url = relay.url().await;
+            let client = Client::default();
+            client.add_relay(url.clone()).and_connect().await.unwrap();
+            let relay_handle = client.relays().await.get(&url).cloned().unwrap();
+
+            let fetch_client = client.clone();
+            let fetch = tokio::spawn(async move {
+                fetch_events_quorum_multi(
+                    &fetch_client,
+                    vec![Filter::new().kind(nostr::event::Kind::TextNote)],
+                    // Long deadline: only the cancellation below can end it.
+                    Duration::from_secs(30),
+                    10,
+                    Duration::ZERO,
+                )
+                .await
+            });
+
+            // The REQ is registered on the relay ...
+            assert!(
+                wait_subscriptions(&relay_handle, |n| n == 1).await,
+                "subscription was never registered"
+            );
+            // ... and is still open shortly before the drop (the relay never answers).
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(relay_handle.subscriptions().await.len(), 1);
+
+            fetch.abort();
+            assert!(fetch.await.is_err(), "task was cancelled");
+
+            // Drop guard fired: the CLOSE removed the subscription.
+            assert!(
+                wait_subscriptions(&relay_handle, |n| n == 0).await,
+                "REQ still open after the fetch future was dropped: {:?}",
+                relay_handle.subscriptions().await
+            );
+        }
     }
 
     mod count_backfill_targeting {

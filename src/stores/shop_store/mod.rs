@@ -232,7 +232,7 @@ fn browse_filter() -> Filter {
 ///
 /// Two concurrent fresh pulls (see `stores/relay/specialty` marketplace
 /// relays): the READ pool via `Auto` (quorum-EOSE with the Backfill
-/// min-collect floor) and the commerce relays via `Targeted` (DISCOVERY-only
+/// min-collect floor) and the commerce relays via `Targeted` (GOSSIP-only
 /// pool members; manual targets bypass capability checks and gossip, and the
 /// per-relay ExitOnOSE path is partial-safe). Union measured at ~1,431
 /// unique products vs ~843 from the generic pool alone.

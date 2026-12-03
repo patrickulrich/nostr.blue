@@ -1040,20 +1040,25 @@ pub enum AdminAction {
 #[allow(dead_code)]
 pub const PRESENCE_FRESHNESS_WINDOW_SECS: u64 = 180;
 
-/// A room is considered joinable from the feed only if it carries the
-/// minimum field set the ecosystem requires (rule 2): `room_name`,
-/// `status`, `service_url`, `endpoint_url`, with HTTPS on both URLs.
-/// Drops d-tag-only events relays sometimes leak and legacy
-/// `wss+livekit://` URLs a moq-lite client can't reach.
+/// A room is considered joinable only if it carries the minimum field set
+/// the ecosystem requires (rule 2): `room_name`, `status`, `service_url`,
+/// `endpoint_url`, with **both** URLs passing the public-media reader rule
+/// ([`crate::utils::validation::is_public_media_url`]): `https`, no
+/// embedded credentials, and a public host.
+///
+/// This is the single enforcement predicate for connecting to a room's
+/// audio service. The feed filter, the join button and speaker promotion
+/// all consult it, so a room event — which any relaying user can author —
+/// can never point the client at a plaintext endpoint or at a host on the
+/// user's own network. Drops d-tag-only events relays sometimes leak and
+/// legacy `wss+livekit://` URLs a moq-lite client can't reach.
 pub fn is_joinable(ms: &MeetingSpace) -> bool {
     !ms.room_name.is_empty()
-        && !ms.service_url.is_empty()
-        && ms.service_url.starts_with("https://")
+        && crate::utils::validation::is_public_media_url(&ms.service_url)
         && ms
             .endpoint_url
-            .as_ref()
-            .map(|u| u.starts_with("https://"))
-            .unwrap_or(false)
+            .as_deref()
+            .is_some_and(crate::utils::validation::is_public_media_url)
 }
 
 /// A "stale-live" room: status says open/private but no presence has been
@@ -1554,6 +1559,54 @@ mod tests {
         let mut ms = joinable_room();
         ms.room_name = "".into();
         assert!(!is_joinable(&ms));
+    }
+
+    #[test]
+    fn test_is_joinable_rejects_non_public_service_host() {
+        // A room event is remote-controlled: a private or loopback service
+        // URL would turn the NIP-98 auth request into a probe of the user's
+        // own network, whatever scheme it carries.
+        for url in [
+            "https://localhost:4443",
+            "https://127.0.0.1:4443",
+            "https://10.0.0.5",
+            "https://192.168.1.20:8443",
+            "https://172.16.0.1",
+            "https://169.254.169.254", // cloud metadata endpoint
+            "https://100.64.0.1",      // CGNAT
+            "https://[::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://0.0.0.0",
+        ] {
+            let mut ms = joinable_room();
+            ms.service_url = url.into();
+            assert!(!is_joinable(&ms), "{url} must not be joinable");
+        }
+    }
+
+    #[test]
+    fn test_is_joinable_rejects_non_public_endpoint_host() {
+        let mut ms = joinable_room();
+        ms.endpoint_url = Some("https://192.168.1.20:4443".into());
+        assert!(!is_joinable(&ms));
+    }
+
+    #[test]
+    fn test_is_joinable_rejects_embedded_credentials() {
+        let mut ms = joinable_room();
+        ms.service_url = "https://user:secret@auth.example.com".into();
+        assert!(!is_joinable(&ms));
+        let mut ms = joinable_room();
+        ms.endpoint_url = Some("https://user:secret@stream.example.com".into());
+        assert!(!is_joinable(&ms));
+    }
+
+    #[test]
+    fn test_is_joinable_accepts_public_hosts_with_ports() {
+        let mut ms = joinable_room();
+        ms.service_url = "https://moq-auth.example.com:8443".into();
+        ms.endpoint_url = Some("https://moq.example.com:4443".into());
+        assert!(is_joinable(&ms));
     }
 
     #[test]

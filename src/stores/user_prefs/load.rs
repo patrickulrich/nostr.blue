@@ -244,6 +244,9 @@ pub async fn load_mostro_prefs() -> Result<Option<MostroPrefsBlob>, String> {
     if !crate::stores::auth_store::is_authenticated() {
         return Ok(None);
     }
+    // A fetch that completes after logout must not apply to the next
+    // session's signals.
+    let generation = crate::stores::auth_store::session_generation();
     let client = match crate::stores::nostr_client::get_client() {
         Some(c) => c,
         None => return Ok(None),
@@ -279,6 +282,10 @@ pub async fn load_mostro_prefs() -> Result<Option<MostroPrefsBlob>, String> {
 
     let event =
         match fetch::fetch_newest_with_quorum(&client, filter, Duration::from_secs(10)).await {
+            Ok(Some(_e)) if !crate::stores::auth_store::session_current(generation) => {
+                log::info!("load_mostro_prefs: session changed during fetch, not applying");
+                return Ok(None);
+            }
             Ok(Some(e)) => e,
             Ok(None) => {
                 *MOSTRO_PREFS_LOAD_STATE.write() = if !*USER_RELAYS_APPLIED.peek() {
@@ -308,6 +315,10 @@ pub async fn load_mostro_prefs() -> Result<Option<MostroPrefsBlob>, String> {
     let blob: MostroPrefsBlob = encrypt::decrypt_from_self_mostro(&event.content)
         .map_err(|e| format!("Mostro blob decrypt: {e}"))?;
 
+    if !crate::stores::auth_store::session_current(generation) {
+        log::info!("load_mostro_prefs: session changed during decrypt, not applying");
+        return Ok(None);
+    }
     apply_mostro_blob_to_signals(&blob);
 
     // Cache.

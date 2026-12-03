@@ -19,9 +19,31 @@ window.nostrBlueDrive = {
   BACKUP_PREFIX: "nostrblue_backup_",
   BACKUP_SUFFIX: ".bin",
   GIS_URL: "https://accounts.google.com/gsi/client",
+  // Hosts allowed to receive the resumable-upload PUT. The session URI
+  // arrives in a response `Location` header, so it is validated against this
+  // list before the (encrypted) backup body is sent anywhere.
+  UPLOAD_HOSTS: ["www.googleapis.com"],
+  UPLOAD_HOST_SUFFIX: ".googleusercontent.com",
 
   tokenClient: null,
   _gisLoaded: false,
+
+  // True only for an https URL on an allowlisted Google host, with no
+  // embedded credentials and no port other than the default.
+  _isAllowedUploadUrl(rawUrl) {
+    let u;
+    try {
+      u = new URL(rawUrl);
+    } catch (_) {
+      return false;
+    }
+    if (u.protocol !== "https:") return false;
+    if (u.username || u.password) return false;
+    if (u.port && u.port !== "443") return false;
+    const host = u.hostname;
+    if (this.UPLOAD_HOSTS.includes(host)) return true;
+    return host.endsWith(this.UPLOAD_HOST_SUFFIX);
+  },
 
   async _loadGIS() {
     if (this._gisLoaded) return;
@@ -69,6 +91,12 @@ window.nostrBlueDrive = {
     if (!resp.ok) throw new Error("Failed to get token info");
     const info = await resp.json();
     if (!info.sub) throw new Error("No sub claim in token info");
+    // The token must have been issued to THIS app's OAuth client. Without
+    // the audience check, any Google-issued access token that reaches this
+    // code would be accepted and its `sub` bound to our backup namespace.
+    if (info.aud !== this.CLIENT_ID) {
+      throw new Error("Token was not issued to this app's OAuth client");
+    }
     return { sub: info.sub, accessToken: accessToken };
   },
 
@@ -123,6 +151,11 @@ window.nostrBlueDrive = {
     if (!uploadUrl) {
       throw new Error("Drive upload init returned no Location header");
     }
+    // The session URI is server-supplied; never PUT the backup body to a
+    // host outside the Google allowlist.
+    if (!this._isAllowedUploadUrl(uploadUrl)) {
+      throw new Error("Drive upload session URL is not on an allowed Google host");
+    }
 
     // Step 2: Upload content to the resumable URL
     const resp = await fetch(uploadUrl, {
@@ -147,7 +180,9 @@ window.nostrBlueDrive = {
   },
 
   async download(accessToken, fileId) {
-    const url = `${this.DRIVE_FILES_URL}/${fileId}?alt=media`;
+    // `fileId` reaches a URL path: encode it so a crafted id cannot alter
+    // the path or inject query parameters.
+    const url = `${this.DRIVE_FILES_URL}/${encodeURIComponent(fileId)}?alt=media`;
     const resp = await fetch(url, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
@@ -160,7 +195,7 @@ window.nostrBlueDrive = {
   },
 
   async _rawDelete(accessToken, fileId) {
-    const url = `${this.DRIVE_FILES_URL}/${fileId}`;
+    const url = `${this.DRIVE_FILES_URL}/${encodeURIComponent(fileId)}`;
     const resp = await fetch(url, {
       method: "DELETE",
       headers: { Authorization: `Bearer ${accessToken}` },

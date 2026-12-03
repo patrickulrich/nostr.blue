@@ -98,23 +98,42 @@ pub fn NoteCard(
         author_pubkey_like.clone(),
         precomputed_counts.as_ref(),
     );
-    let mut author_metadata = use_signal(|| None::<nostr::nips::nip01::Metadata>);
-    let mut reposter_metadata = use_signal(|| None::<nostr::nips::nip01::Metadata>);
+    // Author + reposter metadata.
+    //
+    // Both signals are *seeded* from PROFILE_CACHE at mount — an untracked
+    // peek inside the signal initializer, so the first paint already carries
+    // cached metadata and nothing is written during render — and updated by
+    // the effects below when the cache content changes. The effects, not
+    // this card body, subscribe to `PROFILE_CACHE_VERSION`: a body-level
+    // read re-ran every mounted card on every profile insert, and the old
+    // `use_memo` closures additionally called `author_metadata.set` /
+    // `queue_profile_request` (itself a signal write) during render.
+    let author_pk_for_seed = event.pubkey;
+    let mut author_metadata = use_signal(move || {
+        crate::stores::profiles::get_profile(&author_pk_for_seed.to_string())
+    });
+    let repost_info_for_seed = repost_info;
+    let mut reposter_metadata = use_signal(move || {
+        repost_info_for_seed
+            .and_then(|(pk, _)| crate::stores::profiles::get_profile(&pk.to_string()))
+    });
 
-    // Author metadata: derived from PROFILE_CACHE, re-evaluated on either a
-    // cache version bump or a pubkey change. If the profile is missing,
-    // enqueue it for the app-shell batch drain (single REQ for the whole
-    // batch instead of N per-card REQs). The version is read into a local
-    // *before* `use_memo` so the `ReadRef` is dropped at the end of the
-    // `let` line — otherwise it would still be alive when the memo polls
-    // the closure synchronously, and the inner `queue_profile_request` ->
-    // `bump_cache_version` -> `with_mut` would panic with `AlreadyBorrowed`.
-    let author_version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
-    let _ = use_memo(use_reactive(
-        (&author_version, &author_pubkey_for_fetch),
-        move |(_v, pk): (u64, String)| {
+    // Author metadata: re-run on a cache version bump or a pubkey change. If
+    // the profile is missing, enqueue it for the app-shell batch drain
+    // (single REQ for the whole batch instead of N per-card REQs). The
+    // version is read *inside* the effect — only the effect re-runs on a
+    // bump — and its guard is dropped at the end of the `let` line, before
+    // `queue_profile_request` -> `bump_cache_version` -> `with_mut` could
+    // alias it. The metadata write is equality-guarded: every bump used to
+    // re-render the card body for an identical profile.
+    use_effect(use_reactive(
+        &author_pubkey_for_fetch,
+        move |pk: String| {
+            let _version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
             if let Some(p) = crate::stores::profiles::get_profile(&pk) {
-                author_metadata.set(Some(p.clone()));
+                if *author_metadata.peek() != Some(p.clone()) {
+                    author_metadata.set(Some(p.clone()));
+                }
                 // A sparse cached entry (no renderable identity) renders
                 // as-is but still enqueues a background refresh; the
                 // queue's dedup and exhaustion guards keep this cheap.
@@ -129,16 +148,21 @@ pub fn NoteCard(
 
     // Reposter metadata: same pattern, conditional on `repost_info` being set.
     let reposter_pk = repost_info.as_ref().map(|(pk, _)| pk.to_string());
-    let reposter_version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
-    let _ = use_memo(use_reactive(
-        (&reposter_version, &reposter_pk),
-        move |(_v, pk_opt): (u64, Option<String>)| {
+    use_effect(use_reactive(
+        &reposter_pk,
+        move |pk_opt: Option<String>| {
+            let _version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
             let Some(pk) = pk_opt else {
-                reposter_metadata.set(None);
+                let had_metadata = reposter_metadata.peek().is_some();
+                if had_metadata {
+                    reposter_metadata.set(None);
+                }
                 return;
             };
             if let Some(p) = crate::stores::profiles::get_profile(&pk) {
-                reposter_metadata.set(Some(p.clone()));
+                if *reposter_metadata.peek() != Some(p.clone()) {
+                    reposter_metadata.set(Some(p.clone()));
+                }
                 // Sparse cached entries still enqueue a background refresh
                 // (queue dedup + exhaustion guard this).
                 if !crate::stores::profiles::metadata_has_identity(&p) {
@@ -156,29 +180,26 @@ pub fn NoteCard(
     // loaded through the app-shell drain, instead of each MentionRenderer
     // firing its own individual `fetch_profile` (N+1 problem). The batch
     // collects the standard mention set for the queue.
-    // The author is already handled by the memo above; the HashSet dedup in
+    // The author is already handled by the effect above; the HashSet dedup in
     // `queue_profile_request` prevents double-enqueuing.
-    let mention_version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
     let event_for_extract = event.clone();
-    let _ = use_memo(use_reactive(
-        &mention_version,
-        move |_v: u64| {
-            for pk in
-                crate::utils::profile_prefetch::extract_all_pubkeys_from_event(&event_for_extract)
-            {
-                match crate::stores::profiles::get_profile(&pk) {
-                    Some(p) => {
-                        // Sparse cached entries still enqueue a background
-                        // refresh (queue dedup + exhaustion guard this).
-                        if !crate::stores::profiles::metadata_has_identity(&p) {
-                            crate::stores::profiles::queue_profile_request(pk);
-                        }
+    use_effect(move || {
+        let _version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
+        for pk in
+            crate::utils::profile_prefetch::extract_all_pubkeys_from_event(&event_for_extract)
+        {
+            match crate::stores::profiles::get_profile(&pk) {
+                Some(p) => {
+                    // Sparse cached entries still enqueue a background
+                    // refresh (queue dedup + exhaustion guard this).
+                    if !crate::stores::profiles::metadata_has_identity(&p) {
+                        crate::stores::profiles::queue_profile_request(pk);
                     }
-                    None => crate::stores::profiles::queue_profile_request(pk),
                 }
+                None => crate::stores::profiles::queue_profile_request(pk),
             }
-        },
-    ));
+        }
+    });
     // Count propagation, two paths:
     //
     // * `counts_signal` (large feed lists): a `NoteCountsSync` leaf below
@@ -683,6 +704,91 @@ pub fn NoteCard(
         }
     }
 }
+/// The card-local values [`NoteCountsSync`] copies a counts row into.
+#[derive(Debug, Default, PartialEq)]
+struct LocalCounts {
+    replies: usize,
+    reposts: usize,
+    zap_amount_sats: u64,
+    is_reposted: bool,
+    user_repost_id: Option<String>,
+    is_zapped: bool,
+}
+
+/// One equality-guarded write planned for the card's local signals.
+#[derive(Debug, PartialEq)]
+enum CountWrite {
+    Reply(usize),
+    Repost(usize),
+    Zap(u64),
+    Reposted(bool),
+    RepostId(Option<String>),
+    Zapped(bool),
+}
+
+/// Diff the fetched row — or the zero-fallback when neither the counts map
+/// nor the global cache holds this event — against the card's current
+/// values, and return only the writes that change something.
+///
+/// Every write is guarded because a signal write marks all subscribers dirty
+/// even for an identical value, and this leaf runs for every mounted card on
+/// every counts-map write: unguarded, each flush re-rendered the action row
+/// of every card whose row had not moved.
+///
+/// The fallback keeps the optimistic repost state while it is live
+/// (`user_repost_id` is the undo handle — that branch runs routinely during
+/// scrolling and losing the handle breaks undo-repost, R2 review).
+fn plan_count_writes(
+    current: &LocalCounts,
+    fetched: Option<&InteractionCounts>,
+) -> Vec<CountWrite> {
+    let mut writes = Vec::with_capacity(6);
+    match fetched {
+        Some(c) => {
+            if current.replies != c.replies {
+                writes.push(CountWrite::Reply(c.replies));
+            }
+            if current.reposts != c.reposts {
+                writes.push(CountWrite::Repost(c.reposts));
+            }
+            if current.zap_amount_sats != c.zap_amount_sats {
+                writes.push(CountWrite::Zap(c.zap_amount_sats));
+            }
+            let reposted = c.user_reposted.unwrap_or(false);
+            if current.is_reposted != reposted {
+                writes.push(CountWrite::Reposted(reposted));
+            }
+            if current.user_repost_id != c.user_repost_id {
+                writes.push(CountWrite::RepostId(c.user_repost_id.clone()));
+            }
+            let zapped = c.user_zapped.unwrap_or(false);
+            if current.is_zapped != zapped {
+                writes.push(CountWrite::Zapped(zapped));
+            }
+        }
+        None => {
+            if current.replies != 0 {
+                writes.push(CountWrite::Reply(0));
+            }
+            if current.zap_amount_sats != 0 {
+                writes.push(CountWrite::Zap(0));
+            }
+            if current.is_zapped {
+                writes.push(CountWrite::Zapped(false));
+            }
+            if current.user_repost_id.is_none() {
+                if current.reposts != 0 {
+                    writes.push(CountWrite::Repost(0));
+                }
+                if current.is_reposted {
+                    writes.push(CountWrite::Reposted(false));
+                }
+            }
+        }
+    }
+    writes
+}
+
 /// Invisible leaf owning count propagation for signal-fed cards (R3a).
 ///
 /// Reads the feed's counts map *in its own scope* and copies this event's
@@ -695,6 +801,11 @@ pub fn NoteCard(
 /// so cards paint instant local counts before the batch lands — mirroring
 /// the old card-scope fallback effect. Dynamic effect subscriptions mean
 /// the global cache is only subscribed while the fallback path is taken.
+///
+/// Every signal write is equality-guarded via [`plan_count_writes`]: this
+/// leaf re-runs for every card on every counts-map write, and an
+/// unconditional `set` re-renders the action row even when the row is
+/// unchanged.
 #[component]
 fn NoteCountsSync(
     event_id: String,
@@ -724,13 +835,27 @@ fn NoteCountsSync(
             .get(&event_id)
             .cloned()
             .or_else(|| get_global_interaction(&event_id));
-        if let Some(c) = fetched {
-            reply_count.set(c.replies);
-            repost_count.set(c.reposts);
-            zap_amount_sats.set(c.zap_amount_sats);
-            is_reposted.set(c.user_reposted.unwrap_or(false));
-            user_repost_id.set(c.user_repost_id.clone());
-            is_zapped.set(c.user_zapped.unwrap_or(false));
+        // Untracked peeks: the local signals are compared, not subscribed —
+        // reading them here would widen the effect's dependency set.
+        let current = LocalCounts {
+            replies: *reply_count.peek(),
+            reposts: *repost_count.peek(),
+            zap_amount_sats: *zap_amount_sats.peek(),
+            is_reposted: *is_reposted.peek(),
+            user_repost_id: user_repost_id.peek().clone(),
+            is_zapped: *is_zapped.peek(),
+        };
+        for write in plan_count_writes(&current, fetched.as_ref()) {
+            match write {
+                CountWrite::Reply(v) => reply_count.set(v),
+                CountWrite::Repost(v) => repost_count.set(v),
+                CountWrite::Zap(v) => zap_amount_sats.set(v),
+                CountWrite::Reposted(v) => is_reposted.set(v),
+                CountWrite::RepostId(v) => user_repost_id.set(v),
+                CountWrite::Zapped(v) => is_zapped.set(v),
+            }
+        }
+        if let Some(c) = &fetched {
             // Mirror `use_reaction`'s seed merge semantics: counts only
             // ever raise the optimistic like count; liked/reaction state
             // applies when the batch actually checked it.
@@ -739,28 +864,14 @@ fn NoteCountsSync(
                 like_count.set(c.likes);
             }
             if let Some(liked) = c.user_liked {
-                is_liked.set(liked);
+                if *is_liked.peek() != liked {
+                    is_liked.set(liked);
+                }
             }
-            if let Some(emoji) = reaction_emoji_from_counts(&c) {
-                user_reaction.set(Some(emoji));
-            }
-        } else {
-            reply_count.set(0);
-            zap_amount_sats.set(0);
-            is_zapped.set(false);
-            // Spare the optimistic repost state while it is live:
-            // `user_repost_id` is the undo handle — this branch runs
-            // routinely during scrolling (ids absent from both the map
-            // and the cache while OTHER ids' flushes extend the map;
-            // viewport batches ≥ LARGE_INTERACTION_BATCH_SKIP skip
-            // enqueue entirely), and losing the handle breaks
-            // undo-repost. Same sparing rule as `is_liked`/`like_count`
-            // above (R2 review). Untracked peek: do not widen the
-            // effect's dependency set.
-            if user_repost_id.peek().is_none() {
-                repost_count.set(0);
-                is_reposted.set(false);
-                user_repost_id.set(None);
+            if let Some(emoji) = reaction_emoji_from_counts(c) {
+                if user_reaction.peek().as_ref() != Some(&emoji) {
+                    user_reaction.set(Some(emoji));
+                }
             }
         }
     });
@@ -1091,5 +1202,120 @@ pub fn NoteCardSkeleton() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod count_sync_tests {
+    use super::*;
+
+    fn row(replies: usize, reposts: usize, zaps: u64) -> InteractionCounts {
+        InteractionCounts {
+            replies,
+            reposts,
+            zap_amount_sats: zaps,
+            ..InteractionCounts::default()
+        }
+    }
+
+    /// A row identical to the card's values plans no write at all — the
+    /// case for every card whose row did not move when the counts map is
+    /// extended for other ids.
+    #[test]
+    fn unchanged_row_plans_no_writes() {
+        let c = row(3, 1, 21);
+        let current = LocalCounts {
+            replies: 3,
+            reposts: 1,
+            zap_amount_sats: 21,
+            ..LocalCounts::default()
+        };
+        assert!(plan_count_writes(&current, Some(&c)).is_empty());
+    }
+
+    /// Only the fields that moved are written.
+    #[test]
+    fn changed_row_plans_only_the_changed_fields() {
+        let mut c = row(3, 1, 21);
+        c.user_reposted = Some(true);
+        c.user_repost_id = Some("repost-id".to_string());
+        c.user_zapped = Some(true);
+        let current = LocalCounts {
+            replies: 3,
+            reposts: 1,
+            zap_amount_sats: 21,
+            ..LocalCounts::default()
+        };
+        assert_eq!(
+            plan_count_writes(&current, Some(&c)),
+            vec![
+                CountWrite::Reposted(true),
+                CountWrite::RepostId(Some("repost-id".to_string())),
+                CountWrite::Zapped(true),
+            ]
+        );
+    }
+
+    /// An unchecked user flag (`None`) reads as `false` — a write only when
+    /// the card currently holds `true`.
+    #[test]
+    fn unchecked_user_flags_read_as_false() {
+        let c = row(0, 0, 0);
+        let current = LocalCounts {
+            is_reposted: true,
+            is_zapped: true,
+            user_repost_id: Some("stale".to_string()),
+            ..LocalCounts::default()
+        };
+        assert_eq!(
+            plan_count_writes(&current, Some(&c)),
+            vec![
+                CountWrite::Reposted(false),
+                CountWrite::RepostId(None),
+                CountWrite::Zapped(false),
+            ]
+        );
+    }
+
+    /// The zero-fallback is a no-op on an already-zero card.
+    #[test]
+    fn fallback_on_a_zero_card_plans_no_writes() {
+        assert!(plan_count_writes(&LocalCounts::default(), None).is_empty());
+    }
+
+    /// The zero-fallback zeroes the counts but spares a live optimistic
+    /// repost (the `user_repost_id` undo handle and its flags).
+    #[test]
+    fn fallback_spares_a_live_optimistic_repost() {
+        let current = LocalCounts {
+            replies: 2,
+            reposts: 5,
+            zap_amount_sats: 9,
+            is_reposted: true,
+            user_repost_id: Some("undo-handle".to_string()),
+            is_zapped: true,
+        };
+        assert_eq!(
+            plan_count_writes(&current, None),
+            vec![
+                CountWrite::Reply(0),
+                CountWrite::Zap(0),
+                CountWrite::Zapped(false),
+            ]
+        );
+    }
+
+    /// Without a live handle the fallback also resets the repost fields.
+    #[test]
+    fn fallback_resets_an_idle_repost_state() {
+        let current = LocalCounts {
+            reposts: 5,
+            is_reposted: true,
+            ..LocalCounts::default()
+        };
+        assert_eq!(
+            plan_count_writes(&current, None),
+            vec![CountWrite::Repost(0), CountWrite::Reposted(false)]
+        );
     }
 }

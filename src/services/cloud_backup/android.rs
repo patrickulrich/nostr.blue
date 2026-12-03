@@ -19,7 +19,7 @@ fn call_drive(method: &str, arg1: Option<&str>, arg2: Option<&str>) -> Result<St
     let class = crate::platform::mobile::find_app_class(
         &mut env,
         &context,
-        "dev/dioxus/main/MainActivity",
+        "dev.dioxus.main.MainActivity",
     )
     .ok_or("Failed to find MainActivity class for cloud backup")?;
 
@@ -104,7 +104,10 @@ pub fn google_sign_in() -> Result<GoogleAuthResult, String> {
         .ok_or("Missing accessToken in sign-in result")?
         .to_string();
 
-    Ok(GoogleAuthResult { sub, access_token })
+    Ok(GoogleAuthResult {
+        sub,
+        access_token: crate::utils::zeroize_string::ZeroizeString(access_token),
+    })
 }
 
 pub fn list_backups(access_token: &str) -> Result<Vec<(String, String)>, String> {

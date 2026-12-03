@@ -192,25 +192,26 @@ pub fn use_group_subscription(
 
     use_drop(move || {
         cancelled_drop.store(true, Ordering::Relaxed);
-        if let Some(old) = sub_state() {
-            if let Ok(s) = Arc::try_unwrap(old) {
-                if let Some(handle) = s.handle {
-                    spawn(async move {
-                        handle.unregister().await;
-                    });
-                } else {
-                    spawn(async move {
-                        let _ = s.client.unsubscribe(&s.sub_id).await;
-                    });
-                }
-            } else if let Some(old) = sub_state() {
-                spawn(async move {
-                    let _ = old.client.unsubscribe(&old.sub_id).await;
-                });
-            }
-        }
+        // Take the state out of the signal first (see use_relay_subscription)
+        // and run the cleanup on the root scope: a task spawned on the
+        // component's own scope inside `use_drop` is never polled.
+        let old = sub_state.try_write().ok().and_then(|mut w| w.take());
         let url = relay_url_drop;
-        spawn(async move {
+        crate::platform::spawn::spawn_forever_catch_unwind("group_sub_cleanup", async move {
+            if let Some(old) = old {
+                match Arc::try_unwrap(old) {
+                    Ok(s) => {
+                        if let Some(handle) = s.handle {
+                            handle.unregister().await;
+                        } else {
+                            let _ = s.client.unsubscribe(&s.sub_id).await;
+                        }
+                    }
+                    Err(still_shared) => {
+                        let _ = still_shared.client.unsubscribe(&still_shared.sub_id).await;
+                    }
+                }
+            }
             if let Some(client) = crate::stores::nostr_client::get_client() {
                 let _ = client.remove_relay(&url).force().await;
             }

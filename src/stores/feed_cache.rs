@@ -20,9 +20,7 @@
 //! feed_cache::run_eviction_if_needed().await?;
 //! ```
 #[cfg(feature = "web")]
-use super::feed_cache_db::{
-    CachedFeedItem, CachedFeedItemType, FeedCacheDb, FeedCacheMetadata, LruEntry,
-};
+use super::feed_cache_db::{CachedFeedItem, CachedFeedItemType, FeedCacheDb, FeedCacheMetadata};
 use crate::utils::FeedItem;
 #[cfg(feature = "web")]
 use nostr::event::Event;
@@ -155,11 +153,6 @@ pub fn merge_feed_items(cached: Vec<FeedItem>, network: Vec<FeedItem>) -> Vec<Fe
 pub async fn run_eviction_if_needed() -> Result<usize, String> {
     Ok(0)
 }
-#[cfg(not(feature = "web"))]
-#[allow(dead_code)]
-pub async fn touch_items(_event_ids: &[String]) -> Result<(), String> {
-    Ok(())
-}
 #[cfg(feature = "web")]
 static FEED_CACHE_DB: OnceLock<FeedCacheDb> = OnceLock::new();
 /// Initialize the feed cache database
@@ -266,12 +259,15 @@ pub async fn load_cached_feed(key: &FeedCacheKey, limit: usize) -> Result<Vec<Fe
         feed_items.push(feed_item);
     }
     feed_items.sort_by_key(|item| std::cmp::Reverse(item.sort_timestamp()));
-    let now = current_timestamp();
-    for item in &feed_items {
-        let event_id = item.event().id.to_string();
-        let _ = db
-            .put_lru_entry(&event_id, &LruEntry { last_access: now })
-            .await;
+    // One transaction for the whole page's LRU touches. This used to be a
+    // per-item `put_lru_entry` — up to `limit` sequential transactions, each
+    // with its own commit latency, on the instant-display path.
+    let touched: Vec<String> = feed_items
+        .iter()
+        .map(|item| item.event().id.to_string())
+        .collect();
+    if let Err(e) = db.put_lru_entries(&touched, current_timestamp()).await {
+        log::warn!("Feed cache: failed to touch {} LRU entries: {}", touched.len(), e);
     }
     log::info!(
         "Loaded {} items from cache for {}",
@@ -431,13 +427,15 @@ pub async fn run_eviction_if_needed() -> Result<usize, String> {
         } else {
             eviction_candidates
         };
-    let mut evicted = 0;
-    let mut evicted_ids: Vec<String> = Vec::new();
-    for (event_id, _) in eviction_candidates {
-        db.delete_feed_item(&event_id).await?;
-        db.delete_lru_entry(&event_id).await?;
-        evicted_ids.push(event_id);
-        evicted += 1;
+    // One transaction removes the batch from both stores. The per-item
+    // loop opened two transactions per evicted item.
+    let evicted_ids: Vec<String> = eviction_candidates
+        .iter()
+        .map(|(event_id, _)| event_id.clone())
+        .collect();
+    let evicted = evicted_ids.len();
+    if evicted > 0 {
+        db.delete_feed_items(&evicted_ids).await?;
     }
     if !evicted_ids.is_empty() {
         if let Ok(all_metadata) = db.get_all_feed_metadata().await {
@@ -452,22 +450,6 @@ pub async fn run_eviction_if_needed() -> Result<usize, String> {
     }
     log::info!("Evicted {} items from feed cache", evicted);
     Ok(evicted)
-}
-/// Update LRU timestamps for displayed items
-#[cfg(feature = "web")]
-#[allow(dead_code)]
-pub async fn touch_items(event_ids: &[String]) -> Result<(), String> {
-    let db = match get_db() {
-        Some(db) => db,
-        None => return Ok(()),
-    };
-    let now = current_timestamp();
-    for event_id in event_ids {
-        let _ = db
-            .put_lru_entry(event_id, &LruEntry { last_access: now })
-            .await;
-    }
-    Ok(())
 }
 #[cfg(feature = "web")]
 fn current_timestamp() -> u64 {

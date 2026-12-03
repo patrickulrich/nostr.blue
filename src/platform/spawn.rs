@@ -3,7 +3,11 @@
 //! On web, uses `wasm_bindgen_futures::spawn_local`.
 //! On native (desktop/mobile), uses `tokio::spawn`.
 //!
-//! Prefer `dioxus::prelude::spawn` when inside a Dioxus component context.
+//! Prefer `dioxus::prelude::spawn` when inside a Dioxus component context —
+//! but NEVER inside `use_drop`: the task is bound to the component's scope,
+//! which is being torn down, so it is dropped before it is ever polled and
+//! the cleanup silently never runs. Use `spawn_forever_catch_unwind` there
+//! (root scope).
 //! Use this for fire-and-forget tasks outside of component scope.
 
 #[cfg(all(feature = "web", feature = "native"))]

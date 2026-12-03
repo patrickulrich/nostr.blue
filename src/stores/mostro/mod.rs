@@ -179,6 +179,9 @@ pub fn reset_all() {
 }
 
 pub async fn reset_all_with_publish() -> Result<(), String> {
+    // The trade/dispute monitors hold dispatcher subscriptions bound to the
+    // node and session being reset; drop them so no stale session leaks.
+    client::unregister_monitors().await;
     node_config::clear_config().await?;
     keys::reset();
     trade_store::clear_all();

@@ -3,7 +3,7 @@
 //! Functions for publishing media content (NIP-68, NIP-71, NIP-A0).
 use super::fetching::get_client;
 use super::signals::HAS_SIGNER;
-use super::types::{detect_mime_type, PublishResult};
+use super::types::{detect_mime_type, detect_video_mime_type, PublishResult};
 use crate::utils::video_kinds::{VIDEO_HORIZONTAL_ADDR, VIDEO_VERTICAL_ADDR};
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
@@ -175,6 +175,190 @@ pub async fn publish_picture(
     publish_picture_tracked(title, caption, image_urls, hashtags, location)
         .await
         .map(|result| result.event_id)
+}
+
+/// Publish a story (see public/docs/stories.md): a kind 20 picture or kind 22 short video
+/// that carries the story labels, a NIP-40 expiration 24 hours out, and
+/// the text stickers as `story-text` tags (their hashtags also travel as
+/// `t` tags, so stories surface in hashtag searches like any other post).
+///
+/// `is_video` is the uploader's knowledge of the file — Blossom URLs carry
+/// no extension, so the kind cannot always be derived from the URL. `dim`
+/// is the media's pixel size as the composer measured it; it is written
+/// when the upload registry does not already know it.
+pub async fn publish_story_tracked(
+    caption: String,
+    media_url: String,
+    is_video: bool,
+    dim: Option<(u32, u32)>,
+    overlays: Vec<crate::utils::stories::StoryText>,
+) -> std::result::Result<PublishResult, String> {
+    use crate::stores::media::imeta;
+    use crate::utils::stories as wire;
+    let _client = get_client().ok_or("Client not initialized")?;
+    if !*HAS_SIGNER.read() {
+        return Err("No signer attached. Cannot publish events.".to_string());
+    }
+    let media_url = media_url.trim().to_string();
+    if media_url.is_empty() {
+        return Err("A picture or video is required".to_string());
+    }
+    Url::parse(&media_url).map_err(|e| format!("Invalid media URL '{media_url}': {e}"))?;
+    log::info!("Publishing story ({} media)", if is_video { "video" } else { "picture" });
+
+    // Read the upload's descriptor without draining it: a dismissed signer
+    // prompt must not lose the registry entry.
+    let imeta_fields = imeta::peek_imeta_fields_for(&media_url);
+    let mime = imeta_fields.as_deref().and_then(|fields| {
+        fields
+            .iter()
+            .find_map(|f| f.strip_prefix("m "))
+            .map(str::to_string)
+    });
+
+    let now = crate::platform::timestamp::now_secs();
+    let tags = story_tags(
+        &caption,
+        &media_url,
+        imeta_fields,
+        mime.as_deref(),
+        dim,
+        is_video,
+        &overlays,
+        now,
+    );
+
+    let builder =
+        nostr::event::EventBuilder::new(wire::story_kind(is_video), caption.clone())
+            .tags(tags);
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign story: {e}"))?;
+    let event_id = event.id.to_hex();
+    log::info!("Story '{}' queued", story_title(&caption));
+    let queue_id = crate::stores::publish_queue::enqueue(
+        event.clone(),
+        crate::stores::publish_queue::types::QueueEventType::Media,
+        None,
+        std::collections::HashMap::new(),
+    )
+    .await;
+    // Enqueued: now drain the registry entry. Should it carry a field the
+    // event lacks, say so — the event is not rewritten.
+    if let Some(tag) = imeta::take_imeta_tags_for(&media_url).into_iter().next() {
+        let event_has = |field: &str| {
+            event
+                .tags
+                .iter()
+                .filter(|t| t.kind() == "imeta")
+                .any(|t| t.as_slice().iter().skip(1).any(|x| x == field))
+        };
+        for field in tag.iter().skip(1) {
+            if !event_has(field) {
+                log::info!("Story imeta: registry field '{field}' is not in the enqueued event");
+            }
+        }
+    }
+    let result = PublishResult::queued_with_event(queue_id, event);
+    log::info!("Story published: {event_id}");
+    Ok(result)
+}
+
+/// The tags of a story event. Pure — built from its inputs alone, so it is
+/// testable without a client or a signer.
+///
+/// `imeta_fields` are the upload registry's descriptor fields (`url …`
+/// first, no leading `imeta`); `None` falls back to `url` alone. `m` is
+/// always written for video: the given mime, else the URL extension, else
+/// `video/mp4`; pictures get the given mime or the extension-derived type.
+/// `dim` and `x` are added when known and not already present; with no
+/// registry fields `x` comes from the URL (BUD-08 content addressing).
+#[allow(clippy::too_many_arguments)]
+pub fn story_tags(
+    caption: &str,
+    media_url: &str,
+    imeta_fields: Option<Vec<String>>,
+    mime: Option<&str>,
+    dim: Option<(u32, u32)>,
+    is_video: bool,
+    overlays: &[crate::utils::stories::StoryText],
+    now: u64,
+) -> Vec<Tag> {
+    use crate::utils::stories as wire;
+    fn has(fields: &[String], key: &str) -> bool {
+        fields.iter().any(|f| f.starts_with(&format!("{key} ")))
+    }
+    let mut fields = imeta_fields.unwrap_or_else(|| vec![format!("url {media_url}")]);
+    if !has(&fields, "m") {
+        let m = mime
+            .map(str::to_string)
+            .or_else(|| {
+                if is_video {
+                    detect_video_mime_type(media_url)
+                } else {
+                    detect_mime_type(media_url)
+                }
+            })
+            .or_else(|| is_video.then(|| "video/mp4".to_string()));
+        if let Some(m) = m {
+            fields.push(format!("m {m}"));
+        }
+    }
+    if let Some((w, h)) = dim {
+        if !has(&fields, "dim") {
+            fields.push(format!("dim {w}x{h}"));
+        }
+    }
+    if !has(&fields, "x") {
+        if let Some(hash) = nostr_blossom::bud03::extract_sha256(media_url) {
+            fields.push(format!("x {hash}"));
+        }
+    }
+
+    let alt = if is_video { "24-hour story video" } else { "24-hour story photo" };
+    let mut tags: Vec<Tag> = vec![
+        Tag::custom("title", vec![story_title(caption)]),
+        Tag::custom("imeta", fields),
+    ];
+    tags.extend(wire::label_tags());
+    // The stickers that travel: at most eight, and their hashtags are the
+    // only sticker hashtags published — a `t` tag for text nobody can see
+    // would be a dangling one.
+    let carried: Vec<&crate::utils::stories::StoryText> =
+        overlays.iter().take(wire::STORY_TEXT_MAX_COUNT).collect();
+    for overlay in &carried {
+        tags.push(overlay.to_tag());
+    }
+    let mut texts: Vec<&str> = vec![caption];
+    texts.extend(carried.iter().map(|o| o.text.as_str()));
+    for hashtag in wire::extract_hashtags(&texts) {
+        tags.push(Tag::hashtag(hashtag));
+    }
+    tags.push(Tag::custom("alt", vec![alt.to_string()]));
+    tags.push(Tag::expiration(Timestamp::from(
+        now.saturating_add(wire::STORY_WINDOW_SECS),
+    )));
+    tags
+}
+
+/// Short title for a story: the first line of the caption without its
+/// hashtags, capped, with a plain fallback.
+fn story_title(caption: &str) -> String {
+    for line in caption.lines() {
+        let cleaned: String = line
+            .split_whitespace()
+            .filter(|word| !word.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !cleaned.is_empty() {
+            return if cleaned.chars().count() > 80 {
+                format!("{}…", cleaned.chars().take(79).collect::<String>())
+            } else {
+                cleaned
+            };
+        }
+    }
+    "Story".to_string()
 }
 /// Publish a video post as addressable event (Kind 34235 for landscape, Kind 34236 for portrait)
 /// NIP-71: https://github.com/nostr-protocol/nips/blob/master/71.md
@@ -473,4 +657,189 @@ pub async fn publish_voice_message_reply(
     publish_voice_message_reply_tracked(audio_url, duration, waveform, reply_to, mime_type)
         .await
         .map(|result| result.event_id)
+}
+
+#[cfg(test)]
+mod story_tag_tests {
+    use super::story_tags;
+    use crate::utils::stories::{self as wire, StoryText};
+    use nostr::event::Tag;
+
+    /// The `imeta` tag's fields, without the leading `imeta` marker.
+    fn imeta_fields(tags: &[Tag]) -> Vec<String> {
+        tags.iter()
+            .find(|t| t.kind() == "imeta")
+            .map(|t| t.as_slice()[1..].to_vec())
+            .expect("an imeta tag")
+    }
+
+    fn field<'a>(fields: &'a [String], key: &str) -> Option<&'a str> {
+        fields
+            .iter()
+            .find_map(|f| f.strip_prefix(&format!("{key} ")))
+    }
+
+    fn stickers(n: usize) -> Vec<StoryText> {
+        (0..n)
+            .map(|i| StoryText {
+                text: format!("sticker {i} #tag{i}"),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_video_story_always_carries_a_video_mime() {
+        // Registry knows the MIME.
+        let url = "https://cdn.example/abc123";
+        let tags = story_tags(
+            "",
+            url,
+            Some(vec![format!("url {url}"), "m video/webm".to_string()]),
+            Some("video/webm"),
+            None,
+            true,
+            &[],
+            1_000,
+        );
+        assert_eq!(field(&imeta_fields(&tags), "m"), Some("video/webm"));
+
+        // No registry, extension-less URL: the fallback is video/mp4.
+        let tags = story_tags("", url, None, None, None, true, &[], 1_000);
+        assert_eq!(field(&imeta_fields(&tags), "m"), Some("video/mp4"));
+
+        // No registry, extension in the URL: derived from it.
+        let tags = story_tags(
+            "",
+            "https://cdn.example/clip.mov",
+            None,
+            None,
+            None,
+            true,
+            &[],
+            1_000,
+        );
+        assert_eq!(field(&imeta_fields(&tags), "m"), Some("video/quicktime"));
+
+        // A picture gets the extension-derived type, and nothing when there
+        // is no extension to derive from.
+        let tags = story_tags("", "https://cdn.example/p.JPG", None, None, None, false, &[], 1_000);
+        assert_eq!(field(&imeta_fields(&tags), "m"), Some("image/jpeg"));
+        let tags = story_tags("", url, None, None, None, false, &[], 1_000);
+        assert_eq!(field(&imeta_fields(&tags), "m"), None);
+    }
+
+    #[test]
+    fn dim_is_written_when_known_and_never_duplicated() {
+        let url = "https://cdn.example/abc123";
+        let tags = story_tags("", url, None, None, Some((1080, 1920)), false, &[], 1_000);
+        assert_eq!(field(&imeta_fields(&tags), "dim"), Some("1080x1920"));
+
+        let tags = story_tags("", url, None, None, None, false, &[], 1_000);
+        assert_eq!(field(&imeta_fields(&tags), "dim"), None);
+
+        // The registry's dim wins over the composer's measurement.
+        let tags = story_tags(
+            "",
+            url,
+            Some(vec![format!("url {url}"), "dim 800x600".to_string()]),
+            None,
+            Some((1080, 1920)),
+            false,
+            &[],
+            1_000,
+        );
+        let fields = imeta_fields(&tags);
+        assert_eq!(field(&fields, "dim"), Some("800x600"));
+        assert_eq!(fields.iter().filter(|f| f.starts_with("dim ")).count(), 1);
+    }
+
+    #[test]
+    fn x_comes_from_the_registry_or_the_url() {
+        // BUD-08 content-addressed URL: x is derived from it.
+        let hash = "ab".repeat(32);
+        let url = format!("https://cdn.example/{hash}.jpg");
+        let tags = story_tags("", &url, None, None, None, false, &[], 1_000);
+        assert_eq!(field(&imeta_fields(&tags), "x"), Some(hash.as_str()));
+
+        // Registry x is kept as-is and not duplicated.
+        let url = "https://cdn.example/plain";
+        let tags = story_tags(
+            "",
+            url,
+            Some(vec![format!("url {url}"), format!("x {hash}")]),
+            None,
+            None,
+            false,
+            &[],
+            1_000,
+        );
+        let fields = imeta_fields(&tags);
+        assert_eq!(field(&fields, "x"), Some(hash.as_str()));
+        assert_eq!(fields.iter().filter(|f| f.starts_with("x ")).count(), 1);
+    }
+
+    #[test]
+    fn overlay_hashtags_become_t_tags_and_stickers_are_capped() {
+        let tags = story_tags(
+            "Cap #Caption",
+            "https://cdn.example/x.jpg",
+            None,
+            None,
+            None,
+            false,
+            &stickers(10),
+            1_000,
+        );
+        let hashtags: Vec<String> = tags
+            .iter()
+            .filter(|t| t.kind() == "t")
+            .filter_map(|t| t.content().map(str::to_string))
+            .collect();
+        assert!(hashtags.contains(&"caption".to_string()));
+        assert!(hashtags.contains(&"tag0".to_string()));
+        assert!(hashtags.contains(&"tag7".to_string()));
+        // Only the first eight stickers travel, so their hashtags too.
+        assert!(!hashtags.contains(&"tag8".to_string()));
+        assert_eq!(
+            tags.iter().filter(|t| t.kind() == wire::STORY_TEXT_TAG).count(),
+            wire::STORY_TEXT_MAX_COUNT
+        );
+    }
+
+    #[test]
+    fn labels_alt_title_and_expiration_are_always_present() {
+        let now = 5_000_000u64;
+        let tags = story_tags(
+            "Hello #there",
+            "https://cdn.example/x.jpg",
+            None,
+            None,
+            None,
+            true,
+            &[],
+            now,
+        );
+        let labels: Vec<String> = tags
+            .iter()
+            .filter(|t| t.kind() == "L")
+            .filter_map(|t| t.content().map(str::to_string))
+            .collect();
+        assert!(labels.contains(&wire::STORY_LABEL.to_string()));
+        assert!(labels.contains(&wire::STORY_LABEL_SHARED.to_string()));
+        assert_eq!(
+            tags.iter().find(|t| t.kind() == "alt").and_then(|t| t.content()),
+            Some("24-hour story video")
+        );
+        assert_eq!(
+            tags.iter().find(|t| t.kind() == "title").and_then(|t| t.content()),
+            Some("Hello")
+        );
+        let expiration = tags
+            .iter()
+            .find(|t| t.kind() == "expiration")
+            .and_then(|t| t.content())
+            .and_then(|v| v.parse::<u64>().ok());
+        assert_eq!(expiration, Some(now + wire::STORY_WINDOW_SECS));
+    }
 }

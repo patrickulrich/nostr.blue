@@ -3,11 +3,6 @@ use crate::services::wavlake::WavlakeAPI;
 use crate::stores::music_player::{self, MusicTrack};
 use dioxus::prelude::*;
 
-#[cfg(feature = "web")]
-use js_sys;
-#[cfg(not(feature = "web"))]
-use rand::{thread_rng, Rng};
-
 #[component]
 pub fn MusicRadio() -> Element {
     let mut selected_genre = use_signal(|| String::from("all"));
@@ -60,21 +55,9 @@ pub fn MusicRadio() -> Element {
                         log::info!("Loaded {} tracks for radio", tracks.len());
                         let mut music_tracks: Vec<MusicTrack> =
                             tracks.into_iter().map(|t| t.into()).collect();
-                        #[cfg(feature = "web")]
-                        let seed = (js_sys::Date::now() as u64) as usize;
-                        #[cfg(not(feature = "web"))]
-                        let seed = match std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                        {
-                            Ok(d) => d.as_millis() as usize,
-                            Err(e) => {
-                                log::warn!(
-                                    "Failed to get system time for shuffle seed: {}, using random fallback",
-                                    e
-                                );
-                                thread_rng().gen::<usize>()
-                            }
-                        };
+                        // The platform clock — the JS clock on web, std on
+                        // native (std has none on wasm32-unknown-unknown).
+                        let seed = crate::platform::timestamp::now_millis() as usize;
                         for i in (1..music_tracks.len()).rev() {
                             let j = seed.wrapping_add(i) % (i + 1);
                             music_tracks.swap(i, j);

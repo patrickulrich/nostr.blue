@@ -1,6 +1,7 @@
 //! Follow/unfollow (kind 3)
 //!
 //! Functions for managing contacts list (NIP-02).
+use crate::stores::replaceable_publish::{ListMutation, Published, publish_verified_replaceable};
 use super::fetching::{fetch_events_aggregated, get_client};
 use super::signals::{
     get_cache_generation, get_contacts_cache, invalidate_contacts_cache, CachedContacts, HAS_SIGNER,
@@ -395,52 +396,90 @@ pub async fn publish_contacts(contacts: Vec<String>) -> std::result::Result<Stri
         .await
         .map(|result| result.event_id)
 }
+/// Whether a contact-list tag names `target`.
+fn tag_names_contact(tag: &nostr::event::Tag, target: &nostr::key::PublicKey) -> bool {
+    tag.kind() == "p"
+        && tag
+            .content()
+            .and_then(|pk| nostr::key::PublicKey::parse(pk).ok())
+            .is_some_and(|pk| pk == *target)
+}
+
+/// Apply one change to the user's contact list (kind 3) through the
+/// verified-publish helper and refresh the derived caches.
+///
+/// The change is applied to the newest version of the list; every tag it
+/// does not name — relay hints, petnames, anything another client put there
+/// — and the `content` are kept verbatim. The old path rebuilt the whole
+/// event from a parsed copy, dropping both, and published from whatever the
+/// last fetch happened to return.
+async fn mutate_contacts(mutation: ListMutation) -> std::result::Result<Published, String> {
+    let published = publish_verified_replaceable(
+        nostr::event::Kind::ContactList,
+        None,
+        mutation,
+        crate::stores::publish_queue::types::QueueEventType::Contacts,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    invalidate_contacts_cache();
+    if published.changed {
+        let current_pubkey = crate::stores::auth_store::get_pubkey().unwrap_or_default();
+        // The set changed by our own publish: bump immediately so reactive
+        // consumers (home realtime re-keying) don't wait for the next
+        // cache-miss network fetch to notice.
+        let contacts: Vec<EnrichedContact> = published
+            .tags
+            .iter()
+            .filter(|tag| tag.kind() == "p")
+            .filter_map(|tag| tag.content())
+            .map(|pk| EnrichedContact::new(pk.to_string()))
+            .collect();
+        maybe_bump_contacts_version(&current_pubkey, &contacts);
+    }
+    Ok(published)
+}
+
 /// Follow a user (adds to contact list and publishes)
 /// Preserves relay hints and petnames of existing contacts
 pub async fn follow_user(pubkey_to_follow: String) -> std::result::Result<(), String> {
     let normalized_pubkey = crate::utils::nip19::normalize_pubkey(&pubkey_to_follow)?;
-    let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    invalidate_contacts_cache();
-    let mut contacts =
-        fetch_enriched_contacts_from_relay(current_pubkey.clone()).await?;
-    if !contacts.iter().any(|c| c.pubkey == normalized_pubkey) {
-        contacts.push(EnrichedContact::new(normalized_pubkey.clone()));
-        log::info!("Following new user: {}", normalized_pubkey);
-        publish_enriched_contacts(contacts.clone()).await?;
-        invalidate_contacts_cache();
-        // The set changed by our own publish: bump immediately so reactive
-        // consumers (home realtime re-keying) don't wait for the next
-        // cache-miss network fetch to notice.
-        maybe_bump_contacts_version(&current_pubkey, &contacts);
+    let target = nostr::key::PublicKey::from_hex(&normalized_pubkey)
+        .map_err(|e| format!("Invalid pubkey: {}", e))?;
+    log::info!("Following user: {}", normalized_pubkey);
+    // A bare entry is added only when no entry for this key exists, so an
+    // enriched one (relay hint, petname) is never duplicated.
+    let published = mutate_contacts(ListMutation::add_tag_unless(
+        nostr::event::Tag::public_key(target),
+        move |tag| tag_names_contact(tag, &target),
+    ))
+    .await?;
+    if published.changed {
+        log::info!("Now following: {}", normalized_pubkey);
     } else {
         log::info!("Already following: {}", normalized_pubkey);
     }
     Ok(())
 }
+
 /// Unfollow a user (removes from contact list and publishes)
 /// Preserves relay hints and petnames of remaining contacts
 pub async fn unfollow_user(pubkey_to_unfollow: String) -> std::result::Result<(), String> {
     let normalized_pubkey = crate::utils::nip19::normalize_pubkey(&pubkey_to_unfollow)?;
-    let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    invalidate_contacts_cache();
-    let mut contacts =
-        fetch_enriched_contacts_from_relay(current_pubkey.clone()).await?;
-    let original_len = contacts.len();
-    contacts.retain(|c| c.pubkey != normalized_pubkey);
-    if contacts.len() < original_len {
-        log::info!(
-            "Unfollowing user: {} (removed {} entries)",
-            normalized_pubkey,
-            original_len - contacts.len()
-        );
-        publish_enriched_contacts(contacts.clone()).await?;
-        invalidate_contacts_cache();
-        maybe_bump_contacts_version(&current_pubkey, &contacts);
+    let target = nostr::key::PublicKey::from_hex(&normalized_pubkey)
+        .map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let published = mutate_contacts(ListMutation::remove_where(move |tag| {
+        tag_names_contact(tag, &target)
+    }))
+    .await?;
+    if published.changed {
+        log::info!("Unfollowed user: {}", normalized_pubkey);
     } else {
         log::info!("Not following: {}", normalized_pubkey);
     }
     Ok(())
 }
+
 /// Check if current user is following a specific pubkey
 ///
 /// Uses the cached `fetch_contacts()` function with a 5-minute TTL.
@@ -468,31 +507,50 @@ pub async fn follow_users_batch(
     if pubkeys_to_follow.is_empty() {
         return Ok(0);
     }
-    let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    invalidate_contacts_cache();
-    let mut contacts = fetch_enriched_contacts_from_relay(current_pubkey.clone()).await?;
-    let mut existing: std::collections::HashSet<String> =
-        contacts.iter().map(|c| c.pubkey.clone()).collect();
-    let mut new_count = 0;
-    for pk in pubkeys_to_follow {
-        match crate::utils::nip19::normalize_pubkey(&pk) {
-            Ok(normalized) => {
-                if existing.insert(normalized.clone()) {
-                    contacts.push(EnrichedContact::new(normalized));
-                    new_count += 1;
-                }
-            }
-            Err(e) => {
-                log::warn!("Skipping invalid pubkey '{}': {}", pk, e);
-            }
+    // One publish for the whole batch: every key is added unless present.
+    let mut targets: Vec<nostr::key::PublicKey> = Vec::new();
+    for pk in &pubkeys_to_follow {
+        match crate::utils::nip19::normalize_pubkey(pk)
+            .and_then(|normalized| nostr::key::PublicKey::from_hex(&normalized).map_err(|e| e.to_string()))
+        {
+            Ok(target) => targets.push(target),
+            Err(e) => log::warn!("Skipping invalid pubkey '{}': {}", pk, e),
         }
     }
-    if new_count > 0 {
-        publish_enriched_contacts(contacts.clone()).await?;
-        invalidate_contacts_cache();
-        maybe_bump_contacts_version(&current_pubkey, &contacts);
+    if targets.is_empty() {
+        return Ok(0);
     }
-    Ok(new_count)
+    // `PublicKey` is `Copy`: each closure owns its key.
+    let first = targets[0];
+    let mut mutation = ListMutation::add_tag_unless(
+        nostr::event::Tag::public_key(first),
+        move |tag| tag_names_contact(tag, &first),
+    );
+    for target in targets.iter().skip(1).copied() {
+        mutation = mutation.and_add_tag_unless(nostr::event::Tag::public_key(target), move |tag| {
+            tag_names_contact(tag, &target)
+        });
+    }
+    let before = fetch_contacts_count().await;
+    let published = mutate_contacts(mutation).await?;
+    if !published.changed {
+        return Ok(0);
+    }
+    let after = published
+        .tags
+        .iter()
+        .filter(|tag| tag.kind() == "p")
+        .count();
+    Ok(after.saturating_sub(before))
+}
+
+/// Number of entries in the current user's contact list, as last cached
+/// (0 when not cached or signed out).
+async fn fetch_contacts_count() -> usize {
+    let Some(pubkey) = crate::stores::auth_store::get_pubkey() else {
+        return 0;
+    };
+    fetch_contacts(pubkey).await.map(|contacts| contacts.len()).unwrap_or(0)
 }
 
 /// Pre-populate CONTACTS_CACHE from the SDK database (no network).

@@ -1,8 +1,29 @@
-use super::commands::NoteData;
+//! Tracker for pubkeys / note ids that the native nostrdb has not seen yet.
+//!
+//! The notification dispatcher queues every event it relays (`queue_event` /
+//! `queue_events_batch`); the drain started by `nostr_client::initialize_client`
+//! folds the queue into the set of still-unknown ids and requests those from
+//! the relays.
+//!
+//! [`UnknownIds`] is a *handle* onto a shared, interior-mutable core — not a
+//! plain value. The drain `mem::take`s the handle out of `UNKNOWN_IDS` while
+//! it awaits and swaps it back afterwards. With a plain value, every push that
+//! landed in the meantime would sit in the replacement instance and be
+//! discarded by that swap-back. Handles make the take/swap inert: the taken
+//! copy and the `Default` replacement both reach the same core, and the queue
+//! is only ever `mem::take`n — never swapped over while it is still receiving.
+//! Tests use `UnknownIds::isolated` for a private core.
+
 use super::queries;
+use nostr::event::Event;
+use once_cell::sync::Lazy;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use instant::Instant;
 
 const MIN_SEND_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -12,187 +33,424 @@ pub enum UnknownId {
     NoteId([u8; 32]),
 }
 
-pub struct UnknownIds {
+/// One drain's worth of work, split by how each half is fetched.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PendingFetch {
+    /// Authors / `p` tags lacking a kind 0 in nostrdb.
+    pub pubkeys: Vec<[u8; 32]>,
+    /// `e` tags whose note is absent from nostrdb.
+    pub note_ids: Vec<[u8; 32]>,
+}
+
+/// The state behind an [`UnknownIds`] handle.
+#[derive(Debug, Default)]
+struct Core {
     ids: HashMap<UnknownId, HashSet<String>>,
-    event_queue: Vec<nostr::event::Event>,
+    event_queue: Vec<Event>,
     first_updated: Option<Instant>,
     last_updated: Option<Instant>,
 }
 
+/// The process-wide core that `UNKNOWN_IDS` — and therefore every `Default`
+/// handle — shares.
+static GLOBAL_CORE: Lazy<Arc<Mutex<Core>>> = Lazy::new(|| Arc::new(Mutex::new(Core::default())));
+
+/// A handle onto a shared tracker core (see the module docs).
+#[derive(Clone)]
+pub struct UnknownIds {
+    core: Arc<Mutex<Core>>,
+}
+
 impl Default for UnknownIds {
+    /// A handle onto the process-wide core, NOT a fresh tracker: the drain
+    /// `mem::take`s the handle out of `UNKNOWN_IDS` and this is what it leaves
+    /// behind, so it has to keep receiving the pushes that land while the
+    /// drain runs.
     fn default() -> Self {
-        Self::new()
+        Self {
+            core: Arc::clone(&GLOBAL_CORE),
+        }
     }
 }
 
 impl UnknownIds {
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A tracker with a private core that nothing else shares.
+    #[cfg(test)]
+    fn isolated() -> Self {
         Self {
-            ids: HashMap::new(),
-            event_queue: Vec::new(),
-            first_updated: None,
-            last_updated: None,
+            core: Arc::new(Mutex::new(Core::default())),
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, Core> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// True only when nothing is queued AND nothing is waiting to be sent.
     pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
+        let core = self.lock();
+        core.ids.is_empty() && core.event_queue.is_empty()
     }
 
     pub fn ready_to_send(&self) -> bool {
-        if self.ids.is_empty() {
+        let core = self.lock();
+        if core.ids.is_empty() {
             return false;
         }
-        let now = Instant::now();
-        match (self.first_updated, self.last_updated) {
+        match (core.first_updated, core.last_updated) {
             (None, _) => false,
             (Some(_), None) => true,
-            (Some(_), Some(last)) => now.duration_since(last) >= MIN_SEND_INTERVAL,
+            (Some(_), Some(last)) => Instant::now().duration_since(last) >= MIN_SEND_INTERVAL,
         }
     }
 
-    fn mark_updated(&mut self) {
-        let now = Instant::now();
-        if self.first_updated.is_none() {
-            self.first_updated = Some(now);
+    /// Queue one event for the next drain.
+    pub fn queue_event(&self, event: Event) {
+        self.lock().event_queue.push(event);
+    }
+
+    /// Queue many events under one lock acquisition.
+    pub fn queue_events(&self, events: impl IntoIterator<Item = Event>) {
+        self.lock().event_queue.extend(events);
+    }
+
+    /// Takes everything currently queued. A push that lands afterwards goes
+    /// into the fresh queue and is returned by the next take, so the queue is
+    /// never swapped over while it is still receiving.
+    fn take_queued(&self) -> Vec<Event> {
+        std::mem::take(&mut self.lock().event_queue)
+    }
+
+    /// Folds the queue into the id set, re-taking until a take comes back
+    /// empty so a push that lands mid-drain is folded in on the same pass.
+    /// `is_known` stands in for the nostrdb lookups (pubkey → kind 0 present,
+    /// note id → note present); it runs at most once per distinct id.
+    pub async fn drain_queue<F, Fut>(&self, mut is_known: F)
+    where
+        F: FnMut(UnknownId) -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        // A backfill batch repeats the same authors across dozens of events.
+        let mut checked: HashMap<UnknownId, bool> = HashMap::new();
+        loop {
+            let events = self.take_queued();
+            if events.is_empty() {
+                return;
+            }
+            for event in &events {
+                self.fold_event(event, &mut is_known, &mut checked).await;
+            }
         }
-        self.last_updated = Some(now);
     }
 
-    pub fn queue_event(&mut self, event: nostr::event::Event) {
-        self.event_queue.push(event);
-    }
-
+    /// Drains the queue against nostrdb.
     pub async fn process_queued_events(&mut self) {
-        let events: Vec<_> = std::mem::take(&mut self.event_queue);
-        for event in events {
-            let note_data = NoteData {
-                id: event.id.to_bytes(),
-                pubkey: event.pubkey.to_bytes(),
-                kind: event.kind.as_u16(),
-                content: event.content.clone(),
-                created_at: event.created_at.as_secs(),
-                tags: event
-                    .tags
-                    .iter()
-                    .map(|t| t.as_slice().to_vec())
-                    .collect(),
-                sig: event.sig.to_bytes().to_vec(),
-            };
-            self.update_from_note_data(&note_data).await;
-        }
+        self.drain_queue(ndb_is_known).await;
     }
 
-    pub async fn update_from_note_data(&mut self, note: &NoteData) {
-        self.add_pubkey_if_missing(&note.pubkey).await;
-
-        for tag in &note.tags {
-            if tag.len() >= 2 && tag[0] == "e" {
-                if let Ok(id_bytes) = hex::decode(&tag[1]) {
-                    if id_bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(&id_bytes);
-                        self.add_note_id_if_missing(&arr, tag.get(2).map(|s| s.as_str()))
+    async fn fold_event<F, Fut>(
+        &self,
+        event: &Event,
+        is_known: &mut F,
+        checked: &mut HashMap<UnknownId, bool>,
+    ) where
+        F: FnMut(UnknownId) -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        self.add_if_unknown(
+            UnknownId::Pubkey(event.pubkey.to_bytes()),
+            None,
+            is_known,
+            checked,
+        )
+        .await;
+        for tag in event.tags.iter() {
+            let tag = tag.as_slice();
+            if tag.len() < 2 {
+                continue;
+            }
+            match tag[0].as_str() {
+                "e" => {
+                    if let Some(id) = decode_id(&tag[1]) {
+                        let hint = tag.get(2).map(String::as_str);
+                        self.add_if_unknown(UnknownId::NoteId(id), hint, is_known, checked)
                             .await;
                     }
                 }
-            }
-            if tag.len() >= 2 && tag[0] == "p" {
-                if let Ok(pk_bytes) = hex::decode(&tag[1]) {
-                    if pk_bytes.len() == 32 {
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(&pk_bytes);
-                        self.add_pubkey_if_missing(&arr).await;
+                "p" => {
+                    if let Some(pubkey) = decode_id(&tag[1]) {
+                        self.add_if_unknown(UnknownId::Pubkey(pubkey), None, is_known, checked)
+                            .await;
                     }
                 }
+                _ => {}
             }
         }
     }
 
-    async fn add_pubkey_if_missing(&mut self, pubkey: &[u8; 32]) {
-        match queries::get_profile(*pubkey).await {
-            Ok(Some(_)) => {}
-            _ => {
-                self.ids
-                    .entry(UnknownId::Pubkey(*pubkey))
-                    .or_default();
-                self.mark_updated();
+    async fn add_if_unknown<F, Fut>(
+        &self,
+        id: UnknownId,
+        relay_hint: Option<&str>,
+        is_known: &mut F,
+        checked: &mut HashMap<UnknownId, bool>,
+    ) where
+        F: FnMut(UnknownId) -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        // No lock is held across the lookup; each distinct id is resolved once.
+        let known = match checked.entry(id) {
+            Entry::Occupied(seen) => *seen.get(),
+            Entry::Vacant(unseen) => {
+                let known = is_known(id).await;
+                *unseen.insert(known)
             }
-        }
-    }
-
-    async fn add_note_id_if_missing(&mut self, id: &[u8; 32], relay_hint: Option<&str>) {
-        match queries::get_note_data_by_id(*id).await {
-            Ok(Some(_)) => {}
-            _ => {
-                let entry = self.ids.entry(UnknownId::NoteId(*id)).or_default();
-                if let Some(hint) = relay_hint {
-                    entry.insert(hint.to_string());
-                }
-                self.mark_updated();
-            }
-        }
-    }
-
-    pub async fn send_and_clear(&mut self, client: &nostr_sdk::client::Client) {
-        if self.ids.is_empty() {
+        };
+        if known {
             return;
         }
+        let mut core = self.lock();
+        let hints = core.ids.entry(id).or_default();
+        if let Some(hint) = relay_hint {
+            hints.insert(hint.to_string());
+        }
+        mark_updated(&mut core);
+    }
 
-        let mut pubkey_bytes: Vec<[u8; 32]> = Vec::new();
-        let mut note_id_bytes: Vec<[u8; 32]> = Vec::new();
-
-        for id in self.ids.keys() {
+    /// Takes everything waiting to be sent and resets the send debounce.
+    /// `None` when nothing is pending.
+    pub fn take_pending(&self) -> Option<PendingFetch> {
+        let mut core = self.lock();
+        if core.ids.is_empty() {
+            return None;
+        }
+        let mut pending = PendingFetch::default();
+        for id in core.ids.keys() {
             match id {
-                UnknownId::Pubkey(pk) => pubkey_bytes.push(*pk),
-                UnknownId::NoteId(nid) => note_id_bytes.push(*nid),
+                UnknownId::Pubkey(pubkey) => pending.pubkeys.push(*pubkey),
+                UnknownId::NoteId(note_id) => pending.note_ids.push(*note_id),
             }
         }
+        core.ids.clear();
+        core.first_updated = None;
+        core.last_updated = None;
+        Some(pending)
+    }
 
-        if !pubkey_bytes.is_empty() {
-            let pks: Vec<nostr::key::PublicKey> = pubkey_bytes
+    /// Requests everything pending once, then clears it. No pool
+    /// subscription is left open.
+    ///
+    /// `_client` is unused on purpose: the one-shot fetch acquires the
+    /// *current* client itself, after the readiness gate (a client captured
+    /// by the drain loop could predate a login rebuild). The parameter stays
+    /// for the existing caller's signature.
+    pub async fn send_and_clear(&mut self, _client: &nostr_sdk::client::Client) {
+        let Some(pending) = self.take_pending() else {
+            return;
+        };
+
+        // Kind 0 lives on DISCOVERY-only indexers that a plain REQ cannot
+        // reach: hand the pubkeys to the batched profile pipeline instead.
+        for pubkey in pending.pubkeys {
+            crate::stores::profiles::queue_profile_request(hex::encode(pubkey));
+        }
+
+        // Note ids: one-shot facade fetch (quorum EOSE, REQs closed on
+        // completion).
+        if !pending.note_ids.is_empty() {
+            let ids: Vec<nostr::event::EventId> = pending
+                .note_ids
                 .iter()
-                .filter_map(|pk| nostr::key::PublicKey::from_slice(pk).ok())
+                .copied()
+                .map(nostr::event::EventId::from_byte_array)
                 .collect();
-            if !pks.is_empty() {
-                let filter = nostr::filter::Filter::new()
-                    .authors(pks)
-                    .kind(nostr::event::Kind::Metadata);
-                let _ = client.subscribe(filter).await;
+            let filter = nostr::filter::Filter::new().ids(ids);
+            if let Err(e) = crate::stores::nostr_client::fetch(
+                filter,
+                crate::stores::nostr_client::FetchProfile::Fast,
+            )
+            .await
+            {
+                log::debug!(
+                    "unknown-ids: backfill fetch for missing notes failed: {}",
+                    e
+                );
             }
         }
-
-        if !note_id_bytes.is_empty() {
-            let ids: Vec<nostr::event::EventId> = note_id_bytes
-                .iter()
-                .filter_map(|id| nostr::event::EventId::from_slice(id).ok())
-                .collect();
-            if !ids.is_empty() {
-                let filter = nostr::filter::Filter::new().ids(ids);
-                let _ = client.subscribe(filter).await;
-            }
-        }
-
-        self.ids.clear();
-        self.first_updated = None;
-        self.last_updated = None;
     }
 }
 
-use once_cell::sync::Lazy;
+fn decode_id(hex_id: &str) -> Option<[u8; 32]> {
+    let decoded = hex::decode(hex_id).ok()?;
+    let id: [u8; 32] = decoded.try_into().ok()?;
+    Some(id)
+}
+
+fn mark_updated(core: &mut Core) {
+    let now = Instant::now();
+    if core.first_updated.is_none() {
+        core.first_updated = Some(now);
+    }
+    core.last_updated = Some(now);
+}
+
+/// The production resolver: nostrdb already holds this kind 0 / note.
+async fn ndb_is_known(id: UnknownId) -> bool {
+    match id {
+        UnknownId::Pubkey(pubkey) => matches!(queries::get_profile(pubkey).await, Ok(Some(_))),
+        UnknownId::NoteId(note_id) => {
+            matches!(queries::get_note_data_by_id(note_id).await, Ok(Some(_)))
+        }
+    }
+}
 
 pub static UNKNOWN_IDS: Lazy<Mutex<UnknownIds>> = Lazy::new(|| Mutex::new(UnknownIds::new()));
 
-pub fn queue_event(event: nostr::event::Event) {
-    let mut ids = UNKNOWN_IDS.lock().unwrap_or_else(|e| e.into_inner());
-    ids.queue_event(event);
+pub fn queue_event(event: Event) {
+    UNKNOWN_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue_event(event);
 }
 
 /// Queue many events under one lock acquisition (see `cache_events_batch`
 /// for why the notification dispatcher batches during backfill floods).
-pub fn queue_events_batch(events: Vec<nostr::event::Event>) {
-    let mut ids = UNKNOWN_IDS.lock().unwrap_or_else(|e| e.into_inner());
-    for event in events {
-        ids.queue_event(event);
+pub fn queue_events_batch(events: Vec<Event>) {
+    UNKNOWN_IDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue_events(events);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::{EventId, Kind, Signature, Tag};
+    use nostr::key::PublicKey;
+    use nostr::types::Timestamp;
+
+    fn bytes(last: u8) -> [u8; 32] {
+        let mut b = [0u8; 32];
+        b[31] = last;
+        b
+    }
+
+    /// A kind-1 event by `author` whose `e` / `p` tags reference the given ids.
+    fn note(author: [u8; 32], e_tags: &[[u8; 32]], p_tags: &[[u8; 32]], nonce: u8) -> Event {
+        let mut tags: Vec<Tag> = Vec::new();
+        for id in e_tags {
+            tags.push(Tag::parse(vec!["e".to_string(), hex::encode(id)]).expect("e tag"));
+        }
+        for pk in p_tags {
+            tags.push(Tag::parse(vec!["p".to_string(), hex::encode(pk)]).expect("p tag"));
+        }
+        Event::new(
+            EventId::from_byte_array(bytes(nonce)),
+            PublicKey::from_byte_array(author),
+            Timestamp::from_secs(1_700_000_000),
+            Kind::TextNote,
+            tags,
+            String::new(),
+            Signature::from_slice(&[0u8; 64]).expect("dummy signature"),
+        )
+    }
+
+    fn sorted(mut v: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+        v.sort();
+        v
+    }
+
+    fn authors(batch: &[Event]) -> Vec<[u8; 32]> {
+        batch.iter().map(|e| e.pubkey.to_bytes()).collect()
+    }
+
+    #[test]
+    fn is_empty_is_true_only_when_ids_and_queue_are_both_empty() {
+        let ids = UnknownIds::isolated();
+        assert!(ids.is_empty());
+
+        // Queue-only counts as non-empty. The drain is gated on
+        // `!is_empty()`; a queue-only state used to read as empty, so the
+        // queue was never processed.
+        ids.queue_event(note(bytes(1), &[], &[], 1));
+        assert!(!ids.is_empty());
+
+        // Queue folded into ids: still non-empty, and held back by the
+        // send debounce.
+        futures::executor::block_on(ids.drain_queue(|_| std::future::ready(false)));
+        assert!(ids.lock().event_queue.is_empty());
+        assert!(!ids.is_empty());
+        assert!(!ids.ready_to_send());
+
+        let pending = ids.take_pending().expect("pending batch");
+        assert_eq!(sorted(pending.pubkeys), vec![bytes(1)]);
+        assert!(pending.note_ids.is_empty());
+        assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn drain_folds_in_a_push_that_lands_mid_drain() {
+        let (a, b, reply) = (bytes(1), bytes(2), bytes(3));
+        let ids = UnknownIds::isolated();
+        ids.queue_event(note(a, &[], &[], 1));
+
+        // While the drain resolves `a`, the dispatcher flushes a second
+        // event into the same tracker.
+        let pusher = ids.clone();
+        let late = note(b, &[reply], &[a], 2);
+        futures::executor::block_on(ids.drain_queue(move |id| {
+            let pusher = pusher.clone();
+            let late = late.clone();
+            async move {
+                if id == UnknownId::Pubkey(a) {
+                    pusher.queue_event(late);
+                }
+                false
+            }
+        }));
+
+        assert!(ids.lock().event_queue.is_empty(), "queue fully drained");
+        let pending = ids.take_pending().expect("pending batch");
+        assert_eq!(sorted(pending.pubkeys), vec![a, b]);
+        assert_eq!(pending.note_ids, vec![reply]);
+        assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn take_queued_leaves_a_fresh_queue_for_concurrent_pushes() {
+        let ids = UnknownIds::isolated();
+        ids.queue_event(note(bytes(1), &[], &[], 1));
+        let first = ids.take_queued();
+
+        // Lands after the take — like a push during the drain's awaits.
+        ids.queue_event(note(bytes(2), &[], &[], 2));
+        let second = ids.take_queued();
+        assert!(ids.take_queued().is_empty());
+
+        assert_eq!(authors(&first), vec![bytes(1)]);
+        assert_eq!(authors(&second), vec![bytes(2)]);
+    }
+
+    #[test]
+    fn default_handle_shares_the_core_so_the_drains_take_and_swap_are_inert() {
+        // Mirrors `nostr_client::initialize_client`: the handle is
+        // `mem::take`n out of the static (leaving a `Default` behind) and
+        // swapped back at the end.
+        let mut slot = UnknownIds::default();
+        let mut taken = std::mem::take(&mut slot);
+        slot.queue_event(note(bytes(1), &[], &[], 1)); // lands mid-drain
+        assert!(
+            !taken.is_empty(),
+            "the taken handle must see pushes to the slot"
+        );
+        assert_eq!(taken.take_queued().len(), 1);
+
+        std::mem::swap(&mut slot, &mut taken);
+        assert!(slot.is_empty());
+        assert!(taken.is_empty());
     }
 }

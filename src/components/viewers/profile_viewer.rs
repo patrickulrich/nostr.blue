@@ -218,17 +218,19 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                 let all = client.relays().all().await;
                 let to_remove: Vec<String> = all
                     .iter()
-                    .filter(|(_, r)| {
-                        let caps = r.capabilities();
-                        caps.has_read() && caps.has_write() && !caps.has_discovery()
-                    })
-                    .filter_map(|(url, _)| {
-                        // Only remove ephemeral relays (tracked in EPHEMERAL_IN_USE)
-                        if crate::stores::relay::coverage::is_ephemeral_relay(url.as_str()) {
-                            Some(url.to_string())
-                        } else {
-                            None
-                        }
+                    .filter_map(|(url, r)| {
+                        // Only ephemeral subscription-target relays: the
+                        // GOSSIP-without-DISCOVERY shape `connect_ephemeral_relays`
+                        // creates, and still claimed in EPHEMERAL_IN_USE. Other
+                        // GOSSIP-only members (feed, room, outbox routing) are
+                        // owned elsewhere and left alone.
+                        let in_use =
+                            crate::stores::relay::coverage::is_ephemeral_relay(url.as_str());
+                        crate::stores::relay::is_ephemeral_subscription_relay(
+                            &r.capabilities().load(),
+                            in_use,
+                        )
+                        .then(|| url.to_string())
                     })
                     .collect();
                 if !to_remove.is_empty() {
@@ -1177,11 +1179,17 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         // page floor (dedup rejects the re-served boundary).
                         data.oldest_timestamp =
                             clamped_cursor(data.oldest_timestamp, outcome.oldest_cursor);
-                        // Progress-based termination (Amethyst `onEose` rule,
+                        // Progress-based termination (the EOSE-progress rule,
                         // mirrored by `BackwardPageCursor::fold_page`): a page
                         // that appended nothing new is the bottom — stop
                         // instead of re-requesting the same window forever.
-                        let has_more_val = appended > 0;
+                        // Tabs that exclude events from their pages report
+                        // the raw page's end instead, so an all-story page
+                        // keeps the tab loading.
+                        let has_more_val = outcome
+                            .reached_end
+                            .map(|ended| !ended)
+                            .unwrap_or(appended > 0);
                         data.has_more = has_more_val;
                         if tab == ProfileTab::Posts {
                             post_count_clone.set(data.events.len());
@@ -1485,9 +1493,9 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     }
                     div { class: "flex flex-wrap gap-4 mt-3 text-sm text-muted-foreground",
                         if let Some(website) = &metadata.website {
-                            if !website.is_empty() {
+                            if let Some(href) = crate::utils::validation::safe_external_href(website) {
                                 a {
-                                    href: "{website}",
+                                    href: "{href}",
                                     target: "_blank",
                                     rel: "noopener noreferrer",
                                     class: "text-blue-500 hover:underline flex items-center gap-1",

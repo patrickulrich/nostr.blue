@@ -79,6 +79,12 @@ pub fn process_tab_events(events: Vec<NostrEvent>, tab: &ProfileTab) -> Vec<Nost
             .filter(|e| e.kind != Kind::Repost && e.tags.event_ids().next().is_some())
             .collect(),
         ProfileTab::Articles => dedupe_articles_by_address(events),
+        // Stories live in the rail, never in these grids.
+        ProfileTab::Media(MediaSubTab::Photos) | ProfileTab::Media(MediaSubTab::Verts) => {
+            let mut events = events;
+            crate::utils::stories::without_stories(&mut events);
+            events
+        }
         ProfileTab::Zaps(_) => events,
         _ => events,
     }
@@ -95,6 +101,9 @@ pub async fn load_tab_events_db(
     }
     let filter = build_tab_filter(public_key, tab, until, 100);
     let events = nostr_client::fetch_profile_events_db(filter).await?;
+    // The cursor follows the raw tail, so a page whose stories were all
+    // filtered out below still advances.
+    let oldest_cursor = events.last().map(|e| e.created_at.as_secs());
     let mut processed = process_tab_events(events, tab);
     if matches!(tab, ProfileTab::Articles) {
         processed.sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
@@ -106,13 +115,14 @@ pub async fn load_tab_events_db(
     let oldest_cursor = if matches!(tab, ProfileTab::Articles) {
         processed.last().map(get_published_at)
     } else {
-        processed.last().map(|e| e.created_at.as_secs())
+        oldest_cursor
     };
     log::info!("DB Phase: loaded {} {:?} events", processed.len(), tab);
     Ok(LoadOutcome {
         events: processed,
         oldest_cursor,
         relay_count: 0,
+        reached_end: None,
     })
 }
 #[allow(dead_code)]
@@ -157,6 +167,7 @@ pub async fn load_tab_events_relays(
         events: processed,
         oldest_cursor,
         relay_count,
+        reached_end: None,
     })
 }
 /// Common logic for loading liked events
@@ -184,6 +195,7 @@ where
             events: Vec::new(),
             oldest_cursor: None,
             relay_count: 0,
+            reached_end: None,
         });
     }
     let mut liked_event_ids = Vec::new();
@@ -200,6 +212,7 @@ where
             events: Vec::new(),
             oldest_cursor: None,
             relay_count,
+            reached_end: None,
         });
     }
     let liked_filter = Filter::new().ids(liked_event_ids).limit(500);
@@ -217,6 +230,7 @@ where
         events: event_vec,
         oldest_cursor,
         relay_count,
+        reached_end: None,
     })
 }
 pub async fn load_likes_db(
@@ -254,6 +268,7 @@ pub async fn load_likes_relays(
             events: Vec::new(),
             oldest_cursor: None,
             relay_count: 0,
+            reached_end: None,
         });
     }
     let mut liked_event_ids = Vec::new();
@@ -270,6 +285,7 @@ pub async fn load_likes_relays(
             events: Vec::new(),
             oldest_cursor: None,
             relay_count: 0,
+            reached_end: None,
         });
     }
     let liked_filter = Filter::new().ids(liked_event_ids.clone()).limit(500);
@@ -318,6 +334,7 @@ pub async fn load_likes_relays(
         events: event_vec,
         oldest_cursor,
         relay_count,
+        reached_end: None,
     })
 }
 pub async fn load_tab_events(
@@ -335,8 +352,8 @@ pub async fn load_tab_events(
             let mut current_until = until;
             let mut total_fetched = 0;
             let mut hit_end = false;
-            // One bounded pool sweep per load_more call (Amethyst pager
-            // semantics: a short page is a relay's own cap, NOT
+            // One bounded pool sweep per load_more call (the short-page
+            // rule: a short page is a relay's own cap, NOT
             // exhaustion). The targeted fetch below covers only the
             // author's resolved write relays — a set small enough that
             // relay churn (timeouts, disconnects) can shrink it to a
@@ -436,6 +453,7 @@ pub async fn load_tab_events(
                 events: all_posts,
                 oldest_cursor,
                 relay_count: if hit_end { 0 } else { total_fetched },
+                reached_end: None,
             })
         }
         ProfileTab::Replies => {
@@ -530,6 +548,7 @@ pub async fn load_tab_events(
                 events: all_replies,
                 oldest_cursor,
                 relay_count: if hit_end { 0 } else { total_fetched },
+                reached_end: None,
             })
         }
         ProfileTab::Articles => {
@@ -554,6 +573,7 @@ pub async fn load_tab_events(
                 events: deduplicated,
                 oldest_cursor,
                 relay_count,
+                reached_end: None,
             })
         }
         ProfileTab::Media(MediaSubTab::Photos) => {
@@ -568,15 +588,19 @@ pub async fn load_tab_events(
                 nostr_client::fetch_profile_events_targeted(pubkey, filter, Duration::from_secs(10))
                     .await
                     .map_err(|e| format!("Failed to fetch events: {}", e))?;
+            // Cursor and end verdict from the raw page; stories out of the grid.
             let relay_count = events.len();
             let mut event_vec: Vec<NostrEvent> = events.into_iter().collect();
             event_vec.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-            log::info!("Loaded {} photos", event_vec.len());
             let oldest_cursor = event_vec.last().map(|e| e.created_at.as_secs());
+            let reached_end = event_vec.len() < TARGET_COUNT;
+            crate::utils::stories::without_stories(&mut event_vec);
+            log::info!("Loaded {} photos", event_vec.len());
             Ok(LoadOutcome {
                 events: event_vec,
                 oldest_cursor,
                 relay_count,
+                reached_end: Some(reached_end),
             })
         }
         ProfileTab::Media(MediaSubTab::Videos) => {
@@ -597,6 +621,7 @@ pub async fn load_tab_events(
                 events: event_vec,
                 oldest_cursor,
                 relay_count,
+                reached_end: None,
             })
         }
         ProfileTab::Media(MediaSubTab::Verts) => {
@@ -610,13 +635,18 @@ pub async fn load_tab_events(
             let event_vec = fetch_media_video_events_merged(pubkey, filter)
                 .await
                 .map_err(|e| format!("Failed to fetch events: {}", e))?;
+            // Cursor and end verdict from the raw page; stories out of the feed.
             let relay_count = event_vec.len();
-            log::info!("Loaded {} verts", event_vec.len());
             let oldest_cursor = event_vec.last().map(|e| e.created_at.as_secs());
+            let reached_end = event_vec.len() < TARGET_COUNT;
+            let mut event_vec = event_vec;
+            crate::utils::stories::without_stories(&mut event_vec);
+            log::info!("Loaded {} verts", event_vec.len());
             Ok(LoadOutcome {
                 events: event_vec,
                 oldest_cursor,
                 relay_count,
+                reached_end: Some(reached_end),
             })
         }
         ProfileTab::Likes => {
@@ -637,6 +667,7 @@ pub async fn load_tab_events(
                     events: Vec::new(),
                     oldest_cursor: None,
                     relay_count: 0,
+                    reached_end: None,
                 });
             }
             let mut liked_event_ids = Vec::new();
@@ -651,6 +682,7 @@ pub async fn load_tab_events(
                     events: Vec::new(),
                     oldest_cursor: None,
                     relay_count,
+                    reached_end: None,
                 });
             }
             let liked_filter = Filter::new().ids(liked_event_ids).limit(500);
@@ -681,6 +713,7 @@ pub async fn load_tab_events(
                 events: event_vec,
                 oldest_cursor,
                 relay_count,
+                reached_end: None,
             })
         }
         ProfileTab::Zaps(_) => {
@@ -703,6 +736,7 @@ pub async fn load_tab_events(
                 events: event_vec,
                 oldest_cursor,
                 relay_count,
+                reached_end: None,
             })
         }
     }

@@ -6,6 +6,12 @@
 //! - No Closure::forget() - closures stored for explicit cleanup
 //! - Explicit close() for resource cleanup
 //! - Subscribe sent in onopen callback (no timing races)
+//! - Every subscription is owned by a [`WsSubscription`] handle whose drop
+//!   tears it down (unsubscribe request, socket close, closure release)
+//!
+//! `dead_code` stays allowed module-wide: WebSocket support is web-only, so
+//! the native stubs leave the teardown chain unreferenced there, and
+//! `cashu/mod.rs` re-exports `mint_supports_websocket`, which has no caller.
 #![allow(dead_code)]
 
 #[cfg(all(feature = "web", feature = "native"))]
@@ -20,6 +26,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "web")]
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 #[cfg(feature = "web")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
@@ -63,89 +70,98 @@ struct WsClosures {
 pub struct WsConnectionState {
     /// Whether the connection is active
     pub connected: bool,
-    /// Active subscriptions (sub_id -> quote_id)
+    /// Active subscriptions (sub_id -> quote_id). Every subscription is
+    /// registered here when it is created, not when its socket opens, so a
+    /// handle dropped during the connect window still finds its entry.
+    /// Invariant: same key set as `websockets`.
     pub subscriptions: HashMap<String, String>,
     /// WebSocket handles for explicit cleanup (WebSocket is Clone - it's a JS handle)
     #[cfg(feature = "web")]
     pub websockets: HashMap<String, WebSocket>,
 }
-
+/// Remove one subscription from the connection state without touching JS.
+///
+/// Returns the detached socket (if any) and whether the mint is left with no
+/// subscriptions, in which case its connection entry can go. Pure map
+/// surgery, so it is unit-testable without a browser.
 #[cfg(feature = "web")]
-fn cleanup_subscription_state(mint_url: &str, sub_id: &str) -> bool {
-    let mut should_remove_connection = false;
-    let mut sockets_to_clean: Vec<WebSocket> = Vec::new();
-    {
-        let mut connections = WS_CONNECTIONS.write();
-        if let Some(state) = connections.get_mut(mint_url) {
-            state.subscriptions.remove(sub_id);
-            if let Some(ws) = state.websockets.remove(sub_id) {
-                sockets_to_clean.push(ws);
-            }
-            if state.subscriptions.is_empty() {
-                state.connected = false;
-                should_remove_connection = true;
-            }
-        }
-        if should_remove_connection {
-            connections.remove(mint_url);
-        }
-    }
-    // Release JS-side handler refs FIRST so any queued or in-flight dispatch
-    // (onclose/onerror after ws.close()) finds no handler to invoke.
-    for ws in &sockets_to_clean {
+fn detach_subscription(
+    connections: &mut HashMap<String, WsConnectionState>,
+    mint_url: &str,
+    sub_id: &str,
+) -> (Option<WebSocket>, bool) {
+    let Some(state) = connections.get_mut(mint_url) else {
+        return (None, false);
+    };
+    state.subscriptions.remove(sub_id);
+    let socket = state.websockets.remove(sub_id);
+    (socket, state.subscriptions.is_empty())
+}
+/// Drop the stored closures for `sub_id` on a later microtask, never inline.
+///
+/// Teardown runs from *inside* the `onerror` / `onclose` callbacks; dropping
+/// the executing `Closure` there would free its function-table slot
+/// mid-flight ("table index is out of bounds"). JS handlers are detached
+/// before this is scheduled, so nothing can invoke the slot again.
+#[cfg(feature = "web")]
+fn schedule_closure_release(sub_id: String) {
+    wasm_bindgen_futures::spawn_local(async move {
+        WS_CLOSURES.with(|closures| {
+            closures.borrow_mut().remove(&sub_id);
+        });
+    });
+}
+/// Release sockets on the JS side, in the only safe order: detach the
+/// handlers, tell the mint we are going (NUT-17 `unsubscribe`, only possible
+/// while OPEN), close, then schedule the closure drop.
+#[cfg(feature = "web")]
+fn release_sockets(sockets: impl IntoIterator<Item = (String, WebSocket)>) {
+    for (sub_id, ws) in sockets {
+        // Release JS-side handler refs FIRST so any queued or in-flight
+        // dispatch (onclose/onerror after ws.close()) finds no handler to
+        // invoke.
         ws.set_onopen(None);
         ws.set_onmessage(None);
         ws.set_onerror(None);
         ws.set_onclose(None);
+        if ws.ready_state() == WebSocket::OPEN {
+            let request = UnsubscribeRequest {
+                jsonrpc: "2.0",
+                method: "unsubscribe",
+                params: UnsubscribeParams {
+                    sub_id: sub_id.clone(),
+                },
+                id: REQUEST_ID.fetch_add(1, Ordering::SeqCst),
+            };
+            match serde_json::to_string(&request) {
+                Ok(json) => {
+                    if let Err(e) = ws.send_with_str(&json) {
+                        log::debug!("Failed to send unsubscribe request for {}: {:?}", sub_id, e);
+                    }
+                }
+                Err(e) => log::error!("Failed to serialize unsubscribe request: {}", e),
+            }
+        }
+        // Finally initiate the async close handshake.
+        if let Err(e) = ws.close() {
+            log::debug!("WebSocket close failed for subscription {}: {:?}", sub_id, e);
+        }
+        schedule_closure_release(sub_id);
     }
-    // NOW safe to drop the Closures — JS no longer references them, so freed
-    // externref slots cannot be invoked (prevents "table index is out of bounds").
-    WS_CLOSURES.with(|closures| {
-        closures.borrow_mut().remove(sub_id);
-    });
-    // Finally initiate the async close handshake.
-    for ws in sockets_to_clean {
-        let _ = ws.close();
-    }
-    should_remove_connection
 }
-/// Close a WebSocket connection and clean up all resources
+/// Close every subscription to `mint_url` and release all of its resources.
 #[cfg(feature = "web")]
 pub fn close_connection(mint_url: &str) {
-    let mut sockets_to_clean: Vec<WebSocket> = Vec::new();
-    let mut sub_ids_to_drop: Vec<String> = Vec::new();
-    {
+    let state = {
         let mut connections = WS_CONNECTIONS.write();
-        if let Some(state) = connections.remove(mint_url) {
-            for (sub_id, ws) in state.websockets {
-                sub_ids_to_drop.push(sub_id);
-                sockets_to_clean.push(ws);
-            }
-            for sub_id in state.subscriptions.keys() {
-                sub_ids_to_drop.push(sub_id.clone());
-            }
-        }
-    }
-    // Release JS-side handler refs before dropping Closures.
-    for ws in &sockets_to_clean {
-        ws.set_onopen(None);
-        ws.set_onmessage(None);
-        ws.set_onerror(None);
-        ws.set_onclose(None);
-    }
-    WS_CLOSURES.with(|closures| {
-        let mut map = closures.borrow_mut();
-        for sub_id in &sub_ids_to_drop {
-            map.remove(sub_id);
-        }
-    });
-    for ws in sockets_to_clean {
-        if let Err(e) = ws.close() {
-            log::error!("Failed to close WebSocket for {}: {:?}", mint_url, e);
-        } else {
-            log::debug!("WebSocket connection closed for {}", mint_url);
-        }
-    }
+        connections.remove(mint_url)
+    };
+    let Some(state) = state else {
+        return;
+    };
+    // `subscriptions` and `websockets` share one key set (see
+    // `WsConnectionState`), so releasing the sockets covers every closure.
+    release_sockets(state.websockets);
     log::info!("Cleaned up WebSocket resources for {}", mint_url);
 }
 
@@ -154,6 +170,88 @@ pub fn close_connection(mint_url: &str) {
     let mut connections = WS_CONNECTIONS.write();
     connections.remove(mint_url);
     log::info!("Cleaned up WebSocket resources for {}", mint_url);
+}
+/// Owned handle for one NUT-17 subscription: the update receiver plus the
+/// identity needed to tear the subscription down.
+///
+/// Dropping the handle ends the subscription — best-effort `unsubscribe` to
+/// the mint, socket close, JS closures released — and removes the mint's
+/// connection entry when this was its last subscription. That happens on
+/// every exit path: a `break` in a watch loop, a cancelled task, an
+/// unmounted component. The bare `Receiver` this replaces carried no
+/// cleanup, so those paths leaked the socket and its closures until the
+/// mint gave up.
+///
+/// Derefs to the receiver, so `sub.recv().await` reads as before.
+pub struct WsSubscription<T> {
+    // Declared first so the subscription is released before the channel ends.
+    lease: SubscriptionLease<fn(&str, &str)>,
+    receiver: mpsc::Receiver<T>,
+}
+impl<T> WsSubscription<T> {
+    fn new(mint_url: String, sub_id: String, receiver: mpsc::Receiver<T>) -> Self {
+        Self {
+            lease: SubscriptionLease::new(mint_url, sub_id, unsubscribe),
+            receiver,
+        }
+    }
+}
+impl<T> Deref for WsSubscription<T> {
+    type Target = mpsc::Receiver<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.receiver
+    }
+}
+impl<T> DerefMut for WsSubscription<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.receiver
+    }
+}
+/// The drop half of [`WsSubscription`], kept free of JS and Dioxus so its
+/// semantics are unit-testable on the host: calls `on_release(mint_url,
+/// sub_id)` exactly once, when dropped.
+pub(crate) struct SubscriptionLease<R: FnMut(&str, &str)> {
+    mint_url: String,
+    sub_id: String,
+    on_release: R,
+}
+impl<R: FnMut(&str, &str)> SubscriptionLease<R> {
+    fn new(mint_url: String, sub_id: String, on_release: R) -> Self {
+        Self {
+            mint_url,
+            sub_id,
+            on_release,
+        }
+    }
+}
+impl<R: FnMut(&str, &str)> Drop for SubscriptionLease<R> {
+    fn drop(&mut self) {
+        (self.on_release)(&self.mint_url, &self.sub_id);
+    }
+}
+/// End one subscription to `mint_url` and release its resources.
+///
+/// If this was the mint's last subscription, closes the whole connection
+/// (following nostr-sdk pattern). This is what a dropped [`WsSubscription`]
+/// runs, and also what `onerror` / `onclose` run, so a dying socket and a
+/// dropped handle clean up through the same path.
+#[cfg(feature = "web")]
+pub fn unsubscribe(mint_url: &str, sub_id: &str) {
+    let (socket, mint_has_no_subscriptions_left) = {
+        let mut connections = WS_CONNECTIONS.write();
+        detach_subscription(&mut connections, mint_url, sub_id)
+    };
+    if let Some(ws) = socket {
+        release_sockets([(sub_id.to_string(), ws)]);
+    }
+    if mint_has_no_subscriptions_left {
+        close_connection(mint_url);
+    }
+}
+
+#[cfg(not(feature = "web"))]
+pub fn unsubscribe(mint_url: &str, _sub_id: &str) {
+    close_connection(mint_url);
 }
 /// Subscription kind for NUT-17
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -188,8 +286,7 @@ struct SubscribeParams {
     sub_id: String,
     filters: Vec<String>,
 }
-/// JSON-RPC unsubscribe request (for future use)
-#[allow(dead_code)]
+/// JSON-RPC unsubscribe request (NUT-17: params is just the `subId`)
 #[derive(Debug, Serialize)]
 struct UnsubscribeRequest {
     jsonrpc: &'static str,
@@ -197,7 +294,6 @@ struct UnsubscribeRequest {
     params: UnsubscribeParams,
     id: u64,
 }
-#[allow(dead_code)]
 #[derive(Debug, Serialize)]
 struct UnsubscribeParams {
     #[serde(rename = "subId")]
@@ -268,9 +364,6 @@ impl From<&str> for QuoteStatus {
         }
     }
 }
-/// Callback type for quote status updates (for future use)
-#[allow(dead_code)]
-pub type QuoteCallback = Box<dyn Fn(QuoteStatus) + Send + Sync + 'static>;
 /// Proof state from mint (NUT-17)
 /// Follows CDK's ProofState enum
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,13 +411,11 @@ pub struct ProofStateNotification {
     #[serde(default)]
     pub witness: Option<String>,
 }
-/// Proof state callback type
-#[allow(dead_code)]
-pub type ProofStateCallback = Box<dyn Fn(ProofStateNotification) + Send + Sync + 'static>;
 /// Subscribe to quote status updates via WebSocket
 ///
-/// Returns a channel receiver for status updates. Falls back to HTTP polling
-/// if WebSocket connection fails.
+/// Returns a [`WsSubscription`] handle that derefs to the status receiver;
+/// dropping it ends the subscription. Falls back to HTTP polling if the
+/// WebSocket connection fails.
 ///
 /// Following nostr-sdk patterns:
 /// - No Closure::forget() - closures stored in thread_local for cleanup
@@ -335,7 +426,7 @@ pub async fn subscribe_to_quote(
     mint_url: String,
     quote_id: String,
     kind: SubscriptionKind,
-) -> Result<mpsc::Receiver<QuoteStatus>, String> {
+) -> Result<WsSubscription<QuoteStatus>, String> {
     let (tx, rx) = mpsc::channel(16);
     let ws_url = mint_url_to_ws(&mint_url)?;
     let sub_id = uuid::Uuid::new_v4().to_string();
@@ -348,19 +439,16 @@ pub async fn subscribe_to_quote(
     let kind_str = kind.as_str().to_string();
     let onopen_callback = Closure::wrap(Box::new(move |_: web_sys::Event| {
         log::info!("WebSocket connected to {}", mint_url_for_onopen);
-        let mut connections = WS_CONNECTIONS.write();
-        let state = connections
-            .entry(mint_url_for_onopen.clone())
-            .or_insert_with(|| WsConnectionState {
-                connected: false,
-                subscriptions: HashMap::new(),
-                websockets: HashMap::new(),
-            });
-        state.connected = true;
-        state
-            .subscriptions
-            .insert(sub_id_for_onopen.clone(), quote_id_for_onopen.clone());
-        drop(connections);
+        {
+            // The subscription itself was registered when the socket was
+            // created; a handle dropped meanwhile already removed it, and
+            // that path also cleared this handler, so re-creating the
+            // entry here would only be wrong.
+            let mut connections = WS_CONNECTIONS.write();
+            if let Some(state) = connections.get_mut(&mint_url_for_onopen) {
+                state.connected = true;
+            }
+        }
         let request = SubscribeRequest {
             jsonrpc: "2.0",
             method: "subscribe",
@@ -422,7 +510,7 @@ pub async fn subscribe_to_quote(
             mint_url_for_error,
             e.message()
         );
-        cleanup_subscription_state(&mint_url_for_error, &sub_id_for_error);
+        unsubscribe(&mint_url_for_error, &sub_id_for_error);
     }) as Box<dyn FnMut(ErrorEvent)>);
     ws.set_onerror(Some(onerror_callback.as_ref().unchecked_ref()));
     let mint_url_for_close = mint_url.clone();
@@ -434,7 +522,7 @@ pub async fn subscribe_to_quote(
             e.code(),
             e.reason()
         );
-        cleanup_subscription_state(&mint_url_for_close, &sub_id_for_close);
+        unsubscribe(&mint_url_for_close, &sub_id_for_close);
     }) as Box<dyn FnMut(CloseEvent)>);
     ws.set_onclose(Some(onclose_callback.as_ref().unchecked_ref()));
     WS_CLOSURES.with(|closures| {
@@ -449,6 +537,9 @@ pub async fn subscribe_to_quote(
         );
     });
     {
+        // Registered before the socket can open: from here on the
+        // subscription is findable for teardown even during the connect
+        // window, and `subscriptions` / `websockets` stay in step.
         let mut connections = WS_CONNECTIONS.write();
         let state = connections
             .entry(mint_url.clone())
@@ -457,9 +548,12 @@ pub async fn subscribe_to_quote(
                 subscriptions: HashMap::new(),
                 websockets: HashMap::new(),
             });
+        state
+            .subscriptions
+            .insert(sub_id.clone(), quote_id.clone());
         state.websockets.insert(sub_id.clone(), ws);
     }
-    Ok(rx)
+    Ok(WsSubscription::new(mint_url, sub_id, rx))
 }
 
 /// Subscribe to quote status updates (native stub - WebSocket not available)
@@ -468,28 +562,10 @@ pub async fn subscribe_to_quote(
     _mint_url: String,
     _quote_id: String,
     _kind: SubscriptionKind,
-) -> Result<mpsc::Receiver<QuoteStatus>, String> {
+) -> Result<WsSubscription<QuoteStatus>, String> {
     Err("WebSocket subscriptions not available on native".to_string())
 }
 
-/// Unsubscribe from quote updates
-///
-/// If this is the last subscription for this mint, closes the connection
-/// and cleans up all resources (following nostr-sdk pattern).
-#[allow(dead_code)]
-#[cfg(feature = "web")]
-pub fn unsubscribe(mint_url: &str, sub_id: &str) {
-    let should_close = cleanup_subscription_state(mint_url, sub_id);
-    if should_close {
-        close_connection(mint_url);
-    }
-}
-
-#[allow(dead_code)]
-#[cfg(not(feature = "web"))]
-pub fn unsubscribe(mint_url: &str, _sub_id: &str) {
-    close_connection(mint_url);
-}
 /// Convert HTTP mint URL to WebSocket URL
 #[cfg(feature = "web")]
 fn mint_url_to_ws(mint_url: &str) -> Result<String, String> {
@@ -504,7 +580,6 @@ fn mint_url_to_ws(mint_url: &str) -> Result<String, String> {
     Ok(url)
 }
 /// Poll quote status via HTTP (fallback when WebSocket not available)
-#[allow(dead_code)]
 pub async fn poll_quote_status(
     mint_url: &str,
     quote_id: &str,
@@ -545,7 +620,9 @@ pub async fn poll_quote_status(
 /// Subscribe to proof state updates via WebSocket
 ///
 /// Subscribes to state changes for multiple proofs identified by their Y values
-/// (public key points on the curve). Returns a channel receiver for state updates.
+/// (public key points on the curve). Returns a [`WsSubscription`] handle that
+/// derefs to a channel receiver for state updates; dropping it ends the
+/// subscription.
 ///
 /// This follows CDK's pattern for proof state monitoring which is useful for:
 /// - Detecting when sent proofs are redeemed
@@ -555,7 +632,7 @@ pub async fn poll_quote_status(
 pub async fn subscribe_to_proof_states(
     mint_url: String,
     y_values: Vec<String>,
-) -> Result<mpsc::Receiver<ProofStateNotification>, String> {
+) -> Result<WsSubscription<ProofStateNotification>, String> {
     if y_values.is_empty() {
         return Err("No Y values provided".to_string());
     }
@@ -573,19 +650,13 @@ pub async fn subscribe_to_proof_states(
             "WebSocket connected for proof state subscription to {}",
             mint_url_for_onopen
         );
-        let mut connections = WS_CONNECTIONS.write();
-        let state = connections
-            .entry(mint_url_for_onopen.clone())
-            .or_insert_with(|| WsConnectionState {
-                connected: false,
-                subscriptions: HashMap::new(),
-                websockets: HashMap::new(),
-            });
-        state.connected = true;
-        state
-            .subscriptions
-            .insert(sub_id_for_onopen.clone(), "proof_states".to_string());
-        drop(connections);
+        {
+            // Registered at creation; see `subscribe_to_quote`.
+            let mut connections = WS_CONNECTIONS.write();
+            if let Some(state) = connections.get_mut(&mint_url_for_onopen) {
+                state.connected = true;
+            }
+        }
         let request = SubscribeRequest {
             jsonrpc: "2.0",
             method: "subscribe",
@@ -654,7 +725,7 @@ pub async fn subscribe_to_proof_states(
             mint_url_for_error,
             e.message()
         );
-        cleanup_subscription_state(&mint_url_for_error, &sub_id_for_error);
+        unsubscribe(&mint_url_for_error, &sub_id_for_error);
     }) as Box<dyn FnMut(ErrorEvent)>);
     ws.set_onerror(Some(onerror_callback.as_ref().unchecked_ref()));
     let mint_url_for_close = mint_url.clone();
@@ -666,7 +737,7 @@ pub async fn subscribe_to_proof_states(
             e.code(),
             e.reason()
         );
-        cleanup_subscription_state(&mint_url_for_close, &sub_id_for_close);
+        unsubscribe(&mint_url_for_close, &sub_id_for_close);
     }) as Box<dyn FnMut(CloseEvent)>);
     ws.set_onclose(Some(onclose_callback.as_ref().unchecked_ref()));
     WS_CLOSURES.with(|closures| {
@@ -681,6 +752,7 @@ pub async fn subscribe_to_proof_states(
         );
     });
     {
+        // Registered at creation; see `subscribe_to_quote`.
         let mut connections = WS_CONNECTIONS.write();
         let state = connections
             .entry(mint_url.clone())
@@ -689,9 +761,10 @@ pub async fn subscribe_to_proof_states(
                 subscriptions: HashMap::new(),
                 websockets: HashMap::new(),
             });
+        state.subscriptions.insert(sub_id.clone(), "proof_states".to_string());
         state.websockets.insert(sub_id.clone(), ws);
     }
-    Ok(rx)
+    Ok(WsSubscription::new(mint_url, sub_id, rx))
 }
 
 /// Subscribe to proof state updates (native stub - WebSocket not available)
@@ -699,7 +772,7 @@ pub async fn subscribe_to_proof_states(
 pub async fn subscribe_to_proof_states(
     _mint_url: String,
     _y_values: Vec<String>,
-) -> Result<mpsc::Receiver<ProofStateNotification>, String> {
+) -> Result<WsSubscription<ProofStateNotification>, String> {
     Err("WebSocket subscriptions not available on native".to_string())
 }
 
@@ -757,60 +830,34 @@ pub async fn poll_proof_states(
     }
     Ok(notifications)
 }
-/// Check if proofs are spent using HTTP polling
-///
-/// Convenience function that returns only the spent Y values.
-pub async fn check_proofs_spent(
-    mint_url: &str,
-    y_values: Vec<String>,
-) -> Result<Vec<String>, String> {
-    let states = poll_proof_states(mint_url, y_values).await?;
-    let spent: Vec<String> = states
-        .into_iter()
-        .filter(|n| n.state == ProofState::Spent)
-        .map(|n| n.y)
-        .collect();
-    Ok(spent)
-}
-/// Check if proofs are pending using HTTP polling
-///
-/// Convenience function that returns only the pending Y values.
-pub async fn check_proofs_pending(
-    mint_url: &str,
-    y_values: Vec<String>,
-) -> Result<Vec<String>, String> {
-    let states = poll_proof_states(mint_url, y_values).await?;
-    let pending: Vec<String> = states
-        .into_iter()
-        .filter(|n| n.state == ProofState::Pending)
-        .map(|n| n.y)
-        .collect();
-    Ok(pending)
-}
 /// Subscribe to mint quote state updates
 ///
 /// Convenience wrapper that creates a subscription for a mint quote
-/// and returns a receiver for state updates.
+/// and returns a [`WsSubscription`] handle for state updates.
 pub async fn subscribe_to_mint_quote(
     mint_url: String,
     quote_id: String,
-) -> Result<mpsc::Receiver<QuoteStatus>, String> {
+) -> Result<WsSubscription<QuoteStatus>, String> {
     subscribe_to_quote(mint_url, quote_id, SubscriptionKind::Bolt11MintQuote).await
 }
 /// Subscribe to melt quote state updates
 ///
 /// Convenience wrapper that creates a subscription for a melt quote
-/// and returns a receiver for state updates.
+/// and returns a [`WsSubscription`] handle for state updates.
 pub async fn subscribe_to_melt_quote(
     mint_url: String,
     quote_id: String,
-) -> Result<mpsc::Receiver<QuoteStatus>, String> {
+) -> Result<WsSubscription<QuoteStatus>, String> {
     subscribe_to_quote(mint_url, quote_id, SubscriptionKind::Bolt11MeltQuote).await
 }
 /// Start watching a mint quote and call handler on state changes
 ///
 /// This spawns a background task that monitors the quote via WebSocket
 /// (with HTTP polling fallback) and calls the handler when state changes.
+///
+/// The task owns the [`WsSubscription`]; every exit path drops it before
+/// user code runs, so the socket is released whether the quote was paid,
+/// expired, or the task was cancelled.
 pub fn watch_mint_quote<F>(mint_url: String, quote_id: String, on_paid: F)
 where
     F: Fn(String) + 'static,
@@ -818,19 +865,27 @@ where
     use dioxus::prelude::spawn;
     spawn(async move {
         match subscribe_to_mint_quote(mint_url.clone(), quote_id.clone()).await {
-            Ok(mut rx) => {
+            Ok(mut sub) => {
                 log::info!("Watching mint quote {} via WebSocket", quote_id);
-                while let Some(status) = rx.recv().await {
+                // Single exit: `paid` decides the callback, `sub` is dropped
+                // right after the loop on every path.
+                let paid = loop {
+                    let Some(status) = sub.recv().await else {
+                        break false;
+                    };
                     log::debug!("Quote {} status: {:?}", quote_id, status);
                     if matches!(status, QuoteStatus::Paid) {
                         log::info!("Quote {} is paid!", quote_id);
-                        on_paid(quote_id.clone());
-                        break;
+                        break true;
                     }
                     if matches!(status, QuoteStatus::Expired) {
                         log::info!("Quote {} expired", quote_id);
-                        break;
+                        break false;
                     }
+                };
+                drop(sub);
+                if paid {
+                    on_paid(quote_id.clone());
                 }
             }
             Err(e) => {
@@ -865,6 +920,9 @@ where
     });
 }
 /// Start watching a melt quote and call handler on state changes
+///
+/// The task owns the [`WsSubscription`]; every exit path drops it before
+/// user code runs (see [`watch_mint_quote`]).
 pub fn watch_melt_quote<F>(mint_url: String, quote_id: String, on_completed: F)
 where
     F: Fn(String, bool) + 'static,
@@ -872,23 +930,31 @@ where
     use dioxus::prelude::spawn;
     spawn(async move {
         match subscribe_to_melt_quote(mint_url.clone(), quote_id.clone()).await {
-            Ok(mut rx) => {
+            Ok(mut sub) => {
                 log::info!("Watching melt quote {} via WebSocket", quote_id);
-                while let Some(status) = rx.recv().await {
+                // Single exit: `Some(paid)` decides the callback (a closed
+                // channel is `None` and reports nothing, as before), `sub`
+                // is dropped right after the loop on every path.
+                let outcome = loop {
+                    let Some(status) = sub.recv().await else {
+                        break None;
+                    };
                     log::debug!("Melt quote {} status: {:?}", quote_id, status);
                     match status {
                         QuoteStatus::Paid => {
                             log::info!("Melt quote {} paid!", quote_id);
-                            on_completed(quote_id.clone(), true);
-                            break;
+                            break Some(true);
                         }
                         QuoteStatus::Expired | QuoteStatus::Unknown(_) => {
                             log::info!("Melt quote {} failed/expired", quote_id);
-                            on_completed(quote_id.clone(), false);
-                            break;
+                            break Some(false);
                         }
                         _ => {}
                     }
+                };
+                drop(sub);
+                if let Some(paid) = outcome {
+                    on_completed(quote_id.clone(), paid);
                 }
             }
             Err(e) => {
@@ -968,5 +1034,135 @@ async fn fetch_mint_ws_support(mint_url: &str) -> bool {
     match wallet.fetch_mint_info().await {
         Ok(Some(info)) => !info.nuts.nut17.supported.is_empty(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    // Release calls seen on this test thread. Recorded by a `fn` (not a
+    // closure) so it has exactly the `fn(&str, &str)` type the handle's
+    // lease stores.
+    thread_local! {
+        static RELEASED: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record_release(mint_url: &str, sub_id: &str) {
+        RELEASED.with(|log| {
+            log.borrow_mut().push((mint_url.to_string(), sub_id.to_string()));
+        });
+    }
+
+    fn released() -> Vec<(String, String)> {
+        RELEASED.with(|log| log.borrow().clone())
+    }
+
+    #[test]
+    fn lease_releases_exactly_once_with_the_subscription_identity() {
+        let lease = SubscriptionLease::new(
+            "https://mint.example".to_string(),
+            "sub-1".to_string(),
+            record_release,
+        );
+        assert!(released().is_empty(), "nothing released while alive");
+        drop(lease);
+        assert_eq!(
+            released(),
+            vec![("https://mint.example".to_string(), "sub-1".to_string())],
+            "released once, with the mint and subscription it was created with"
+        );
+    }
+
+    #[test]
+    fn subscription_handle_derefs_to_the_receiver_and_releases_on_drop() {
+        // The handle is built the way `subscribe_to_quote` builds it, minus
+        // the JS: this pins the `DerefMut` path every caller relies on
+        // (`rx.recv().await`) and the drop teardown, without a browser.
+        let (tx, rx) = mpsc::channel(4);
+        tx.try_send(QuoteStatus::Pending).unwrap();
+        let mut handle = WsSubscription {
+            lease: SubscriptionLease::new(
+                "https://mint.example".to_string(),
+                "sub-2".to_string(),
+                record_release,
+            ),
+            receiver: rx,
+        };
+        // `try_recv` resolves through `DerefMut` on the receiver.
+        assert_eq!(handle.try_recv().unwrap(), QuoteStatus::Pending);
+        assert!(
+            handle.try_recv().is_err(),
+            "channel drained, still open"
+        );
+        assert!(released().is_empty(), "no release while the handle lives");
+
+        drop(handle);
+        assert_eq!(
+            released(),
+            vec![("https://mint.example".to_string(), "sub-2".to_string())],
+            "dropping the handle releases the subscription"
+        );
+    }
+
+    #[test]
+    fn unsubscribe_request_is_the_nut17_wire_format() {
+        let request = UnsubscribeRequest {
+            jsonrpc: "2.0",
+            method: "unsubscribe",
+            params: UnsubscribeParams {
+                sub_id: "sub-1".to_string(),
+            },
+            id: 7,
+        };
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            r#"{"jsonrpc":"2.0","method":"unsubscribe","params":{"subId":"sub-1"},"id":7}"#
+        );
+    }
+
+    #[test]
+    fn quote_status_and_proof_state_map_the_mint_vocab() {
+        assert_eq!(QuoteStatus::from("PAID"), QuoteStatus::Paid);
+        assert_eq!(QuoteStatus::from("pending"), QuoteStatus::Pending);
+        assert_eq!(QuoteStatus::from("bogus"), QuoteStatus::Unknown("BOGUS".to_string()));
+        assert_eq!(ProofState::from("SPENT"), ProofState::Spent);
+        assert_eq!(ProofState::from("nonsense"), ProofState::Unknown);
+    }
+
+    /// `detach_subscription` is the map surgery behind every teardown path.
+    #[cfg(feature = "web")]
+    #[test]
+    fn detaching_keeps_the_mint_until_its_last_subscription_goes() {
+        let mut connections: HashMap<String, WsConnectionState> = HashMap::new();
+        connections.insert(
+            "https://mint.example".to_string(),
+            WsConnectionState {
+                connected: true,
+                subscriptions: HashMap::from([
+                    ("sub-a".to_string(), "quote-a".to_string()),
+                    ("sub-b".to_string(), "quote-b".to_string()),
+                ]),
+                websockets: HashMap::new(),
+            },
+        );
+        let mint = "https://mint.example";
+
+        // Unknown mint: nothing to do, nothing to close.
+        assert_eq!(detach_subscription(&mut connections, "https://other", "sub-a"), (None, false));
+
+        // First subscription gone: the mint keeps serving the other one.
+        assert_eq!(detach_subscription(&mut connections, mint, "sub-a"), (None, false));
+        let state = connections.get(mint).expect("mint entry survives");
+        assert_eq!(state.subscriptions.keys().collect::<Vec<_>>(), vec!["sub-b"]);
+
+        // Last subscription gone: the connection entry can go.
+        assert_eq!(detach_subscription(&mut connections, mint, "sub-b"), (None, true));
+        assert!(connections.get(mint).unwrap().subscriptions.is_empty());
+
+        // A leftover empty entry still reports that it can go, so the next
+        // teardown sweeps it instead of leaving it behind.
+        assert_eq!(detach_subscription(&mut connections, mint, "sub-a"), (None, true));
     }
 }

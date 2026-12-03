@@ -1,6 +1,7 @@
 use crate::routes::Route;
 use crate::stores::auth_store;
 use crate::utils::nip49;
+use crate::utils::zeroize_string::ZeroizeString;
 use dioxus::prelude::*;
 use nostr::nips::nip19::ToBech32;
 
@@ -136,12 +137,18 @@ fn GoogleSignInCard() -> Element {
     use crate::services::cloud_backup::GoogleBackupState;
     use crate::stores::auth_store::GOOGLE_BACKUP_STATE;
 
-    let mut import_nsec = use_signal(String::new);
+    // The nsec typed into the import box is held in a zeroizing string: the
+    // signal's buffer is wiped when it is replaced (on reset/submit) and
+    // when the component unmounts, instead of lingering in heap memory.
+    let mut import_nsec = use_signal(|| ZeroizeString(String::new()));
+    // Passphrase that encrypts a Google Drive backup made at login time.
+    // The backup holds the account key, so it is never uploaded without one.
+    let mut backup_passphrase = use_signal(|| ZeroizeString(String::new()));
     let mut mnemonic_ack = use_signal(|| false);
     let state = GOOGLE_BACKUP_STATE.read().clone();
 
     let reset = move |_| {
-        import_nsec.set(String::new());
+        import_nsec.set(ZeroizeString(String::new()));
         mnemonic_ack.set(false);
         crate::stores::auth_store::reset_google_backup_state();
     };
@@ -216,6 +223,18 @@ fn GoogleSignInCard() -> Element {
                             }
                         }
                     }
+                    label { class: "block mb-2",
+                        span { class: "text-xs text-muted-foreground block mb-1",
+                            "Backup passphrase"
+                        }
+                        input {
+                            class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground",
+                            r#type: "password",
+                            placeholder: "The passphrase this backup was encrypted with",
+                            value: backup_passphrase.read().to_string(),
+                            oninput: move |evt| backup_passphrase.set(ZeroizeString(evt.value())),
+                        }
+                    }
                     div { class: "space-y-2 mb-3",
                         {
                             let items: Vec<(String, String, Option<String>, String)> = entries
@@ -241,10 +260,13 @@ fn GoogleSignInCard() -> Element {
                                             button {
                                                 key: "{fid}",
                                                 class: "w-full flex items-center gap-3 p-3 bg-card hover:bg-accent rounded-lg border border-border transition text-left",
+disabled: backup_passphrase.read().chars().count() < 8,
                                                 onclick: move |_| {
                                                     let id = fid.clone();
+                                                    let passphrase = backup_passphrase.read().to_string();
+                                                    backup_passphrase.set(ZeroizeString(String::new()));
                                                     spawn(async move {
-                                                        crate::stores::auth_store::restore_google_backup(&id).await;
+                                                        crate::stores::auth_store::restore_google_backup(&id, &passphrase).await;
                                                     });
                                                 },
                                                 if let Some(url) = &pic {
@@ -266,11 +288,24 @@ fn GoogleSignInCard() -> Element {
                         }
                     }
                     div { class: "space-y-2 mt-3 pt-3 border-t border-border",
+                        p { class: "text-xs text-muted-foreground",
+                            "Your backup is encrypted with this passphrase before it leaves this device. Losing it means losing the backup — there is no reset."
+                        }
+                        input {
+                            class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground",
+                            r#type: "password",
+                            placeholder: "Backup passphrase (at least 8 characters)",
+                            value: backup_passphrase.read().to_string(),
+                            oninput: move |evt| backup_passphrase.set(ZeroizeString(evt.value())),
+                        }
                         button {
-                            class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition shadow-xs",
+                            class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition shadow-xs disabled:opacity-50",
+                            disabled: backup_passphrase.read().chars().count() < 8,
                             onclick: move |_| {
+                                let passphrase = backup_passphrase.read().to_string();
+                                backup_passphrase.set(ZeroizeString(String::new()));
                                 spawn(async move {
-                                    crate::stores::auth_store::create_key_with_google().await;
+                                    crate::stores::auth_store::create_key_with_google(&passphrase).await;
                                 });
                             },
                             "Create New Account"
@@ -282,7 +317,7 @@ fn GoogleSignInCard() -> Element {
                                 if let GoogleBackupState::Choose { auth, .. } = st {
                                     *GOOGLE_BACKUP_STATE.write() = GoogleBackupState::ImportKey {
                                         auth,
-                                        nsec_input: String::new(),
+                                        nsec_input: crate::utils::zeroize_string::ZeroizeString::default(),
                                         error: None,
                                     };
                                 }
@@ -310,11 +345,21 @@ fn GoogleSignInCard() -> Element {
                         }
                     }
                     div { class: "space-y-2",
+                        input {
+                            class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground",
+                            r#type: "password",
+                            placeholder: "Backup passphrase (at least 8 characters)",
+                            value: backup_passphrase.read().to_string(),
+                            oninput: move |evt| backup_passphrase.set(ZeroizeString(evt.value())),
+                        }
                         button {
-                            class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition shadow-xs",
+                            class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition shadow-xs disabled:opacity-50",
+                            disabled: backup_passphrase.read().chars().count() < 8,
                             onclick: move |_| {
+                                let passphrase = backup_passphrase.read().to_string();
+                                backup_passphrase.set(ZeroizeString(String::new()));
                                 spawn(async move {
-                                    crate::stores::auth_store::create_key_with_google().await;
+                                    crate::stores::auth_store::create_key_with_google(&passphrase).await;
                                 });
                             },
                             "Create New Account"
@@ -326,7 +371,7 @@ fn GoogleSignInCard() -> Element {
                                 if let GoogleBackupState::NoBackup(auth) = st {
                                     *GOOGLE_BACKUP_STATE.write() = GoogleBackupState::ImportKey {
                                         auth,
-                                        nsec_input: String::new(),
+                                        nsec_input: crate::utils::zeroize_string::ZeroizeString::default(),
                                         error: None,
                                     };
                                 }
@@ -354,19 +399,37 @@ fn GoogleSignInCard() -> Element {
                         class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground mb-2",
                         r#type: "password",
                         placeholder: "nsec1...",
-                        value: "{import_nsec}",
-                        oninput: move |evt| import_nsec.set(evt.value()),
+                        value: import_nsec.read().to_string(),
+                        oninput: move |evt| import_nsec.set(ZeroizeString(evt.value())),
+                    }
+                    p { class: "text-xs text-muted-foreground mb-2",
+                        "Your backup is encrypted with this passphrase before it leaves this device. Losing it means losing the backup — there is no reset."
+                    }
+                    input {
+                        class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground mb-2",
+                        r#type: "password",
+                        placeholder: "Backup passphrase (at least 8 characters)",
+                        value: backup_passphrase.read().to_string(),
+                        oninput: move |evt| backup_passphrase.set(ZeroizeString(evt.value())),
                     }
                     div { class: "flex gap-2",
                         button {
                             class: "flex-1 px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition disabled:opacity-50",
+                            disabled: import_nsec.read().is_empty()
+                                || backup_passphrase.read().chars().count() < 8,
                             onclick: move |_| {
                                 let nsec = import_nsec.read().clone();
+                                let passphrase = backup_passphrase.read().to_string();
+                                // Wipe the input buffers now that the secrets
+                                // have been handed to the import.
+                                import_nsec.set(ZeroizeString(String::new()));
+                                backup_passphrase.set(ZeroizeString(String::new()));
                                 spawn(async move {
-                                    crate::stores::auth_store::import_key_to_google(&nsec).await;
+                                    crate::stores::auth_store::import_key_to_google(&nsec, &passphrase).await;
+                                    // `nsec` (a ZeroizeString) is wiped when this
+                                    // scope ends.
                                 });
                             },
-                            disabled: import_nsec.read().is_empty(),
                             "Import & Sign In"
                         }
                         button {
@@ -476,7 +539,12 @@ fn GoogleSignInCard() -> Element {
 
 #[component]
 pub fn LoginSection() -> Element {
-    let mut nsec_input = use_signal(String::new);
+    // S8: the nsec is held in a zeroizing string rather than a plain
+    // `String`. The buffer is wiped when the signal value is replaced (on
+    // successful login and via `generate_new`) and when the component
+    // unmounts, so the key does not linger in heap memory after the form
+    // is gone.
+    let mut nsec_input = use_signal(|| ZeroizeString(String::new()));
     let mut npub_input = use_signal(String::new);
     let mut bunker_uri_input = use_signal(String::new);
     let mut error = use_signal(|| None::<String>);
@@ -500,9 +568,15 @@ pub fn LoginSection() -> Element {
         }
         spawn(async move {
             match auth_store::login_with_nsec(&nsec, &password).await {
-                Ok(_) => error.set(None),
+                Ok(_) => {
+                    // Wipe the input buffer now that the key is stored
+                    // (NIP-49-encrypted) — before the route change unmounts us.
+                    nsec_input.set(ZeroizeString(String::new()));
+                    error.set(None)
+                }
                 Err(e) => error.set(Some(e)),
             }
+            // `nsec` (a ZeroizeString) is wiped when this scope ends.
         });
     };
     let login_with_npub = move |_| {
@@ -532,7 +606,9 @@ pub fn LoginSection() -> Element {
     let generate_new = move |_| {
         let keys = auth_store::generate_keys();
         let nsec = keys.secret_key().to_bech32().unwrap();
-        nsec_input.set(nsec);
+        // Moves the bech32 buffer into the zeroizing wrapper (replacing, and
+        // thus wiping, whatever was typed before).
+        nsec_input.set(ZeroizeString(nsec));
     };
     let login_with_extension = move |_| {
         spawn(async move {
@@ -752,8 +828,8 @@ pub fn LoginSection() -> Element {
                                     class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground",
                                     r#type: "password",
                                     placeholder: "nsec1...",
-                                    value: "{nsec_input}",
-                                    oninput: move |evt| nsec_input.set(evt.value()),
+                                    value: nsec_input.read().to_string(),
+                                    oninput: move |evt| nsec_input.set(ZeroizeString(evt.value())),
                                 }
                                 div { class: "relative",
                                     input {

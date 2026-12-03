@@ -23,7 +23,9 @@ use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
 use serde::{Deserialize, Serialize};
 use std::result::Result;
 
-use super::client::{resolve_effective_pow, send_mostro_message, unwrap_mostro_response};
+use super::client::{
+    resolve_effective_pow, send_mostro_message, unwrap_mostro_response_from,
+};
 use super::flow;
 use super::keys;
 use super::node_config;
@@ -427,7 +429,19 @@ pub async fn handle_restore_event(
         None => return false,
     };
 
-    let message = match unwrap_mostro_response(event, identity_keys).await {
+    // The expected daemon is resolved up front and BOTH unwrap paths below
+    // authenticate against it. The standard path used to accept a reply
+    // from any key that could NIP-44-encrypt to our identity — i.e. anyone
+    // — so a forged `RestoreData` (order ids, statuses, trade indexes)
+    // could poison the trade cache. Only `try_parse_rumor_direct` checked
+    // the seal author; now the standard path does too. No config → fail
+    // closed: nothing is authenticated, nothing is applied.
+    let Some(expected_daemon) = super::client::configured_daemon_pubkey() else {
+        log::warn!("mostro: restore reply ignored — no daemon configured to authenticate it against");
+        return false;
+    };
+
+    let message = match unwrap_mostro_response_from(event, identity_keys, &expected_daemon).await {
         Ok(Some(u)) => u.message,
         Ok(None) => return false,
         Err(_) => {
@@ -789,7 +803,13 @@ pub async fn handle_orders_event(
     event: &nostr::event::Event,
     identity_keys: &nostr::key::Keys,
 ) -> bool {
-    let message = match unwrap_mostro_response(event, identity_keys).await {
+    // Same sender rule as `handle_restore_event`: an `Orders` payload
+    // rewrites trade records, so only the configured daemon may supply it.
+    let Some(expected_daemon) = super::client::configured_daemon_pubkey() else {
+        return false;
+    };
+    let message = match unwrap_mostro_response_from(event, identity_keys, &expected_daemon).await
+    {
         Ok(Some(u)) => u.message,
         _ => return false,
     };
@@ -1114,10 +1134,9 @@ fn create_trade_from_small_order(
 /// local `Trade` record that was lost (e.g. after a client-side data bug),
 /// letting the user view/cancel a listing they own but can no longer see.
 ///
-/// Uses the proven request/reply pattern from `create_order.rs` +
-/// mostro-cli's `wait_for_dm`: **subscribe before send** (so the
-/// subscription is open when the reply lands), then wait on the
-/// notification stream racing a timeout. The daemon replies to
+/// Uses the proven request/reply pattern from `create_order.rs`: **subscribe
+/// before send** (so the subscription is open when the reply lands), then
+/// wait on the notification stream racing a timeout. The daemon replies to
 /// `event.sender` (the rumor author = the identity key here), so the
 /// filter is `#p=identity`. Surfaces `CantDo::NotFound` distinctly from a
 /// timeout/relay problem.
@@ -1209,10 +1228,12 @@ pub async fn recover_order_by_id(order_id: uuid::Uuid) -> Result<usize, String> 
                     if !event.tags.public_keys().any(|pk| pk == identity_pk) {
                         continue;
                     }
-                    let unwrapped = match unwrap_mostro_response(&event, &identity_keys).await {
-                        Ok(Some(u)) => u,
-                        _ => continue,
-                    };
+                    let unwrapped =
+                        match unwrap_mostro_response_from(&event, &identity_keys, &daemon_pk).await
+                        {
+                            Ok(Some(u)) => u,
+                            _ => continue,
+                        };
                     let action = unwrapped
                         .message
                         .inner_action()
@@ -1576,6 +1597,72 @@ mod tests {
         );
 
         *super::node_config::MOSTRO_NODE_CONFIG.write() = None;
+    }
+
+    /// S2 regression: the STANDARD unwrap path (`handle_restore_event`'s
+    /// first branch) must refuse a `RestoreSession` reply sealed by anyone
+    /// other than the configured daemon. Before the fix only the fallback
+    /// parser checked the seal author, so a forged `RestoreData` — valid
+    /// NIP-44 to our identity key, attacker-chosen order ids/statuses/trade
+    /// indexes — went straight into `handle_restore_message`.
+    ///
+    /// Pure: exercises the exact call `handle_restore_event` makes, with
+    /// the daemon key passed explicitly, so no Dioxus runtime is needed.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn restore_standard_unwrap_refuses_forged_reply() {
+        let identity = nostr::key::Keys::generate();
+        let attacker = nostr::key::Keys::generate();
+        let daemon = nostr::key::Keys::generate();
+        let expected_daemon = daemon.public_key();
+
+        let forged_reply = Message::new_restore(Some(MostroPayload::RestoreData(
+            mostro_core::prelude::RestoreSessionInfo::default(),
+        )));
+        async fn wrap(
+            forged_reply: &Message,
+            sender: &nostr::key::Keys,
+            identity: &nostr::key::Keys,
+        ) -> Result<nostr::event::Event, mostro_core::error::MostroError> {
+            mostro_core::transport::wrap_message_with(
+                Transport::GiftWrap,
+                forged_reply,
+                sender,
+                sender,
+                identity.public_key(),
+                WrapOptions {
+                    pow: 0,
+                    expiration: None,
+                    signed: true,
+                },
+            )
+            .await
+        }
+
+        // Attacker-sealed reply: structurally valid, addressed to us, and
+        // still refused by the standard path.
+        let forged = wrap(&forged_reply, &attacker, &identity).await.expect("wrap");
+        let err = unwrap_mostro_response_from(&forged, &identity, &expected_daemon)
+            .await
+            .expect_err("forged restore reply must be refused");
+        assert!(err.contains("not the configured daemon"), "{err}");
+
+        // Daemon-sealed reply: accepted, and carries the restore action.
+        let legit = wrap(&forged_reply, &daemon, &identity).await.expect("wrap");
+        let unwrapped = unwrap_mostro_response_from(&legit, &identity, &expected_daemon)
+            .await
+            .expect("daemon restore reply must be accepted")
+            .expect("addressed to the identity key");
+        assert_eq!(unwrapped.identity, expected_daemon);
+        assert_eq!(unwrapped.sender, expected_daemon);
+        assert_eq!(
+            unwrapped.message.inner_action(),
+            Some(MostroAction::RestoreSession)
+        );
+        assert!(matches!(
+            unwrapped.message.get_inner_message_kind().payload,
+            Some(MostroPayload::RestoreData(_))
+        ));
     }
 
     #[test]

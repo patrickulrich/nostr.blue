@@ -1,4 +1,9 @@
 use super::*;
+use crate::stores::publish_queue::types::{
+    PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType,
+};
+use crate::stores::replaceable_publish::{publish_verified_replaceable, ListMutation};
+use dioxus::signals::ReadableExt;
 
 pub async fn send_group_reaction(
     relay_url: &str,
@@ -499,55 +504,121 @@ pub async fn create_invite(
     Ok(event_id)
 }
 
+/// The `group` tag that lists `group_id` on `relay_url` in the user's
+/// groups list (NIP-51 kind 10009).
+fn group_tag(group_id: &str, relay_url: &str) -> Tag {
+    Tag::custom("group", [group_id.to_string(), relay_url.to_string()])
+}
+
+/// Whether `tag` lists `group_id` on `relay_url`, whatever else it carries
+/// (the list allows a trailing group name).
+fn lists_group(relay_url: &str, group_id: &str, tag: &Tag) -> bool {
+    let slice = tag.as_slice();
+    tag.kind() == "group"
+        && slice.get(1).map(String::as_str) == Some(group_id)
+        && slice.get(2).map(String::as_str) == Some(relay_url)
+}
+
+/// Serialize groups-list publishes. The helper's own lock covers signing
+/// and enqueueing only; delivery is asynchronous, and the publish queue
+/// keeps only the newest queued version of a replaceable event — two
+/// changes in flight at once would drop the first.
+static GROUPS_LIST_PUBLISH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// How long to wait for the publish queue to deliver an event before the
+/// next change is published anyway.
+const DELIVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const DELIVERY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Wait, bounded, for the publish queue to deliver (or give up on) the
+/// event a verified publish returned, so the next change resolves its base
+/// with this one already in the database: the queue saves an event right
+/// before broadcasting it.
+async fn wait_for_delivery(event_id: nostr::event::EventId) {
+    let event_id = event_id.to_hex();
+    let mut waited = std::time::Duration::ZERO;
+    while crate::stores::publish_queue::PUBLISH_QUEUE
+        .peek()
+        .events()
+        .peek()
+        .iter()
+        .any(|queued| {
+            queued.event_id == event_id
+                && matches!(
+                    queued.status,
+                    QueueEventStatus::Pending | QueueEventStatus::Publishing
+                )
+        })
+    {
+        if waited >= DELIVERY_WAIT {
+            log::warn!(
+                "Groups list event {event_id} is still queued after {waited:?}; continuing"
+            );
+            return;
+        }
+        crate::platform::timer::sleep(DELIVERY_POLL).await;
+        waited += DELIVERY_POLL;
+    }
+}
+
+/// Publish a change to the user's groups list on its newest verified
+/// version and wait for it to be delivered. Returns the id of the event
+/// that reaches the relays; nothing is published when the base could not
+/// be verified.
+async fn publish_groups_list(mutation: ListMutation) -> std::result::Result<String, String> {
+    let _serialized = GROUPS_LIST_PUBLISH_LOCK.lock().await;
+    let published = publish_verified_replaceable(
+        Kind::Custom(KIND_USER_GROUPS_LIST),
+        None,
+        mutation,
+        QueueEventType::Group,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    wait_for_delivery(published.event_id).await;
+    Ok(published.event_id.to_hex())
+}
+
+/// Set the user's groups list to exactly `groups`, as a delta on the
+/// newest version of kind 10009: every `group` tag not in `groups` is
+/// removed, every missing one appended, and every other tag — the `r` relays
+/// in use, a name on a kept group, client tags — carried over. A kept group
+/// whose stored tag carries a name also gets the bare tag beside it; the
+/// reader collapses the two.
+#[allow(dead_code)]
 pub async fn update_user_groups_list(
     groups: &[(String, String)],
 ) -> std::result::Result<String, String> {
-    let _pubkey =
-        crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    let mut tags: Vec<Tag> = Vec::new();
-    for (relay_url, group_id) in groups {
-        tags.push(Tag::custom("group",
-            vec![group_id.clone(), relay_url.clone()],
-        ));
-    }
-    let builder =
-        EventBuilder::new(Kind::Custom(KIND_USER_GROUPS_LIST), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign groups list: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Group,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
-    log::info!("Updated user groups list: {} groups", groups.len());
-    Ok(event_id)
+    let keep: Vec<(String, String)> = groups.to_vec();
+    let tags: Vec<Tag> = groups
+        .iter()
+        .map(|(relay_url, group_id)| group_tag(group_id, relay_url))
+        .collect();
+    let mutation = ListMutation::add_all(tags).and_remove_where(move |tag| {
+        tag.kind() == "group"
+            && !keep
+                .iter()
+                .any(|(relay_url, group_id)| lists_group(relay_url, group_id, tag))
+    });
+    publish_groups_list(mutation).await
 }
 
 pub async fn add_group_to_user_list(
     relay_url: &str,
     group_id: &str,
 ) -> std::result::Result<String, String> {
-    let mut current = fetch_user_groups_list().await.unwrap_or_default();
-    let exists = current
-        .iter()
-        .any(|(r, g)| r == relay_url && g == group_id);
-    if !exists {
-        current.push((relay_url.to_string(), group_id.to_string()));
-    }
-    update_user_groups_list(&current).await
+    // A tag already listing the group is left as it is (name included).
+    publish_groups_list(ListMutation::add(group_tag(group_id, relay_url))).await
 }
 
 pub async fn remove_group_from_user_list(
     relay_url: &str,
     group_id: &str,
 ) -> std::result::Result<String, String> {
-    let mut current = fetch_user_groups_list().await.unwrap_or_default();
-    current.retain(|(r, g)| !(r == relay_url && g == group_id));
-    update_user_groups_list(&current).await
+    let (relay_url, group_id) = (relay_url.to_string(), group_id.to_string());
+    let mutation =
+        ListMutation::remove_where(move |tag| lists_group(&relay_url, &group_id, tag));
+    publish_groups_list(mutation).await
 }
 
 pub async fn edit_group_message(
@@ -644,4 +715,34 @@ pub async fn send_group_note_reply(
     )
     .await;
     Ok(event_id)
+}
+
+#[cfg(test)]
+mod user_groups_list_tests {
+    use super::*;
+
+    const RELAY: &str = "wss://groups.example";
+
+    fn tag(parts: &[&str]) -> Tag {
+        Tag::parse(parts.iter().copied()).unwrap()
+    }
+
+    #[test]
+    fn a_group_tag_is_the_group_id_then_the_relay() {
+        assert_eq!(
+            group_tag("chess", RELAY).to_vec(),
+            vec!["group", "chess", RELAY]
+        );
+    }
+
+    #[test]
+    fn a_group_is_listed_by_id_and_relay_whatever_else_the_tag_carries() {
+        assert!(lists_group(RELAY, "chess", &tag(&["group", "chess", RELAY])));
+        assert!(lists_group(RELAY, "chess", &tag(&["group", "chess", RELAY, "Chess club"])));
+        // Another relay, another group, or not a `group` tag at all.
+        assert!(!lists_group(RELAY, "chess", &tag(&["group", "chess", "wss://other.example"])));
+        assert!(!lists_group(RELAY, "chess", &tag(&["group", "other", RELAY])));
+        assert!(!lists_group(RELAY, "chess", &tag(&["r", RELAY])));
+        assert!(!lists_group(RELAY, "chess", &tag(&["group", "chess"])));
+    }
 }

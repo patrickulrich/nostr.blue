@@ -2,8 +2,7 @@
 //!
 //! Functions for mint/melt operations (lightning topup and withdrawal).
 use super::events::{
-    publish_quote_event, queue_event_for_retry,
-    queue_token_event_for_retry_with_history, sign_event_builder, sign_event_builder_with_signer,
+    publish_quote_event, queue_event_for_retry, sign_event_builder, sign_event_builder_with_signer,
 };
 use super::internal::{
     cleanup_spent_proofs_internal, create_ephemeral_wallet, is_token_spent_error_string,
@@ -33,17 +32,26 @@ use nostr_sdk::client::Client;
 use nostr::prelude::{EventId, Kind, PublicKey};
 use std::collections::HashMap;
 
+/// Queue a signed Cashu event for publishing and return the `EventId` that
+/// will be published.
+///
+/// The publish queue owns delivery and retries. An earlier version returned
+/// a fabricated SDK `Output` whose success map was always empty, so every
+/// caller fell into its "no relay accepted" branch, re-signed the builder
+/// (a new `created_at`, hence a new event id) and enqueued it a second time —
+/// two token events for one mint, and a placeholder id stored in place of the
+/// real one.
 async fn send_signed_builder(
     _client: &Client,
     event: &nostr::event::Event,
-) -> Result<nostr_sdk::client::Output<EventId>, String> {
-    crate::stores::publish_queue::enqueue(
+) -> Result<EventId, String> {
+    Ok(crate::stores::publish_queue::enqueue_and_return_id(
         event.clone(),
         crate::stores::publish_queue::types::QueueEventType::Cashu,
         None,
         std::collections::HashMap::new(),
-    ).await;
-    Ok(nostr_sdk::client::Output::new(event.id))
+    )
+    .await)
 }
 /// Create a mint quote (request lightning invoice to receive sats)
 pub async fn create_mint_quote(
@@ -110,12 +118,10 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         quote_response.amount,
         quote_response.expiry
     );
-    if is_quote_about_to_expire(Some(quote_response.expiry)) {
-        return Err(format!(
-            "Mint quote {} has expired or is expiring soon. Please create a new quote.",
-            quote_id,
-        ));
-    }
+    // The mint's own word on the quote comes before any client-side expiry
+    // heuristic: a quote the mint reports paid is mintable even when the
+    // invoice's expiry (plus our safety margin) has passed — the payment went
+    // through, and refusing to mint here would strand it.
     match quote_response.state {
         MintQuoteState::Paid => {}
         MintQuoteState::Issued => {
@@ -125,6 +131,12 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
             );
         }
         MintQuoteState::Unpaid => {
+            if is_quote_about_to_expire(Some(quote_response.expiry)) {
+                return Err(format!(
+                    "Mint quote {} has expired or is expiring soon. Please create a new quote.",
+                    quote_id,
+                ));
+            }
             return Err(
                 "Quote has not been paid yet. Please pay the lightning invoice first.".to_string(),
             );
@@ -142,14 +154,36 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         Err(e) => {
             let error_msg = e.to_string();
             log::error!("Mint failed: {}", error_msg);
-            if let Err(cleanup_err) = wallet.localstore.remove_mint_quote(&quote_id).await {
-                log::warn!("Failed to remove mint quote after error: {}", cleanup_err);
+            // Ask the mint what became of the quote before discarding it. A
+            // quote that is paid (the money moved; minting can be retried) or
+            // that cannot be checked right now (transport error) must survive
+            // for the boot recovery path — deleting it on any error used to
+            // strand paid-but-unminted quotes. Only a quote the mint reports
+            // unpaid, or already issued, is dropped.
+            let drop_record = match wallet.check_mint_quote_status(&quote_id).await {
+                Ok(status) => match status.state {
+                    MintQuoteState::Unpaid | MintQuoteState::Issued => true,
+                    MintQuoteState::Paid => false,
+                },
+                Err(check_err) => {
+                    log::warn!(
+                        "Could not re-check mint quote {} after the failure ({}); keeping it for recovery",
+                        quote_id,
+                        check_err
+                    );
+                    false
+                }
+            };
+            if drop_record {
+                if let Err(cleanup_err) = wallet.localstore.remove_mint_quote(&quote_id).await {
+                    log::warn!("Failed to remove mint quote after error: {}", cleanup_err);
+                }
+                PENDING_MINT_QUOTES
+                    .read()
+                    .data()
+                    .write()
+                    .retain(|q| q.quote_id != quote_id);
             }
-            PENDING_MINT_QUOTES
-                .read()
-                .data()
-                .write()
-                .retain(|q| q.quote_id != quote_id);
             if error_msg.contains("missing field `signatures`") {
                 return Err(format!(
                     "Mint returned an error. The quote has been cleaned up. \
@@ -189,61 +223,29 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
     let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
     let signed_event = sign_event_builder_with_signer(builder.clone(), signer_type).await?;
-    let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
+    // Delivery and retries belong to the publish queue; the event id it
+    // returns is the one that reaches relays, so history and token records
+    // link to the real event instead of a placeholder.
     let published_event_id = match nostr_client::NOSTR_CLIENT.read().as_ref().cloned() {
         Some(client) => match send_signed_builder(&client, &signed_event).await {
-            Ok(event_output) if !event_output.success.is_empty() => {
-                let event_id = event_output.id().to_hex();
-                log::info!("Published token event: {}", event_id);
-                Some(event_id)
-            }
-            Ok(event_output) => {
-                log::warn!(
-                    "No relays accepted minted token event, queuing for retry (failed_relays={})",
-                    event_output.failed.len()
-                );
-                queue_token_event_for_retry_with_history(
-                    builder.clone(),
-                    pending_id.clone(),
-                    mint_url.clone(),
-                    amount_minted,
-                    "lightning_mint".to_string(),
-                )
-                .await?;
-                None
+            Ok(event_id) => {
+                log::info!("Queued minted token event: {}", event_id);
+                Some(event_id.to_hex())
             }
             Err(error) => {
-                log::warn!(
-                    "Failed to publish minted token event, queuing for retry: {}",
-                    error
-                );
-                queue_token_event_for_retry_with_history(
-                    builder.clone(),
-                    pending_id.clone(),
-                    mint_url.clone(),
-                    amount_minted,
-                    "lightning_mint".to_string(),
-                )
-                .await?;
+                log::warn!("Failed to queue minted token event: {}", error);
                 None
             }
         },
         None => {
-            log::warn!("Client not initialized during mint finalization, queuing token event");
-            queue_token_event_for_retry_with_history(
-                builder.clone(),
-                pending_id.clone(),
-                mint_url.clone(),
-                amount_minted,
-                "lightning_mint".to_string(),
-            )
-            .await?;
+            log::warn!("Client not initialized during mint finalization; token event not queued");
             None
         }
     };
-    let stored_event_id = published_event_id
-        .clone()
-        .unwrap_or_else(|| pending_id.clone());
+    let stored_event_id = published_event_id.clone().unwrap_or_else(|| {
+        log::warn!("Token event for mint at {} was not queued; storing a placeholder id", mint_url);
+        format!("pending_{}", uuid::Uuid::new_v4())
+    });
     {
         let store = WALLET_TOKENS.read();
         let mut data = store.data();
@@ -375,7 +377,6 @@ pub async fn create_bolt12_melt_quote(
 }
 /// Check melt quote status
 /// Returns CDK's MeltQuoteState directly for better type safety
-#[allow(dead_code)]
 pub async fn check_melt_quote_status(
     mint_url: String,
     quote_id: String,
@@ -470,12 +471,28 @@ pub async fn melt_tokens(
     {
         Ok(result) => result,
         Err(e) => {
-            remove_in_flight_melt_request(&tx_id);
-            if let Err(persist_err) = persist_in_flight_melt_requests().await {
-                log::warn!(
-                    "Failed to persist in-flight melt cleanup for tx_id={}: {} (state may diverge, recovery will handle on restart)",
-                    tx_id, persist_err
-                );
+            // The in-flight record is what lets recovery finish a melt whose
+            // outcome is unknown (pending at the mint, or the mint
+            // unreachable). It is only removed once the mint confirms the melt
+            // did not happen — or completed, in which case the proof-state
+            // sync above has already marked the inputs spent.
+            match melt_outcome(&mint_url, &quote_id).await {
+                MeltOutcome::Settled | MeltOutcome::Paid => {
+                    remove_in_flight_melt_request(&tx_id);
+                    if let Err(persist_err) = persist_in_flight_melt_requests().await {
+                        log::warn!(
+                            "Failed to persist in-flight melt cleanup for tx_id={}: {} (state may diverge, recovery will handle on restart)",
+                            tx_id, persist_err
+                        );
+                    }
+                }
+                MeltOutcome::Pending | MeltOutcome::Unknown => {
+                    log::warn!(
+                        "Melt {} outcome unknown (tx_id={}); keeping the recovery record",
+                        quote_id,
+                        tx_id
+                    );
+                }
             }
             return Err(e);
         }
@@ -649,6 +666,40 @@ pub async fn preview_melt_fees(
     })
 }
 /// Execute melt with auto-retry on spent proofs
+/// What the mint says became of a melt after a failed attempt. Only
+/// [`MeltOutcome::Settled`] allows the local quote and recovery records to be
+/// discarded: a quote that is still pending may yet complete (and spend the
+/// inputs), and an unreachable mint tells us nothing — both are kept for the
+/// recovery path, which re-checks until the quote settles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeltOutcome {
+    /// `Unpaid` or `Failed`: the melt did not happen.
+    Settled,
+    /// `Paid`: the melt completed; the inputs are spent.
+    Paid,
+    /// Still in flight at the mint.
+    Pending,
+    /// The mint could not be asked.
+    Unknown,
+}
+
+async fn melt_outcome(mint_url: &str, quote_id: &str) -> MeltOutcome {
+    match check_melt_quote_status(mint_url.to_string(), quote_id.to_string()).await {
+        Ok(MeltQuoteState::Unpaid | MeltQuoteState::Failed) => MeltOutcome::Settled,
+        Ok(MeltQuoteState::Paid) => MeltOutcome::Paid,
+        Ok(MeltQuoteState::Pending | MeltQuoteState::Unknown) => MeltOutcome::Pending,
+        Err(e) => {
+            log::warn!(
+                "Could not re-check melt quote {} at {} ({}); treating it as still in flight",
+                quote_id,
+                mint_url,
+                e
+            );
+            MeltOutcome::Unknown
+        }
+    }
+}
+
 async fn execute_melt_with_retry(
     mint_url: &str,
     quote_id: &str,
@@ -706,18 +757,31 @@ async fn execute_melt_with_retry(
                 log::info!("Melt succeeded after cleanup and retry");
                 Ok((finalized, keep_proofs))
             } else {
-                if let Err(cleanup_err) = remove_melt_quote_from_db(quote_id).await {
-                    log::error!("Failed to remove melt quote: {}", cleanup_err);
-                }
-                PENDING_MELT_QUOTES
-                    .read()
-                    .data()
-                    .write()
-                    .retain(|q| q.quote_id != quote_id);
                 *MELT_PROGRESS.write() = Some(MeltProgress::Failed {
                     error: e.to_string(),
                 });
-                Err(format!("Failed to melt: {}. Quote has been cleaned up.", e))
+                // Only a melt the mint reports as not having happened may be
+                // cleaned up here; the quote and the pending record otherwise
+                // stay for the recovery path.
+                match melt_outcome(mint_url, quote_id).await {
+                    MeltOutcome::Settled => {
+                        if let Err(cleanup_err) = remove_melt_quote_from_db(quote_id).await {
+                            log::error!("Failed to remove melt quote: {}", cleanup_err);
+                        }
+                        PENDING_MELT_QUOTES
+                            .read()
+                            .data()
+                            .write()
+                            .retain(|q| q.quote_id != quote_id);
+                        Err(format!("Failed to melt: {}. Quote has been cleaned up.", e))
+                    }
+                    MeltOutcome::Paid => Err(format!(
+                        "Failed to melt: {e}. The mint reports the quote paid; the spent                          proofs will be reconciled and the change recovered on the next sync."
+                    )),
+                    MeltOutcome::Pending | MeltOutcome::Unknown => Err(format!(
+                        "Failed to melt: {e}. The payment may still complete; the quote is                          kept and will be re-checked against the mint."
+                    )),
+                }
             }
         }
     }
@@ -754,50 +818,24 @@ async fn publish_melt_events(
             .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
         let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
         let signed_event =
-            sign_event_builder_with_signer(builder.clone(), signer_type.clone()).await?;
-        if let Some(client) = client.as_ref() {
-            match send_signed_builder(client, &signed_event).await {
-                Ok(event_output) if !event_output.success.is_empty() => {
-                    let real_id = event_output.id().to_hex();
-                    log::info!("Published new token event: {}", real_id);
-                    new_event_id = Some(real_id);
-                }
-                Ok(_) => {
-                    log::warn!("No relays accepted token event, queuing for retry");
-                    let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-                    queue_event_for_retry(
-                        builder,
-                        PendingEventType::TokenEvent,
-                        Some(pending_id.clone()),
-                        Some(mint_url.to_string()),
-                    )
-                    .await?;
-                    new_event_id = Some(pending_id);
+            sign_event_builder_with_signer(builder, signer_type.clone()).await?;
+        // The publish queue owns delivery and retries; its id is the one
+        // that reaches relays (see `send_signed_builder`).
+        match client.as_ref() {
+            Some(client) => match send_signed_builder(client, &signed_event).await {
+                Ok(event_id) => {
+                    log::info!("Queued melt-change token event: {}", event_id);
+                    new_event_id = Some(event_id.to_hex());
                 }
                 Err(e) => {
-                    log::warn!("Failed to publish token event, queuing for retry: {}", e);
-                    let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-                    queue_event_for_retry(
-                        builder,
-                        PendingEventType::TokenEvent,
-                        Some(pending_id.clone()),
-                        Some(mint_url.to_string()),
-                    )
-                    .await?;
-                    new_event_id = Some(pending_id);
+                    log::warn!("Failed to queue melt-change token event: {}", e);
+                    new_event_id = Some(format!("pending_{}", uuid::Uuid::new_v4()));
                 }
+            },
+            None => {
+                log::warn!("Client not initialized; melt-change token event not queued");
+                new_event_id = Some(format!("pending_{}", uuid::Uuid::new_v4()));
             }
-        } else {
-            log::warn!("Client not initialized, queuing token event for retry");
-            let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-            queue_event_for_retry(
-                builder,
-                PendingEventType::TokenEvent,
-                Some(pending_id.clone()),
-                Some(mint_url.to_string()),
-            )
-            .await?;
-            new_event_id = Some(pending_id);
         }
     }
     if !event_ids_to_delete.is_empty() {
@@ -922,30 +960,15 @@ pub async fn create_history_event_with_type(
         .await
         .map_err(|e| format!("Failed to encrypt: {}", e))?;
     let builder = nostr::event::EventBuilder::new(Kind::CashuWalletSpendingHistory, encrypted);
-    let signed_event = sign_event_builder_with_signer(builder.clone(), signer_type).await?;
-    if let Some(client) = nostr_client::NOSTR_CLIENT.read().as_ref().cloned() {
-        match send_signed_builder(&client, &signed_event).await {
-            Ok(event_output) if !event_output.success.is_empty() => {
-                log::info!("Published history event: {}", event_output.id().to_hex());
-            }
-            Ok(event_output) => {
-                log::warn!(
-                    "No relays accepted history event {}, queuing for retry",
-                    event_output.id().to_hex()
-                );
-                queue_event_for_retry(builder, PendingEventType::HistoryEvent, None, None).await?;
-            }
-            Err(error) => {
-                log::warn!(
-                    "Failed to publish history event, queuing for retry: {}",
-                    error
-                );
-                queue_event_for_retry(builder, PendingEventType::HistoryEvent, None, None).await?;
-            }
-        }
-    } else {
-        log::warn!("Client not initialized, queuing history event for retry");
-        queue_event_for_retry(builder, PendingEventType::HistoryEvent, None, None).await?;
+    let signed_event = sign_event_builder_with_signer(builder, signer_type).await?;
+    // The publish queue owns delivery and retries: a history event is
+    // queued exactly once (see `send_signed_builder`).
+    match nostr_client::NOSTR_CLIENT.read().as_ref().cloned() {
+        Some(client) => match send_signed_builder(&client, &signed_event).await {
+            Ok(event_id) => log::info!("Queued history event: {}", event_id),
+            Err(error) => log::warn!("Failed to queue history event: {}", error),
+        },
+        None => log::warn!("Client not initialized; history event not queued"),
     }
     Ok(())
 }

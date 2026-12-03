@@ -186,7 +186,7 @@ pub fn LiveChat(stream_author_pubkey: String, stream_d_tag: String, #[props(defa
     use_drop(move || {
         let to_cleanup = ephemeral_cleanup.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if !to_cleanup.is_empty() {
-            spawn(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("live_chat_cleanup", async move {
                 if let Some(client) = get_client() {
                     cleanup_ephemeral_relays(&client, &to_cleanup).await;
                 }

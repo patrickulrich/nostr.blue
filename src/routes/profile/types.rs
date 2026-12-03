@@ -41,6 +41,12 @@ pub struct LoadOutcome {
     pub oldest_cursor: Option<u64>,
     #[allow(dead_code)]
     pub relay_count: usize,
+    /// `Some(true)` when the raw page was shorter than the page limit: the
+    /// relays have nothing older. Tabs that exclude events from their pages
+    /// (Photos, Verts) set it, so an all-story page does not end the tab;
+    /// `None` keeps the progress-based rule (`appended > 0`).
+    #[allow(dead_code)]
+    pub reached_end: Option<bool>,
 }
 
 impl Default for TabData {

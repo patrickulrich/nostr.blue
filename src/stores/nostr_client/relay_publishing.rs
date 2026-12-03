@@ -151,6 +151,34 @@ pub async fn publish_vanish_request_to_relays(
     log::info!("Vanish request queued: {}", result.event_id);
     Ok(result)
 }
+/// Whether sending `event` would re-broadcast another user's protected
+/// event.
+///
+/// NIP-70: an event carrying a `-` tag may only be sent to the relays its
+/// author chose, so a client must never re-send someone else's protected
+/// event to relays of its own choosing. The author may re-send their own.
+pub fn is_protected_rebroadcast(event: &nostr::event::Event, current_user_hex: Option<&str>) -> bool {
+    event.is_protected()
+        && !current_user_hex.is_some_and(|user| user.eq_ignore_ascii_case(&event.pubkey.to_hex()))
+}
+
+fn refuse_protected_rebroadcast(event: &nostr::event::Event) -> std::result::Result<(), String> {
+    if is_protected_rebroadcast(event, current_user_hex().as_deref()) {
+        log::warn!(
+            "Refused to re-broadcast protected event {} from {} (NIP-70)",
+            event.id,
+            event.pubkey
+        );
+        return Err("This is a protected event (NIP-70): only its author can republish it.".to_string());
+    }
+    Ok(())
+}
+
+fn current_user_hex() -> Option<String> {
+    let pubkey = crate::stores::auth_store::get_pubkey()?;
+    crate::utils::nip19::normalize_pubkey(&pubkey).ok()
+}
+
 /// Send a pre-signed event to specific relays
 ///
 /// Takes an already-signed Event and sends it directly to the specified relays,
@@ -160,6 +188,7 @@ pub async fn send_presigned_event_to_relays(
     relay_urls: Vec<String>,
 ) -> std::result::Result<PublishResult, String> {
     let _client = get_client().ok_or("Client not initialized")?;
+    refuse_protected_rebroadcast(&event)?;
     let event_id = event.id.to_hex();
     let queue_id = crate::stores::publish_queue::enqueue(
         event,
@@ -178,4 +207,41 @@ pub async fn broadcast_presigned_event(
     relay_urls: Vec<String>,
 ) -> std::result::Result<PublishResult, String> {
     send_presigned_event_to_relays(event, relay_urls).await
+}
+
+#[cfg(test)]
+mod protected_rebroadcast_tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    fn event(protected: bool) -> nostr::event::Event {
+        let keys = nostr::key::Keys::generate();
+        let mut tags: Vec<nostr::event::Tag> = Vec::new();
+        if protected {
+            tags.push(nostr::event::Tag::parse(["-"]).unwrap());
+        }
+        nostr::event::EventBuilder::new(nostr::event::Kind::TextNote, "note")
+            .tags(tags)
+            .finalize(&keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn another_users_protected_event_is_never_rebroadcast() {
+        let protected = event(true);
+        assert!(protected.is_protected());
+        assert!(is_protected_rebroadcast(&protected, Some(&"00".repeat(32))));
+        assert!(is_protected_rebroadcast(&protected, None));
+        // The author may re-send their own protected event (hex case-insensitive).
+        let author = protected.pubkey.to_hex();
+        assert!(!is_protected_rebroadcast(&protected, Some(&author)));
+        assert!(!is_protected_rebroadcast(&protected, Some(&author.to_uppercase())));
+    }
+
+    #[test]
+    fn unprotected_events_may_be_rebroadcast_by_anyone() {
+        let open = event(false);
+        assert!(!is_protected_rebroadcast(&open, Some(&"00".repeat(32))));
+        assert!(!is_protected_rebroadcast(&open, None));
+    }
 }

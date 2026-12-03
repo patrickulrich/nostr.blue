@@ -4,8 +4,10 @@
 //! [`fetch_with_client`] (client-parameterized, testable) instead of raw
 //! `client.fetch_events(filter).timeout(...)`. The facade centralizes:
 //!
+//! - readiness gating (`wait_for_user_relays`), evaluated BEFORE the client
+//!   is acquired so a login/logout rebuild during the wait cannot leave a
+//!   fetch on the old, shut-down client
 //! - client acquisition (single `peek`-based getter, one error variant)
-//! - signer/relay readiness gating (`wait_for_user_relays` when signed in)
 //! - EOSE quorum early-exit (see [`super::eose`])
 //! - the `max_events` ceiling (`Backfill` raises the SDK's 10k-error default)
 //! - client-side re-validation of results (`Filter::match_event`) — relays
@@ -18,7 +20,7 @@
 use super::eose;
 use super::error::Error;
 use super::fetching::{fetch_event_targeted, parse_event_id};
-use super::signals::{HAS_SIGNER, NOSTR_CLIENT};
+use super::signals::NOSTR_CLIENT;
 use crate::stores::relay;
 use dioxus::prelude::ReadableExt;
 use nostr::filter::{Filter, MatchEventOptions};
@@ -200,20 +202,23 @@ pub async fn fetch_with_client(
     }
 }
 
-/// Public facade: acquire the client, gate on signer/relay readiness, then
+/// Public facade: gate on signer/relay readiness, THEN acquire the client and
 /// delegate to [`fetch_with_client`]. Use this everywhere instead of raw
 /// `client.fetch_events(...)`.
+///
+/// Order matters (R7): the client is read AFTER the readiness wait. A
+/// login/logout rebuilds the client (`rebuild_client` swaps `NOSTR_CLIENT`
+/// and shuts the old pool down); acquiring it first would leave this fetch
+/// on the dead client whenever the rebuild lands during the wait.
 pub async fn fetch(
     target: impl Into<FetchTarget>,
     profile: FetchProfile,
 ) -> Result<Vec<Event>, Error> {
-    let client: std::sync::Arc<Client> = NOSTR_CLIENT.peek().clone().ok_or(Error::NotInitialized)?;
     // Readiness gate: subscriptions/fetches issued before the user's NIP-65
     // relays are applied fire against an incomplete pool. No-op when logged
     // out. (See AGENTS.md "Signer & Relay Readiness Gating".)
-    if *HAS_SIGNER.peek() {
-        relay::wait_for_user_relays(USER_RELAYS_GATE_TIMEOUT, "nostr_client::facade::fetch").await;
-    }
+    relay::wait_for_user_relays(USER_RELAYS_GATE_TIMEOUT, "nostr_client::facade::fetch").await;
+    let client: std::sync::Arc<Client> = NOSTR_CLIENT.peek().clone().ok_or(Error::NotInitialized)?;
     fetch_with_client(&client, target.into(), profile).await
 }
 
@@ -281,13 +286,13 @@ pub async fn fetch_event_by_id(
     input: &str,
     profile: FetchProfile,
 ) -> Result<Option<LocatedEvent>, Error> {
-    if *HAS_SIGNER.peek() {
-        relay::wait_for_user_relays(
-            USER_RELAYS_GATE_TIMEOUT,
-            "nostr_client::facade::fetch_event_by_id",
-        )
-        .await;
-    }
+    // Same ordering rule as [`fetch`]: the gate runs first; the ladder
+    // callees below acquire the (possibly rebuilt) client afterwards.
+    relay::wait_for_user_relays(
+        USER_RELAYS_GATE_TIMEOUT,
+        "nostr_client::facade::fetch_event_by_id",
+    )
+    .await;
     match parse_event_ref(input) {
         Some(EventRef::Id(parsed)) => {
             let filter = Filter::new().id(parsed.event_id).limit(1);

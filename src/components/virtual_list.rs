@@ -268,10 +268,7 @@ pub fn VirtualList<T: PartialEq + 'static>(props: VirtualListProps<T>) -> Elemen
                 {
                     use std::sync::atomic::{AtomicU64, Ordering};
                     static LAST_SCROLL_UPDATE: AtomicU64 = AtomicU64::new(0);
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis() as u64;
+                    let now = crate::platform::timestamp::now_millis();
                     let last = LAST_SCROLL_UPDATE.load(Ordering::Relaxed);
                     if now - last < 16 {
                         return;

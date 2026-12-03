@@ -262,6 +262,53 @@ pub async fn submit_join_request(
     Ok(event_id)
 }
 
+/// Newest members-list event of `kind` (34551 approved / 34553 declined) the
+/// community owner has published, straight from the relays — the only
+/// authoritative base for editing that list.
+///
+/// `Ok(Some(event))`: the current list. `Ok(None)`: no relay holds a list.
+/// `Err`: the relays could not be queried (callers must NOT fall back to the
+/// in-memory cache in that case — a cold cache would publish a truncated
+/// list and overwrite the owner's remote one).
+pub async fn fetch_newest_members_list(
+    community: &Community,
+    kind: u16,
+) -> std::result::Result<Option<NostrEvent>, String> {
+    let owner = PublicKey::from_hex(&community.pubkey)
+        .map_err(|e| format!("Invalid community pubkey: {}", e))?;
+    let filter = Filter::new()
+        .author(owner)
+        .kind(Kind::Custom(kind))
+        .identifier(community.d_tag.as_str());
+    let events = crate::stores::nostr_client::fetch(
+        filter,
+        crate::stores::nostr_client::FetchProfile::Std,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(newest_members_list_event(events, owner))
+}
+
+/// The member list to publish: the relay-returned list when there is one,
+/// otherwise the in-memory cache (reached only when the relays hold no list
+/// at all, e.g. a community that has never published one).
+pub fn member_list_base(
+    fetched: Option<&NostrEvent>,
+    cached: Option<&HashSet<String>>,
+) -> Vec<String> {
+    match fetched {
+        Some(event) => member_list_pubkeys(event),
+        None => cached.map(|s| s.iter().cloned().collect()).unwrap_or_default(),
+    }
+}
+
+/// Add `pubkey` to `list` unless it is already there (hex case-insensitive).
+pub fn add_member(list: &mut Vec<String>, pubkey: &str) {
+    if !list.iter().any(|m| m.eq_ignore_ascii_case(pubkey)) {
+        list.push(pubkey.to_string());
+    }
+}
+
 pub async fn approve_join_request(
     community: &Community,
     request: &JoinRequest,
@@ -270,14 +317,28 @@ pub async fn approve_join_request(
     if !can_moderate(&current_pubkey, community) {
         return Err("You are not a moderator of this community".to_string());
     }
-    let mut members: Vec<String> = APPROVED_MEMBERS_CACHE
+    // Fail closed: the published list replaces the owner's remote one, so it
+    // must be based on what the relays hold — never on a possibly cold cache.
+    let fetched = match fetch_newest_members_list(community, KIND_APPROVED_MEMBERS).await {
+        Ok(fetched) => fetched,
+        Err(e) => {
+            log::warn!(
+                "approve_join_request: not publishing, could not load the approved members list for {}: {}",
+                community.a_tag,
+                e
+            );
+            return Err(
+                "Could not load the current approved members list — check your connection and try again"
+                    .to_string(),
+            );
+        }
+    };
+    let cached = APPROVED_MEMBERS_CACHE
         .read()
         .get(&community.a_tag)
-        .map(|s| s.iter().cloned().collect())
-        .unwrap_or_default();
-    if !members.contains(&request.user_pubkey) {
-        members.push(request.user_pubkey.clone());
-    }
+        .cloned();
+    let mut members = member_list_base(fetched.as_ref(), cached.as_ref());
+    add_member(&mut members, &request.user_pubkey);
     let result = update_approved_members(community, members).await?;
     if let Some(requests) = PENDING_JOIN_REQUESTS_CACHE
         .write()
@@ -302,14 +363,27 @@ pub async fn decline_join_request(
     if !can_moderate(&current_pubkey, community) {
         return Err("You are not a moderator of this community".to_string());
     }
-    let mut declined: Vec<String> = DECLINED_MEMBERS_CACHE
+    // Fail closed, exactly as in `approve_join_request`.
+    let fetched = match fetch_newest_members_list(community, KIND_DECLINED_MEMBERS).await {
+        Ok(fetched) => fetched,
+        Err(e) => {
+            log::warn!(
+                "decline_join_request: not publishing, could not load the declined members list for {}: {}",
+                community.a_tag,
+                e
+            );
+            return Err(
+                "Could not load the current declined members list — check your connection and try again"
+                    .to_string(),
+            );
+        }
+    };
+    let cached = DECLINED_MEMBERS_CACHE
         .read()
         .get(&community.a_tag)
-        .map(|s| s.iter().cloned().collect())
-        .unwrap_or_default();
-    if !declined.contains(&user_pubkey.to_string()) {
-        declined.push(user_pubkey.to_string());
-    }
+        .cloned();
+    let mut declined = member_list_base(fetched.as_ref(), cached.as_ref());
+    add_member(&mut declined, user_pubkey);
     let mut tags: Vec<Tag> = vec![
         Tag::identifier(&community.d_tag),
         Tag::custom("a", vec![community.a_tag.clone()]),
@@ -342,4 +416,54 @@ pub async fn decline_join_request(
     }
     log::info!("Declined join request for user {}", user_pubkey);
     Ok(event_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    #[test]
+    fn member_list_base_prefers_the_relay_list_over_the_cache() {
+        let owner = nostr::key::Keys::generate();
+        let alice = nostr::key::Keys::generate();
+        let bob = nostr::key::Keys::generate();
+        let mallory = nostr::key::Keys::generate();
+        let alice_hex = alice.public_key().to_hex();
+        let bob_hex = bob.public_key().to_hex();
+        let remote = EventBuilder::new(Kind::Custom(KIND_APPROVED_MEMBERS), "")
+            .tags(vec![
+                Tag::parse(["p", alice_hex.as_str()]).unwrap(),
+                Tag::parse(["p", bob_hex.as_str()]).unwrap(),
+            ])
+            .finalize(&owner)
+            .unwrap();
+        // A stale (or poisoned) cache entry never overrides what the relays hold.
+        let cached: HashSet<String> = [alice_hex.clone(), mallory.public_key().to_hex()]
+            .into_iter()
+            .collect();
+        let mut base = member_list_base(Some(&remote), Some(&cached));
+        base.sort();
+        let mut expected = vec![alice_hex.clone(), bob_hex.clone()];
+        expected.sort();
+        assert_eq!(base, expected);
+        // No relay list: the cache is the base, and an absent cache means empty.
+        let mut cached_base = member_list_base(None, Some(&cached));
+        cached_base.sort();
+        let mut cached_expected = cached.into_iter().collect::<Vec<_>>();
+        cached_expected.sort();
+        assert_eq!(cached_base, cached_expected);
+        assert!(member_list_base(None, None).is_empty());
+    }
+
+    #[test]
+    fn add_member_is_idempotent_ignoring_hex_case() {
+        let mut list = vec!["ab".repeat(32), "cd".repeat(32)];
+        let length = list.len();
+        add_member(&mut list, &"AB".repeat(32));
+        assert_eq!(list.len(), length, "already-listed member is not duplicated");
+        add_member(&mut list, &"ef".repeat(32));
+        assert_eq!(list.len(), length + 1);
+        assert!(list.contains(&"ef".repeat(32)));
+    }
 }

@@ -72,8 +72,7 @@ pub fn Polls() -> Element {
         last_event_id.set(None);
         has_more.set(true);
         // Clean up previous interaction streams explicitly before assigning new ones
-        let old_handles = interaction_stream_handles.peek().clone();
-        interaction_stream_handles.set(Vec::new());
+        let old_handles = std::mem::take(&mut *interaction_stream_handles.write());
         interaction_counts.set(HashMap::new());
         all_streamed_ids.set(HashSet::new());
         // Increment request_id for stale detection

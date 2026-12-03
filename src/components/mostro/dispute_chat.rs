@@ -192,11 +192,18 @@ pub fn DisputeChat(props: DisputeChatProps) -> Element {
                                                 shared_key_hex: key_hex.clone(),
                                             }
                                         } else {
-                                            a {
-                                                class: "text-primary hover:underline",
-                                                href: "{att.blossom_url}",
-                                                target: "_blank",
-                                                "Download (encrypted)"
+                                            if let Some(href) =
+                                                crate::utils::validation::safe_external_href(&att.blossom_url)
+                                            {
+                                                a {
+                                                    class: "text-primary hover:underline",
+                                                    href: "{href}",
+                                                    target: "_blank",
+                                                    rel: "noopener noreferrer",
+                                                    "Download (encrypted)"
+                                                }
+                                            } else {
+                                                span { class: "text-primary", "Download (encrypted)" }
                                             }
                                         }
                                     }

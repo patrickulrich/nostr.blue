@@ -81,6 +81,24 @@ pub struct BulkReadResult<T> {
     /// Keys of entries that failed to deserialize (for cleanup)
     pub failed_keys: Vec<String>,
 }
+/// Serialize a batch of LRU touches up front — the pure half of
+/// `FeedCacheDb::put_lru_entries`. IndexedDB commits a transaction once its
+/// request chain goes quiet, so nothing async may interleave with the puts;
+/// doing every `serde_json` call first keeps the transaction body
+/// synchronous. All entries of a batch share one `last_access`, so the JSON
+/// is produced once and paired with each key in input order. An empty input
+/// is an empty batch (the caller then opens no transaction).
+pub(crate) fn serialize_lru_puts(
+    event_ids: &[String],
+    last_access: u64,
+) -> Result<Vec<(String, String)>, String> {
+    let json = serde_json::to_string(&LruEntry { last_access })
+        .map_err(|e| format!("JSON serialization error: {}", e))?;
+    Ok(event_ids
+        .iter()
+        .map(|event_id| (event_id.clone(), json.clone()))
+        .collect())
+}
 #[cfg(not(feature = "web"))]
 mod native_stub {
     use super::*;
@@ -159,6 +177,20 @@ mod native_stub {
             _event_id: &str,
             _entry: &LruEntry,
         ) -> Result<(), String> {
+            Err(Self::make_error(
+                "FeedCacheDb is only available on wasm32 targets".to_string(),
+            ))
+        }
+        pub async fn put_lru_entries(
+            &self,
+            _event_ids: &[String],
+            _last_access: u64,
+        ) -> Result<(), String> {
+            Err(Self::make_error(
+                "FeedCacheDb is only available on wasm32 targets".to_string(),
+            ))
+        }
+        pub async fn delete_feed_items(&self, _event_ids: &[String]) -> Result<(), String> {
             Err(Self::make_error(
                 "FeedCacheDb is only available on wasm32 targets".to_string(),
             ))
@@ -438,6 +470,47 @@ mod wasm_impl {
         pub async fn delete_feed_item(&self, event_id: &str) -> Result<(), String> {
             self.delete_value(STORE_FEED_ITEMS, event_id).await
         }
+        /// Delete feed items *and* their LRU entries in ONE readwrite
+        /// transaction spanning both stores (mirrors [`Self::put_feed_page`]).
+        /// The eviction path used to open two transactions per evicted item,
+        /// each with its own commit latency; an empty batch opens none.
+        pub async fn delete_feed_items(&self, event_ids: &[String]) -> Result<(), String> {
+            if event_ids.is_empty() {
+                return Ok(());
+            }
+            let keys: Vec<JsValue> = event_ids.iter().map(|id| JsValue::from_str(id)).collect();
+            let tx = self
+                .db
+                .transaction_on_multi_with_mode(
+                    &[STORE_FEED_ITEMS, STORE_LRU_ORDER],
+                    IdbTransactionMode::Readwrite,
+                )
+                .map_err(|e| format!("Transaction error: {:?}", e))?;
+            {
+                let items_store = tx
+                    .object_store(STORE_FEED_ITEMS)
+                    .map_err(|e| format!("Store error: {:?}", e))?;
+                for key in &keys {
+                    items_store
+                        .delete(key)
+                        .map_err(|e| format!("Delete error: {:?}", e))?;
+                }
+            }
+            {
+                let lru_store = tx
+                    .object_store(STORE_LRU_ORDER)
+                    .map_err(|e| format!("Store error: {:?}", e))?;
+                for key in &keys {
+                    lru_store
+                        .delete(key)
+                        .map_err(|e| format!("Delete error: {:?}", e))?;
+                }
+            }
+            tx.await
+                .into_result()
+                .map_err(|e| format!("Transaction commit error: {:?}", e))?;
+            Ok(())
+        }
         /// Get multiple feed items by their IDs, tracking deserialization failures
         pub async fn get_feed_items_by_ids(
             &self,
@@ -607,6 +680,40 @@ mod wasm_impl {
         /// Update LRU entry for an event (touch on access)
         pub async fn put_lru_entry(&self, event_id: &str, entry: &LruEntry) -> Result<(), String> {
             self.put_value(STORE_LRU_ORDER, event_id, entry).await
+        }
+        /// Touch many LRU entries in ONE readwrite transaction (mirrors
+        /// [`Self::put_feed_page`]). The per-entry path cost one transaction
+        /// — and one commit latency — per touched item: a cached feed load
+        /// touched up to `limit` entries one transaction at a time. Every
+        /// put is queued with no `await` between them, so the batch costs a
+        /// single commit; an empty batch opens no transaction.
+        pub async fn put_lru_entries(
+            &self,
+            event_ids: &[String],
+            last_access: u64,
+        ) -> Result<(), String> {
+            let serialized = serialize_lru_puts(event_ids, last_access)?;
+            if serialized.is_empty() {
+                return Ok(());
+            }
+            let tx = self
+                .db
+                .transaction_on_one_with_mode(STORE_LRU_ORDER, IdbTransactionMode::Readwrite)
+                .map_err(|e| format!("Transaction error: {:?}", e))?;
+            {
+                let lru_store = tx
+                    .object_store(STORE_LRU_ORDER)
+                    .map_err(|e| format!("Store error: {:?}", e))?;
+                for (key, json) in &serialized {
+                    lru_store
+                        .put_key_val(&JsValue::from_str(key), &JsValue::from_str(json))
+                        .map_err(|e| format!("Put error: {:?}", e))?;
+                }
+            }
+            tx.await
+                .into_result()
+                .map_err(|e| format!("Transaction commit error: {:?}", e))?;
+            Ok(())
         }
         /// Delete LRU entry
         pub async fn delete_lru_entry(&self, event_id: &str) -> Result<(), String> {
@@ -801,3 +908,46 @@ mod wasm_impl {
 }
 #[cfg(feature = "web")]
 pub use wasm_impl::FeedCacheDb;
+
+#[cfg(test)]
+mod lru_batch_tests {
+    use super::{serialize_lru_puts, LruEntry};
+
+    /// A batch is one serialization paired with every key, in input order,
+    /// and each value is the same JSON the per-entry path wrote.
+    #[test]
+    fn batch_serializes_once_and_pairs_every_key_in_order() {
+        let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let puts = serialize_lru_puts(&ids, 1_700_000_000).expect("u64 serializes");
+        assert_eq!(puts.len(), 3);
+        assert_eq!(puts[0].0, "a");
+        assert_eq!(puts[1].0, "b");
+        assert_eq!(puts[2].0, "c");
+        assert!(puts.iter().all(|(_, json)| json == &puts[0].1));
+        let entry: LruEntry = serde_json::from_str(&puts[0].1).unwrap();
+        assert_eq!(entry.last_access, 1_700_000_000);
+        // Same bytes as the single-entry write it replaces.
+        assert_eq!(
+            puts[0].1,
+            serde_json::to_string(&LruEntry {
+                last_access: 1_700_000_000
+            })
+            .unwrap()
+        );
+    }
+
+    /// Nothing to touch means no batch: the caller opens no transaction.
+    #[test]
+    fn empty_input_is_an_empty_batch() {
+        assert!(serialize_lru_puts(&[], 7).unwrap().is_empty());
+    }
+
+    /// Duplicate keys are passed through — IndexedDB's `put` is an upsert,
+    /// so a repeated id is one record, not an error.
+    #[test]
+    fn duplicate_keys_are_passed_through() {
+        let puts = serialize_lru_puts(&["x".to_string(), "x".to_string()], 1).unwrap();
+        assert_eq!(puts.len(), 2);
+        assert_eq!(puts[0], puts[1]);
+    }
+}

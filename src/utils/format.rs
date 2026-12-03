@@ -129,11 +129,11 @@ pub fn truncate_pubkey(pubkey: &str) -> String {
 }
 /// Truncates a git commit hash to the first 7 characters
 /// Standard short-form for git commits (e.g., "abc1234")
+///
+/// Char-boundary safe: commit hashes come from remote NIP-34 events, and a
+/// crafted value with multibyte characters must not panic the client.
 pub fn truncate_commit(hash: &str) -> String {
-    if hash.len() <= 7 {
-        return hash.to_string();
-    }
-    hash[..7].to_string()
+    safe_slice(hash, 7).to_string()
 }
 /// Truncates text at a word boundary to avoid breaking words
 /// Returns text with "..." suffix if truncated
@@ -289,5 +289,26 @@ pub fn generate_unique_id() -> String {
         use rand::Rng;
         let bytes: [u8; 16] = rand::thread_rng().gen();
         bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_commit_keeps_the_short_form() {
+        assert_eq!(truncate_commit("abc1234def5678"), "abc1234");
+        assert_eq!(truncate_commit("abc1234"), "abc1234");
+        assert_eq!(truncate_commit("abc"), "abc");
+        assert_eq!(truncate_commit(""), "");
+    }
+
+    #[test]
+    fn truncate_commit_does_not_panic_on_multibyte_hash() {
+        // Each emoji is 4 bytes; byte 7 falls inside the second one, so the
+        // cut backs off to the preceding char boundary instead of panicking.
+        assert_eq!(truncate_commit("🌍🌍🌍🌍abc"), "🌍");
+        assert_eq!(truncate_commit("éééééééé"), "ééé");
     }
 }

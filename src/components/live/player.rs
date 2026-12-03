@@ -1,6 +1,4 @@
 use dioxus::prelude::*;
-#[cfg(feature = "native")]
-use dioxus_core::spawn_forever;
 #[cfg(feature = "web")]
 use wasm_bindgen::prelude::*;
 
@@ -600,7 +598,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
     {
         let video_id_for_cleanup = video_id.clone();
         use_drop(move || {
-            spawn_forever(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("live_player_cleanup", async move {
                 detach_native_stream(&video_id_for_cleanup).await;
             });
         });

@@ -39,8 +39,11 @@ pub struct MediaUploaderProps {
     /// Optional label for the upload button
     #[props(default = "Upload Media".to_string())]
     pub button_label: String,
-    /// Unique ID for the file input (to avoid conflicts)
-    #[props(default = uuid::Uuid::new_v4().to_string())]
+    /// Optional stable id for the file input (to avoid conflicts). When
+    /// omitted, an id is generated once per mount — never per render, so the
+    /// DOM element and the component props stay stable across parent
+    /// re-renders.
+    #[props(default)]
     pub input_id: String,
     /// Whether to show server selector (defaults to true)
     #[props(default = true)]
@@ -65,7 +68,17 @@ pub fn MediaUploader(props: MediaUploaderProps) -> Element {
     let show_server_selector = props.show_server_selector;
     let accept = props.accept.clone();
     let max_bytes = props.max_bytes;
-    let input_id = props.input_id.clone();
+    // A default evaluated in the props macro ran on every parent render,
+    // producing a new id (and new props) each time. Resolve it once instead.
+    let provided_input_id = props.input_id.clone();
+    let input_id_signal = use_signal(|| {
+        if provided_input_id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            provided_input_id.clone()
+        }
+    });
+    let input_id = input_id_signal();
     let input_id_for_handler = input_id.clone();
     #[cfg(feature = "mobile_platform")]
     let input_id_for_mobile_handler = input_id.clone();
@@ -250,7 +263,7 @@ pub fn MediaUploader(props: MediaUploaderProps) -> Element {
                                 }
                             }
                             input {
-                                id: "{props.input_id}",
+                                id: "{input_id}",
                                 class: "hidden",
                                 r#type: "file",
                                 accept: "{accept}",

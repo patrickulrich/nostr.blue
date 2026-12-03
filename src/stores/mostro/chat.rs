@@ -15,10 +15,10 @@
 //!   still render.
 //!
 //! Attachment encryption is unchanged: keyed by the raw ECDH secret
-//! (`SharedKey::secret_key`), which matches mostrix
+//! (`SharedKey::secret_key`), which matches the reference clients
 //! (`order_chat_decryption_key_bytes`) and Mostro Mobile.
 //!
-//! Reference: mostrix `src/util/chat_utils.rs` (dual-read merge pattern).
+//! Reference: the reference client's chat utilities (dual-read merge pattern).
 
 use mostro_core::chat::{self, SharedKey};
 use nostr::prelude::*;
@@ -29,6 +29,7 @@ use nostr::event::Event;
 /// Gated on target arch (not the `web` feature) so `cargo test` on a native
 /// host with default features doesn't call `js_sys` — while the real wasm
 /// runtime avoids `SystemTime` (panics on wasm32-unknown-unknown).
+#[allow(clippy::disallowed_methods, reason = "the platform clock split: this branch is cfg'd out of wasm32, which reads the JS clock")]
 fn chat_now() -> Timestamp {
     #[cfg(target_arch = "wasm32")]
     {
@@ -51,7 +52,7 @@ fn chat_now() -> Timestamp {
 ///   `pub(K_sign)`, exactly one `p` tag = `pub(K_conv)`, clock skew, content
 ///   size bound, and the inner kind-1 signer is one of `allowed_signers`.
 /// * kind 1059 → legacy `chat::unwrap_giftwrap_chat_message` + explicit
-///   `allowed_signers` check (mostrix `unwrap_giftwrap_with_shared_key`
+///   `allowed_signers` check (the reference client's shared-key unwrap
 ///   pattern — the legacy helper itself does not gate the inner signer).
 ///
 /// Other kinds are rejected (they are not chat events for this channel).

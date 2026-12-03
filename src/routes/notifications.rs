@@ -7,7 +7,8 @@ use crate::error::NostrBlueError;
 use crate::hooks::{use_infinite_scroll_with_generation, use_mute_block_cache};
 use crate::routes::Route;
 use crate::stores::{auth_store, nostr_client, notifications as notif_store, profiles};
-use crate::utils::bolt11::parse_bolt11_amount;
+use crate::services::payments::lnurl;
+use crate::utils::nips::nip57_verify::{self, ZapExpectation, ZapError};
 use crate::utils::debounced_collector::DebouncedCollector;
 use crate::utils::nips::dip03;
 use dioxus::prelude::*;
@@ -1154,7 +1155,21 @@ fn ZapNotification(
     let mut profile = use_signal(|| None::<profiles::Profile>);
     let mut zapped_post = use_signal(|| None::<NostrEvent>);
     let mut loading = use_signal(|| true);
-    let mut hidden = use_signal(|| false);
+    // The receipt is remote input: it is verified before any amount or
+    // identity from it is shown (`utils::nips::nip57_verify`). A receipt that
+    // fails verification outright is a forgery and is hidden; one whose
+    // recipient is not resolved yet is shown once the key is known — this
+    // read re-renders the notification when a provider key resolves.
+    let _lnurl_keys = lnurl::LNURL_PUBKEY_VERSION();
+    let verification = nip57_verify::verify_zap_receipt(&event, &ZapExpectation::default());
+    if let Err(ZapError::UnboundSigner) = &verification {
+        if let Some(recipient) = nip57_verify::zap_receipt_recipient(&event) {
+            lnurl::request_lnurl_pubkey_resolution(&recipient);
+        }
+    }
+    let forged = matches!(&verification, Err(e) if *e != ZapError::UnboundSigner);
+    let verified = verification.ok();
+    let mut hidden = use_signal(|| forged);
     let private_zap_resolved = use_signal(|| None::<dip03::DecryptedPrivateZap>);
     let private_zap_failed = use_signal(|| false);
     let zap_request_event = dip03::parse_description_event(&event);
@@ -1166,12 +1181,18 @@ fn ZapNotification(
     let is_anonymous_zap = matches!(anon_kind, dip03::AnonKind::Anonymous);
     // For anon/private zaps the description pubkey is an ephemeral key — never
     // treat it as the sender identity (empty string keeps downstream links inert).
+    // The identity only ever comes from a verified receipt; the receipt's own
+    // pubkey is the LNURL provider's and is never shown as the zapper.
     let zapper_pubkey = if is_private_zap || is_anonymous_zap {
         String::new()
     } else {
-        extract_zapper_pubkey(&event).unwrap_or_else(|| event.pubkey.to_string())
+        verified
+            .as_ref()
+            .and_then(|zap| zap.sender)
+            .map(|sender| sender.to_hex())
+            .unwrap_or_default()
     };
-    let zap_amount_sats = extract_zap_amount(&event);
+    let zap_amount_sats = verified.as_ref().map(|zap| zap.amount_sats());
     let zapped_event_id = event
         .tags
         .iter()
@@ -1612,52 +1633,11 @@ fn QuoteNotification(
         }
     }
 }
-/// Helper to extract the actual zapper's pubkey from a zap receipt event (kind 9735)
-/// The event.pubkey is the Lightning node's pubkey, the actual zapper is in the description
-fn extract_zapper_pubkey(event: &NostrEvent) -> Option<String> {
-    if let Some(description_tag) = event.tags.iter().find(|tag| {
-        tag.as_slice()
-            .first()
-            .map(|k| k == "description")
-            .unwrap_or(false)
-    }) {
-        if let Some(description) = description_tag.as_slice().get(1) {
-            if let Ok(zap_request) = serde_json::from_str::<serde_json::Value>(description) {
-                if let Some(pubkey_str) = zap_request.get("pubkey").and_then(|p| p.as_str()) {
-                    return Some(pubkey_str.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-/// Helper to extract zap amount in sats from a zap receipt event (kind 9735)
+/// Zap amount in whole sats from a verified zap receipt (kind 9735). The
+/// bolt11 invoice is the only source of the amount, and only from a receipt
+/// that verifies (`utils::nips::nip57_verify`).
 fn extract_zap_amount(event: &NostrEvent) -> Option<u64> {
-    if let Some(bolt11_tag) = event.tags.iter().find(|tag| {
-        tag.as_slice()
-            .first()
-            .map(|k| k == "bolt11")
-            .unwrap_or(false)
-    }) {
-        if let Some(bolt11) = bolt11_tag.as_slice().get(1) {
-            return parse_bolt11_amount(bolt11);
-        }
-    }
-    if let Some(description_tag) = event.tags.iter().find(|tag| {
-        tag.as_slice()
-            .first()
-            .map(|k| k == "description")
-            .unwrap_or(false)
-    }) {
-        if let Some(description) = description_tag.as_slice().get(1) {
-            if let Ok(zap_request) = serde_json::from_str::<serde_json::Value>(description) {
-                if let Some(amount_msat) = zap_request.get("amount").and_then(|a| a.as_u64()) {
-                    return Some(amount_msat / 1000);
-                }
-            }
-        }
-    }
-    None
+    crate::services::aggregation::verified_zap(event, None).map(|zap| zap.amount_sats())
 }
 /// Helper to get timestamp from notification
 fn get_timestamp(notification: &NotificationType) -> u64 {

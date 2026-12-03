@@ -441,6 +441,12 @@ pub fn parse_group_message(event: &NostrEvent) -> Option<GroupMessage> {
     })
 }
 
+/// Parse the group-admin list (kind 39001).
+///
+/// Current NIP-29 shape: `["p", <pubkey>, <role>, ...<permissions>]` — the
+/// same shape `publish::set_user_role` emits. The role sits at index 2 and
+/// permissions follow from index 3 (the reader previously skipped index 2,
+/// so a plain role was dropped and roles were misread as permissions).
 pub fn parse_group_admins(event: &NostrEvent) -> Vec<GroupAdmin> {
     if event.kind.as_u16() != KIND_GROUP_ADMINS {
         return Vec::new();
@@ -452,10 +458,10 @@ pub fn parse_group_admins(event: &NostrEvent) -> Vec<GroupAdmin> {
         .filter_map(|t| {
             let slice = t.as_slice();
             let pubkey = slice.get(1)?.to_string();
-            let role = slice.get(3).map(|s| s.to_string()).unwrap_or_default();
+            let role = slice.get(2).map(|s| s.to_string()).unwrap_or_default();
             let permissions: Vec<GroupAdminPermission> = slice
                 .iter()
-                .skip(4)
+                .skip(3)
                 .filter_map(|s| GroupAdminPermission::from_str(s))
                 .collect();
             Some(GroupAdmin {
@@ -717,4 +723,63 @@ pub fn membership_check_filter(group_id: &str, user_pubkey: &str) -> Filter {
         .custom_tag(SingleLetterTag::from_char('h').unwrap(), group_id)
         .custom_tag(SingleLetterTag::from_char('p').unwrap(), user_pubkey)
         .limit(2)
+}
+
+#[cfg(test)]
+mod parse_group_admins_tests {
+    use super::*;
+
+    fn admins_event(tags: &[&[&str]]) -> NostrEvent {
+        let keys = nostr::key::Keys::generate();
+        let tags: Vec<nostr::event::Tag> = tags
+            .iter()
+            .map(|t| nostr::event::Tag::parse(t.iter().copied()).unwrap())
+            .collect();
+        nostr::event::EventBuilder::new(Kind::Custom(KIND_GROUP_ADMINS), "")
+            .tags(tags)
+            .finalize(&keys)
+            .unwrap()
+    }
+
+    const PK: &str = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a";
+
+    #[test]
+    fn role_is_read_from_index_two() {
+        // `["p", pk, "ceo"]`: a bare role with no permissions.
+        let event = admins_event(&[&["p", PK, "ceo"]]);
+        let admins = parse_group_admins(&event);
+        assert_eq!(admins.len(), 1);
+        assert_eq!(admins[0].pubkey, PK);
+        assert_eq!(admins[0].role, "ceo");
+        assert!(admins[0].permissions.is_empty());
+    }
+
+    #[test]
+    fn permissions_follow_the_role_from_index_three() {
+        let event = admins_event(&[&["p", PK, "moderator", "put-user", "remove-user", "bogus"]]);
+        let admins = parse_group_admins(&event);
+        assert_eq!(admins[0].role, "moderator");
+        assert_eq!(
+            admins[0].permissions,
+            vec![
+                GroupAdminPermission::AddUser,
+                GroupAdminPermission::RemoveUser
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_pubkey_tag_and_other_kinds_are_handled() {
+        let event = admins_event(&[&["p", PK], &["d", "group-id"]]);
+        let admins = parse_group_admins(&event);
+        assert_eq!(admins.len(), 1);
+        assert_eq!(admins[0].role, "");
+        assert!(admins[0].permissions.is_empty());
+
+        let other = nostr::event::EventBuilder::new(Kind::Custom(KIND_GROUP_ADMINS + 1), "")
+            .tags(vec![nostr::event::Tag::parse(["p", PK, "admin"]).unwrap()])
+            .finalize(&nostr::key::Keys::generate())
+            .unwrap();
+        assert!(parse_group_admins(&other).is_empty());
+    }
 }

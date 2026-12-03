@@ -1,4 +1,4 @@
-use crate::components::{ClientInitializing, PhotoCard};
+use crate::components::{ClientInitializing, PhotoCard, StoriesRail};
 use crate::hooks::use_infinite_scroll_with_generation;
 use crate::stores::feed_cache::FeedCacheKey;
 use crate::stores::{auth_store, feed_cache, nostr_client};
@@ -91,10 +91,13 @@ pub fn Photos() -> Element {
             }
             if !cached_items.is_empty() {
                 log::info!("Loaded {} photos from cache", cached_items.len());
-                let cached_events: Vec<Event> =
+                // Stories live in the rail, never in the grid. The cursor
+                // follows the oldest photo kept.
+                let mut cached_events: Vec<Event> =
                     cached_items.iter().map(|i| i.event().clone()).collect();
+                crate::utils::stories::without_stories(&mut cached_events);
                 if let Some(oldest_event) = cached_events.last() {
-                    oldest_timestamp.set(Some(oldest_event.created_at.as_secs()));
+                    oldest_timestamp.set(Some(oldest_event.created_at.as_secs().saturating_sub(1)));
                 }
                 events.set(cached_events);
             }
@@ -104,14 +107,14 @@ pub fn Photos() -> Element {
             }
             let result = match current_feed_type {
                 FeedType::Following => load_following_photos(None).await,
-                FeedType::Global => load_global_photos(None).await.map(|e| (e, false)),
+                FeedType::Global => load_global_photos(None).await,
             };
             if *request_id.peek() != current_id {
                 log::debug!("Discarding stale photos request after network");
                 return;
             }
             match result {
-                Ok((photo_events, did_fallback)) => {
+                Ok((photo_events, did_fallback, cursor, reached_end)) => {
                     let effective_cache_key = if did_fallback {
                         log::info!("No contacts, switched to Global photos feed");
                         feed_type.set(FeedType::Global);
@@ -129,10 +132,10 @@ pub fn Photos() -> Element {
                             feed_cache::store_feed_items(&cache_key_for_store, &feed_items).await;
                         let _ = feed_cache::run_eviction_if_needed().await;
                     });
-                    if let Some(last_event) = photo_events.last() {
-                        oldest_timestamp.set(Some(last_event.created_at.as_secs()));
-                    }
-                    has_more.set(true);
+                    // Cursor and end verdict come from the raw page, not
+                    // from how many photos survived story exclusion.
+                    oldest_timestamp.set(cursor);
+                    has_more.set(!reached_end);
                     events.set(photo_events);
                     loading.set(false);
                 }
@@ -167,7 +170,7 @@ pub fn Photos() -> Element {
         spawn(async move {
             let result = match current_feed_type {
                 FeedType::Following => match load_following_photos(Some(until)).await {
-                    Ok((events, did_fallback)) => {
+                    Ok((events, did_fallback, cursor, reached_end)) => {
                         if did_fallback {
                             // A fallback during pagination is virtually always a
                             // transient contacts-fetch failure (a permanent
@@ -182,19 +185,20 @@ pub fn Photos() -> Element {
                             loading.set(false);
                             return;
                         }
-                        Ok(events)
+                        Ok((events, cursor, reached_end))
                     }
                     Err(e) => Err(e),
                 },
-                FeedType::Global => load_global_photos(Some(until)).await,
+                FeedType::Global => load_global_photos(Some(until))
+                    .await
+                    .map(|(events, _, cursor, reached_end)| (events, cursor, reached_end)),
             };
             match result {
-                Ok(new_events) => {
-                    if new_events.is_empty() {
-                        has_more.set(false);
-                        loading.set(false);
-                        return;
-                    }
+                Ok((new_events, cursor, reached_end)) => {
+                    // Only a short raw page ends the feed; a page whose photos
+                    // were all stories still advanced the cursor.
+                    oldest_timestamp.set(cursor);
+                    has_more.set(!reached_end);
                     let current = events.read().clone();
                     let existing_ids: std::collections::HashSet<_> =
                         current.iter().map(|e| e.id).collect();
@@ -203,9 +207,6 @@ pub fn Photos() -> Element {
                         .filter(|e| !existing_ids.contains(&e.id))
                         .cloned()
                         .collect();
-                    if let Some(last_event) = new_events.last() {
-                        oldest_timestamp.set(Some(last_event.created_at.as_secs()));
-                    }
                     if !unique_events.is_empty() {
                         let mut updated = current;
                         updated.extend(unique_events);
@@ -298,6 +299,7 @@ pub fn Photos() -> Element {
                 }
             }
             div { class: "p-4",
+                StoriesRail {}
                 if !*nostr_client::CLIENT_INITIALIZED.read()
                     || (*nostr_client::HAS_SIGNER.read()
                         && !*crate::stores::relay::USER_RELAYS_APPLIED.read())
@@ -365,9 +367,12 @@ pub fn Photos() -> Element {
         }
     }
 }
-/// Load following photos feed (NIP-68 kind 20 events from followed users)
-/// Returns (events, did_fallback) where did_fallback indicates if we fell back to global.
-async fn load_following_photos(until: Option<u64>) -> Result<(Vec<Event>, bool), String> {
+/// Load following photos feed (NIP-68 kind 20 events from followed users).
+/// Returns (events, did_fallback, cursor, reached_end): `did_fallback`
+/// indicates a fall back to global; `cursor` is the raw page tail minus
+/// one (stories excluded from the kept list still advance it);
+/// `reached_end` means the raw page was short.
+async fn load_following_photos(until: Option<u64>) -> Result<PhotosPage, String> {
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     log::info!(
         "Loading following photos feed for {} (until: {:?})",
@@ -382,13 +387,13 @@ async fn load_following_photos(until: Option<u64>) -> Result<(Vec<Event>, bool),
                 e
             );
             let global = load_global_photos(until).await?;
-            return Ok((global, true));
+            return Ok((global.0, true, global.2, global.3));
         }
     };
     if contacts.is_empty() {
         log::info!("User doesn't follow anyone, showing global photos");
         let global = load_global_photos(until).await?;
-        return Ok((global, true));
+        return Ok((global.0, true, global.2, global.3));
     }
     log::info!("User follows {} accounts", contacts.len());
     let mut authors = Vec::new();
@@ -400,37 +405,28 @@ async fn load_following_photos(until: Option<u64>) -> Result<(Vec<Event>, bool),
     if authors.is_empty() {
         log::warn!("No valid contact pubkeys, falling back to global feed");
         let global = load_global_photos(until).await?;
-        return Ok((global, true));
+        return Ok((global.0, true, global.2, global.3));
     }
-    let mut filter = Filter::new()
-        .kind(Kind::Custom(20))
-        .authors(authors)
-        .limit(50);
-    if let Some(until_ts) = until {
-        filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
-    }
-    log::info!(
-        "Fetching photo events from {} followed accounts",
-        filter.authors.as_ref().map(|a| a.len()).unwrap_or(0)
-    );
-    let mut events = Vec::new();
-    let stream_result =
-        nostr_client::stream_events_immediate(filter, Duration::from_secs(10), |event| {
-            events.push(event);
-        })
-        .await;
-    match stream_result {
-        Ok(_) => {
+    log::info!("Fetching photo events from {} followed accounts", authors.len());
+    let author_list = authors;
+    let page = load_photo_pages(until, move |until| {
+        let mut filter = Filter::new()
+            .kind(Kind::Custom(20))
+            .authors(author_list.clone())
+            .limit(PHOTO_PAGE_LIMIT);
+        if let Some(until_ts) = until {
+            filter = filter.until(Timestamp::from(until_ts));
+        }
+        filter
+    })
+    .await;
+    match page {
+        Ok((events, cursor, reached_end)) => {
             log::info!("Loaded {} photo events from following", events.len());
-            let mut seen = std::collections::HashSet::new();
-            events.retain(|e| seen.insert(e.id));
-            events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-            events.truncate(50);
             if events.is_empty() {
                 log::info!("No photos from followed users");
-                return Ok((Vec::new(), false));
             }
-            Ok((events, false))
+            Ok((events, false, cursor, reached_end))
         }
         Err(e) => {
             log::error!(
@@ -438,30 +434,106 @@ async fn load_following_photos(until: Option<u64>) -> Result<(Vec<Event>, bool),
                 e
             );
             let global = load_global_photos(until).await?;
-            Ok((global, true))
+            Ok((global.0, true, global.2, global.3))
         }
     }
 }
-async fn load_global_photos(until: Option<u64>) -> Result<Vec<Event>, String> {
+
+async fn load_global_photos(until: Option<u64>) -> Result<PhotosPage, String> {
     log::info!("Loading global photos feed (until: {:?})...", until);
-    let mut filter = Filter::new().kind(Kind::Custom(20)).limit(50);
-    if let Some(until_ts) = until {
-        filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
-    } else {
-        let since = Timestamp::now() - Duration::from_secs(86400 * 7);
-        filter = filter.since(since);
+    let (events, cursor, reached_end) = load_photo_pages(until, |until| {
+        let mut filter = Filter::new().kind(Kind::Custom(20)).limit(PHOTO_PAGE_LIMIT);
+        if let Some(until_ts) = until {
+            filter = filter.until(Timestamp::from(until_ts));
+        } else {
+            let since = Timestamp::now() - Duration::from_secs(86400 * 7);
+            filter = filter.since(since);
+        }
+        filter
+    })
+    .await?;
+    log::info!("Loaded {} global photo events", events.len());
+    Ok((events, false, cursor, reached_end))
+}
+
+/// One page of a photos feed.
+type PhotosPage = (Vec<Event>, bool, Option<u64>, bool);
+
+/// Events requested per page. A relay returning the full page means it may
+/// hold more; a short page means it has nothing older.
+const PHOTO_PAGE_LIMIT: usize = 50;
+/// A full raw page that keeps fewer non-stories than this is story-heavy:
+/// the next page is fetched at once so the grid does not look empty.
+const PHOTO_SPARSE_KEEP_MIN: usize = 10;
+/// Follow-up fetches per load when pages stay story-heavy.
+const PHOTO_FOLLOW_UP_ROUNDS: usize = 3;
+
+/// Walk photo pages: the cursor comes from the raw (pre-exclusion) tail so
+/// excluded stories never stall paging; only a short raw page ends the
+/// feed; a full page that keeps too few triggers the next, at most
+/// [`PHOTO_FOLLOW_UP_ROUNDS`] times. Returns (kept events, cursor,
+/// reached_end).
+async fn load_photo_pages<F>(until: Option<u64>, build: F) -> Result<(Vec<Event>, Option<u64>, bool), String>
+where
+    F: Fn(Option<u64>) -> Filter,
+{
+    let mut kept = Vec::new();
+    let mut until = until;
+    let mut cursor = None;
+    let mut reached_end = false;
+    for round in 0..=PHOTO_FOLLOW_UP_ROUNDS {
+        let page = fetch_photo_page(build(until)).await?;
+        let kept_before = kept.len();
+        kept.extend(page.events);
+        let kept_this = kept.len() - kept_before;
+        cursor = page.cursor;
+        reached_end = page.reached_end;
+        until = page.cursor;
+        if reached_end
+            || kept_this >= PHOTO_SPARSE_KEEP_MIN
+            || round == PHOTO_FOLLOW_UP_ROUNDS
+            || until.is_none()
+        {
+            break;
+        }
+        log::info!(
+            "Photos: a full page kept only {kept_this} non-stories; fetching the next page"
+        );
     }
-    log::info!("Fetching global photo events with filter: {:?}", filter);
-    let mut events = Vec::new();
+    Ok((kept, cursor, reached_end))
+}
+
+/// One raw page: streamed, deduplicated, newest first, capped at
+/// [`PHOTO_PAGE_LIMIT`]; the cursor and end verdict are taken from the raw
+/// page before stories are removed.
+async fn fetch_photo_page(filter: Filter) -> Result<PhotoPage, String> {
+    let mut raw = Vec::new();
     nostr_client::stream_events_immediate(filter, Duration::from_secs(10), |event| {
-        events.push(event);
+        raw.push(event);
     })
     .await
     .map_err(|e| format!("Failed to load photos: {}", e))?;
-    log::info!("Loaded {} global photo events", events.len());
     let mut seen = std::collections::HashSet::new();
-    events.retain(|e| seen.insert(e.id));
-    events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    events.truncate(50);
-    Ok(events)
+    raw.retain(|e| seen.insert(e.id));
+    raw.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    raw.truncate(PHOTO_PAGE_LIMIT);
+    let cursor = raw
+        .last()
+        .map(|e| e.created_at.as_secs().saturating_sub(1));
+    let reached_end = raw.len() < PHOTO_PAGE_LIMIT;
+    crate::utils::stories::without_stories(&mut raw);
+    Ok(PhotoPage {
+        events: raw,
+        cursor,
+        reached_end,
+    })
+}
+
+struct PhotoPage {
+    /// Non-story events, newest first.
+    events: Vec<Event>,
+    /// The raw tail's timestamp minus one.
+    cursor: Option<u64>,
+    /// The raw page was short.
+    reached_end: bool,
 }

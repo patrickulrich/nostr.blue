@@ -16,7 +16,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  DX_VERSION: 0.7.9
+  DX_VERSION: 0.7.11
   NODE_VERSION: '24'
   RELEASE_NOTES: "Automated release from main."
 
@@ -83,7 +83,7 @@ jobs:
         run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
 
       - name: Build with Dioxus
-        # --debug-symbols=false: dx 0.7.9 defaults it to true, which makes
+        # --debug-symbols=false: dx 0.7.11 defaults it to true, which makes
         # wasm-opt run with --debuginfo; binaryen then aborts parsing
         # rustc's DWARF ("compile unit size was incorrect", SIGABRT) and dx
         # silently ships the unoptimized wasm. With strip mode both the

@@ -13,12 +13,40 @@ use nostr::prelude::{
 use nostr_sdk::client::ClientNotification;
 use std::collections::{HashMap, HashSet};
 
-/// Subscription handle for cleanup
-#[derive(Clone, Debug)]
+/// Cancellation slot shared by every clone of an
+/// [`InteractionStreamHandle`]. Holds the stream task until something
+/// explicitly cancels it.
+#[derive(Debug)]
+struct TaskSlot(std::sync::Mutex<Option<dioxus::dioxus_core::Task>>);
+
+impl TaskSlot {
+    fn new(task: dioxus::dioxus_core::Task) -> Self {
+        Self(std::sync::Mutex::new(Some(task)))
+    }
+
+    fn cancel(&self) {
+        let mut guard = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(task) = guard.take() {
+            task.cancel();
+        }
+    }
+}
+
+/// Subscription handle for cleanup.
+///
+/// The task is cancelled by [`unsubscribe`](InteractionStreamHandle::unsubscribe)
+/// or when the **last** handle goes away — never by an intermediate clone
+/// being dropped. The handle is routinely cloned out of the signal that
+/// holds it (`peek().clone()` → spawn `unsubscribe` → `set(None)`), and with
+/// a per-handle `Drop` that `set(None)` cancelled the task a tick before the
+/// copy could run its relay-side unsubscribe. Clones share one
+/// [`TaskSlot`]; the drop below checks whether any other handle still holds
+/// it before cancelling.
+#[derive(Debug)]
 pub struct InteractionStreamHandle {
     pub subscription_id: SubscriptionId,
-    /// Task handle for cancellation (Dioxus pattern)
-    task: Option<dioxus::dioxus_core::Task>,
+    /// Task handle for cancellation (Dioxus pattern), shared with all clones.
+    task: Option<std::rc::Rc<TaskSlot>>,
 }
 
 /// Post-partition stream-delta recorder (R4 review). Receives
@@ -37,8 +65,13 @@ pub type StreamDeltaRecorder = std::sync::Arc<dyn Fn(&str, InteractionCounts)>;
 
 impl Drop for InteractionStreamHandle {
     fn drop(&mut self) {
-        if let Some(task) = self.task.as_ref() {
-            task.cancel();
+        let Some(slot) = self.task.take() else {
+            return;
+        };
+        // `slot` is the reference this handle held; every other live handle
+        // holds one more. Cancel only when this was the last.
+        if std::rc::Rc::strong_count(&slot) == 1 {
+            slot.cancel();
         }
     }
 }
@@ -47,8 +80,8 @@ impl InteractionStreamHandle {
     /// Cancel the background notification handler and unsubscribe
     /// nostr-sdk pattern: graceful shutdown via signal, then cleanup
     pub async fn unsubscribe(mut self) {
-        if let Some(task) = self.task.take() {
-            task.cancel();
+        if let Some(slot) = self.task.take() {
+            slot.cancel();
             log::debug!(
                 "Cancelled interaction stream task for {:?}",
                 self.subscription_id
@@ -78,8 +111,8 @@ fn counter_delta(
 ) -> InteractionCounts {
     let mut delta = InteractionCounts::default();
     if is_quote {
-        // NIP-18 q-tag quote: a reshare, never a reply (Amethyst boost
-        // parity). No user-state: undoing a quote means deleting the note.
+        // NIP-18 q-tag quote: a reshare, never a reply (the
+        // quote rule). No user-state: undoing a quote means deleting the note.
         delta.reposts += 1;
         return delta;
     }
@@ -264,7 +297,7 @@ pub async fn stream_interaction_counts_since(
         ])
         .events(event_ids)
         .since(since);
-    // NIP-18 quote arm (Amethyst parity): `q`-tag quotes are reshares the
+    // NIP-18 quote arm: `q`-tag quotes are reshares the
     // `#e` dimensions can never see.
     let quote_filter = Filter::new()
         .kinds(vec![Kind::TextNote, Kind::Comment])
@@ -371,13 +404,26 @@ pub async fn stream_interaction_counts_since(
                     if referenced_ids.is_empty() {
                         continue;
                     }
+                    // Zap receipts are remote input: only a receipt whose zap
+                    // request references this note, whose invoice matches the
+                    // request and which is signed by the recipient's LNURL
+                    // provider is counted (see `utils::nips::nip57_verify`).
+                    let verified_zap = if event.kind == Kind::ZapReceipt {
+                        let target = referenced_ids
+                            .first()
+                            .and_then(|(id, _)| nostr::event::EventId::from_hex(id).ok());
+                        super::counting::verified_zap(&event, target.as_ref())
+                    } else {
+                        None
+                    };
+                    if event.kind == Kind::ZapReceipt && verified_zap.is_none() {
+                        continue;
+                    }
                     let is_current_user = if event.kind == Kind::ZapReceipt {
-                        super::counting::extract_zap_sender(&event)
-                            .map(|sender| {
-                                current_user_pk
-                                    .map(|pk| sender == pk.to_hex())
-                                    .unwrap_or(false)
-                            })
+                        verified_zap
+                            .as_ref()
+                            .and_then(|zap| zap.sender)
+                            .map(|sender| current_user_pk == Some(sender))
                             .unwrap_or(false)
                     } else {
                         current_user_pk
@@ -385,7 +431,7 @@ pub async fn stream_interaction_counts_since(
                             .unwrap_or(false)
                     };
                     let zap_amount = if event.kind == Kind::ZapReceipt {
-                        super::counting::extract_zap_amount(&event)
+                        verified_zap.as_ref().map(|zap| zap.amount_sats())
                     } else {
                         None
                     };
@@ -445,11 +491,20 @@ pub async fn stream_interaction_counts_since(
                         if event.kind.as_u16() == 1010 {
                             if let Ok(original_id) = nostr::event::EventId::from_hex(&referenced_id)
                             {
-                                crate::stores::edit_cache::process_edit_event(
-                                    &original_id,
-                                    &event,
-                                    None,
-                                );
+                                // Only the original author may edit a note. The
+                                // author is taken from the stored original event —
+                                // never from the edit event itself — and an edit
+                                // whose original is unknown cannot be verified, so
+                                // it is skipped rather than applied.
+                                if let Ok(Some(original)) =
+                                    client.database().event_by_id(&original_id).await
+                                {
+                                    crate::stores::edit_cache::process_edit_event(
+                                        &original_id,
+                                        &event,
+                                        original.pubkey,
+                                    );
+                                }
                             }
                         }
                     }
@@ -469,11 +524,12 @@ pub async fn stream_interaction_counts_since(
     });
     Ok(InteractionStreamHandle {
         subscription_id,
-        task: Some(task),
+        task: Some(std::rc::Rc::new(TaskSlot::new(task))),
     })
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: runs on the host, where std has a clock")]
 mod tests {
     use super::*;
 
@@ -509,7 +565,7 @@ mod tests {
 
     /// A streamed NIP-18 `q`-tag quote increments the reshare counter —
     /// never the reply counter — even though the carrying event is a
-    /// kind-1 text note (Amethyst boost parity).
+    /// kind-1 text note (the quote rule).
     #[test]
     fn increment_cached_counts_treats_quote_as_repost() {
         let event_id = format!(

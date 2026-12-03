@@ -841,6 +841,8 @@ async fn load_recent_verts() -> Result<Vec<Event>, String> {
                 )
                 .await
                 .unwrap_or(0);
+                // Stories live in the rail, not on the verts shelf.
+                crate::utils::stories::without_stories(&mut all_events);
                 all_events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
                 let deduped = dedupe_videos_by_url(all_events);
                 let verts_vec: Vec<Event> = deduped.into_iter().take(5).collect();

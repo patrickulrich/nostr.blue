@@ -668,6 +668,110 @@ use web_sys::IdbTransactionMode;
 const DB_NAME: &str = "cashu_wallet_db";
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 const DB_VERSION: u32 = 9;
+/// Every object store of the wallet database, in creation order.
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+const ALL_STORES: &[&str] = &[
+    STORE_MINTS,
+    STORE_KEYSETS,
+    STORE_KEYSET_BY_ID,
+    STORE_KEYS,
+    STORE_MINT_QUOTES,
+    STORE_MELT_QUOTES,
+    STORE_PROOFS,
+    STORE_TRANSACTIONS,
+    STORE_KEYSET_COUNTERS,
+    STORE_PENDING_EVENTS,
+    STORE_SYNC_STATE,
+    STORE_PENDING_SECRETS,
+    STORE_IN_FLIGHT_MELTS,
+    STORE_NUTZAP_SETTINGS,
+    STORE_PENDING_NUTZAPS,
+    STORE_PUBLISH_QUEUE,
+    STORE_SAGAS,
+    STORE_PROOF_RESERVATIONS,
+    STORE_QUOTE_RESERVATIONS,
+    STORE_KV,
+    STORE_P2PK_KEYS,
+    STORE_DERIVATION_COUNTERS,
+];
+/// Local-storage marker (one per account) recording that the shared
+/// database has been imported into that account's database.
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+const LEGACY_IMPORT_MARKER: &str = "nostr.blue/cashu_db_imported/";
+
+/// Database name for the account with pubkey `pubkey_hex`: the shared name
+/// plus the first 16 hex chars of the pubkey.
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+pub fn account_db_name(pubkey_hex: &str) -> String {
+    pubkey_hex
+        .get(..16)
+        .filter(|prefix| prefix.len() == 16 && prefix.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(|prefix| format!("{DB_NAME}_{prefix}"))
+        .unwrap_or_else(|| DB_NAME.to_string())
+}
+
+/// Import the pre-scoping shared wallet database into `account_name`, once
+/// per account.
+///
+/// Before per-account databases every account on a device shared one
+/// database. IndexedDB cannot rename a database, so the shared database is
+/// left in place under its old name and read from: every store is copied
+/// (key and value as stored) into the account's own database and the import
+/// is accepted only when both databases report the same record count for
+/// every store. The first account to open its wallet on the device thereby
+/// claims the shared data; later accounts start empty and re-derive from
+/// mint-side proofs and their wallet seed. Idempotent and re-runnable: the
+/// marker is written only after a verified import, and the shared database
+/// is never deleted by this release (a later one removes it).
+///
+/// Returns `Ok(true)` when an import happened.
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+pub async fn import_legacy_database(
+    account_name: &str,
+    pubkey_hex: &str,
+) -> Result<bool, database::Error> {
+    let Some(prefix) = pubkey_hex.get(..16) else {
+        return Ok(false);
+    };
+    let marker = format!("{LEGACY_IMPORT_MARKER}{prefix}");
+    if crate::platform::storage::get::<String>(&marker).is_ok() {
+        return Ok(false);
+    }
+    let legacy = IndexedDbDatabase::new_with_name(DB_NAME).await?;
+    if legacy.all_stores_empty().await? {
+        // Nothing shared to claim (a fresh device, or an already-imported one
+        // whose shared database a later release removed).
+        let _ = crate::platform::storage::set(&marker, &"empty");
+        return Ok(false);
+    }
+    let account = IndexedDbDatabase::new_with_name(account_name).await?;
+    for store in ALL_STORES {
+        let pairs = legacy.read_all_raw(store).await?;
+        if !pairs.is_empty() {
+            account.write_all_raw(store, &pairs).await?;
+        }
+    }
+    // Reconciliation: the import counts only if every store matches.
+    let mut mismatches = Vec::new();
+    for store in ALL_STORES {
+        let (from, to) = (legacy.count_store(store).await?, account.count_store(store).await?);
+        if from != to {
+            mismatches.push(format!("{store}: {from} vs {to}"));
+        }
+    }
+    if !mismatches.is_empty() {
+        return Err(IndexedDbDatabase::make_error(format!(
+            "record counts differ after import ({})",
+            mismatches.join(", ")
+        )));
+    }
+    let stamp = format!("imported:{}", crate::platform::timestamp::now_secs());
+    let _ = crate::platform::storage::set(&marker, &stamp);
+    log::info!(
+        "Imported the shared wallet database into {account_name} (the shared database is retained)"
+    );
+    Ok(true)
+}
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 const STORE_MINTS: &str = "mints";
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
@@ -735,9 +839,121 @@ impl IndexedDbDatabase {
     fn make_error(msg: String) -> database::Error {
         database::Error::Database(Box::new(std::io::Error::other(msg)))
     }
-    /// Create a new IndexedDB database instance
+    /// Create the wallet database for the signed-in account.
+    ///
+    /// Each account gets its own database (`cashu_wallet_db_<first 16 hex
+    /// chars of the pubkey>`), so a shared device can never open one
+    /// account's proofs under another account. The pre-scoping shared
+    /// database is imported into the account's database on first use (see
+    /// [`import_legacy_database`]). Without a known account the legacy shared
+    /// name is kept — the wallet is only opened for a signed-in user.
     pub async fn new() -> Result<Self, database::Error> {
-        Self::new_with_name(DB_NAME).await
+        let account = crate::stores::auth_store::get_pubkey()
+            .and_then(|pubkey| crate::utils::nip19::normalize_pubkey(&pubkey).ok())
+            .filter(|hex| hex.len() >= 16);
+        match account {
+            Some(hex) => {
+                let name = account_db_name(&hex);
+                match import_legacy_database(&name, &hex).await {
+                    Ok(true) => log::info!("Imported the shared wallet database into {name}"),
+                    Ok(false) => {}
+                    Err(e) => log::warn!(
+                        "Could not import the shared wallet database into {name}: {e}                          (the wallet re-derives from NIP-60 events and the mints)"
+                    ),
+                }
+                Self::new_with_name(&name).await
+            }
+            None => Self::new_with_name(DB_NAME).await,
+        }
+    }
+
+    /// Number of records in `store_name`.
+    async fn count_store(&self, store_name: &str) -> Result<u32, database::Error> {
+        let tx = self
+            .db
+            .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readonly)
+            .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
+        let store = tx
+            .object_store(store_name)
+            .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+        let count = store
+            .count()
+            .map_err(|e| Self::make_error(format!("Count error: {:?}", e)))?
+            .await
+            .map_err(|e| Self::make_error(format!("Count await error: {:?}", e)))?;
+        Ok(count)
+    }
+
+    /// Every `(key, value)` pair of `store_name`, as the raw strings they
+    /// are stored as (values are JSON, keys are the record ids).
+    async fn read_all_raw(&self, store_name: &str) -> Result<Vec<(String, String)>, database::Error> {
+        let tx = self
+            .db
+            .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readonly)
+            .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
+        let store = tx
+            .object_store(store_name)
+            .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+        let keys: js_sys::Array = store
+            .get_all_keys()
+            .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?
+            .await
+            .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
+        let values: js_sys::Array = store
+            .get_all()
+            .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?
+            .await
+            .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
+        let mut pairs = Vec::with_capacity(keys.length() as usize);
+        for (key, value) in keys.iter().zip(values.iter()) {
+            let (Some(key), Some(value)) = (key.as_string(), value.as_string()) else {
+                return Err(Self::make_error(format!(
+                    "Unexpected non-string record in {store_name}"
+                )));
+            };
+            pairs.push((key, value));
+        }
+        Ok(pairs)
+    }
+
+    /// Write raw `(key, value)` pairs into `store_name` in one transaction,
+    /// overwriting by key, and wait for the transaction to complete.
+    async fn write_all_raw(
+        &self,
+        store_name: &str,
+        pairs: &[(String, String)],
+    ) -> Result<(), database::Error> {
+        let tx = self
+            .db
+            .transaction_on_one_with_mode(store_name, IdbTransactionMode::Readwrite)
+            .map_err(|e| Self::make_error(format!("Transaction error: {:?}", e)))?;
+        let store = tx
+            .object_store(store_name)
+            .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+        for (key, value) in pairs {
+            store
+                .put_key_val(&JsValue::from_str(key), &JsValue::from_str(value))
+                .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+        }
+        // Requests inside a transaction complete in order: awaiting a trailing
+        // count means every put before it has been processed. The transaction
+        // commits when it drops out of scope.
+        store
+            .count()
+            .map_err(|e| Self::make_error(format!("Count error: {:?}", e)))?
+            .await
+            .map_err(|e| Self::make_error(format!("Transaction await error: {:?}", e)))?;
+        Ok(())
+    }
+
+    /// Whether every store of this database is empty.
+    async fn all_stores_empty(&self) -> Result<bool, database::Error> {
+        for store in ALL_STORES {
+            if self.count_store(store).await? > 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     /// Open the wallet database under a specific name.
     ///
@@ -1213,6 +1429,9 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                     STORE_KEYSETS,
                     STORE_PROOFS,
                     STORE_MINT_QUOTES,
+                    // Melt quotes are keyed by mint URL too; leaving them out
+                    // kept them under the old URL after a rename.
+                    STORE_MELT_QUOTES,
                     STORE_TRANSACTIONS,
                 ],
                 IdbTransactionMode::Readwrite,
@@ -1381,6 +1600,48 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                 }
             }
             log::debug!("Migrated {} mint quotes", migrated_count);
+        }
+        {
+            // Melt quotes carry the mint URL too; without this pass they
+            // stayed under the old URL and in-flight melts became invisible.
+            let store = tx
+                .object_store(STORE_MELT_QUOTES)
+                .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
+            let get_all_request = store
+                .get_all()
+                .map_err(|e| Self::make_error(format!("Get all error: {:?}", e)))?;
+            let all_values = get_all_request
+                .await
+                .map_err(|e| Self::make_error(format!("Get all await error: {:?}", e)))?;
+            let get_all_keys_request = store
+                .get_all_keys()
+                .map_err(|e| Self::make_error(format!("Get all keys error: {:?}", e)))?;
+            let all_keys = get_all_keys_request
+                .await
+                .map_err(|e| Self::make_error(format!("Get all keys await error: {:?}", e)))?;
+            let mut migrated_count = 0;
+            for (i, value) in all_values.iter().enumerate() {
+                let key = all_keys.get(i as u32);
+                if !key.is_undefined() && !key.is_null() {
+                    let json_str = value
+                        .as_string()
+                        .ok_or_else(|| Self::make_error("Value is not a string".to_string()))?;
+                    let mut melt_quote: MeltQuote = serde_json::from_str(&json_str).map_err(|e| {
+                        Self::make_error(format!("JSON deserialization error: {}", e))
+                    })?;
+                    if melt_quote.mint_url.as_ref() == Some(&old_mint_url) {
+                        melt_quote.mint_url = Some(new_mint_url.clone());
+                        let json = serde_json::to_string(&melt_quote).map_err(|e| {
+                            Self::make_error(format!("JSON serialization error: {}", e))
+                        })?;
+                        store
+                            .put_key_val(&key, &JsValue::from_str(&json))
+                            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+                        migrated_count += 1;
+                    }
+                }
+            }
+            log::debug!("Migrated {} melt quotes", migrated_count);
         }
         {
             let store = tx

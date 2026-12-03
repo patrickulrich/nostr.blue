@@ -13,6 +13,10 @@ static PROCESSING_LOCK: std::sync::atomic::AtomicBool =
 
 const PROCESSING_TIMEOUT_SECS: u64 = 60;
 const SEND_TIMEOUT_SECS: u64 = 20;
+/// Upper bound on the background gossip-propagation pass (inbox/outbox
+/// relays plus the SDK's ack waits). The pass is idempotent, so abandoning
+/// it after this bound loses nothing the retry path cannot redo.
+const GOSSIP_PROPAGATION_TIMEOUT_SECS: u64 = 30;
 const MAX_EVENTS_PER_CYCLE: usize = 5;
 const STUCK_PUBLISHING_THRESHOLD_SECS: i64 = 60;
 
@@ -36,6 +40,25 @@ async fn send_routed(
     skip_local_save: bool,
     send_timeout: std::time::Duration,
 ) -> std::result::Result<nostr_sdk::client::SendEventOutput, String> {
+    // Strict-target: exactly the queued relays, connecting any that are not
+    // in the pool yet. No WRITE fallback, no broadcast. A strict event with
+    // no parsable target is refused before anything is sent.
+    let strict_targets: Option<Vec<nostr::types::url::RelayUrl>> =
+        if event.metadata.get(super::STRICT_TARGET).map(String::as_str) == Some("1") {
+            let targets: Vec<nostr::types::url::RelayUrl> = event
+                .target_relays
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+                .collect();
+            if targets.is_empty() {
+                return Err("Strict-target event has no valid target relay".to_string());
+            }
+            Some(targets)
+        } else {
+            None
+        };
     let inner = async {
         let current_write: Vec<nostr::types::url::RelayUrl> = client
             .relays()
@@ -45,7 +68,19 @@ async fn send_routed(
             .cloned()
             .collect();
         let mut sender = client.send_event(event_obj);
-        if let Some(ref urls) = event.target_relays {
+        if let Some(targets) = &strict_targets {
+            crate::stores::relay::coverage::connect_ephemeral_relays(
+                client,
+                &targets.iter().map(|t| t.as_str().to_string()).collect::<Vec<_>>(),
+            )
+            .await;
+            log::info!(
+                "[PQ] Strict-target send of {} to {} relays",
+                event.event_id,
+                targets.len()
+            );
+            sender = sender.to(targets.clone());
+        } else if let Some(ref urls) = event.target_relays {
             let pool_urls: Vec<nostr::types::url::RelayUrl> = urls
                 .iter()
                 .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
@@ -309,6 +344,23 @@ pub async fn process_once() -> Result<(), String> {
             }
         };
 
+        // A gift wrap names its recipient in its `p` tag. One queued without
+        // explicit target relays would be broadcast to every write relay,
+        // telling each of them who is talking to whom. It is never sent:
+        // callers resolve the recipient's inbox relays and target them
+        // (`enqueue_targeted`).
+        if event_obj.kind == nostr::event::Kind::GiftWrap && event.target_relays.is_none() {
+            let msg = "Gift wrap queued without target relays; not broadcast (recipient                        inbox relays could not be resolved)"
+                .to_string();
+            log::error!("[PQ] {} ({})", msg, event.event_id);
+            set_status(&event.id, QueueEventStatus::Failed { error: msg.clone() }).await;
+            super::push_notice(super::PublishNotice::Failed {
+                label: "Private message".to_string(),
+                error: msg,
+            });
+            continue;
+        }
+
         // First attempt with the SDK defaults (event saved into the local
         // DB before broadcasting). Corruption-class failures escalate below.
         let mut result = send_routed(&client, &event, &event_obj, false, send_timeout).await;
@@ -340,7 +392,10 @@ pub async fn process_once() -> Result<(), String> {
             Ok(output) => {
                 let success_count = output.success.len();
                 let fail_count = output.failed.len();
-                if fail_count > 0 && success_count == 0 {
+                // No relay accepted the event — including the case where no
+                // relay was attempted at all (0/0), which must never be
+                // recorded as a successful publish.
+                if success_count == 0 {
                     for (relay, err) in &output.failed {
                         log::warn!(
                             "Event {} rejected by {}: {}",
@@ -354,7 +409,7 @@ pub async fn process_once() -> Result<(), String> {
                         .values()
                         .next()
                         .cloned()
-                        .unwrap_or_else(|| "Unknown error".to_string());
+                        .unwrap_or_else(|| "No relay accepted the event".to_string());
                     handle_failure(&event, &first_err).await;
                 } else {
                     if fail_count > 0 {
@@ -471,25 +526,17 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
         event_obj.id.to_hex()
     );
 
-    match client.send_event(event_obj).await {
-        Ok(output) => {
-            let success_urls: Vec<String> = output
-                .success
-                .keys()
-                .map(|u| u.to_string())
-                .collect();
-            let fail_count = output.failed.len();
-            log::info!(
-                "[PQ] Gossip propagation complete for {}: {}/{} relays succeeded",
-                event_obj.id.to_hex(),
-                output.success.len(),
-                output.success.len() + fail_count
-            );
-            set_metadata(queue_id, "gossip_propagation", "done").await;
-            set_metadata(queue_id, "gossip_success_relays", &success_urls.join(",")).await;
-            set_metadata(queue_id, "gossip_fail_count", &fail_count.to_string()).await;
-        }
-        Err(e) => {
+    // Bounded: an unresponsive relay must not pin this task forever. The
+    // pass re-sends to the WRITE relays as well (the SDK's gossip routing
+    // includes them); that duplicate is idempotent.
+    let bounded = with_timeout(
+        std::time::Duration::from_secs(GOSSIP_PROPAGATION_TIMEOUT_SECS),
+        async { client.send_event(event_obj).await },
+    )
+    .await;
+    let output = match bounded {
+        Some(Ok(output)) => output,
+        Some(Err(e)) => {
             log::warn!(
                 "[PQ] Gossip propagation failed for {}: {}",
                 event_obj.id.to_hex(),
@@ -498,8 +545,37 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
             set_metadata(queue_id, "gossip_propagation", "done").await;
             set_metadata(queue_id, "gossip_fail_count", "all").await;
             set_metadata(queue_id, "gossip_error", &e.to_string()).await;
+            schedule_auto_remove(queue_id, 30);
+            return;
         }
-    }
+        None => {
+            log::warn!(
+                "[PQ] Gossip propagation timed out after {}s for {}",
+                GOSSIP_PROPAGATION_TIMEOUT_SECS,
+                event_obj.id.to_hex()
+            );
+            set_metadata(queue_id, "gossip_propagation", "done").await;
+            set_metadata(queue_id, "gossip_fail_count", "all").await;
+            set_metadata(queue_id, "gossip_error", "timed out").await;
+            schedule_auto_remove(queue_id, 30);
+            return;
+        }
+    };
+    let success_urls: Vec<String> = output
+        .success
+        .keys()
+        .map(|u| u.to_string())
+        .collect();
+    let fail_count = output.failed.len();
+    log::info!(
+        "[PQ] Gossip propagation complete for {}: {}/{} relays succeeded",
+        event_obj.id.to_hex(),
+        output.success.len(),
+        output.success.len() + fail_count
+    );
+    set_metadata(queue_id, "gossip_propagation", "done").await;
+    set_metadata(queue_id, "gossip_success_relays", &success_urls.join(",")).await;
+    set_metadata(queue_id, "gossip_fail_count", &fail_count.to_string()).await;
 
     schedule_auto_remove(queue_id, 30);
 }

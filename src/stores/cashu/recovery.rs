@@ -21,6 +21,7 @@ use super::signals::try_acquire_mint_lock;
 use super::signals::MAX_SYNC_INPUT_SIZE;
 use super::types::{InFlightMeltRequest, *};
 use super::utils::now_secs;
+use crate::utils::format::safe_slice;
 use cdk::nuts::State;
 use dioxus::prelude::*;
 /// Get unit for proofs from keyset cache, defaulting to "sat"
@@ -78,6 +79,82 @@ pub async fn cleanup_spent_proofs(mint_url: String) -> Result<(usize, u64), Stri
         .await
         .map_err(|e| e.to_string())?;
     Ok((result.proofs_cleaned, result.sats_cleaned))
+}
+/// Convert a batch of proofs, keeping positions aligned with `batch`.
+///
+/// A failed conversion is recorded as `None` in that proof's slot (and logged)
+/// rather than dropped, so no later step can shift a state onto a different
+/// proof. Pure: no runtime or network access.
+fn convert_batch(batch: &[ProofData]) -> Vec<Option<cdk::nuts::Proof>> {
+    batch
+        .iter()
+        .map(|p| match proof_data_to_cdk_proof(p) {
+            Ok(cdk_proof) => Some(cdk_proof),
+            Err(e) => {
+                log::warn!(
+                    "Skipping proof with malformed data in mint sync ({} sats): {}",
+                    p.amount,
+                    e
+                );
+                None
+            }
+        })
+        .collect()
+}
+/// Align the mint's NUT-07 reply with the request batch, keyed by `y`.
+///
+/// Returns one slot per batch item holding `Some(state)` only when the mint
+/// answered for exactly that proof's `y`. The reply is a set of `{Y, state}`
+/// entries whose order is not guaranteed to follow the request, so matching by
+/// `y` — never by position — is what keeps a proof from receiving another
+/// proof's state. `None` marks a proof that failed to convert, whose `y` could
+/// not be derived (logged), or for which the mint did not answer. Pure.
+fn align_states_by_y(
+    cdk_proofs: &[Option<cdk::nuts::Proof>],
+    response: &[cdk::nuts::ProofState],
+) -> Vec<Option<State>> {
+    use std::collections::HashMap;
+    let by_y: HashMap<cdk::nuts::PublicKey, State> =
+        response.iter().map(|s| (s.y, s.state)).collect();
+    cdk_proofs
+        .iter()
+        .map(|converted| match converted {
+            None => None,
+            Some(proof) => match proof.y() {
+                Ok(y) => by_y.get(&y).copied(),
+                Err(e) => {
+                    log::warn!(
+                        "Could not derive y for proof {}: {}",
+                        safe_slice(&proof.secret.to_string(), 8),
+                        e
+                    );
+                    None
+                }
+            },
+        })
+        .collect()
+}
+/// Pair every proof with ITS OWN mint state.
+///
+/// All three slices are position-aligned to the source batch. A position is
+/// dropped when either its conversion or its state lookup failed, so a proof
+/// is never acted on with another proof's state. `zip` also stops at the
+/// shortest slice, which can only drop trailing items — the safe direction.
+/// Pure.
+fn pair_proofs_with_states<'a>(
+    batch: &'a [ProofData],
+    cdk_proofs: &[Option<cdk::nuts::Proof>],
+    states: &[Option<State>],
+) -> Vec<(&'a ProofData, State)> {
+    batch
+        .iter()
+        .zip(cdk_proofs.iter())
+        .zip(states.iter())
+        .filter_map(|((proof, converted), state)| match (converted, state) {
+            (Some(_), Some(state)) => Some((proof, *state)),
+            _ => None,
+        })
+        .collect()
 }
 /// Sync state with a specific mint using NUT-07
 ///
@@ -182,66 +259,67 @@ pub async fn sync_state_with_mint(mint_url: &str) -> CashuResult<SyncResult> {
             batch.len(),
             mint_url
         );
-        let cdk_proofs: Vec<cdk::nuts::Proof> = batch
-            .iter()
-            .filter_map(|p| proof_data_to_cdk_proof(p).ok())
-            .collect();
-        if cdk_proofs.is_empty() {
+        // Position-aligned with `batch`; `None` = proof could not be converted.
+        let cdk_proofs = convert_batch(batch);
+        let converted: Vec<cdk::nuts::Proof> = cdk_proofs.iter().flatten().cloned().collect();
+        if converted.is_empty() {
+            log::warn!("Batch {}: no convertible proofs, skipping", batch_idx);
             continue;
         }
-        let states = match wallet.check_proofs_spent(cdk_proofs.clone()).await {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!(
-                    "Batch {} check failed: {}, trying individual proofs",
-                    batch_idx,
-                    e
-                );
-                let mut individual_states = Vec::new();
-                let mut failed_proofs = 0;
-                for proof in &cdk_proofs {
-                    match wallet.check_proofs_spent(vec![proof.clone()]).await {
-                        Ok(mut s) => {
-                            if !s.is_empty() {
-                                individual_states.push(s.remove(0));
+        let response_states: Vec<cdk::nuts::ProofState> =
+            match wallet.check_proofs_spent(converted.clone()).await {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!(
+                        "Batch {} check failed: {}, trying individual proofs",
+                        batch_idx,
+                        e
+                    );
+                    let mut individual_states = Vec::new();
+                    let mut failed_proofs = 0;
+                    for proof in &converted {
+                        match wallet.check_proofs_spent(vec![proof.clone()]).await {
+                            Ok(s) => individual_states.extend(s),
+                            Err(individual_err) => {
+                                log::warn!(
+                                    "Individual proof check failed for {}: {}",
+                                    safe_slice(&proof.secret.to_string(), 8),
+                                    individual_err
+                                );
+                                failed_proofs += 1;
                             }
                         }
-                        Err(individual_err) => {
-                            log::warn!(
-                                "Individual proof check failed for {}: {}",
-                                &proof.secret.to_string()[..8],
-                                individual_err
-                            );
-                            failed_proofs += 1;
-                        }
                     }
-                }
-                if individual_states.is_empty() {
-                    log::warn!(
-                        "Batch {}: all {} proofs failed individual check, skipping",
+                    if individual_states.is_empty() {
+                        log::warn!(
+                            "Batch {}: all {} proofs failed individual check, skipping",
+                            batch_idx,
+                            failed_proofs
+                        );
+                        continue;
+                    }
+                    log::info!(
+                        "Batch {}: recovered {} states of {} proofs via individual checks",
                         batch_idx,
-                        failed_proofs
+                        individual_states.len(),
+                        converted.len()
                     );
-                    continue;
+                    individual_states
                 }
-                log::info!(
-                    "Batch {}: recovered {} of {} proofs via individual checks",
-                    batch_idx,
-                    individual_states.len(),
-                    cdk_proofs.len()
-                );
-                individual_states
-            }
-        };
-        if states.len() != batch.len() {
-            let skipped = batch.len().saturating_sub(states.len());
+            };
+        let states = align_states_by_y(&cdk_proofs, &response_states);
+        let pairs = pair_proofs_with_states(batch, &cdk_proofs, &states);
+        let skipped = batch.len().saturating_sub(pairs.len());
+        if skipped > 0 {
             log::warn!(
-                "State count mismatch: {} proofs, {} states - {} trailing proofs skipped (will retry next sync)",
-                batch.len(), states.len(), skipped
+                "Batch {}: skipped {} of {} proofs that had no state of their own (will retry next sync)",
+                batch_idx,
+                skipped,
+                batch.len()
             );
         }
-        for (proof, state) in batch.iter().zip(states.iter()) {
-            match state.state {
+        for (proof, state) in &pairs {
+            match state {
                 State::Spent => {
                     move_proofs_to_spent(std::slice::from_ref(&proof.secret));
                     result.spent_found += 1;
@@ -251,7 +329,7 @@ pub async fn sync_state_with_mint(mint_url: &str) -> CashuResult<SyncResult> {
                     }
                     log::debug!(
                         "Proof {} marked as spent ({} sats)",
-                        &proof.secret[..8],
+                        safe_slice(&proof.secret, 8),
                         proof.amount
                     );
                 }
@@ -259,7 +337,10 @@ pub async fn sync_state_with_mint(mint_url: &str) -> CashuResult<SyncResult> {
                     result.pending_found += 1;
                     if !is_proof_pending_at_mint(&proof.secret) {
                         register_proofs_pending_at_mint(std::slice::from_ref(&proof.secret));
-                        log::debug!("Proof {} registered as pending at mint", &proof.secret[..8]);
+                        log::debug!(
+                            "Proof {} registered as pending at mint",
+                            safe_slice(&proof.secret, 8)
+                        );
                     }
                 }
                 State::Unspent => {
@@ -268,7 +349,7 @@ pub async fn sync_state_with_mint(mint_url: &str) -> CashuResult<SyncResult> {
                         revert_proofs_to_spendable(std::slice::from_ref(&proof.secret));
                         log::info!(
                             "Proof {} reverted to spendable (payment failed)",
-                            &proof.secret[..8]
+                            safe_slice(&proof.secret, 8)
                         );
                     }
                 }
@@ -276,13 +357,13 @@ pub async fn sync_state_with_mint(mint_url: &str) -> CashuResult<SyncResult> {
                     if proof.transaction_id.is_some() {
                         log::debug!(
                             "Proof {} is Reserved but has active transaction - skipping revert",
-                            &proof.secret[..8]
+                            safe_slice(&proof.secret, 8)
                         );
                     } else {
                         revert_proofs_to_spendable(std::slice::from_ref(&proof.secret));
                         log::info!(
                             "Proof {} reverted from Reserved to Unspent (orphaned reserve)",
-                            &proof.secret[..8]
+                            safe_slice(&proof.secret, 8)
                         );
                     }
                 }
@@ -292,13 +373,13 @@ pub async fn sync_state_with_mint(mint_url: &str) -> CashuResult<SyncResult> {
                         register_proofs_pending_at_mint(std::slice::from_ref(&proof.secret));
                         log::debug!(
                             "Proof {} registered as pending (PendingSpent)",
-                            &proof.secret[..8]
+                            safe_slice(&proof.secret, 8)
                         );
                     }
                 }
             }
         }
-        result.proofs_cleaned += states.len();
+        result.proofs_cleaned += pairs.len();
     }
     if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
         log::warn!("Failed to sync wallet state after NUT-07 check: {}", e);
@@ -881,10 +962,117 @@ pub async fn recover_melt_quote_change(
         }
     }
 }
+/// Split CDK-held proofs into those with no local record.
+///
+/// A proof is "unrecorded" when its secret is absent from `known_secrets`
+/// (the secrets of every `WALLET_TOKENS` proof for the mint). Returns the
+/// unrecorded proofs and their total amount (saturating). Pure.
+fn select_unrecorded_proofs(
+    cdk_proofs: &[cdk::nuts::Proof],
+    known_secrets: &std::collections::HashSet<String>,
+) -> (Vec<cdk::nuts::Proof>, u64) {
+    let unrecorded: Vec<cdk::nuts::Proof> = cdk_proofs
+        .iter()
+        .filter(|p| !known_secrets.contains(&p.secret.to_string()))
+        .cloned()
+        .collect();
+    let amount = unrecorded
+        .iter()
+        .map(|p| u64::from(p.amount))
+        .fold(0u64, |acc, amt| acc.saturating_add(amt));
+    (unrecorded, amount)
+}
+/// Publish recovered proofs as a kind-7375 token event so other devices see them.
+///
+/// Same pipeline as `internal::cleanup_spent_proofs_internal`:
+/// `ExtendedTokenEvent` → JSON → NIP-44 to self → `Kind::CashuWalletUnspentProof`
+/// → `publish_queue::signing::sign_event_builder` → `publish_queue::enqueue`.
+/// Nothing is deleted (`del: vec![]`): the recovered proofs are additive.
+/// Returns the signed event id.
+async fn publish_recovered_proofs_token(
+    mint_url: &str,
+    proofs: &[ProofData],
+) -> Result<String, String> {
+    use super::utils::normalize_mint_url;
+    use nostr::prelude::{Kind, PublicKey};
+    let signer = crate::stores::signer::get_signer()
+        .ok_or("No signer available")?
+        .as_nostr_signer();
+    let pubkey_str = crate::stores::auth_store::get_pubkey().ok_or("Not authenticated")?;
+    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let extended_proofs: Vec<ExtendedCashuProof> = proofs
+        .iter()
+        .map(|p| ExtendedCashuProof::from(p.clone()))
+        .collect();
+    let token_event_data = ExtendedTokenEvent {
+        mint: normalize_mint_url(mint_url),
+        unit: "sat".to_string(),
+        proofs: extended_proofs,
+        del: vec![],
+    };
+    let json_content = serde_json::to_string(&token_event_data)
+        .map_err(|e| format!("Failed to serialize token event: {}", e))?;
+    let encrypted = signer
+        .nip44_encrypt(&pubkey, &json_content)
+        .await
+        .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
+    let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
+    let signed_event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
+    let event_id = signed_event.id.to_hex();
+    crate::stores::publish_queue::enqueue(
+        signed_event,
+        crate::stores::publish_queue::types::QueueEventType::Cashu,
+        None,
+        std::collections::HashMap::new(),
+    )
+    .await;
+    Ok(event_id)
+}
+/// Attribute freshly recovered proofs to their new token event, exactly once.
+///
+/// `sync_wallet_state` has just rebuilt `WALLET_TOKENS` from CDK, so the
+/// recovered proofs already sit inside the mint's aggregated token under a
+/// borrowed (older) event id that does not contain them on Nostr. Copying them
+/// into a new token would count them twice; instead they are *moved* —
+/// stripped from the existing tokens of that mint and re-added under
+/// `event_id` — so the balance is unchanged and the proof→event map points at
+/// the event that really carries them. Should the sync have failed, nothing is
+/// stripped and the proofs are simply added. Same `TokenData` shape as the
+/// post-cleanup bookkeeping in `internal.rs`.
+fn record_recovered_token(event_id: &str, mint_url: &str, proofs: &[ProofData]) {
+    use super::signals::{update_wallet_balances, WALLET_TOKENS};
+    use super::utils::{mint_matches, normalize_mint_url};
+    let recovered_secrets: std::collections::HashSet<&str> =
+        proofs.iter().map(|p| p.secret.as_str()).collect();
+    {
+        let store = WALLET_TOKENS.read();
+        let mut data = store.data();
+        let mut tokens = data.write();
+        for token in tokens.iter_mut() {
+            if mint_matches(&token.mint, mint_url) {
+                token
+                    .proofs
+                    .retain(|p| !recovered_secrets.contains(p.secret.as_str()));
+            }
+        }
+        tokens.push(TokenData {
+            event_id: event_id.to_string(),
+            mint: normalize_mint_url(mint_url),
+            unit: "sat".to_string(),
+            proofs: proofs.to_vec(),
+            created_at: chrono::Utc::now().timestamp() as u64,
+        });
+    }
+    super::proofs::register_proofs_in_event_map(event_id, proofs);
+    update_wallet_balances();
+}
 /// Recover any unrecorded proofs from CDK database
 ///
 /// Compares CDK's stored proofs with our known proofs and adds any missing ones.
+/// The recovered proofs are also published as a kind-7375 token event so that
+/// other devices learn about them; a publish failure is logged, not fatal.
 async fn recover_unrecorded_proofs(mint_url: &str) -> CashuResult<RecoveryResult> {
+    use super::proofs::cdk_proof_to_proof_data;
     use crate::stores::cashu_cdk_bridge;
     let wallet = cashu_cdk_bridge::get_wallet(mint_url).await.map_err(|e| {
         super::errors::CashuWalletError::MintConnection {
@@ -899,30 +1087,48 @@ async fn recover_unrecorded_proofs(mint_url: &str) -> CashuResult<RecoveryResult
     let known_proofs = get_all_proofs_for_mint(mint_url);
     let known_secrets: std::collections::HashSet<String> =
         known_proofs.iter().map(|p| p.secret.clone()).collect();
-    let missing: Vec<_> = cdk_proofs
-        .iter()
-        .filter(|p| !known_secrets.contains(&p.secret.to_string()))
-        .collect();
-    if missing.is_empty() {
+    let (recovered, recovered_amount) = select_unrecorded_proofs(&cdk_proofs, &known_secrets);
+    if recovered.is_empty() {
         return Ok(RecoveryResult::none());
     }
-    let recovered_amount: u64 = missing
-        .iter()
-        .map(|p| u64::from(p.amount))
-        .fold(0u64, |acc, amt| acc.saturating_add(amt));
     log::info!(
         "Found {} unrecorded proofs ({} sats) for mint {}",
-        missing.len(),
+        recovered.len(),
         recovered_amount,
         mint_url
     );
     let _ = cashu_cdk_bridge::sync_wallet_state().await;
+    // The proofs now exist only in this device's local state. Publish them as a
+    // token event (NIP-60 source of truth) and attribute them to it locally.
+    let proof_data: Vec<ProofData> = recovered.iter().map(cdk_proof_to_proof_data).collect();
+    let publish_note = match publish_recovered_proofs_token(mint_url, &proof_data).await {
+        Ok(event_id) => {
+            record_recovered_token(&event_id, mint_url, &proof_data);
+            log::info!(
+                "Published {} recovered proofs ({} sats) as token event {}",
+                proof_data.len(),
+                recovered_amount,
+                event_id
+            );
+            String::new()
+        }
+        Err(e) => {
+            log::warn!(
+                "Recovered {} proofs ({} sats) locally but failed to publish their token event: {}",
+                proof_data.len(),
+                recovered_amount,
+                e
+            );
+            " (token event not published)".to_string()
+        }
+    };
     Ok(RecoveryResult {
         recovered_amount,
         message: Some(format!(
-            "Recovered {} unrecorded proofs ({} sats)",
-            missing.len(),
+            "Recovered {} unrecorded proofs ({} sats){}",
+            recovered.len(),
             recovered_amount,
+            publish_note
         )),
     })
 }
@@ -2402,5 +2608,170 @@ mod tests {
             payment_method_for_unstored_quote(Some(&deposit)),
             cdk::nuts::PaymentMethod::Known(cdk_common::nut00::KnownMethod::Onchain)
         );
+    }
+
+    // ---- NUT-07 sync: proof ↔ state pairing (no runtime needed) ----
+
+    /// A well-formed v1 keyset id exactly as CDK renders it (16 chars).
+    const TEST_KEYSET_ID: &str = "009a1f293253e41e";
+    /// A valid secp256k1 point (33-byte compressed, hex).
+    const TEST_C_POINT: &str = "0203eaee4db749b0fc7c49870d082024b2c31d889f9bc3b32473d4f1dfa3625788";
+
+    fn proof_data(id: &str, secret: &str, amount: u64) -> ProofData {
+        ProofData {
+            id: id.to_string(),
+            amount,
+            secret: secret.to_string(),
+            c: TEST_C_POINT.to_string(),
+            witness: None,
+            dleq: None,
+            state: ProofState::Unspent,
+            transaction_id: None,
+            state_set_at: None,
+        }
+    }
+
+    fn cdk_proof(secret: &str, amount: u64) -> cdk::nuts::Proof {
+        use std::str::FromStr;
+        cdk::nuts::Proof::new(
+            cdk::Amount::from(amount),
+            cdk::nuts::Id::from_str(TEST_KEYSET_ID).unwrap(),
+            cdk::secret::Secret::from_str(secret).unwrap(),
+            cdk::nuts::PublicKey::from_hex(TEST_C_POINT).unwrap(),
+        )
+    }
+
+    fn state_of(proof: &cdk::nuts::Proof, state: State) -> cdk::nuts::ProofState {
+        cdk::nuts::ProofState {
+            y: proof.y().unwrap(),
+            state,
+            witness: None,
+        }
+    }
+
+    #[test]
+    fn convert_batch_keeps_slots_aligned_when_a_proof_is_malformed() {
+        // Middle proof has a keyset id CDK's `Id::from_str` rejects.
+        let batch = [
+            proof_data(TEST_KEYSET_ID, "alpha", 1),
+            proof_data("not-a-keyset-id", "beta", 2),
+            proof_data(TEST_KEYSET_ID, "gamma", 4),
+        ];
+        let converted = convert_batch(&batch);
+        assert_eq!(converted.len(), 3, "one slot per proof — nothing dropped");
+        assert!(converted[0].is_some());
+        assert!(
+            converted[1].is_none(),
+            "malformed proof must be None in its own slot"
+        );
+        assert!(converted[2].is_some());
+    }
+
+    #[test]
+    fn align_states_by_y_matches_on_y_not_on_position() {
+        let batch = [
+            proof_data(TEST_KEYSET_ID, "alpha", 1),
+            proof_data("not-a-keyset-id", "beta", 2),
+            proof_data(TEST_KEYSET_ID, "gamma", 4),
+        ];
+        let converted = convert_batch(&batch);
+        let alpha = cdk_proof("alpha", 1);
+        let gamma = cdk_proof("gamma", 4);
+        // The mint answers in reverse order, which NUT-07 does not forbid.
+        let response = [
+            state_of(&gamma, State::Spent),
+            state_of(&alpha, State::Unspent),
+        ];
+        let states = align_states_by_y(&converted, &response);
+        assert_eq!(states.len(), 3);
+        assert_eq!(states[0], Some(State::Unspent), "alpha gets alpha's state");
+        assert_eq!(states[1], None, "unconverted proof has no state");
+        assert_eq!(states[2], Some(State::Spent), "gamma gets gamma's state");
+
+        // A proof the mint did not answer for gets None, never a neighbour's state.
+        let partial = align_states_by_y(&converted, &[state_of(&gamma, State::Pending)]);
+        assert_eq!(partial[0], None);
+        assert_eq!(partial[2], Some(State::Pending));
+    }
+
+    #[test]
+    fn pair_proofs_with_states_never_lends_a_neighbours_state() {
+        // Regression: the old code zipped the ORIGINAL batch against states that
+        // were aligned to the *converted* subset, so with a malformed proof at
+        // index 0 the Spent state of "alpha" landed on "beta" and "alpha" was
+        // treated as Unspent.
+        let batch = [
+            proof_data("not-a-keyset-id", "beta", 2),
+            proof_data(TEST_KEYSET_ID, "alpha", 1),
+            proof_data(TEST_KEYSET_ID, "gamma", 4),
+        ];
+        let converted = convert_batch(&batch);
+        let response = [
+            state_of(&cdk_proof("alpha", 1), State::Spent),
+            state_of(&cdk_proof("gamma", 4), State::Unspent),
+        ];
+        let states = align_states_by_y(&converted, &response);
+        let pairs = pair_proofs_with_states(&batch, &converted, &states);
+        assert_eq!(
+            pairs.len(),
+            2,
+            "the malformed proof is skipped, not mislabelled"
+        );
+        assert_eq!(pairs[0].0.secret, "alpha");
+        assert_eq!(pairs[0].1, State::Spent);
+        assert_eq!(pairs[1].0.secret, "gamma");
+        assert_eq!(pairs[1].1, State::Unspent);
+        // No pair ever references the malformed proof.
+        assert!(pairs.iter().all(|(p, _)| p.secret != "beta"));
+    }
+
+    #[test]
+    fn pair_proofs_with_states_drops_a_position_missing_either_side() {
+        let batch = [
+            proof_data(TEST_KEYSET_ID, "alpha", 1),
+            proof_data(TEST_KEYSET_ID, "beta", 2),
+            proof_data(TEST_KEYSET_ID, "gamma", 4),
+        ];
+        let converted = convert_batch(&batch);
+        assert!(converted.iter().all(Option::is_some));
+        // Only alpha and gamma answered; beta's check failed.
+        let response = [
+            state_of(&cdk_proof("alpha", 1), State::PendingSpent),
+            state_of(&cdk_proof("gamma", 4), State::Reserved),
+        ];
+        let states = align_states_by_y(&converted, &response);
+        let pairs = pair_proofs_with_states(&batch, &converted, &states);
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(
+            (pairs[0].0.secret.as_str(), pairs[0].1),
+            ("alpha", State::PendingSpent)
+        );
+        assert_eq!(
+            (pairs[1].0.secret.as_str(), pairs[1].1),
+            ("gamma", State::Reserved)
+        );
+        // A truncated state slice can only drop trailing items, never shift them.
+        let short = pair_proofs_with_states(&batch, &converted, &states[..1]);
+        assert_eq!(short.len(), 1);
+        assert_eq!(short[0].0.secret, "alpha");
+    }
+
+    // ---- unrecorded-proof recovery ----
+
+    #[test]
+    fn select_unrecorded_proofs_returns_only_unknown_secrets_and_their_sum() {
+        use std::collections::HashSet;
+        let held = [cdk_proof("s1", 1), cdk_proof("s2", 2), cdk_proof("s3", 4)];
+        let known: HashSet<String> = ["s2"].iter().map(|s| s.to_string()).collect();
+        let (unrecorded, amount) = select_unrecorded_proofs(&held, &known);
+        let secrets: Vec<String> = unrecorded.iter().map(|p| p.secret.to_string()).collect();
+        assert_eq!(secrets, vec!["s1".to_string(), "s3".to_string()]);
+        assert_eq!(amount, 5);
+
+        // Everything already recorded → nothing to do.
+        let all_known: HashSet<String> = ["s1", "s2", "s3"].iter().map(|s| s.to_string()).collect();
+        let (none, zero) = select_unrecorded_proofs(&held, &all_known);
+        assert!(none.is_empty());
+        assert_eq!(zero, 0);
     }
 }

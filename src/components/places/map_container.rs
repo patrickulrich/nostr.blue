@@ -175,7 +175,7 @@ pub fn PlacesMapContainer() -> Element {
 
     use_drop(move || {
         if let Some(sub) = places_sub_state.write().take() {
-            spawn(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("map_sub_cleanup", async move {
                 sub.shutdown().await;
                 log::info!("Places: subscription cleaned up");
             });

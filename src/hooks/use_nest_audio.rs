@@ -153,11 +153,37 @@ pub async fn publish_presence(
     hand_raised: bool,
     onstage: bool,
 ) -> Result<(), String> {
+    let signer = crate::stores::signer::get_signer()
+        .ok_or_else(|| "No signer available".to_string())?;
+    publish_presence_with_signer(
+        room_coordinate,
+        muted,
+        publishing,
+        hand_raised,
+        onstage,
+        signer,
+    )
+    .await
+}
+
+/// [`publish_presence`] with the signer passed in as a value, so callers that
+/// snapshot their inputs up front (see [`publish_presence_goodbye`]) never
+/// have to read `CURRENT_SIGNER` from inside the spawned task.
+async fn publish_presence_with_signer(
+    room_coordinate: &str,
+    muted: bool,
+    publishing: bool,
+    hand_raised: bool,
+    onstage: bool,
+    signer: crate::stores::signer::SignerType,
+) -> Result<(), String> {
     let tags = crate::utils::nips::nip53::build_room_presence_tags(
         room_coordinate, hand_raised, muted, publishing, onstage,
     );
     let builder = nostr::event::EventBuilder::new(nostr::event::Kind::Custom(10312), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
+    let event =
+        crate::stores::publish_queue::signing::sign_event_builder_with_signer(builder, signer)
+            .await?;
     crate::stores::publish_queue::enqueue(
         event,
         crate::stores::publish_queue::types::QueueEventType::Other("nest-presence".to_string()),
@@ -174,23 +200,31 @@ pub async fn publish_presence(
 /// 6–10 min freshness windows). The same non-cancellable "leave"
 /// presence is fired on dispose.
 ///
-/// Spawned DETACHED so the publish survives component teardown (web:
-/// `spawn_local`, native: `tokio::spawn` — scope-bound `spawn` would be
-/// cancelled on unmount). Skips when we weren't joined (e.g. viewer
-/// unmount after an earlier explicit leave) or have no signer.
+/// Every input is snapshotted HERE, synchronously, inside the Dioxus
+/// runtime: `NEST_ROOM` and `CURRENT_SIGNER` are GlobalSignals, and reading
+/// one outside a runtime panics. The task receives plain values only.
+///
+/// Spawned on the ROOT scope via `spawn_forever_catch_unwind`, so the publish
+/// survives component teardown (a scope-bound `spawn` would be cancelled on
+/// unmount) — and, unlike `spawn_detached`, it is polled by the Dioxus
+/// runtime, which the publish queue's own signal writes require.
+/// Skips when we weren't joined (e.g. viewer unmount after an earlier
+/// explicit leave) or have no signer.
 ///
 /// NOT for the speaker-promotion path — `SpeakerPromotion::promote`
 /// disconnects only to immediately re-join with publish scope.
 pub fn publish_presence_goodbye(room_coordinate: &str) {
+    if !crate::stores::social::nest_room_store::NEST_ROOM.read().is_joined {
+        return;
+    }
+    let Some(signer) = crate::stores::signer::get_signer() else {
+        return;
+    };
     let coord = room_coordinate.to_string();
-    crate::platform::spawn::spawn_detached(async move {
-        if !crate::stores::social::nest_room_store::NEST_ROOM.read().is_joined {
-            return;
-        }
-        if crate::stores::nostr_client::get_signer().is_none() {
-            return;
-        }
-        if let Err(e) = publish_presence(&coord, false, false, false, false).await {
+    crate::platform::spawn::spawn_forever_catch_unwind("nest_presence_goodbye", async move {
+        if let Err(e) =
+            publish_presence_with_signer(&coord, false, false, false, false, signer).await
+        {
             // EGG-04 rule 4: the goodbye is a non-publisher event — `muted`
             // is only meaningful for speakers with an open broadcast, so
             // emit `muted=0` alongside `publishing=0, onstage=0, hand=0`.

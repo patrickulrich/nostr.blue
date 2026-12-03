@@ -20,14 +20,26 @@ use super::types::{WalletState, WalletStatus};
 use super::utils::normalize_mint_url;
 use crate::stores::{auth_store, cashu_cdk_bridge, nostr_client};
 use dioxus::prelude::*;
+use rand::RngCore;
 use nostr::prelude::{Event, EventBuilder, Filter, Kind, PublicKey, SecretKey, Tag, Url};
+/// The NIP-60 wallet event payload: `[["privkey", hex], ["mint", url]…]`,
+/// plus an optional `["seed", hex]` — the 64-byte seed the local wallet
+/// database is encrypted with.
+///
+/// The seed is persisted so it is the same on every device and every session.
+/// Wallets created under an external signer (NIP-07/46/55) used to derive it
+/// from a signed challenge instead, which is only stable if the signer's
+/// signatures are deterministic — so the "backup phrase" shown to the user
+/// could change between sessions and not restore the funds it describes.
+/// Old events without a seed keep loading (the seed is derived as before).
 struct WalletEvent {
     privkey: String,
     mints: Vec<Url>,
+    seed: Option<String>,
 }
 impl WalletEvent {
-    fn new(privkey: String, mints: Vec<Url>) -> Self {
-        Self { privkey, mints }
+    fn new(privkey: String, mints: Vec<Url>, seed: Option<String>) -> Self {
+        Self { privkey, mints, seed }
     }
 }
 
@@ -61,6 +73,15 @@ fn latest_pending_wallet_snapshot_event() -> Option<Event> {
 async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String> {
     let wallet_data = decrypt_wallet_event(wallet_event).await?;
     log::info!("Wallet loaded with {} mints", wallet_data.mints.len());
+    // Re-hydrate the seed from the event before the local database is
+    // opened, so it is encrypted with the persisted seed rather than a
+    // freshly derived one.
+    if let Some(seed_hex) = &wallet_data.seed {
+        match decode_seed_hex(seed_hex) {
+            Ok(seed) => super::internal::remember_wallet_seed(&seed),
+            Err(e) => log::warn!("Wallet event carries an unusable seed ({e}); deriving one instead"),
+        }
+    }
     *WALLET_STATE.write() = Some(WalletState {
         privkey: Some(wallet_data.privkey.clone()),
         mints: wallet_data
@@ -422,6 +443,11 @@ pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let wallet_secret = SecretKey::generate();
     let wallet_privkey = wallet_secret.to_secret_hex();
+    // A fresh random seed, persisted in the (NIP-44-encrypted) wallet event so
+    // every later session derives the same database key and backup phrase.
+    let mut seed = [0u8; 64];
+    rand::thread_rng().fill_bytes(&mut seed);
+    let seed_hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
     log::info!("Creating new wallet with {} mints", mints.len());
     let mut mint_urls = Vec::new();
     let mut invalid_mints = Vec::new();
@@ -434,13 +460,8 @@ pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
     if !invalid_mints.is_empty() {
         return Err(format!("Invalid mint URLs: {}", invalid_mints.join(", ")));
     }
-    let wallet_event = WalletEvent::new(wallet_privkey.clone(), mint_urls);
-    let mut content_array: Vec<Vec<&str>> = vec![vec!["privkey", &wallet_event.privkey]];
-    for mint in wallet_event.mints.iter() {
-        content_array.push(vec!["mint", mint.as_str()]);
-    }
-    let json_content = serde_json::to_string(&content_array)
-        .map_err(|e| format!("Failed to serialize wallet data: {}", e))?;
+    let wallet_event = WalletEvent::new(wallet_privkey.clone(), mint_urls, Some(seed_hex.clone()));
+    let json_content = wallet_event_content(&wallet_event)?;
     let encrypted_content = signer
         .nip44_encrypt(&pubkey, &json_content)
         .await
@@ -456,6 +477,7 @@ pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
     .await
     .map_err(|e| format!("Failed to publish wallet event: {}", e))?;
     log::info!("Wallet creation published to relays");
+    super::internal::remember_wallet_seed(&seed);
     *WALLET_STATE.write() = Some(WalletState {
         privkey: Some(wallet_privkey),
         mints: mints.clone(),
@@ -491,6 +513,7 @@ async fn decrypt_wallet_event(event: &Event) -> Result<WalletEvent, String> {
         .map_err(|e| format!("Failed to parse wallet JSON: {}", e))?;
     let mut privkey = String::new();
     let mut mints = Vec::new();
+    let mut seed: Option<String> = None;
     let mut found_multiple_privkeys = false;
     for pair in pairs {
         if pair.len() != 2 {
@@ -514,6 +537,10 @@ async fn decrypt_wallet_event(event: &Event) -> Result<WalletEvent, String> {
                     log::warn!("Skipping invalid mint URL '{}': {}", pair[1], e);
                 }
             },
+            "seed" => match decode_seed_hex(&pair[1]) {
+                Ok(_) => seed = Some(pair[1].to_ascii_lowercase()),
+                Err(e) => log::warn!("Skipping invalid wallet seed: {e}"),
+            },
             _ => {}
         }
     }
@@ -526,7 +553,28 @@ async fn decrypt_wallet_event(event: &Event) -> Result<WalletEvent, String> {
     if mints.is_empty() {
         return Err("Missing required field: mint (at least one mint URL required)".to_string());
     }
-    Ok(WalletEvent::new(privkey, mints))
+    Ok(WalletEvent::new(privkey, mints, seed))
+}
+
+/// Serialize the wallet event payload: `[["privkey", hex], ["seed", hex],
+/// ["mint", url]…]` (the seed only when one is persisted).
+fn wallet_event_content(wallet_event: &WalletEvent) -> Result<String, String> {
+    let mut content_array: Vec<Vec<&str>> = vec![vec!["privkey", &wallet_event.privkey]];
+    if let Some(seed) = &wallet_event.seed {
+        content_array.push(vec!["seed", seed]);
+    }
+    for mint in wallet_event.mints.iter() {
+        content_array.push(vec!["mint", mint.as_str()]);
+    }
+    serde_json::to_string(&content_array).map_err(|e| format!("Failed to serialize wallet data: {}", e))
+}
+
+/// Decode a persisted wallet seed: exactly 64 bytes of hex.
+fn decode_seed_hex(seed_hex: &str) -> Result<[u8; 64], String> {
+    let bytes = hex::decode(seed_hex.trim()).map_err(|e| format!("not hex: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|bytes: Vec<u8>| format!("expected 64 bytes, got {}", bytes.len()))
 }
 /// Load pending events from IndexedDB on startup
 async fn load_pending_events() -> Result<(), String> {
@@ -557,4 +605,41 @@ async fn load_pending_events() -> Result<(), String> {
     }
     log::info!("Pending events loaded and ready for retry processing");
     Ok(())
+}
+
+#[cfg(test)]
+mod wallet_event_seed_tests {
+    use super::*;
+
+    #[test]
+    fn seed_hex_round_trips_for_64_bytes_only() {
+        let hex: String = (0u8..64).map(|b| format!("{b:02x}")).collect();
+        assert_eq!(decode_seed_hex(&hex).unwrap()[0], 0);
+        assert_eq!(decode_seed_hex(&hex.to_uppercase()).unwrap()[63], 63);
+        assert_eq!(decode_seed_hex(&hex[..126]).unwrap_err(), "expected 64 bytes, got 63");
+        assert!(decode_seed_hex("zz").is_err());
+    }
+
+    #[test]
+    fn wallet_event_content_carries_the_seed_after_the_privkey() {
+        let mints = vec![Url::parse("https://mint.example").unwrap()];
+        let seed: String = (0u8..64).map(|b| format!("{b:02x}")).collect();
+        let json = wallet_event_content(&WalletEvent::new(
+            "aa".repeat(32),
+            mints.clone(),
+            Some(seed.clone()),
+        ))
+        .unwrap();
+        let pairs: Vec<Vec<String>> = serde_json::from_str(&json).unwrap();
+        assert_eq!(pairs[0], vec!["privkey".to_string(), "aa".repeat(32)]);
+        assert_eq!(pairs[1], vec!["seed".to_string(), seed.clone()]);
+        // `Url` renders the empty path as `/`.
+        assert_eq!(pairs[2], vec!["mint".to_string(), "https://mint.example/".to_string()]);
+
+        // Old wallets: no seed field at all, so old events keep parsing.
+        let json = wallet_event_content(&WalletEvent::new("aa".repeat(32), mints, None)).unwrap();
+        let pairs: Vec<Vec<String>> = serde_json::from_str(&json).unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert!(pairs.iter().all(|pair| pair[0] != "seed"));
+    }
 }

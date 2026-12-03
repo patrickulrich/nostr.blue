@@ -33,6 +33,16 @@ struct PendingProviderStateSave {
     latest: Option<AiProviderState>,
 }
 
+/// Renders as `[REDACTED]` in `Debug` output. Used for every secret field
+/// in the manual `Debug` impls below.
+struct Redacted;
+
+impl std::fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AiProviderKind {
     Ppq,
@@ -40,7 +50,10 @@ pub enum AiProviderKind {
     Anthropic,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// Manual `Debug`: `api_key` is a bearer credential and must never reach
+/// logs, panic payloads (`__rust_panic__` is persisted to localStorage) or
+/// `Debug`-printed errors. Non-secret fields stay visible for debugging.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CustomAiProvider {
     pub id: String,
     pub name: String,
@@ -51,7 +64,23 @@ pub struct CustomAiProvider {
     pub default_model: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+impl std::fmt::Debug for CustomAiProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomAiProvider")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("api_key", &Redacted)
+            .field("provider_kind", &self.provider_kind)
+            .field("default_model", &self.default_model)
+            .finish()
+    }
+}
+
+/// Manual `Debug`: `api_key` and `managed_api_key` are bearer credentials
+/// and print as `[REDACTED]`. `credit_id` / `active_api_key_id` are
+/// identifiers, not credentials, and stay visible.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PpqAccountState {
     pub credit_id: String,
     pub api_key: String,
@@ -61,7 +90,21 @@ pub struct PpqAccountState {
     pub active_api_key_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+impl std::fmt::Debug for PpqAccountState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PpqAccountState")
+            .field("credit_id", &self.credit_id)
+            .field("api_key", &Redacted)
+            .field("managed_api_key", &Redacted)
+            .field("active_api_key_id", &self.active_api_key_id)
+            .finish()
+    }
+}
+
+/// Manual `Debug`: every nested secret (`custom_providers[].api_key`,
+/// `ppq_account` keys, `routstr_api_key`) prints as `[REDACTED]` through
+/// the redacted impls on the nested types.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AiProviderState {
     pub selected_provider_id: String,
     #[serde(default)]
@@ -72,6 +115,18 @@ pub struct AiProviderState {
     pub ppq_account: Option<PpqAccountState>,
     #[serde(default)]
     pub routstr_api_key: Option<String>,
+}
+
+impl std::fmt::Debug for AiProviderState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiProviderState")
+            .field("selected_provider_id", &self.selected_provider_id)
+            .field("selected_model_by_provider", &self.selected_model_by_provider)
+            .field("custom_providers", &self.custom_providers)
+            .field("ppq_account", &self.ppq_account)
+            .field("routstr_api_key", &Redacted)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,12 +148,29 @@ impl Default for AiProviderState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Manual `Debug`: every variant carries a bearer credential (or a Cashu
+/// token for Routstr) — all print as `[REDACTED]`; only the variant name is
+/// visible.
+#[derive(Clone, PartialEq, Eq)]
 pub enum ProviderAuth {
     PpqManaged { api_key: Option<String> },
     Routstr { api_key: Option<String> },
     BearerToken(String),
     XApiKey(String),
+}
+
+impl std::fmt::Debug for ProviderAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProviderAuth::PpqManaged { .. } => f
+                .debug_struct("PpqManaged")
+                .field("api_key", &Redacted)
+                .finish(),
+            ProviderAuth::Routstr { .. } => f.debug_struct("Routstr").field("api_key", &Redacted).finish(),
+            ProviderAuth::BearerToken(_) => f.debug_tuple("BearerToken").field(&Redacted).finish(),
+            ProviderAuth::XApiKey(_) => f.debug_tuple("XApiKey").field(&Redacted).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,6 +300,45 @@ fn pending_relay_state() -> &'static Mutex<Option<AiProviderState>> {
 
 pub fn clear_relay_state() {
     *pending_relay_state().lock().expect("relay state lock poisoned") = None;
+    *AI_PROVIDER_STATE.write() = Nip78LoadState::default();
+}
+
+/// Clear every local copy of the AI-provider credentials. Called at logout
+/// so the next account never reads the previous account's API keys:
+///
+/// * the key-value cache under [`STORAGE_KEY`] (native `settings.json`
+///   entry and the web localStorage fallback);
+/// * the web IndexedDB record (`web_db`, the primary web store — the
+///   plain `storage::delete` at logout never reached it);
+/// * the pending relay snapshot and the pending save snapshot, so a
+///   queued save of the previous account's keys is not published under the
+///   next account's signer. `in_flight` is left alone: the task that owns
+///   it finishes and clears it itself.
+/// * the NIP-78 load-state signal (same reset as [`clear_relay_state`]).
+///
+/// Async only because the IndexedDB delete is. Best-effort: a failed
+/// IndexedDB delete is logged, not propagated — logout must not be
+/// blocked by it.
+pub async fn clear_local_credentials() {
+    if let Err(e) = storage::delete(STORAGE_KEY) {
+        log::warn!("clear_local_credentials: failed to delete local cache: {e}");
+    }
+    #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+    {
+        match web_db::AiProviderDb::new().await {
+            Ok(db) => {
+                if let Err(e) = db.clear_state().await {
+                    log::warn!("clear_local_credentials: failed to clear IndexedDB record: {e}");
+                }
+            }
+            Err(e) => log::warn!("clear_local_credentials: failed to open IndexedDB: {e}"),
+        }
+    }
+    *pending_relay_state().lock().expect("relay state lock poisoned") = None;
+    pending_provider_state_save()
+        .lock()
+        .expect("provider state save queue poisoned")
+        .latest = None;
     *AI_PROVIDER_STATE.write() = Nip78LoadState::default();
 }
 
@@ -508,6 +619,23 @@ mod web_db {
                 .map_err(|e| format!("Transaction commit error: {:?}", e))?;
             Ok(())
         }
+
+        pub async fn clear_state(&self) -> Result<(), String> {
+            let tx = self
+                .db
+                .transaction_on_one_with_mode(STORE_SETTINGS, IdbTransactionMode::Readwrite)
+                .map_err(|e| format!("Transaction error: {:?}", e))?;
+            let store = tx
+                .object_store(STORE_SETTINGS)
+                .map_err(|e| format!("Store error: {:?}", e))?;
+            store
+                .delete(&JsValue::from_str(STATE_KEY))
+                .map_err(|e| format!("Delete error: {:?}", e))?;
+            tx.await
+                .into_result()
+                .map_err(|e| format!("Transaction commit error: {:?}", e))?;
+            Ok(())
+        }
     }
 }
 
@@ -568,6 +696,128 @@ mod tests {
             normalize_base_url(" https://api.example.com/v1/ "),
             "https://api.example.com/v1"
         );
+    }
+
+    /// S8: no secret may appear in `Debug` output of any provider type.
+    /// `Debug` is what reaches logs and persisted panic payloads, so this
+    /// is the last line of defense for keys held in these structs.
+    #[test]
+    fn redacted_debug_hides_secrets() {
+        const SECRETS: [&str; 4] = [
+            "sk-custom-secret",
+            "sk-ppq-secret",
+            "sk-ppq-managed",
+            "sk-routstr-secret",
+        ];
+
+        let custom = CustomAiProvider {
+            id: "custom".to_string(),
+            name: "Custom".to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            api_key: SECRETS[0].to_string(),
+            provider_kind: AiProviderKind::OpenAiCompatible,
+            default_model: None,
+        };
+        let state = AiProviderState {
+            selected_provider_id: "custom".to_string(),
+            selected_model_by_provider: HashMap::new(),
+            custom_providers: vec![custom],
+            ppq_account: Some(PpqAccountState {
+                credit_id: "credit-123".to_string(),
+                api_key: SECRETS[1].to_string(),
+                managed_api_key: Some(SECRETS[2].to_string()),
+                active_api_key_id: Some("key-1".to_string()),
+            }),
+            routstr_api_key: Some(SECRETS[3].to_string()),
+        };
+
+        // Every type that can be Debug-printed, directly or nested.
+        let outputs = [
+            format!("{:?}", state.custom_providers[0]),
+            format!("{:?}", state.ppq_account.as_ref().unwrap()),
+            format!("{state:?}"),
+            format!("{:#?}", state),
+            format!("{:?}", ProviderStateSaveEvent {
+                event_id: 1,
+                snapshot: state.clone(),
+                result: Ok(()),
+            }),
+        ];
+        let providers = resolve_providers(&state);
+        for provider in &providers {
+            let direct = format!("{:?}", provider.auth);
+            let nested = format!("{provider:?}");
+            for (label, out) in [("auth", &direct), ("config", &nested)] {
+                for secret in SECRETS {
+                    assert!(
+                        !out.contains(secret),
+                        "{label} Debug leaked {secret}: {out}"
+                    );
+                }
+            }
+            assert!(
+                direct.contains("[REDACTED]"),
+                "auth Debug must show the redaction marker: {direct}"
+            );
+        }
+        for out in &outputs {
+            for secret in SECRETS {
+                assert!(!out.contains(secret), "Debug leaked {secret}: {out}");
+            }
+            assert!(out.contains("[REDACTED]"), "Debug must show the redaction marker: {out}");
+        }
+
+        // Non-secret fields stay visible so logs remain useful.
+        let state_debug = format!("{state:?}");
+        for visible in ["custom", "https://example.com/v1", "credit-123", "key-1"] {
+            assert!(
+                state_debug.contains(visible),
+                "non-secret field {visible} should remain visible: {state_debug}"
+            );
+        }
+        // The secrets really are in the structs — the test is not vacuous.
+        assert_eq!(state.custom_providers[0].api_key, SECRETS[0]);
+        assert_eq!(state.routstr_api_key.as_deref(), Some(SECRETS[3]));
+    }
+
+    /// `ProviderAuth` redaction holds for every variant, including the
+    /// `None`-key forms.
+    #[test]
+    fn redacted_debug_covers_every_provider_auth_variant() {
+        let variants = [
+            ProviderAuth::PpqManaged {
+                api_key: Some("secret-ppq".to_string()),
+            },
+            ProviderAuth::Routstr {
+                api_key: Some("secret-routstr".to_string()),
+            },
+            ProviderAuth::BearerToken("secret-bearer".to_string()),
+            ProviderAuth::XApiKey("secret-xapi".to_string()),
+            ProviderAuth::PpqManaged { api_key: None },
+            ProviderAuth::Routstr { api_key: None },
+        ];
+        for (i, auth) in variants.iter().enumerate() {
+            let out = format!("{auth:?}");
+            assert!(!out.contains("secret-"), "variant {i} leaked: {out}");
+            assert!(out.contains("[REDACTED]"), "variant {i} must redact: {out}");
+        }
+    }
+
+    /// The legacy JSON shape is unchanged by the manual `Debug` impls —
+    /// serde still round-trips every field, secrets included.
+    #[test]
+    fn redacted_debug_does_not_change_serialization() {
+        let state = AiProviderState {
+            selected_provider_id: PPQ_PROVIDER_ID.to_string(),
+            selected_model_by_provider: HashMap::new(),
+            custom_providers: vec![],
+            ppq_account: None,
+            routstr_api_key: Some("sk-routstr".to_string()),
+        };
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(json.contains("sk-routstr"), "serde must still carry the key");
+        let back: AiProviderState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, state);
     }
 
     #[test]

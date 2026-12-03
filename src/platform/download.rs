@@ -98,7 +98,9 @@ fn save_bytes_web(filename: &str, content: &[u8], _mime_type: &str) -> Result<()
         let _ = body.remove_child(&anchor);
     }
 
-    // Revoke the object URL to free memory.
-    web_sys::Url::revoke_object_url(&url).ok();
+    // Revoke the object URL to free memory — deferred: the browser starts the
+    // download asynchronously after `click()`, and revoking synchronously
+    // tore the blob down before the fetch began (the download never started).
+    crate::utils::download::revoke_object_url_later(url);
     Ok(())
 }

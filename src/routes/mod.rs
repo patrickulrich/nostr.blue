@@ -42,6 +42,7 @@ pub mod mostro;
 pub mod packs;
 pub mod photo_new;
 pub mod photos;
+pub mod story_new;
 pub mod pin;
 pub mod podcast;
 pub mod polls;
@@ -127,6 +128,7 @@ use mostro::{
 use packs::{PackDetail, PackNew, PacksHome};
 use photo_new::PhotoNew;
 use photos::{PhotoDetail, Photos};
+use story_new::StoryNew;
 use pin::{PinBoardDetail, PinBoardEdit, PinBoardNew, PinBoardsHome, PinNew, UserPins};
 use podcast::{
     PodcastHome, PodcastNostrDetail, PodcastNostrEpisodeDetail, PodcastRssEpisodeDetail,
@@ -541,6 +543,8 @@ pub enum Route {
     ArticleNew {},
     #[route("/photos/new")]
     PhotoNew {},
+    #[route("/story/new")]
+    StoryNew {},
     #[route("/videos/new/landscape")]
     VideoNewLandscape {},
     #[route("/videos/new/portrait")]
@@ -764,6 +768,7 @@ fn fallback_route_for(current_route: &Route) -> Option<Route> {
         | Route::ChessPgnViewer { .. } => Some(Route::ChessHome {}),
         Route::ChessHome {} => Some(Route::GamesHub {}),
         Route::ArticleDetail { .. } | Route::ArticleNew {} => Some(Route::Articles {}),
+        Route::StoryNew {} => Some(Route::Photos {}),
         Route::VideosVerts {}
         | Route::VideoDetail { .. }
         | Route::VideoNewLandscape {}
@@ -966,23 +971,33 @@ fn Layout() -> Element {
         sidebar_visible.len(),
         sidebar_slot_count,
     );
-    use_effect(move || {
-        let max_page = sidebar_total_pages.saturating_sub(1);
-        if *sidebar_page.read() > max_page {
-            *sidebar_page.write() = max_page;
-        }
-    });
+    // `sidebar_total_pages` is a render-time value: the component re-renders
+    // when the item list, slot count or auth state change (all read tracked
+    // above), but an effect only re-runs when a signal it READS changes —
+    // so a plain capture would leave the clamp keyed on `sidebar_page`
+    // alone. `use_reactive` turns the page count into a tracked dependency,
+    // and the clamp now also fires when the page count shrinks.
+    use_effect(use_reactive(
+        &sidebar_total_pages,
+        move |total_pages: usize| {
+            let max_page = total_pages.saturating_sub(1);
+            if *sidebar_page.read() > max_page {
+                *sidebar_page.write() = max_page;
+            }
+        },
+    ));
 
     // Drain PROFILE_REQUEST_QUEUE whenever a NoteCard enqueues a missing
-    // pubkey. The `PROFILE_CACHE_VERSION` read both subscribes this effect to
-    // cache mutations and re-runs the closure on every bump (the `queue_*`
-    // helpers bump the version). The closure fires one batched REQ after a
-    // 200ms debounce so a burst of NoteCards collapses to a single fetch.
-    // The version is read into a local first so the `ReadRef` is dropped
-    // before any effect polling that would call `bump_cache_version` (this
-    // guards against future refactors that switch `use_effect` to
-    // `use_memo`, which polls synchronously).
-    let drain_version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
+    // pubkey. The effect is keyed on `PROFILE_QUEUE_VERSION` (it moves only
+    // when the queue's length changes — an enqueue or the drain taking the
+    // batch), not on the cache-content version: the drain re-arms when work
+    // is enqueued and stays idle while profiles land in the cache. The
+    // closure fires one batched REQ after a 200ms debounce so a burst of
+    // NoteCards collapses to a single fetch. The version is read into a
+    // local first so the `ReadRef` is dropped before any effect polling
+    // that would bump a version (this guards against future refactors that
+    // switch `use_effect` to `use_memo`, which polls synchronously).
+    let drain_version = *crate::stores::profiles::PROFILE_QUEUE_VERSION.read();
     use_effect(use_reactive(
         &drain_version,
         move |_v: u64| {
@@ -1002,11 +1017,25 @@ fn Layout() -> Element {
     let current_route = use_route::<Route>();
     let navigator = navigator();
     let mut previous_route_key: Signal<Option<String>> = use_signal(|| None);
-    {
-        let route = current_route.clone();
-        use_effect(move || {
-            let route = route.clone();
-            let prev_key = previous_route_key.read().clone();
+    // One route-keyed effect does both halves of scroll restoration, in
+    // order, on every navigation:
+    //   1. save the scroll position of the route being left (`prev_key`),
+    //   2. apply the saved position of the route being entered (0 on a
+    //      forward navigation),
+    //   3. record the entered route as the new "previous" key.
+    // The key is derived from `use_route` at render time (that read is what
+    // re-renders `Layout` on navigation) and fed through `use_reactive` so
+    // the effect re-runs whenever the route changes. `previous_route_key` is
+    // read UNTRACKED (`peek`): a tracked read would subscribe the effect to
+    // the signal it writes in step 3 and spin. Previously this was two
+    // effects — the writer had no tracked dependency at all, so after the
+    // first mount neither half ran on navigation.
+    let current_route_key = format!("{:?}", current_route);
+    use_effect(use_reactive(
+        &current_route_key,
+        move |route_key: String| {
+            let prev_key = (*previous_route_key.peek()).clone();
+            previous_route_key.set(Some(route_key.clone()));
             spawn(async move {
                 if let Some(pk) = prev_key {
                     let y = crate::stores::ui::scroll_restore::get_tracked_scroll_y().await;
@@ -1015,7 +1044,6 @@ fn Layout() -> Element {
                     }
                 }
                 if crate::stores::ui::scroll_restore::was_popstate_nav().await {
-                    let route_key = format!("{:?}", route);
                     let target =
                         crate::stores::ui::scroll_restore::get_scroll(&route_key).unwrap_or(0.0);
                     *crate::stores::ui::scroll_restore::PENDING_SCROLL_TARGET.write() = Some(target);
@@ -1027,15 +1055,8 @@ fn Layout() -> Element {
                 crate::platform::timer::sleep_ms(100).await;
                 crate::stores::ui::scroll_restore::clear_popstate_flag().await;
             });
-        });
-    }
-    {
-        let route = current_route.clone();
-        use_effect(move || {
-            let key = format!("{:?}", route);
-            *previous_route_key.write() = Some(key);
-        });
-    }
+        },
+    ));
     #[cfg(feature = "mobile_platform")]
     let _android_back_poller = use_future(move || async move {
         let mut last_seen = 0;
@@ -1062,17 +1083,29 @@ fn Layout() -> Element {
     // Mostro restore (which can complete pre-login via the local Mostro key)
     // doesn't enqueue a main-signer publish that would fail with
     // "No signer available" (see sidecar::wait_for_signer_before_publish).
+    // ALSO gated on the p2p blob load having completed (`Loaded`): a bump
+    // that lands before/during the load used to snapshot the EMPTY pre-load
+    // signals and overwrite the user's remote ledger with nothing.
     {
         let ledger_version =
             *crate::stores::mostro::creation_ledger::CREATION_LEDGER_VERSION.read();
         use_effect(use_reactive(
             &ledger_version,
-            move |_| {
+            move |version| {
                 spawn(async move {
-                    if crate::stores::auth_store::is_authenticated() {
-                        let _ =
-                            crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
+                    let state = crate::stores::user_prefs::MOSTRO_PREFS_LOAD_STATE
+                        .read()
+                        .clone();
+                    if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
+                        version,
+                        crate::stores::auth_store::is_authenticated(),
+                        &state,
+                        "creation ledger → p2p blob",
+                    ) {
+                        return;
                     }
+                    let _ =
+                        crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
                 });
             },
         ));
@@ -1082,17 +1115,26 @@ fn Layout() -> Element {
     // settings import, or restore-from-blob. Lives in the app shell (not
     // stores/mostro/) to avoid a circular mostro↔user_prefs dependency.
     // Gated on authenticated so the boot-time `init()` bump (pre-login, no
-    // signer) doesn't fire a pointless publish.
+    // signer) doesn't fire a pointless publish, and on the main blob being
+    // `Loaded` for the same pre-load-overwrite reason as the ledger effect.
     {
         let keys_version = *crate::stores::mostro::keys::MOSTRO_KEYS_VERSION.read();
         use_effect(use_reactive(
             &keys_version,
-            move |_| {
+            move |version| {
                 spawn(async move {
-                    if crate::stores::auth_store::is_authenticated() {
-                        let _ =
-                            crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+                    let state =
+                        crate::stores::user_prefs::USER_PREFS_STATE.read().clone();
+                    if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
+                        version,
+                        crate::stores::auth_store::is_authenticated(),
+                        &state,
+                        "Mostro keys → main blob",
+                    ) {
+                        return;
                     }
+                    let _ =
+                        crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
                 });
             },
         ));
@@ -1416,6 +1458,7 @@ fn Layout() -> Element {
         Route::NoteNew { .. }
             | Route::ArticleNew {}
             | Route::PhotoNew {}
+            | Route::StoryNew {}
             | Route::VideoNewLandscape {}
             | Route::VideoNewPortrait {}
             | Route::LiveStreamNew {}

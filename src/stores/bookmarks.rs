@@ -1,9 +1,27 @@
-use crate::stores::{auth_store, nostr_client};
+//! Bookmarks (NIP-51 kind 10003).
+//!
+//! The list is one replaceable event holding `e` tags (notes) and `a` tags
+//! (articles and other addressable events). Every change is published as a
+//! tag delta on the newest version of that event through
+//! [`crate::stores::replaceable_publish::publish_verified_replaceable`]: the
+//! base is resolved and verified first, and every tag the delta does not
+//! name is carried over, so relay hints, `a` bookmarks and another device's
+//! changes survive an edit. The local signal is updated optimistically and
+//! reverted exactly for the change whose publish failed.
+use crate::stores::publish_queue::types::{
+    PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType,
+};
+use crate::stores::replaceable_publish::{
+    publish_verified_replaceable, ListMutation, Published, VerifiedPublishError,
+};
+use crate::stores::{auth_store, nostr_client, publish_queue};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use dioxus_stores::Store;
-use nostr::nips::nip51::Bookmarks;
-use nostr_sdk::prelude::{Event, EventId, Filter, IntoEventBuilder, Kind, PublicKey};
+use nostr::nips::nip01::Coordinate;
+use nostr_sdk::prelude::{Event, EventId, Filter, Kind, PublicKey, Tag, Tags};
+use std::collections::HashSet;
+use std::time::Duration;
 
 #[cfg(all(feature = "web", feature = "desktop"))]
 compile_error!("Cannot enable both 'web' and 'desktop' features");
@@ -17,23 +35,13 @@ compile_error!("Cannot enable both 'desktop' and 'mobile' features");
 #[cfg(not(any(feature = "web", feature = "desktop", feature = "mobile_platform")))]
 compile_error!("Must enable exactly one of 'web', 'desktop', or 'mobile' feature");
 
-#[cfg(feature = "web")]
-use gloo_timers::callback::Timeout;
-#[cfg(feature = "web")]
-use std::cell::RefCell;
-#[cfg(feature = "web")]
-use wasm_bindgen_futures::spawn_local;
-/// Store for bookmarked event IDs with fine-grained reactivity
+/// Store for bookmarked references with fine-grained reactivity
 #[derive(Clone, Debug, Default, Store)]
 pub struct BookmarkedEventsStore {
+    /// Event IDs (hex) and `kind:pubkey:d` coordinates, as written on the wire.
     pub data: Vec<String>,
 }
-/// Store for bookmark rollback state with fine-grained reactivity
-#[derive(Clone, Debug, Default, Store)]
-pub struct BookmarkRollbackStore {
-    pub data: Option<Vec<String>>,
-}
-/// Global signal to track bookmarked event IDs
+/// Global signal to track bookmarked references
 pub static BOOKMARKED_EVENTS: GlobalSignal<Store<BookmarkedEventsStore>> =
     Signal::global(|| Store::new(BookmarkedEventsStore::default()));
 /// Sync status for bookmark publishing
@@ -49,78 +57,117 @@ pub enum BookmarkSyncStatus {
 /// Global signal to track bookmark sync status
 pub static BOOKMARK_SYNC_STATUS: GlobalSignal<BookmarkSyncStatus> =
     Signal::global(|| BookmarkSyncStatus::Idle);
-/// Previous bookmark state for rollback on failure
-pub static BOOKMARK_ROLLBACK_STATE: GlobalSignal<Store<BookmarkRollbackStore>> =
-    Signal::global(|| Store::new(BookmarkRollbackStore::default()));
-/// Generation counter to track bookmark changes and prevent stale publishes
-static BOOKMARK_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-#[cfg(feature = "web")]
-thread_local! {
-    /// Pending bookmark publish timeout (for debouncing)
-    static BOOKMARK_PUBLISH_TIMEOUT: RefCell<Option<Timeout>> = const {
-        RefCell::new(None)
-    };
+
+/// One change to the bookmark list, applied as a delta to the newest
+/// version of kind 10003.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BookmarkDelta {
+    /// Bookmark `reference`: `["e", <id>]` or `["a", <coordinate>]`.
+    Add(String),
+    /// Remove every tag bookmarking `reference`, whatever else it carries.
+    Remove(String),
 }
+
+/// Changes whose publish failed, kept for [`retry_bookmark_publish`]. They
+/// are reverted in the local signal until then.
+static FAILED_DELTAS: std::sync::Mutex<Vec<BookmarkDelta>> = std::sync::Mutex::new(Vec::new());
+
+/// Serializes bookmark-list publishes. The helper's own lock covers signing
+/// and enqueueing only; delivery is asynchronous, and the publish queue
+/// keeps only the newest queued version of a replaceable event — two
+/// changes in flight at once would drop the first.
+static PUBLISH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Retries for a publish that failed for a reason that can clear on its own.
+const MAX_RETRIES: u32 = 3;
+/// How long to wait for the publish queue to deliver an event before the
+/// next change is published anyway.
+const DELIVERY_WAIT: Duration = Duration::from_secs(10);
+const DELIVERY_POLL: Duration = Duration::from_millis(100);
+
+/// Whether `reference` is a `kind:pubkey:d` coordinate rather than an event ID.
+fn is_coordinate(reference: &str) -> bool {
+    Coordinate::from_kpi_format(reference).is_ok()
+}
+
+/// A bookmark reference as kept in [`BOOKMARKED_EVENTS`]: a 32-byte event
+/// ID in hex (`e` tag) or a `kind:pubkey:d` coordinate (`a` tag). Anything
+/// else is refused, so a malformed reference never reaches the wire.
+fn parse_bookmark_reference(reference: &str) -> Result<String, String> {
+    if EventId::from_hex(reference).is_ok() || is_coordinate(reference) {
+        Ok(reference.to_string())
+    } else {
+        Err(format!(
+            "Invalid bookmark reference '{}': expected an event ID or a kind:pubkey:d coordinate",
+            reference
+        ))
+    }
+}
+
+/// The tag kind a reference is bookmarked under.
+fn reference_tag_kind(reference: &str) -> &'static str {
+    if is_coordinate(reference) {
+        "a"
+    } else {
+        "e"
+    }
+}
+
+/// The tag that bookmarks `reference` on the wire.
+fn bookmark_tag(reference: &str) -> Tag {
+    Tag::custom(reference_tag_kind(reference), [reference.to_string()])
+}
+
+/// Whether `tag` bookmarks `reference`, whatever else it carries (relay
+/// hint, marker). The tag kind must match the reference's, so an event ID
+/// never matches a coordinate bookmark.
+fn is_bookmark_tag_for(reference: &str, tag: &Tag) -> bool {
+    tag.kind() == reference_tag_kind(reference) && tag.content() == Some(reference)
+}
+
+/// The remove predicate for `reference`.
+fn names_bookmark(reference: &str) -> impl Fn(&Tag) -> bool + Send + Sync + 'static {
+    let reference = reference.to_string();
+    move |tag| is_bookmark_tag_for(&reference, tag)
+}
+
+/// The references a bookmark list event holds — `e` and `a` tags alike —
+/// in list order, without duplicates.
+fn bookmark_refs_from_tags(tags: &Tags) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut references = Vec::new();
+    for tag in tags.iter() {
+        if !matches!(tag.kind(), "e" | "a") {
+            continue;
+        }
+        let Some(content) = tag.content() else {
+            continue;
+        };
+        let content = content.to_string();
+        if seen.insert(content.clone()) {
+            references.push(content);
+        }
+    }
+    references
+}
+
 /// Initialize bookmarks by fetching from relays
 pub async fn init_bookmarks() -> Result<(), String> {
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     log::info!("Loading bookmarks for {}", pubkey_str);
     let filter = Filter::new().author(pubkey).kind(Kind::Bookmarks).limit(1);
-    log::info!(
-        "Fetching bookmarks with filter: kind=10003, author={}",
-        pubkey_str
-    );
     match nostr_client::fetch(filter, nostr_client::FetchProfile::Std).await {
         Ok(events) => {
-            let events_vec: Vec<_> = events;
-            log::info!("Received {} bookmark events from relays", events_vec.len());
-            if let Some(event) = events_vec.into_iter().next() {
-                log::info!(
-                    "Bookmark event found: id={}, tags count={}",
-                    event.id.to_hex(),
-                    event.tags.len()
-                );
-                for tag in event.tags.iter() {
-                    log::debug!("  Tag: {:?}", tag);
-                }
-                let bookmarked: Vec<String> = {
-                    let mut seen = std::collections::HashSet::new();
-                    event
-                        .tags
-                        .iter()
-                        .filter_map(|tag| {
-                            let tag_vec = tag.clone().to_vec();
-                            if tag_vec.first().map(|s| s.as_str()) == Some("e")
-                                && tag_vec.len() >= 2
-                            {
-                                let id = tag_vec[1].clone();
-                                if seen.insert(id.clone()) {
-                                    Some(id)
-                                } else {
-                                    log::warn!("Skipping duplicate bookmark ID: {}", id);
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                };
-                log::info!(
-                    "Extracted {} bookmark entries from 'e' tags",
-                    bookmarked.len()
-                );
-                for entry in &bookmarked {
-                    log::debug!("  Bookmark: id={}", entry);
-                }
-                *BOOKMARKED_EVENTS.peek().data().write() = bookmarked;
-                Ok(())
-            } else {
-                log::info!("No bookmark events found matching filter");
-                *BOOKMARKED_EVENTS.peek().data().write() = Vec::new();
-                Ok(())
-            }
+            // A replaceable event: when relays disagree, the newest version wins.
+            let bookmarks = events
+                .into_iter()
+                .max_by_key(|event| event.created_at)
+                .map(|event| bookmark_refs_from_tags(&event.tags))
+                .unwrap_or_default();
+            log::info!("Loaded {} bookmarks", bookmarks.len());
+            *BOOKMARKED_EVENTS.peek().data().write() = bookmarks;
+            Ok(())
         }
         Err(e) => {
             log::error!("Failed to fetch bookmarks: {}", e);
@@ -128,6 +175,7 @@ pub async fn init_bookmarks() -> Result<(), String> {
         }
     }
 }
+
 /// Check if an event is bookmarked
 /// Uses peek() to avoid creating subscriptions that could conflict with writes
 pub fn is_bookmarked(event_id: &str) -> bool {
@@ -138,363 +186,286 @@ pub fn is_bookmarked(event_id: &str) -> bool {
         .iter()
         .any(|id| id == event_id)
 }
+
+impl BookmarkDelta {
+    fn reference(&self) -> &str {
+        match self {
+            Self::Add(reference) | Self::Remove(reference) => reference,
+        }
+    }
+
+    /// The change as the helper applies it. An add removes nothing: a tag
+    /// already naming the reference is left exactly as it is, relay hint
+    /// included. A remove drops only the tags naming the reference.
+    fn mutation(&self) -> ListMutation {
+        match self {
+            Self::Add(reference) => ListMutation::add(bookmark_tag(reference)),
+            Self::Remove(reference) => ListMutation::remove_where(names_bookmark(reference)),
+        }
+    }
+
+    /// Reflect the change in the local signal before it is published.
+    fn apply_locally(&self) {
+        let mut bookmarks = BOOKMARKED_EVENTS.peek().data().peek().clone();
+        match self {
+            Self::Add(reference) => {
+                if !bookmarks.contains(reference) {
+                    bookmarks.push(reference.clone());
+                }
+            }
+            Self::Remove(reference) => bookmarks.retain(|bookmarked| bookmarked != reference),
+        }
+        *BOOKMARKED_EVENTS.peek().data().write() = bookmarks;
+    }
+
+    /// Undo the change in the local signal after its publish failed.
+    fn revert_locally(&self) {
+        let mut bookmarks = BOOKMARKED_EVENTS.peek().data().peek().clone();
+        match self {
+            Self::Add(reference) => bookmarks.retain(|bookmarked| bookmarked != reference),
+            Self::Remove(reference) => {
+                if !bookmarks.contains(reference) {
+                    bookmarks.push(reference.clone());
+                }
+            }
+        }
+        *BOOKMARKED_EVENTS.peek().data().write() = bookmarks;
+    }
+}
+
+fn failed_deltas() -> std::sync::MutexGuard<'static, Vec<BookmarkDelta>> {
+    FAILED_DELTAS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether a failed publish is worth retrying right away: the relays could
+/// not be asked, or no longer serve a list the device still holds. A
+/// missing signer, a dismissed signature or an unverifiable base is for
+/// the user to resolve.
+fn is_transient(error: &VerifiedPublishError) -> bool {
+    matches!(
+        error,
+        VerifiedPublishError::FetchFailed(_) | VerifiedPublishError::EmptyBaseWhileLocalDataExists
+    )
+}
+
+/// Wait, bounded, for the publish queue to deliver (or give up on) the
+/// event a verified publish returned, so the next change resolves its base
+/// with this one already in the database: the queue saves an event right
+/// before broadcasting it.
+async fn wait_for_delivery(event_id: EventId) {
+    let event_id = event_id.to_hex();
+    let mut waited = Duration::ZERO;
+    while publish_queue::PUBLISH_QUEUE
+        .peek()
+        .events()
+        .peek()
+        .iter()
+        .any(|queued| {
+            queued.event_id == event_id
+                && matches!(
+                    queued.status,
+                    QueueEventStatus::Pending | QueueEventStatus::Publishing
+                )
+        })
+    {
+        if waited >= DELIVERY_WAIT {
+            log::warn!(
+                "Bookmark list event {event_id} is still queued after {waited:?}; continuing"
+            );
+            return;
+        }
+        crate::platform::timer::sleep(DELIVERY_POLL).await;
+        waited += DELIVERY_POLL;
+    }
+}
+
+/// Publish one change on the newest version of the bookmark list, retrying
+/// transient failures with backoff and waiting for delivery.
+async fn publish_delta(delta: &BookmarkDelta) -> Result<Published, VerifiedPublishError> {
+    let _serialized = PUBLISH_LOCK.lock().await;
+    *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Syncing;
+    let mut retry_count = 0u32;
+    let result = loop {
+        match publish_verified_replaceable(
+            Kind::Bookmarks,
+            None,
+            delta.mutation(),
+            QueueEventType::Bookmark,
+        )
+        .await
+        {
+            Err(error) if is_transient(&error) && retry_count < MAX_RETRIES => {
+                let delay = Duration::from_millis(1000 << retry_count);
+                log::warn!("Bookmark publish failed ({error}); retrying in {delay:?}");
+                crate::platform::timer::sleep(delay).await;
+                retry_count += 1;
+            }
+            result => break result,
+        }
+    };
+    match &result {
+        Ok(published) => {
+            wait_for_delivery(published.event_id).await;
+            *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Idle;
+        }
+        Err(error) => {
+            *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Failed {
+                error: error.to_string(),
+                retry_count,
+            };
+        }
+    }
+    result
+}
+
+/// Reflect `delta` in the signal, publish it, and revert it locally if the
+/// publish failed — so the UI never shows a bookmark that is not on the
+/// user's relays. A publish that changed nothing means the verified list
+/// already matched the request and the signal did not: reload it.
+async fn apply_delta(delta: BookmarkDelta) -> Result<(), String> {
+    delta.apply_locally();
+    match publish_delta(&delta).await {
+        Ok(published) if published.changed => {
+            failed_deltas().retain(|failed| failed.reference() != delta.reference());
+            Ok(())
+        }
+        Ok(_) => {
+            failed_deltas().retain(|failed| failed.reference() != delta.reference());
+            if let Err(e) = init_bookmarks().await {
+                log::warn!("Could not reload bookmarks after an unchanged publish: {e}");
+            }
+            Ok(())
+        }
+        Err(error) => {
+            delta.revert_locally();
+            failed_deltas().push(delta);
+            Err(error.to_string())
+        }
+    }
+}
+
 /// Add event to bookmarks
 ///
 /// # Arguments
-/// * `event_id` - The event ID to bookmark
+/// * `event_id` - The event ID to bookmark, or a `kind:pubkey:d` coordinate
 pub async fn bookmark_event(event_id: String) -> Result<(), String> {
-    EventId::from_hex(&event_id).map_err(|e| format!("Invalid event ID '{}': {}", event_id, e))?;
-    let mut bookmarks = BOOKMARKED_EVENTS.peek().data().peek().clone();
-    if bookmarks.iter().any(|id| id == &event_id) {
+    let reference = parse_bookmark_reference(&event_id)?;
+    if is_bookmarked(&reference) {
         return Ok(());
     }
-    if BOOKMARK_ROLLBACK_STATE.peek().data().peek().is_none() {
-        *BOOKMARK_ROLLBACK_STATE.peek().data().write() = Some(bookmarks.clone());
-    }
-    bookmarks.push(event_id);
-    *BOOKMARKED_EVENTS.peek().data().write() = bookmarks.clone();
-    let generation = BOOKMARK_GENERATION
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        .wrapping_add(1);
-    #[cfg(feature = "web")]
-    {
-        BOOKMARK_PUBLISH_TIMEOUT.with(|timeout| {
-            *timeout.borrow_mut() = None;
-            let timeout_handle = Timeout::new(1000, move || {
-                spawn_local(async move {
-                    publish_with_retry(bookmarks, 0, generation).await;
-                });
-            });
-            *timeout.borrow_mut() = Some(timeout_handle);
-        });
-    }
-    #[cfg(not(feature = "web"))]
-    {
-        publish_with_retry(bookmarks, 0, generation).await;
-    }
-    Ok(())
+    apply_delta(BookmarkDelta::Add(reference)).await
 }
+
 /// Remove event from bookmarks
+///
+/// # Arguments
+/// * `event_id` - The bookmarked event ID or `kind:pubkey:d` coordinate
 pub async fn unbookmark_event(event_id: String) -> Result<(), String> {
-    let mut bookmarks = BOOKMARKED_EVENTS.peek().data().peek().clone();
-    if BOOKMARK_ROLLBACK_STATE.peek().data().peek().is_none() {
-        *BOOKMARK_ROLLBACK_STATE.peek().data().write() = Some(bookmarks.clone());
-    }
-    bookmarks.retain(|id| id != &event_id);
-    *BOOKMARKED_EVENTS.peek().data().write() = bookmarks.clone();
-    let generation = BOOKMARK_GENERATION
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        .wrapping_add(1);
-    #[cfg(feature = "web")]
-    {
-        BOOKMARK_PUBLISH_TIMEOUT.with(|timeout| {
-            *timeout.borrow_mut() = None;
-            let timeout_handle = Timeout::new(1000, move || {
-                spawn_local(async move {
-                    publish_with_retry(bookmarks, 0, generation).await;
-                });
-            });
-            *timeout.borrow_mut() = Some(timeout_handle);
-        });
-    }
-    #[cfg(not(feature = "web"))]
-    {
-        publish_with_retry(bookmarks, 0, generation).await;
-    }
-    Ok(())
-}
-/// Publish bookmarks with retry and exponential backoff (native - requires Send)
-#[cfg(not(feature = "web"))]
-fn publish_with_retry(
-    bookmarks: Vec<String>,
-    retry_count: u32,
-    generation: u32,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
-    Box::pin(async move {
-        // Check if this publish is still current (not stale)
-        let current_generation = BOOKMARK_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
-        if generation != current_generation {
-            log::debug!(
-                "Skipping stale bookmark publish (gen {} != {})",
-                generation,
-                current_generation
-            );
-            return;
-        }
-
-        const MAX_RETRIES: u32 = 3;
-        *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Syncing;
-        match publish_bookmarks(bookmarks.clone()).await {
-            Ok(_) => {
-                let current_generation =
-                    BOOKMARK_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
-                if generation != current_generation {
-                    log::debug!("Stale bookmark publish succeeded, skipping state update");
-                    return;
-                }
-                *BOOKMARK_ROLLBACK_STATE.peek().data().write() = None;
-                *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Idle;
-                log::info!("Bookmarks published successfully");
-            }
-            Err(e) => {
-                log::error!(
-                    "Failed to publish bookmarks (attempt {}): {}",
-                    retry_count + 1,
-                    e
-                );
-                let current_generation =
-                    BOOKMARK_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
-                if generation != current_generation {
-                    log::debug!("Stale bookmark publish failed, skipping retry");
-                    return;
-                }
-                if retry_count < MAX_RETRIES {
-                    let delay_ms = 1000u32 * (1 << retry_count);
-                    log::info!(
-                        "Retrying bookmark publish in {}ms (attempt {}/{})",
-                        delay_ms,
-                        retry_count + 1,
-                        MAX_RETRIES
-                    );
-                    crate::platform::timer::sleep(std::time::Duration::from_millis(
-                        delay_ms as u64,
-                    ))
-                    .await;
-                    publish_with_retry(bookmarks, retry_count + 1, generation).await;
-                } else {
-                    log::error!(
-                        "Bookmark publish failed after {} retries: {}",
-                        MAX_RETRIES,
-                        e
-                    );
-                    if let Some(previous_state) =
-                        BOOKMARK_ROLLBACK_STATE.peek().data().peek().clone()
-                    {
-                        log::warn!(
-                            "Automatically rolling back bookmarks to previous state due to publish failure"
-                        );
-                        *BOOKMARKED_EVENTS.peek().data().write() = previous_state;
-                    }
-                    *BOOKMARK_ROLLBACK_STATE.peek().data().write() = None;
-                    *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Failed {
-                        error: e.clone(),
-                        retry_count,
-                    };
-                }
-            }
-        }
-    })
+    let reference = parse_bookmark_reference(&event_id)?;
+    apply_delta(BookmarkDelta::Remove(reference)).await
 }
 
-/// Publish bookmarks with retry and exponential backoff (web - no Send bound)
-#[cfg(feature = "web")]
-fn publish_with_retry(
-    bookmarks: Vec<String>,
-    retry_count: u32,
-    generation: u32,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>> {
-    Box::pin(async move {
-        // Check if this publish is still current (not stale)
-        let current_generation = BOOKMARK_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
-        if generation != current_generation {
-            log::debug!(
-                "Skipping stale bookmark publish (gen {} != {})",
-                generation,
-                current_generation
-            );
-            return;
-        }
-
-        const MAX_RETRIES: u32 = 3;
-        *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Syncing;
-        match publish_bookmarks(bookmarks.clone()).await {
-            Ok(_) => {
-                let current_generation =
-                    BOOKMARK_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
-                if generation != current_generation {
-                    log::debug!("Stale bookmark publish succeeded, skipping state update");
-                    return;
-                }
-                *BOOKMARK_ROLLBACK_STATE.peek().data().write() = None;
-                *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Idle;
-                log::info!("Bookmarks published successfully");
-            }
-            Err(e) => {
-                log::error!(
-                    "Failed to publish bookmarks (attempt {}): {}",
-                    retry_count + 1,
-                    e
-                );
-                let current_generation =
-                    BOOKMARK_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
-                if generation != current_generation {
-                    log::debug!("Stale bookmark publish failed, skipping retry");
-                    return;
-                }
-                if retry_count < MAX_RETRIES {
-                    let delay_ms = 1000u32 * (1 << retry_count);
-                    log::info!(
-                        "Retrying bookmark publish in {}ms (attempt {}/{})",
-                        delay_ms,
-                        retry_count + 1,
-                        MAX_RETRIES
-                    );
-                    let timeout_handle = Timeout::new(delay_ms, move || {
-                        spawn_local(async move {
-                            publish_with_retry(bookmarks, retry_count + 1, generation).await;
-                        });
-                    });
-                    // Intentionally forget the timeout handle to prevent the scheduled retry
-                    // from being cancelled. When a Timeout is dropped, it cancels the callback.
-                    // We use fire-and-forget here so the retry runs even after this scope ends.
-                    // This is a deliberate WASM pattern - the small memory leak is acceptable
-                    // because the callback runs once and the module lifetime is the app lifetime.
-                    std::mem::forget(timeout_handle);
-                } else {
-                    log::error!(
-                        "Bookmark publish failed after {} retries: {}",
-                        MAX_RETRIES,
-                        e
-                    );
-                    if let Some(previous_state) =
-                        BOOKMARK_ROLLBACK_STATE.peek().data().peek().clone()
-                    {
-                        log::warn!(
-                            "Automatically rolling back bookmarks to previous state due to publish failure"
-                        );
-                        *BOOKMARKED_EVENTS.peek().data().write() = previous_state;
-                    }
-                    *BOOKMARK_ROLLBACK_STATE.peek().data().write() = None;
-                    *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Failed {
-                        error: e.clone(),
-                        retry_count,
-                    };
-                }
-            }
-        }
-    })
-}
-/// Rollback bookmarks to previous state after failed publish
+/// Undo, in the local signal, every change whose publish failed (they were
+/// reverted as they failed) and clear the failure.
 #[allow(dead_code)]
 pub fn rollback_bookmarks() {
-    if let Some(previous_state) = BOOKMARK_ROLLBACK_STATE.peek().data().peek().clone() {
-        log::info!("Rolling back bookmarks to previous state");
-        *BOOKMARKED_EVENTS.peek().data().write() = previous_state;
-        *BOOKMARK_ROLLBACK_STATE.peek().data().write() = None;
-        *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Idle;
-    } else {
-        log::warn!("No rollback state available");
+    let deltas = std::mem::take(&mut *failed_deltas());
+    for delta in &deltas {
+        delta.revert_locally();
     }
-}
-/// Manually retry failed bookmark publish
-#[allow(dead_code)]
-pub async fn retry_bookmark_publish() {
-    let current_bookmarks = BOOKMARKED_EVENTS.peek().data().peek().clone();
-    let generation = BOOKMARK_GENERATION
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        .wrapping_add(1);
-    log::info!("Manually retrying bookmark publish");
-    publish_with_retry(current_bookmarks, 0, generation).await;
-}
-/// Dismiss failed status and keep local changes
-#[allow(dead_code)]
-pub fn dismiss_bookmark_error() {
-    log::info!("Dismissing bookmark sync error, keeping local changes");
-    *BOOKMARK_ROLLBACK_STATE.peek().data().write() = None;
     *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Idle;
 }
-/// Publish bookmarks list to relays (NIP-51)
-async fn publish_bookmarks(bookmarks: Vec<String>) -> Result<(), String> {
-    let _client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
-    if !*nostr_client::HAS_SIGNER.read() {
-        return Err("No signer attached".to_string());
+
+/// Retry the changes whose publish failed, in order. Each is applied
+/// optimistically again and reverted again if it still fails; the changes
+/// after a failing one stay queued for the next retry.
+#[allow(dead_code)]
+pub async fn retry_bookmark_publish() {
+    let mut pending = std::mem::take(&mut *failed_deltas());
+    while let Some(delta) = pending.first().cloned() {
+        pending.remove(0);
+        if apply_delta(delta).await.is_err() {
+            // `apply_delta` queued the failing change again; keep the rest with it.
+            failed_deltas().extend(pending);
+            return;
+        }
     }
-    log::info!("Publishing {} bookmarks", bookmarks.len());
-    let mut event_ids: Vec<EventId> = Vec::with_capacity(bookmarks.len());
-    for (index, id) in bookmarks.iter().enumerate() {
+}
+
+/// Dismiss the failure: the failed changes stay undone and are forgotten.
+#[allow(dead_code)]
+pub fn dismiss_bookmark_error() {
+    failed_deltas().clear();
+    *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Idle;
+}
+
+/// Reset the in-memory list for the logout registry
+/// (`stores::account_reset`): the optimistic signal, the sync status and the
+/// failed deltas — a change that failed for the account being logged out
+/// must not be retried, and so published, under the next account's key. The
+/// kind-10003 event on the relays is untouched; the next login reloads it.
+pub fn reset_bookmarks() {
+    *BOOKMARKED_EVENTS.peek().data().write() = Vec::new();
+    *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Idle;
+    failed_deltas().clear();
+}
+
+/// Fetch bookmarked events with pagination support
+///
+/// Only event-ID bookmarks are fetched; coordinate (`a`) bookmarks resolve
+/// through their own address. `skip` and `limit` therefore count the
+/// event-ID bookmarks, which is what callers page through.
+///
+/// # Arguments
+/// * `skip` - Number of event-ID bookmarks to skip (for pagination)
+/// * `limit` - Maximum number of event-ID bookmarks to fetch (None = fetch all remaining)
+pub async fn fetch_bookmarked_events_paginated(
+    skip: usize,
+    limit: Option<usize>,
+) -> Result<Vec<Event>, String> {
+    let event_id_bookmarks: Vec<String> = BOOKMARKED_EVENTS
+        .peek()
+        .data()
+        .peek()
+        .iter()
+        .filter(|id| !is_coordinate(id))
+        .cloned()
+        .collect();
+    if event_id_bookmarks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let page: &[String] = if skip >= event_id_bookmarks.len() {
+        &[]
+    } else {
+        let end = if let Some(lim) = limit {
+            (skip + lim).min(event_id_bookmarks.len())
+        } else {
+            event_id_bookmarks.len()
+        };
+        &event_id_bookmarks[skip..end]
+    };
+    if page.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut event_ids: Vec<EventId> = Vec::with_capacity(page.len());
+    for (index, id) in page.iter().enumerate() {
         match EventId::from_hex(id) {
             Ok(event_id) => event_ids.push(event_id),
             Err(e) => {
                 log::warn!(
-                    "Skipping malformed bookmark ID at index {}: '{}' (error: {})",
-                    index,
+                    "fetch_bookmarked_events: skipping malformed bookmark ID at index {}: '{}' (error: {})",
+                    skip + index,
                     id,
                     e
                 );
             }
         }
     }
-    if event_ids.len() < bookmarks.len() {
-        log::warn!(
-            "publish_bookmarks: {} of {} bookmark IDs were invalid and skipped",
-            bookmarks.len() - event_ids.len(),
-            bookmarks.len()
-        );
-    }
-    let bookmark_list = Bookmarks {
-        event_ids,
-        coordinate: Vec::new(),
-    };
-    let builder = bookmark_list.into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Bookmark,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
-    Ok(())
-}
-/// Fetch bookmarked events with pagination support
-///
-/// # Arguments
-/// * `skip` - Number of bookmarks to skip (for pagination)
-/// * `limit` - Maximum number of bookmarks to fetch (None = fetch all remaining)
-pub async fn fetch_bookmarked_events_paginated(
-    skip: usize,
-    limit: Option<usize>,
-) -> Result<Vec<Event>, String> {
-    let bookmarks = BOOKMARKED_EVENTS.peek().data().peek().clone();
-    if bookmarks.is_empty() {
+    if event_ids.is_empty() {
+        // An empty `ids` filter constrains nothing; never send one.
         return Ok(Vec::new());
-    }
-    let bookmarks_slice: Vec<String> = if skip >= bookmarks.len() {
-        Vec::new()
-    } else {
-        let end = if let Some(lim) = limit {
-            (skip + lim).min(bookmarks.len())
-        } else {
-            bookmarks.len()
-        };
-        bookmarks[skip..end].to_vec()
-    };
-    if bookmarks_slice.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut event_ids: Vec<EventId> = Vec::with_capacity(bookmarks_slice.len());
-    for (index, id) in bookmarks_slice.iter().enumerate() {
-        match EventId::from_hex(id) {
-            Ok(event_id) => event_ids.push(event_id),
-            Err(e) => {
-                log::warn!(
-                    "fetch_bookmarked_events: skipping malformed bookmark ID at index {}: '{}' (error: {})",
-                    skip + index, id, e
-                );
-            }
-        }
-    }
-    if event_ids.len() < bookmarks_slice.len() {
-        log::warn!(
-            "fetch_bookmarked_events: {} of {} bookmark IDs were invalid and skipped",
-            bookmarks_slice.len() - event_ids.len(),
-            bookmarks_slice.len()
-        );
     }
     log::info!("Fetching {} bookmarked event IDs", event_ids.len());
     for id in &event_ids {
@@ -529,7 +500,84 @@ pub async fn fetch_bookmarked_events_paginated(
         }
     }
 }
+
 /// Get the total number of bookmarks
 pub fn get_bookmarks_count() -> usize {
     BOOKMARKED_EVENTS.peek().data().peek().len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent};
+    use nostr::key::Keys;
+
+    const ARTICLE: &str =
+        "30023:63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a:an-article";
+
+    fn id(byte: u8) -> String {
+        EventId::from_slice(&[byte; 32]).unwrap().to_hex()
+    }
+
+    fn tag(parts: &[&str]) -> Tag {
+        Tag::parse(parts.iter().copied()).unwrap()
+    }
+
+    fn list_event(tags: &[Tag]) -> Event {
+        EventBuilder::new(Kind::Bookmarks, "")
+            .tags(tags.to_vec())
+            .finalize(&Keys::generate())
+            .unwrap()
+    }
+
+    #[test]
+    fn read_path_keeps_event_and_coordinate_bookmarks() {
+        let (note, hinted) = (id(1), id(2));
+        let event = list_event(&[
+            tag(&["alt", "Bookmarks"]),
+            tag(&["e", &note]),
+            tag(&["e", &hinted, "wss://relay.example", "bookmark"]),
+            tag(&["a", ARTICLE]),
+            tag(&["t", "not-a-bookmark"]),
+            tag(&["e", &note]), // duplicate
+            tag(&["e"]),        // no reference
+        ]);
+        assert_eq!(
+            bookmark_refs_from_tags(&event.tags),
+            vec![note, hinted, ARTICLE.to_string()]
+        );
+        assert!(bookmark_refs_from_tags(&list_event(&[]).tags).is_empty());
+    }
+
+    #[test]
+    fn a_reference_is_bookmarked_under_its_own_tag_kind() {
+        let note = id(1);
+        assert_eq!(bookmark_tag(&note).to_vec(), vec!["e", note.as_str()]);
+        assert_eq!(bookmark_tag(ARTICLE).to_vec(), vec!["a", ARTICLE]);
+
+        let names_note = names_bookmark(&note);
+        assert!(names_note(&tag(&["e", &note])));
+        assert!(names_note(&tag(&["e", &note, "wss://relay.example", "bookmark"])));
+        assert!(names_bookmark(ARTICLE)(&tag(&["a", ARTICLE, "wss://relay.example"])));
+        // Never the other kind, never another reference, never a `p` tag.
+        assert!(!names_note(&tag(&["a", &note])));
+        assert!(!names_bookmark(ARTICLE)(&tag(&["e", ARTICLE])));
+        assert!(!names_note(&tag(&["e", &id(2)])));
+        assert!(!names_note(&tag(&["p", ARTICLE])));
+    }
+
+    #[test]
+    fn malformed_references_are_refused_before_any_publish() {
+        assert_eq!(parse_bookmark_reference(&id(1)).unwrap(), id(1));
+        assert_eq!(parse_bookmark_reference(ARTICLE).unwrap(), ARTICLE);
+        for bad in [
+            "",
+            "hello",
+            "note1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+            "30023:63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a",
+            "30023:not-a-pubkey:x",
+        ] {
+            assert!(parse_bookmark_reference(bad).is_err(), "{bad}");
+        }
+    }
 }

@@ -1,23 +1,63 @@
 # DRY guardrails — see plan: ~/.opencode/plan/nostr-sdk-dry-facade.md
 #
 # Ratchet: uncomment an entry only when no violations remain outside the
-# allowlisted wrapper modules (stores/nostr_client, stores/relay,
-# stores/publish_queue, hooks/use_relay_subscription, tests/sdk45_semantics).
+# allowlisted wrapper modules. The allowlist is mechanical: the
+# `#[allow(clippy::disallowed_methods)]` module attributes in
+# `src/stores/mod.rs` (stores/nostr_client, stores/relay) plus
+# `tests/sdk45_semantics.rs`. A wrapper module named in an entry's `reason`
+# still needs that attribute before the entry can activate.
 # CI runs `clippy -D warnings` on all four feature targets, so activation is
 # enforced the moment it lands.
 #
-# Activation checklist:
+# Activation checklist (remaining raw call sites outside the allowlisted
+# modules, as of the M4/M5 batch — migrate these, then uncomment):
 #   [x] fetch_events   — ACTIVATED: every inline site now goes through
 #                        nostr_client::fetch / fetch_with_client /
 #                        fetch_event_by_id
-#   [ ] subscribe      — after sites move to subscription_manager / hook
-#   [ ] stream_events  — after progressive paths use nostr_client::streaming
-#   [ ] notifications  — after remaining hand-rolled loops move to the
-#                        dispatcher / spawn_subscription
-#   [ ] send_event     — only nip65 + ephemeral factory allowed outside queue
+#   [ ] subscribe      — 13 sites in 12 files:
+#                        stores/user_prefs/fetch.rs:60, stores/ndb/worker.rs:210,
+#                        stores/mostro/client.rs:1450,1708,
+#                        stores/mostro/restore.rs:1193,
+#                        stores/cashu/payment_request.rs:536,
+#                        stores/cashu/nutzap.rs:700,
+#                        services/search/profile_search.rs:304,
+#                        routes/mostro/create_order.rs:341, routes/home/mod.rs:3044,
+#                        hooks/use_group_subscription.rs:151, hooks/use_feed.rs:420,
+#                        feeds/outbox.rs:396; plus the wrappers that need the
+#                        module allow: stores/subscription_manager.rs:41,70,100,
+#                        133,358,371 and hooks/use_relay_subscription.rs:25,27
+#   [ ] stream_events  — 4 sites in 1 file: services/search/content_search.rs:
+#                        181,188,281,287
+#   [ ] notifications  — 9 sites in 9 files: stores/user_prefs/fetch.rs:56,
+#                        stores/mostro/restore.rs:1218,
+#                        stores/cashu/payment_request.rs:540,
+#                        stores/cashu/nutzap.rs:714,
+#                        services/search/profile_search.rs:298,
+#                        services/aggregation/streaming.rs:381,
+#                        routes/mostro/create_order.rs:320, routes/home/mod.rs:2868,
+#                        hooks/use_group_subscription.rs:45; plus the wrappers
+#                        that need the module allow:
+#                        stores/subscription_manager.rs:555,
+#                        stores/notification_dispatcher.rs:177,350,
+#                        stores/eose_tracker.rs:52,107,
+#                        hooks/use_relay_subscription.rs:298
+#   [ ] send_event     — 1 site: stores/cashu/payment_request.rs:374; plus the
+#                        queue itself (stores/publish_queue/processor.rs:70,534),
+#                        which needs the module allow (exceptions: nip65,
+#                        ephemeral)
 
 disallowed-methods = [
   { path = "nostr_sdk::client::Client::fetch_events", reason = "use nostr_client::fetch / fetch_with_client / fetch_event_by_id (raw access allowed only in stores/nostr_client, stores/relay, sdk45 tests)" },
+  # std has no clock on wasm32-unknown-unknown: `SystemTime::now()` panics
+  # there ("time not implemented on this platform"). Every non-test use
+  # must sit behind a cfg that excludes wasm32 and carry an allow with a
+  # reason (the per-site allows name that reason), or go through
+  # `platform::timestamp`. NOT listed: `std::time::Instant::now` — on native
+  # targets `instant::Instant` is a type alias for it, so this lint cannot
+  # tell the sanctioned `instant::Instant::now()` from the bug (it fires on
+  # all ~50 of them). That class is guarded by the source-hygiene test in
+  # `platform/timestamp.rs` instead.
+  { path = "std::time::SystemTime::now", reason = "std has no clock on wasm32-unknown-unknown: use platform::timestamp::now_secs/now_millis, or allow with a reason behind a cfg that excludes wasm32" },
   # Activate as remaining sites migrate:
   # { path = "nostr_sdk::client::Client::subscribe", reason = "use subscription_manager / use_relay_subscription" },
   # { path = "nostr_sdk::client::Client::stream_events", reason = "use nostr_client::streaming" },

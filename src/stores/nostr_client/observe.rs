@@ -1,5 +1,5 @@
 //! Observation layer: derive state from the SDK database, refreshed by live
-//! subscription signals (Amethyst's cache-as-bus pattern, built on nostr-sdk
+//! subscription signals (the cache-as-bus pattern, built on nostr-sdk
 //! primitives — the DB is pull-only, so the dispatcher provides the
 //! invalidation signal).
 //!

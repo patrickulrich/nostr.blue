@@ -348,9 +348,9 @@ impl MostroNodeConfig {
     }
 
     /// Phase 2 (transport v2): resolve the wire transport from the daemon's
-    /// advertised protocol version. Mirrors mostrix's `transport_from_instance`
-    /// and mobile's `resolveTransport`: `Some(2)` → NIP-44 direct, anything
-    /// else (missing, `1`, or unknown) → gift-wrap. Safe-default to v1 keeps
+    /// advertised protocol version, using the resolution rule shared with
+    /// other Mostro clients: `Some(2)` → NIP-44 direct, anything else
+    /// (missing, `1`, or unknown) → gift-wrap. Safe-default to v1 keeps
     /// older daemons reachable.
     pub fn transport(&self) -> Transport {
         transport_from_protocol_version(self.protocol_version)
@@ -359,10 +359,10 @@ impl MostroNodeConfig {
     /// Phase 2 (transport v2): effective PoW difficulty for an outbound
     /// action. On a v2 transport, first-contact actions (`NewOrder`,
     /// `TakeBuy`, `TakeSell`) use `max(pow, pow_first_contact)` — matching
-    /// the daemon's spam-gate lanes (mostro `spam_gate.rs` + mostrix
-    /// `nostr_pow_for_protocol_dm`). `pow_first_contact` is operator-only
-    /// config today and not advertised in the info event, so this falls back
-    /// to `pow` in practice; parsed defensively for forward-compat.
+    /// the daemon's spam-gate lanes (mostro `spam_gate.rs`).
+    /// `pow_first_contact` is operator-only config today and not advertised
+    /// in the info event, so this falls back to `pow` in practice; parsed
+    /// defensively for forward-compat.
     pub fn effective_pow_for_action(&self, action: &Action) -> u8 {
         if self.protocol_version >= 2
             && matches!(
@@ -661,10 +661,11 @@ pub fn validate_against_node_limits(
     }
 
     // Bond warning: if bonds are enabled and apply_to matches the user's
-    // role, warn about the bond cost AND the slash policy. Phase 3a (porting
-    // mobile's pre-take/create disclosure): mostro-cli/mostrix only disclose
-    // bond details AFTER the daemon requests payment; surfacing the slash
-    // risk before the user commits is a genuine UX improvement.
+    // role, warn about the bond cost AND the slash policy. Phase 3a
+    // (pre-take/create disclosure): clients that only reveal bond details
+    // AFTER the daemon requests payment leave the user committed before
+    // they learn the slash risk; surfacing it up front is a genuine UX
+    // improvement.
     if cfg.bond_enabled {
         if let Some(ref apply_to) = cfg.bond_apply_to {
             let needs_bond = match apply_to.as_str() {

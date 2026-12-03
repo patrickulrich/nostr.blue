@@ -108,17 +108,18 @@ static DISPATCHER: std::sync::OnceLock<NotificationDispatcher> = std::sync::Once
 
 pub struct NotificationDispatcher {
     inner: Arc<Mutex<DispatcherInner>>,
-    client: Arc<Client>,
 }
 
 impl NotificationDispatcher {
-    pub fn init(client: Arc<Client>) {
+    /// `client` is accepted for signature compatibility and not retained:
+    /// the client is rebuilt on login/logout, and a retained one would be a
+    /// shut-down client by the time any handle used it.
+    pub fn init(_client: Arc<Client>) {
         let dispatcher = NotificationDispatcher {
             inner: Arc::new(Mutex::new(DispatcherInner {
                 next_id: 0,
                 subscribers: HashMap::new(),
             })),
-            client,
         };
         let _ = DISPATCHER.set(dispatcher);
     }
@@ -172,6 +173,7 @@ impl NotificationDispatcher {
                             crate::stores::nostr_client::platform_sleep_ms(1000).await;
                             continue;
                         };
+                        let generation = crate::stores::nostr_client::client_generation();
                         let mut notifications = client.notifications();
                         // Backfill floods (reconnects, negentropy syncs) deliver
                         // hundreds of events per second. Per-event work here
@@ -214,6 +216,19 @@ impl NotificationDispatcher {
                                                     message,
                                                 );
                                             }
+                                        }
+                                        // NIP-42: track the relay's auth
+                                        // handshake so an auth-required refusal
+                                        // is not stamped while the SDK is
+                                        // mid-authentication.
+                                        match message.as_ref() {
+                                            RelayMessage::Auth { .. } => {
+                                                crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
+                                            }
+                                            RelayMessage::Ok { status: true, .. } => {
+                                                crate::stores::relay::refusal::clear_auth_in_flight(&relay_url);
+                                            }
+                                            _ => {}
                                         }
                                         // Events already persisted to the local DB
                                         // (replayed REQ results after a reconnect,
@@ -306,9 +321,15 @@ impl NotificationDispatcher {
                                 log_window_start = tokio::time::Instant::now();
                             }
                         }
-                        // Brief backoff so a shut-down-but-still-present client
-                        // (empty stream) can't hot-spin this loop.
-                        crate::stores::nostr_client::platform_sleep_ms(1000).await;
+                        // The stream ended because the client is being rebuilt:
+                        // every subscriber is drained (their OnEnd hooks fire)
+                        // and the loop re-attaches as soon as the new client
+                        // is in place — event-driven, with a watchdog rather
+                        // than a fixed sleep.
+                        if let Some(dispatcher) = NotificationDispatcher::instance() {
+                            dispatcher.drain_subscribers(&client);
+                        }
+                        crate::stores::nostr_client::wait_for_client_rebuild(generation).await;
                     }
                 });
             });
@@ -325,6 +346,7 @@ impl NotificationDispatcher {
                     crate::stores::nostr_client::platform_sleep_ms(1000).await;
                     continue;
                 };
+                let generation = crate::stores::nostr_client::client_generation();
                 let mut notifications = client.notifications();
                 let mut recent = RecentEvents::new();
                 loop {
@@ -361,6 +383,16 @@ impl NotificationDispatcher {
                                     );
                                 }
                             }
+                            // NIP-42 auth handshake tracking (see the native loop).
+                            match message.as_ref() {
+                                RelayMessage::Auth { .. } => {
+                                    crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
+                                }
+                                RelayMessage::Ok { status: true, .. } => {
+                                    crate::stores::relay::refusal::clear_auth_in_flight(&relay_url);
+                                }
+                                _ => {}
+                            }
                             if let RelayMessage::Event { subscription_id, event } =
                                 message.as_ref()
                             {
@@ -388,41 +420,73 @@ impl NotificationDispatcher {
                         }
                     }
                 }
-                // Brief backoff so a shut-down-but-still-present client
-                // (empty stream) can't hot-spin this loop.
-                crate::stores::nostr_client::platform_sleep_ms(1000).await;
+                // See the native loop: drain subscribers so OnEnd hooks
+                // fire, then re-attach when the rebuilt client is in place.
+                if let Some(dispatcher) = NotificationDispatcher::instance() {
+                    dispatcher.drain_subscribers(&client);
+                }
+                crate::stores::nostr_client::wait_for_client_rebuild(generation).await;
             }
         });
         }
+    }
+
+    /// Drain every subscriber: dropping the sender of a subscriber channel
+    /// makes its `rx.recv()` return `None`, which is what runs its `OnEnd`
+    /// hook. Called when the client a subscription was made on shuts down
+    /// (rebuild) — without this, subscribers leaked across rebuilds and
+    /// their end-of-stream hooks never fired. Returns the number drained.
+    pub fn drain_subscribers(&self, client: &Client) -> usize {
+        let drained = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut inner.subscribers)
+        };
+        let count = drained.values().map(|list| list.len()).sum::<usize>();
+        for sub_id in drained.keys() {
+            let _ = client.unsubscribe(sub_id);
+        }
+        // Dropping the map drops every sender, which closes each subscriber.
+        drop(drained);
+        if count > 0 {
+            log::info!("notification_dispatcher: drained {count} subscribers for the shut-down client");
+        }
+        count
     }
 }
 
 pub struct DispatcherHandle {
     sub_id: SubscriptionId,
     callback_id: u64,
-    client: Arc<Client>,
 }
 
 impl DispatcherHandle {
     pub fn create(
         sub_id: SubscriptionId,
-    ) -> Option<(Self, tokio::sync::mpsc::UnboundedReceiver<std::sync::Arc<nostr::event::Event>>)> {
+    ) -> Option<(
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<std::sync::Arc<nostr::event::Event>>,
+    )> {
         let dispatcher = NotificationDispatcher::instance()?;
         let (callback_id, rx) = dispatcher.subscribe(sub_id.clone());
         Some((
             DispatcherHandle {
                 sub_id,
                 callback_id,
-                client: dispatcher.client.clone(),
             },
             rx,
         ))
     }
 
+    /// Unregister from the dispatcher and close the subscription. The client
+    /// is resolved here, not captured at creation: the client is rebuilt on
+    /// login/logout, and a handle made before a rebuild would otherwise
+    /// unsubscribe on the old, shut-down client.
     pub async fn unregister(self) {
         if let Some(dispatcher) = NotificationDispatcher::instance() {
             dispatcher.unsubscribe(&self.sub_id, self.callback_id);
         }
-        let _ = self.client.unsubscribe(&self.sub_id).await;
+        if let Some(client) = crate::stores::nostr_client::get_client() {
+            let _ = client.unsubscribe(&self.sub_id).await;
+        }
     }
 }
