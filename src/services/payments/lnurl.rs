@@ -1,4 +1,9 @@
 use crate::platform::http::http_client;
+// `instant`, NOT `std::time`: wasm32-unknown-unknown has no std clock
+// (`std::time::Instant::now` panics there with "time not implemented on
+// this platform"); the `instant` crate polyfills to `performance.now()` on
+// web and is a plain alias for `std::time::Instant` on native.
+use instant::Instant;
 use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip57::ZapRequestData;
 use nostr_sdk::prelude::{Event, EventBuilder, EventId, IntoEventBuilder, PublicKey, RelayUrl};
@@ -403,7 +408,9 @@ enum LnurlPubkeyState {
 
 struct LnurlNostrPubkeyEntry {
     state: LnurlPubkeyState,
-    checked_at: std::time::Instant,
+    /// `instant::Instant`: both the stamp and the freshness check
+    /// (`elapsed()`) must work on wasm, where std has no clock.
+    checked_at: Instant,
 }
 
 /// Outcome of a provider-key lookup.
@@ -466,7 +473,7 @@ fn finish_resolution(recipient: &PublicKey, state: LnurlPubkeyState) {
         *recipient,
         LnurlNostrPubkeyEntry {
             state,
-            checked_at: std::time::Instant::now(),
+            checked_at: Instant::now(),
         },
     );
     lock(&LNURL_PUBKEY_IN_FLIGHT).remove(recipient);
@@ -544,7 +551,7 @@ pub(crate) fn remember_lnurl_pubkey_for_tests(recipient: PublicKey, key: Option<
         recipient,
         LnurlNostrPubkeyEntry {
             state: LnurlPubkeyState::Provider(key),
-            checked_at: std::time::Instant::now(),
+            checked_at: Instant::now(),
         },
     );
 }
