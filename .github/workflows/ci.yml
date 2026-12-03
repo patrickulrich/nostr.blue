@@ -75,7 +75,9 @@ jobs:
       # received a shutdown signal", exit 143 — reproduced three times,
       # always ~3.5 min into that crate; at 18.5 GB the runner instead
       # thrashes until GitHub reports "lost communication with the
-      # server"). The swap step below provides headroom. The slim profiles
+      # server"). The swap step below provides headroom and the test step
+      # below serializes the test binaries (CARGO_BUILD_JOBS=1) so the
+      # crate's big compiles never sum past the RAM. The slim profiles
       # additionally keep the on-disk build small: with default dev
       # debuginfo the test binary alone links at ~1.9 GB (measured), which
       # independently exhausts the ~14 GB runner volume.
@@ -86,9 +88,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # rustc's test-profile peak (~17.2 GB) exceeds the runner's 16 GB of
+      # rustc's test-profile peak (~18.5 GB) exceeds the runner's 16 GB of
       # RAM; the image's stock swapfile is not enough headroom for
-      # systemd-oomd's thresholds, so replace it with 8 GB. It must be
+      # systemd-oomd's thresholds, so replace it (16 GB on /mnt, 8 GB
+      # fallback on /). It must be
       # swapped off first — writing an active swapfile fails ETXTBSY
       # ("Text file busy", observed on the ubuntu-24.04 image).
       - name: Add swap for the test-profile rustc
@@ -150,23 +153,38 @@ jobs:
         run: echo "$CHROMEWEBDRIVER" >> $GITHUB_PATH
 
       - name: Wasm IndexedDB conformance suite
-        run: cargo test --target wasm32-unknown-unknown
+        run: |
+          # jobs=1 for the test binaries: a fully-parallel `cargo test`
+          # runs the crate's big rustc units side by side and their SUMMED
+          # resident peak page-thrashes the 16 GB runner into a watchdog
+          # kill ("lost communication with the server" — measured sum
+          # ~21.5 GB on the desktop feature, ~18.5 GB single-process on
+          # this one). Build the dep tree in parallel first, then the
+          # test binaries serialized.
+          cargo build --target wasm32-unknown-unknown
+          CARGO_BUILD_JOBS=1 cargo test --target wasm32-unknown-unknown --no-run
+          cargo test --target wasm32-unknown-unknown
 
   native-checks:
     name: Native Checks
     runs-on: ubuntu-latest
-    # Five feature targets + the host test suite; a cold-cache run is
-    # ~40-50m. Fail loudly at a timeout instead of starving the runner.
-    timeout-minutes: 90
+    # Five feature targets + the two host test suites; a cold-cache run
+    # with the serialized test-binary compiles is ~60-90m. Fail loudly at
+    # a timeout instead of starving the runner.
+    timeout-minutes: 120
     env:
-      # Same memory math as the wasm-conformance job: the rustc compiling
-      # nostrblue's test profile peaks at ~17.2 GB resident (measured),
-      # over the 16 GB runner's RAM — the OOM watchdog SIGTERMs the runner
-      # (exit 143) mid-crate without the swap step below. This job compiles
-      # the test profile twice (desktop + web-on-native), each peak handled
-      # by the same swap. The slim profiles keep the six feature combos'
-      # artifacts inside the ~14 GB disk budget (default dev debuginfo
-      # links one test binary at ~1.9 GB).
+      # Same memory math as the wasm-conformance job: the single rustc
+      # compiling nostrblue's test profile peaks at ~15.3 GB resident
+      # (desktop; measured), over the 16 GB runner's RAM headroom — the
+      # OOM watchdog SIGTERMs the runner (exit 143) mid-crate without the
+      # swap step below. A fully-parallel `cargo test` would additionally
+      # run the lib rlib and lib test-binary compiles side by side
+      # (summed peak ~21.4 GB, measured), which page-thrashes the runner
+      # into "lost communication with the server" — the test steps below
+      # therefore serialize the test binaries (CARGO_BUILD_JOBS=1 after a
+      # parallel dep build). The slim profiles keep the six feature
+      # combos' artifacts inside the ~14 GB disk budget (default dev
+      # debuginfo links one test binary at ~1.9 GB).
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
@@ -174,9 +192,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # rustc's test-profile peak (~17.2 GB) exceeds the runner's 16 GB of
+      # rustc's test-profile peak (~18.5 GB) exceeds the runner's 16 GB of
       # RAM; the image's stock swapfile is not enough headroom for
-      # systemd-oomd's thresholds, so replace it with 8 GB. It must be
+      # systemd-oomd's thresholds, so replace it (16 GB on /mnt, 8 GB
+      # fallback on /). It must be
       # swapped off first — writing an active swapfile fails ETXTBSY
       # ("Text file busy", observed on the ubuntu-24.04 image).
       - name: Add swap for the test-profile rustc
@@ -284,7 +303,17 @@ jobs:
         run: cargo clippy --target wasm32-unknown-unknown --no-default-features --features web -- -D warnings
 
       - name: Cargo test
-        run: cargo test --no-default-features --features desktop
+        run: |
+          # A fully-parallel `cargo test` runs the crate's big rustc units
+          # (lib rlib + lib test binary) side by side: the SUMMED resident
+          # peak is ~21.4 GB (measured; single-process peak ~15.3 GB),
+          # which page-thrashes the 16 GB runner until the watchdog kills
+          # it ("lost communication with the server"). Build the dep tree
+          # and lib in parallel first, then the test binaries serialized
+          # so no two nostrblue compiles overlap.
+          cargo build --no-default-features --features desktop
+          CARGO_BUILD_JOBS=1 cargo test --no-default-features --features desktop --no-run
+          cargo test --no-default-features --features desktop
 
       # tests/sdk45_semantics.rs is gated `feature = "web", not(target_arch
       # = "wasm32")`: the wasm32 test job excludes it by target, and the
@@ -292,7 +321,13 @@ jobs:
       # graph on the native host so the file is actually exercised in CI
       # (maintainers run host `cargo test` locally per AGENTS.md).
       - name: Test (web feature on native host — runs tests/sdk45_semantics.rs)
-        run: cargo test --features web
+        run: |
+          # Same recipe as the desktop Cargo test step above: parallel
+          # dep build, serialized test binaries, no overlapping
+          # nostrblue compiles.
+          cargo build --features web
+          CARGO_BUILD_JOBS=1 cargo test --features web --no-run
+          cargo test --features web
 
       # The Android APK builds with mobile+cashu_native via
       # scripts/build-android.sh (the mobile feature list enables the
