@@ -209,6 +209,10 @@ jobs:
             libayatana-appindicator3-dev \
             libxdo-dev \
             libasound2-dev \
+            # System Opus: audiopus_sys links via pkg-config when present and
+            # skips its vendored libopus cmake build, which CMake >= 4 rejects
+            # (libopus's cmake_minimum_required predates 3.5).
+            libopus-dev \
             libudev-dev \
             libatk1.0-dev \
             libcairo2-dev \
