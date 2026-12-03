@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 /// Millisecond clock. Gated on target arch (not the `web` feature) so host
 /// unit tests with the default feature set don't hit wasm-bindgen panics —
 /// same pattern as `nostr_client::fetching::now_ms`.
+#[allow(clippy::disallowed_methods, reason = "the platform clock split: this branch is cfg'd out of wasm32, which reads the JS clock")]
 fn now_millis() -> u64 {
     #[cfg(target_arch = "wasm32")]
     {

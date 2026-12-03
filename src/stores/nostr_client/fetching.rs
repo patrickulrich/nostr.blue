@@ -396,6 +396,7 @@ pub async fn fetch_events_quorum_multi(
 /// non-wasm32 targets when its wasm-bindgen backend is compiled in (unit
 /// tests run the `web` feature on a host), so use std on native and the JS
 /// clock on wasm (every wasm32 build of this crate has the `web` feature).
+#[allow(clippy::disallowed_methods, reason = "the platform clock split: this branch is cfg'd out of wasm32, which reads the JS clock")]
 fn now_ms() -> u64 {
     #[cfg(target_arch = "wasm32")]
     {

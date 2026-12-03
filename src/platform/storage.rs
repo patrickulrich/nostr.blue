@@ -213,6 +213,7 @@ pub(crate) fn write_private_file(path: &std::path::Path, contents: &[u8]) -> std
 }
 
 #[cfg(all(test, feature = "native", unix))]
+#[allow(clippy::disallowed_methods, reason = "test-only: runs on the host, where std has a clock")]
 mod tests {
     use super::*;
 

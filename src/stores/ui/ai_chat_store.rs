@@ -104,6 +104,7 @@ fn migrate_legacy_messages(messages: Vec<PersistedChatMessage>) -> PersistedChat
     }
 }
 
+#[allow(clippy::disallowed_methods, reason = "the platform clock split: this branch is cfg'd out of wasm32, which reads the JS clock")]
 fn fallback_now_millis() -> u64 {
     #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
     {

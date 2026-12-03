@@ -48,6 +48,16 @@
 
 disallowed-methods = [
   { path = "nostr_sdk::client::Client::fetch_events", reason = "use nostr_client::fetch / fetch_with_client / fetch_event_by_id (raw access allowed only in stores/nostr_client, stores/relay, sdk45 tests)" },
+  # std has no clock on wasm32-unknown-unknown: `SystemTime::now()` panics
+  # there ("time not implemented on this platform"). Every non-test use
+  # must sit behind a cfg that excludes wasm32 and carry an allow with a
+  # reason (the per-site allows name that reason), or go through
+  # `platform::timestamp`. NOT listed: `std::time::Instant::now` — on native
+  # targets `instant::Instant` is a type alias for it, so this lint cannot
+  # tell the sanctioned `instant::Instant::now()` from the bug (it fires on
+  # all ~50 of them). That class is guarded by the source-hygiene test in
+  # `platform/timestamp.rs` instead.
+  { path = "std::time::SystemTime::now", reason = "std has no clock on wasm32-unknown-unknown: use platform::timestamp::now_secs/now_millis, or allow with a reason behind a cfg that excludes wasm32" },
   # Activate as remaining sites migrate:
   # { path = "nostr_sdk::client::Client::subscribe", reason = "use subscription_manager / use_relay_subscription" },
   # { path = "nostr_sdk::client::Client::stream_events", reason = "use nostr_client::streaming" },

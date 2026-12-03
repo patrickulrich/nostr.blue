@@ -529,6 +529,7 @@ pub async fn stream_interaction_counts_since(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: runs on the host, where std has a clock")]
 mod tests {
     use super::*;
 

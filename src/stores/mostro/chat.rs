@@ -29,6 +29,7 @@ use nostr::event::Event;
 /// Gated on target arch (not the `web` feature) so `cargo test` on a native
 /// host with default features doesn't call `js_sys` — while the real wasm
 /// runtime avoids `SystemTime` (panics on wasm32-unknown-unknown).
+#[allow(clippy::disallowed_methods, reason = "the platform clock split: this branch is cfg'd out of wasm32, which reads the JS clock")]
 fn chat_now() -> Timestamp {
     #[cfg(target_arch = "wasm32")]
     {
