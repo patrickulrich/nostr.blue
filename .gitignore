@@ -70,3 +70,7 @@ android-release-credentials.txt
 /public/git-worker.js
 vendor/ndk-context/target/
 scripts/cldr-cache/
+
+# Local design/working docs — kept out of the repo
+/docs/
+/design_draft.md
