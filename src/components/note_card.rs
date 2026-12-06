@@ -492,7 +492,10 @@ pub fn NoteCard(
                                 address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
                             },
                             onclick: move |e: MouseEvent| e.stop_propagation(),
-                            if let Some(picture_url) = &profile_picture {
+                            if let Some(picture_url) = profile_picture
+                                .as_ref()
+                                .filter(|url| !url.trim().is_empty() && crate::utils::validation::is_valid_http_url(url))
+                            {
                                 img {
                                     class: "w-12 h-12 rounded-full object-cover",
                                     src: "{picture_url}",

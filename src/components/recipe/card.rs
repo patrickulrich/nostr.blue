@@ -72,7 +72,10 @@ pub fn RecipeCard(recipe: CachedRecipe) -> Element {
                 },
                 class: "block flex-1 flex flex-col",
                 div { class: "relative w-full h-24 bg-muted overflow-hidden",
-                    if let Some(ref img_url) = image_url {
+                    if let Some(ref img_url) = image_url
+                        .as_ref()
+                        .filter(|url| !url.trim().is_empty() && crate::utils::validation::is_valid_http_url(url))
+                    {
                         img {
                             src: "{img_url}",
                             alt: "{title}",
@@ -128,7 +131,10 @@ pub fn RecipeCard(recipe: CachedRecipe) -> Element {
                     }
                     div { class: "flex items-center gap-1 mt-1",
                         div { class: "w-5 h-5 rounded-full overflow-hidden bg-muted flex items-center justify-center shrink-0",
-                            if let Some(ref pic_url) = profile_picture {
+                            if let Some(ref pic_url) = profile_picture
+                                .as_ref()
+                                .filter(|url| !url.trim().is_empty() && crate::utils::validation::is_valid_http_url(url))
+                            {
                                 img {
                                     src: "{pic_url}",
                                     alt: "{display_name}",

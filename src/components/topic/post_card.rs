@@ -183,7 +183,10 @@ pub fn TopicPostCard(
                         Link {
                             to: Route::AddressViewer { address: crate::utils::nip19_urls::profile_route_id(&post.pubkey) },
                             class: "flex items-center gap-1.5 hover:text-foreground transition",
-                            if let Some(pic) = &author_picture {
+                            if let Some(pic) = author_picture
+                                .as_ref()
+                                .filter(|url| !url.trim().is_empty() && crate::utils::validation::is_valid_http_url(url))
+                            {
                                 img {
                                     src: "{pic}",
                                     alt: "{author_name}",

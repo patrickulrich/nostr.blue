@@ -222,6 +222,7 @@ pub fn RoutstrSettingsPanel(
                     a {
                         href: "https://api.routstr.com",
                         target: "_blank",
+                        rel: "noopener noreferrer",
                         class: "block text-xs text-primary hover:underline",
                         "Create a key at routstr.com →"
                     }

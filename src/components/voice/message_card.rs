@@ -158,61 +158,32 @@ pub fn VoiceMessageCard(
                     repost_count.set(reposts.len());
                     is_reposted.set(user_has_reposted);
 
-                    let zaps: Vec<_> = events
+                    // Receipts are remote input: only a receipt that verifies
+                    // contributes its amount and zapper (see
+                    // `utils::nips::nip57_verify`); resolve the recipients'
+                    // provider keys first so they verify in this pass.
+                    let zaps: Vec<nostr::event::Event> = events
                         .iter()
                         .filter(|e| e.kind == Kind::ZapReceipt)
+                        .cloned()
                         .collect();
+                    crate::services::aggregation::prime_zap_recipient_keys(&zaps).await;
                     let mut user_has_zapped = false;
                     let total_sats: u64 = zaps
                         .iter()
                         .filter_map(|zap_event| {
-                            if let Some(ref user_pk) = current_user_pubkey {
-                                let zap_sender_pubkey = zap_event.tags.iter().find_map(|tag| {
-                                    let tag_vec = tag.clone().to_vec();
-                                    if tag_vec.len() >= 2 && tag_vec.first()?.as_str() == "P" {
-                                        Some(tag_vec.get(1)?.as_str().to_string())
-                                    } else {
-                                        None
-                                    }
-                                });
-                                if let Some(zap_sender) = zap_sender_pubkey {
-                                    if zap_sender == *user_pk {
-                                        user_has_zapped = true;
-                                    }
-                                }
+                            crate::services::aggregation::verified_zap(
+                                zap_event,
+                                Some(&event_id_parsed),
+                            )
+                        })
+                        .map(|zap| {
+                            if zap.sender.is_some_and(|sender| {
+                                current_user_pubkey.as_deref() == Some(sender.to_string().as_str())
+                            }) {
+                                user_has_zapped = true;
                             }
-                            zap_event.tags.iter().find_map(|tag| {
-                                let tag_vec = tag.clone().to_vec();
-                                if tag_vec.first()?.as_str() == "description" {
-                                    let zap_request_json = tag_vec.get(1)?.as_str();
-                                    if let Ok(zap_request) =
-                                        serde_json::from_str::<serde_json::Value>(zap_request_json)
-                                    {
-                                        if let Some(tags) =
-                                            zap_request.get("tags").and_then(|t| t.as_array())
-                                        {
-                                            for tag_array in tags {
-                                                if let Some(tag_vals) = tag_array.as_array() {
-                                                    if tag_vals.first().and_then(|v| v.as_str())
-                                                        == Some("amount")
-                                                    {
-                                                        if let Some(amount_str) =
-                                                            tag_vals.get(1).and_then(|v| v.as_str())
-                                                        {
-                                                            if let Ok(millisats) =
-                                                                amount_str.parse::<u64>()
-                                                            {
-                                                                return Some(millisats / 1000);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                None
-                            })
+                            zap.amount_sats()
                         })
                         .sum();
                     zap_amount_sats.set(total_sats);
@@ -504,7 +475,9 @@ pub fn VoiceMessageCard(
                     },
                     class: "shrink-0",
                     onclick: |e: MouseEvent| e.stop_propagation(),
-                    if !author_avatar.is_empty() {
+                    if !author_avatar.is_empty()
+                        && crate::utils::validation::is_valid_http_url(&author_avatar)
+                    {
                         img {
                             src: "{author_avatar}",
                             alt: "Avatar",
