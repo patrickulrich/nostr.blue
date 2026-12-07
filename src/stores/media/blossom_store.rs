@@ -1146,7 +1146,7 @@ pub async fn fetch_user_servers() -> Result<Vec<String>, String> {
         .kind(Kind::from(KIND_USER_BLOSSOM_SERVERS))
         .limit(1);
     if let Ok(db_events) = client.database().query(filter.clone()).await {
-        if let Some(event) = db_events.into_iter().next() {
+        if let Some(event) = db_events.into_iter().max_by_key(|event| event.created_at) {
             let servers = parse_server_tags(&event.tags);
             if !servers.is_empty() {
                 log::info!("Found {} Blossom servers in DB", servers.len());
@@ -1156,6 +1156,13 @@ pub async fn fetch_user_servers() -> Result<Vec<String>, String> {
             }
         }
     }
+    // Gate: ensure the user's NIP-65 outbox relays are in the pool before
+    // fetching, so we query the right relays (not the bootstrap set).
+    crate::stores::relay::wait_for_user_relays(
+        std::time::Duration::from_secs(5),
+        "blossom_store::fetch_user_servers",
+    )
+    .await;
     nostr_client::ensure_relays_ready(&client).await;
     match crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,

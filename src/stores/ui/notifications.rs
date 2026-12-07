@@ -153,6 +153,9 @@ async fn publish_checked_at_if_enabled(timestamp: i64) {
         std::collections::HashMap::new(),
     ).await;
     *LAST_PUBLISHED_AT.write() = timestamp;
+    // The unified blob carries the pointer too (the snapshot reads the
+    // signal `set_checked_at` already updated) — under the same throttle.
+    crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
 }
 /// Fetch and merge notification checked_at from NIP-78 relays
 /// Merges relay timestamp with localStorage (uses maximum of both)
@@ -198,6 +201,13 @@ pub async fn fetch_and_merge_from_nip78() {
         .identifier("notifications_checked_at")
         .limit(1);
     nostr_client::ensure_relays_ready(&client).await;
+    // Gate: ensure the user's NIP-65 outbox relays are in the pool before
+    // fetching, so we query the right relays (not the bootstrap set).
+    crate::stores::relay::wait_for_user_relays(
+        std::time::Duration::from_secs(5),
+        "notifications::fetch_and_merge_from_nip78",
+    )
+    .await;
     let fetched = crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,

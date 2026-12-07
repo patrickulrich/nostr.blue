@@ -1,19 +1,19 @@
-//! Mostro P2P user settings (NIP-78 kind 30078).
+//! Mostro P2P user settings.
 //!
-//! Phase 7: persists Mostro-specific user preferences:
+//! Mostro-specific user preferences:
 //! - Default fiat currency
 //! - Default Lightning address
 //! - Notification toggles (trade updates, chat, dispute, sound, vibration)
 //! - Trade history expiration period
 //!
-//! Follows the canonical 3-step NIP-78 load pattern from `sidebar_store.rs`:
-//! 1. localStorage cache (sync, instant UI)
-//! 2. nostr-sdk local DB query
-//! 3. Relay fetch with fallback to defaults
+//! They live in the unified Mostro preference blob (`nostr.blue/p2p`, see
+//! `user_prefs`), encrypted with the Mostro identity key. A localStorage
+//! cache (`init_from_cache`) gives instant UI at boot.
 //!
-//! Stored as a kind 30078 event with d-tag `nostr.blue/p2p/settings`,
-//! encrypted via the Mostro identity key (same as trades/node_config —
-//! see `private_app_data.rs`).
+//! They used to be a standalone kind 30078 event with d-tag
+//! `nostr.blue/p2p/settings`. That event is no longer written; it is still
+//! read, for an account that has no unified blob yet
+//! ([`load_legacy_settings`]).
 
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Filter, Kind};
@@ -25,6 +25,8 @@ use crate::stores::{auth_store, nostr_client};
 use crate::stores::ui::sidebar_store::Nip78LoadState;
 
 const APP_DATA_KIND: u16 = 30078;
+/// d-tag of the legacy standalone settings event. Read only, as a migration
+/// fallback; never written.
 const P2P_SETTINGS_D_TAG: &str = "nostr.blue/p2p/settings";
 const P2P_SETTINGS_STORAGE_KEY: &str = "nostr_blue_p2p_settings";
 
@@ -233,39 +235,22 @@ fn evaluate_settings_event(
     Some(parsed)
 }
 
-/// Publish current settings to the user's write relays as an encrypted
-/// kind 30078 event.
+/// Save the current settings: the local cache, and the unified Mostro blob
+/// (`nostr.blue/p2p`), which is the record — published now rather than after
+/// the debounce, so a failed save is reported to the Save button.
 pub async fn publish() -> Result<(), String> {
     if !auth_store::is_authenticated() {
         return Err("Not authenticated".to_string());
     }
     let settings = MOSTRO_SETTINGS.read().clone();
     write_cache(&settings);
-
-    let builder =
-        match crate::stores::private_app_data::build_encrypted_event_builder(
-            P2P_SETTINGS_D_TAG,
-            &settings,
-        ) {
-            Ok(b) => b,
-            Err(e) => {
-                log::debug!("Skipping encrypted P2P settings publish: {e}");
-                return Ok(());
-            }
-        };
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign P2P settings: {e}"))?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Other("p2p_settings".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
-    // Sidecar: also enqueue a unified Mostro blob save (Phase 2 write migration).
-    crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
-    Ok(())
+    if crate::stores::mostro::try_get().is_none() {
+        // No Mostro identity yet, so nothing can encrypt the blob. The
+        // settings are kept locally and reach the blob with the next save
+        // after the identity exists (it is created at terms acceptance).
+        return Ok(());
+    }
+    crate::stores::user_prefs::sidecar::publish_mostro_now().await
 }
 
 /// Update a single field and publish + cache.

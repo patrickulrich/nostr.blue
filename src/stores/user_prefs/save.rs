@@ -182,6 +182,41 @@ pub async fn publish<B: PrefsBlob>(blob: &B) -> Result<(), String> {
     Ok(())
 }
 
+// ─── Publish now ────────────────────────────────────────────────────────
+
+/// Queue-keyed form of [`publish_now`].
+async fn publish_now_with<T: 'static>(
+    queue: Queue<T>,
+    blob: T,
+    publish: impl FnOnce(
+        &T,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), String>> + '_>,
+    >,
+) -> Result<(), String> {
+    // Whatever was waiting is replaced: `blob` is newer by construction.
+    enqueue_in(queue, blob);
+    let Some((blob, _in_flight)) = take_from(queue) else {
+        return Ok(()); // A drain is in flight and took it; that drain publishes it.
+    };
+    let result = publish(&blob).await;
+    if result.is_err() {
+        // Keep it for the next flush (route leave, logout) rather than drop
+        // a change the user just made.
+        enqueue_in(queue, blob);
+    }
+    result
+}
+
+/// Publish a blob now instead of waiting out the debounce — for a change
+/// the user just made explicitly (a terms acceptance, a Save button).
+///
+/// On a publish failure the snapshot is put back, so the next flush retries
+/// it, and the error is returned to the caller.
+pub async fn publish_now<B: PrefsBlob>(blob: B) -> Result<(), String> {
+    publish_now_with(B::queue(), blob, |blob| Box::pin(publish(blob))).await
+}
+
 // ─── Flush (for route-leave + logout) ───────────────────────────────────
 
 /// Flush any pending save of one blob immediately (bypassing the debounce).
@@ -310,6 +345,44 @@ mod tests {
         assert!(!in_flight(q));
         assert!(take_from(q).is_none());
         assert!(enqueue_in(q, 3), "the next session starts clean");
+    }
+
+    /// An explicit save replaces an older waiting snapshot, publishes at
+    /// once, reports its own failure — and keeps the snapshot for the next
+    /// flush instead of dropping a change the user just made.
+    #[tokio::test]
+    async fn publish_now_replaces_what_waits_and_keeps_a_failed_snapshot() {
+        let q = fresh_queue();
+        assert!(enqueue_in(q, 1), "an older snapshot is waiting");
+
+        let result = publish_now_with(q, 2, |blob| {
+            Box::pin(async move { Err::<(), String>(format!("signer dismissed for {blob}")) })
+        })
+        .await;
+        assert_eq!(
+            result,
+            Err("signer dismissed for 2".to_string()),
+            "its own failure is reported to the caller"
+        );
+        assert_eq!(
+            pending(q),
+            Some(2),
+            "the newer snapshot replaced the older one, and survives the failure"
+        );
+        assert!(!in_flight(q), "nothing owns the queue meanwhile");
+
+        // A successful publish sees the snapshot it was given, and leaves
+        // nothing behind.
+        let result = publish_now_with(q, 3, |blob| {
+            Box::pin(async move {
+                assert_eq!(*blob, 3);
+                Ok(())
+            })
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(pending(q), None, "published: nothing left");
+        assert!(!in_flight(q));
     }
 
     #[test]

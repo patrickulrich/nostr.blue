@@ -21,7 +21,7 @@ use super::utils::normalize_mint_url;
 use crate::stores::{auth_store, cashu_cdk_bridge, nostr_client};
 use dioxus::prelude::*;
 use rand::RngCore;
-use nostr::prelude::{Event, EventBuilder, Filter, Kind, PublicKey, SecretKey, Tag, Url};
+use nostr::prelude::{Event, Filter, Kind, PublicKey, SecretKey, Url};
 /// The NIP-60 wallet event payload: `[["privkey", hex], ["mint", url]…]`,
 /// plus an optional `["seed", hex]` — the 64-byte seed the local wallet
 /// database is encrypted with.
@@ -221,31 +221,51 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
     );
     Ok(())
 }
-/// Check if user has accepted Cashu wallet terms (NIP-78)
-/// Returns true if the terms agreement event exists, false otherwise.
+/// Check whether the user has accepted the Cashu wallet terms.
 ///
-/// Gated on `wait_for_user_relays` so the kind 30078 fetch hits the user's
-/// NIP-65 outbox relays. When no event is found AND user relays haven't been
-/// applied yet (e.g. NIP-46 login lag), returns an error rather than baking
-/// in `false` (which would force a re-prompt). A per-pubkey localStorage
-/// cache provides instant availability on restart.
+/// Three sources, in order of authority
+/// (`user_prefs::migration::resolve_terms_acceptance`): the per-pubkey
+/// localStorage cache; the main preference blob (`cashu_terms_accepted`),
+/// whose load is waited for — answering before it settles is how a user who
+/// accepted on another device got prompted again; and, only when the blob
+/// did not settle it, the standalone `nostr.blue/cashu/terms` event, which
+/// is no longer written.
 pub async fn check_terms_accepted() -> Result<bool, String> {
-    log::info!("Checking Cashu wallet terms acceptance (NIP-78)...");
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-
-    // Instant-UI: read from per-pubkey localStorage cache first.
     let cache_key = format!("cashu_terms_accepted/{pubkey_str}");
-    if let Ok(cached) = crate::platform::storage::get::<bool>(&cache_key) {
-        log::debug!("check_terms_accepted: using cached value: {cached}");
-        *TERMS_ACCEPTED.write() = Some(cached);
+    // Instant UI: whatever the cache knows is on the signal before the
+    // first await, so a restart does not show the spinner.
+    let cached = crate::platform::storage::get::<bool>(&cache_key);
+    if let Ok(known) = cached.clone() {
+        *TERMS_ACCEPTED.write() = Some(known);
     }
+    let accepted = crate::stores::user_prefs::migration::resolve_terms_acceptance(
+        cached.unwrap_or(false),
+        // The blob's answer, as `UserPrefsBlob::apply` recorded it.
+        || *TERMS_ACCEPTED.peek() == Some(true),
+        read_legacy_acceptance(&pubkey_str),
+    )
+    .await?;
+    if accepted {
+        *TERMS_ACCEPTED.write() = Some(true);
+    } else {
+        // Not over an acceptance that landed meanwhile (the blob may have
+        // settled while the legacy event was being read).
+        let mut signal = TERMS_ACCEPTED.write();
+        if *signal != Some(true) {
+            *signal = Some(false);
+        }
+    }
+    // Persist so a restart does not re-prompt before the check completes.
+    let _ = crate::platform::storage::set(&cache_key, &accepted);
+    Ok(accepted)
+}
 
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
+/// The migration fallback: the standalone `nostr.blue/cashu/terms` event,
+/// for an account whose acceptance predates the blob carrying it.
+async fn read_legacy_acceptance(pubkey_str: &str) -> Result<bool, String> {
+    let pubkey = PublicKey::parse(pubkey_str).map_err(|e| format!("Invalid pubkey: {e}"))?;
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let filter = Filter::new()
         .author(pubkey)
         .kind(Kind::from(30078))
@@ -255,57 +275,49 @@ pub async fn check_terms_accepted() -> Result<bool, String> {
     // fetching, so we query the right relays (not the bootstrap set).
     crate::stores::relay::wait_for_user_relays(
         std::time::Duration::from_secs(5),
-        "cashu::check_terms_accepted",
+        "cashu::read_legacy_acceptance",
     )
     .await;
     nostr_client::ensure_relays_ready(&client).await;
-    match crate::stores::nostr_client::fetch_with_client(
+    let generation = auth_store::session_generation();
+    let events = crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
         crate::stores::nostr_client::FetchProfile::Ui,
     )
-    .await
-    {
-        Ok(events) => {
-            let accepted = !events.is_empty();
-            log::info!(
-                "Terms acceptance check: {}",
-                if accepted { "accepted" } else { "not accepted" }
-            );
-            *TERMS_ACCEPTED.write() = Some(accepted);
-            // Persist to per-pubkey cache so a restart doesn't re-prompt
-            // before the relay fetch completes.
-            let _ = crate::platform::storage::set(&cache_key, &accepted);
-            Ok(accepted)
-        }
-        Err(e) => {
-            log::warn!("Failed to check terms acceptance: {}", e);
-            Err(format!("Failed to check terms: {}", e))
-        }
+    .await?;
+    if !auth_store::session_current(generation) {
+        return Err("the session changed while the terms were being read".to_string());
     }
+    // The record is the user's only if their key signed it.
+    Ok(events.iter().any(|event| event.verify().is_ok()))
 }
-/// Accept Cashu wallet terms by publishing a NIP-78 event
+
+/// Record the user's acceptance of the wallet terms.
+///
+/// The acceptance is local at once — the signal and the per-pubkey cache —
+/// and is synced by the main preference blob, which is published now rather
+/// than after the debounce.
+///
+/// A failed publish (a dismissed signer prompt, no relay) is logged and
+/// leaves the snapshot queued for the next flush; it does not undo a
+/// decision the user just made, and this device is not asked again.
 pub async fn accept_terms() -> Result<(), String> {
-    log::info!("Accepting Cashu wallet terms (NIP-78)...");
     if !auth_store::is_authenticated() {
         return Err("Not authenticated".to_string());
     }
-    let now = crate::platform::timestamp::now_secs();
-    let content = serde_json::json!({ "accepted_at" : now, "version" : 1 }).to_string();
-    let builder = EventBuilder::new(Kind::from(30078), content).tag(Tag::identifier(TERMS_D_TAG));
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to publish terms acceptance: {}", e))?;
-    crate::stores::publish_queue::enqueue_and_await(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await
-    .map_err(|e| format!("Failed to publish terms acceptance: {}", e))?;
-    log::info!("Terms acceptance published to relays");
+    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     *TERMS_ACCEPTED.write() = Some(true);
+    let _ = crate::platform::storage::set(
+        &format!("cashu_terms_accepted/{pubkey_str}"),
+        &true,
+    );
+    if let Err(e) = crate::stores::user_prefs::sidecar::publish_main_now().await {
+        log::warn!(
+            "accept_terms: the main blob was not published ({e}); \
+             the acceptance stays queued for the next flush"
+        );
+    }
     Ok(())
 }
 /// Initialize wallet by fetching from relays
@@ -337,6 +349,14 @@ pub async fn init_wallet() -> Result<(), String> {
         log::warn!("Failed to load pending events: {}", e);
     }
     let pending_wallet_event = latest_pending_wallet_snapshot_event();
+    // Gate: ensure the user's NIP-65 outbox relays are in the pool before
+    // fetching, so we query the right relays (not the bootstrap set) — the
+    // gate the terms check already had.
+    crate::stores::relay::wait_for_user_relays(
+        std::time::Duration::from_secs(5),
+        "cashu::init_wallet",
+    )
+    .await;
     nostr_client::ensure_relays_ready(&client).await;
     match crate::stores::nostr_client::fetch_with_client(
         &client,
@@ -346,7 +366,10 @@ pub async fn init_wallet() -> Result<(), String> {
     .await
     {
         Ok(events) => {
-            let relay_wallet_event = events.into_iter().next();
+            // More than one wallet snapshot may exist (kind 17375 is a
+            // regular event): the newest is the one to load, whatever order
+            // the relays answered in.
+            let relay_wallet_event = events.into_iter().max_by_key(|event| event.created_at);
             match (pending_wallet_event.as_ref(), relay_wallet_event.as_ref()) {
                 (Some(pending), Some(relay)) => {
                     let (primary, primary_label, fallback, fallback_label) =

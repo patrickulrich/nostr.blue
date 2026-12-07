@@ -194,7 +194,7 @@ pub async fn load_preferred_reactions() {
         .identifier(REACTIONS_D_TAG)
         .limit(1);
     if let Ok(db_events) = client.database().query(filter.clone()).await {
-        if let Some(event) = db_events.into_iter().next() {
+        if let Some(event) = db_events.into_iter().max_by_key(|event| event.created_at) {
             log::info!("Found reactions preference in local database: {}", event.id);
             if let Ok(data) = serde_json::from_str::<ReactionsData>(&event.content) {
                 if !data.reactions.is_empty() {
@@ -211,6 +211,13 @@ pub async fn load_preferred_reactions() {
             }
         }
     }
+    // Gate: ensure the user's NIP-65 outbox relays are in the pool before
+    // fetching, so we query the right relays (not the bootstrap set).
+    crate::stores::relay::wait_for_user_relays(
+        std::time::Duration::from_secs(5),
+        "reactions_store::load_preferred_reactions",
+    )
+    .await;
     let fetched = crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,
@@ -311,13 +318,17 @@ pub async fn save_preferred_reactions(reactions: Vec<PreferredReaction>) -> Resu
         })?;
     crate::stores::publish_queue::enqueue(
         event,
-        crate::stores::publish_queue::types::QueueEventType::Reaction,
+        // A kind-30078 preferences record, not a kind-7 reaction: labelled
+        // `Reaction`, a failed save toasted "Reaction failed to publish".
+        crate::stores::publish_queue::types::QueueEventType::Other("reactions".to_string()),
         None,
         std::collections::HashMap::new(),
     ).await;
     log::info!("Reactions preferences saved");
     cache_reactions(&data);
     *PREFERRED_REACTIONS.write() = reactions;
+    // The signal first, then the unified-blob snapshot that reads it.
+    crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
     *REACTIONS_STATE.write() = Nip78LoadState::Loaded;
     Ok(())
 }

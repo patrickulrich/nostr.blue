@@ -100,6 +100,18 @@ pub async fn enqueue_mostro_from_signals() {
     enqueue_from_signals::<MostroPrefsBlob>().await
 }
 
+/// Publish the main blob (`nostr.blue/prefs`) now, snapshotted from the
+/// current GlobalSignals — for a change that must not wait out the debounce.
+/// See [`save::publish_now`] for the failure behavior.
+pub async fn publish_main_now() -> Result<(), String> {
+    save::publish_now(UserPrefsBlob::snapshot()).await
+}
+
+/// [`publish_main_now`] for the Mostro blob (`nostr.blue/p2p`).
+pub async fn publish_mostro_now() -> Result<(), String> {
+    save::publish_now(MostroPrefsBlob::snapshot()).await
+}
+
 /// Debounce + publish drain loop for one blob.
 ///
 /// Drains until the queue is empty (which resets `in_flight`, allowing the
