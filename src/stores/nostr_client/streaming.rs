@@ -300,7 +300,8 @@ where
     // in-stream Err items in 0.45 and don't need this retry.)
     let mut stream = None;
     for attempt in 1..=2 {
-        // READ-capability filter (mirrors user_prefs/fetch.rs): DISCOVERY-only
+        // READ-capability filter (the quorum-EOSE fetches rely on the same
+        // rule): DISCOVERY-only
         // indexer relays are connected pool members but never serve
         // subscribe/stream REQs — the SDK's targeted stream resolves purely
         // by URL, so this filter is the sole gate.

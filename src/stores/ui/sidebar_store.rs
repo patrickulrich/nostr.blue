@@ -544,7 +544,7 @@ pub async fn load_sidebar_preferences() {
             }
         }
     }
-    match crate::stores::user_prefs::fetch::fetch_newest_with_quorum(
+    match crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,
         Duration::from_secs(6),

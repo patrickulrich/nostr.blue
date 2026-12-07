@@ -1157,7 +1157,7 @@ pub async fn fetch_user_servers() -> Result<Vec<String>, String> {
         }
     }
     nostr_client::ensure_relays_ready(&client).await;
-    match crate::stores::user_prefs::fetch::fetch_newest_with_quorum(
+    match crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,
         Duration::from_secs(6),

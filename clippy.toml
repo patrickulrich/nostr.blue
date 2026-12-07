@@ -14,28 +14,28 @@
 #   [x] fetch_events   — ACTIVATED: every inline site now goes through
 #                        nostr_client::fetch / fetch_with_client /
 #                        fetch_event_by_id
-#   [ ] subscribe      — 13 sites in 12 files:
-#                        stores/user_prefs/fetch.rs:60, stores/ndb/worker.rs:210,
+#   [ ] subscribe      — 11 sites in 10 files:
+#                        stores/ndb/worker.rs:210,
 #                        stores/mostro/client.rs:1450,1708,
 #                        stores/mostro/restore.rs:1193,
 #                        stores/cashu/payment_request.rs:536,
 #                        stores/cashu/nutzap.rs:700,
 #                        services/search/profile_search.rs:304,
 #                        routes/mostro/create_order.rs:341, routes/home/mod.rs:3044,
-#                        hooks/use_group_subscription.rs:151, hooks/use_feed.rs:420,
+#                        hooks/use_feed.rs:420,
 #                        feeds/outbox.rs:396; plus the wrappers that need the
 #                        module allow: stores/subscription_manager.rs:41,70,100,
 #                        133,358,371 and hooks/use_relay_subscription.rs:25,27
 #   [ ] stream_events  — 4 sites in 1 file: services/search/content_search.rs:
 #                        181,188,281,287
-#   [ ] notifications  — 9 sites in 9 files: stores/user_prefs/fetch.rs:56,
+#   [ ] notifications  — 7 sites in 7 files:
 #                        stores/mostro/restore.rs:1218,
 #                        stores/cashu/payment_request.rs:540,
 #                        stores/cashu/nutzap.rs:714,
 #                        services/search/profile_search.rs:298,
 #                        services/aggregation/streaming.rs:381,
-#                        routes/mostro/create_order.rs:320, routes/home/mod.rs:2868,
-#                        hooks/use_group_subscription.rs:45; plus the wrappers
+#                        routes/mostro/create_order.rs:320, routes/home/mod.rs:2868;
+#                        plus the wrappers
 #                        that need the module allow:
 #                        stores/subscription_manager.rs:555,
 #                        stores/notification_dispatcher.rs:177,350,

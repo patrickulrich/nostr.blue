@@ -110,6 +110,7 @@ pub use fetching::{
     fetch_events_from_connected_relays_background,
     fetch_events_from_connected_relays_background_with_client, fetch_events_from_relays,
     fetch_events_quorum, fetch_metadata_from_indexers, fetch_metadata_targeted,
+    fetch_newest_with_quorum,
     fetch_page_per_relay, fetch_profile_events_db, fetch_profile_events_from_relays,
     fetch_profile_events_from_relays_direct, fetch_profile_events_targeted,
     fetch_radio_events, fetch_radio_events_multi, fetch_nest_events, fetch_topic_events,

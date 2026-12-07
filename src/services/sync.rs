@@ -334,7 +334,8 @@ async fn run_sync_target(
 async fn resolve_sync_relays(client: &Arc<Client>) -> Result<Vec<RelayUrl>, String> {
     relay::ensure_relays_ready(client).await;
     let relays = client.relays().await;
-    // READ-flag filter (mirrors user_prefs/fetch.rs): DISCOVERY-only indexer
+    // READ-flag filter (the quorum-EOSE fetches rely on the same rule):
+    // DISCOVERY-only indexer
     // relays are connected pool members but never serve subscribe/sync —
     // including them sends negentropy traffic to relays that can't answer.
     let connected_urls: Vec<RelayUrl> = relays

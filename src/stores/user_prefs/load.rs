@@ -22,7 +22,7 @@ use crate::stores::user_prefs::apply::{check_and_lock, mark_applied, mark_failed
 use crate::stores::user_prefs::blob::UserPrefsBlob;
 use crate::stores::user_prefs::mostro_blob::MostroPrefsBlob;
 use super::{
-    encrypt, fetch, LAST_PUBLISHED_EVENT_ID, LAST_PUBLISHED_MOSTRO_EVENT_ID, MOSTRO_PREFS_D_TAG,
+    encrypt, LAST_PUBLISHED_EVENT_ID, LAST_PUBLISHED_MOSTRO_EVENT_ID, MOSTRO_PREFS_D_TAG,
     MOSTRO_PREFS_EVENT_ID, MOSTRO_PREFS_LOAD_STATE, PREFS_CACHE_PREFIX, MOSTRO_PREFS_CACHE_PREFIX,
     USER_PREFS_EVENT_ID, USER_PREFS_STATE, PREFS_D_TAG,
 };
@@ -77,7 +77,7 @@ pub async fn load_user_prefs() -> Result<Option<UserPrefsBlob>, String> {
         .limit(1);
 
     let event =
-        match fetch::fetch_newest_with_quorum(&client, filter, Duration::from_secs(10)).await {
+        match crate::stores::nostr_client::fetch_newest_with_quorum(&client, filter, Duration::from_secs(10)).await {
             Ok(Some(e)) => e,
             Ok(None) => {
                 // Unified blob not found on relays — legacy loaders handle this.
@@ -281,7 +281,7 @@ pub async fn load_mostro_prefs() -> Result<Option<MostroPrefsBlob>, String> {
         .limit(1);
 
     let event =
-        match fetch::fetch_newest_with_quorum(&client, filter, Duration::from_secs(10)).await {
+        match crate::stores::nostr_client::fetch_newest_with_quorum(&client, filter, Duration::from_secs(10)).await {
             Ok(Some(_e)) if !crate::stores::auth_store::session_current(generation) => {
                 log::info!("load_mostro_prefs: session changed during fetch, not applying");
                 return Ok(None);

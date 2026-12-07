@@ -5,6 +5,9 @@
 //! - Direct relay fetch (bypassing cache)
 //! - Outbox routing (NIP-65 gossip)
 //! - Connected-only fetch (fast, bypasses gossip discovery)
+//! - Quorum-EOSE fetches: everything that matches ([`fetch_events_quorum`])
+//!   or the newest version of one replaceable event
+//!   ([`fetch_newest_with_quorum`]) — two exit policies, one cancellation guard
 use super::signals::NOSTR_CLIENT;
 use crate::stores::relay;
 use dioxus::prelude::ReadableExt;
@@ -81,8 +84,10 @@ pub async fn fetch_events_quorum(
 /// caller is cancelled at any of them (Dioxus task drop on unmount, resource
 /// re-run, `select!` loser), the `client.unsubscribe` on the normal path
 /// never runs and the REQ stays open on every relay it reached. The guard
-/// disarms on normal completion; otherwise its `Drop` spawns the CLOSE
-/// (the same pattern as `user_prefs::fetch::UnsubscribeOnDrop`).
+/// disarms on normal completion; otherwise its `Drop` spawns the CLOSE.
+///
+/// Both quorum-EOSE collectors use this one guard: it used to exist twice,
+/// once per collector.
 struct UnsubscribeOnDrop {
     client: Option<Client>,
     sub_id: SubscriptionId,
@@ -99,6 +104,12 @@ impl UnsubscribeOnDrop {
     /// The owner closed the REQ itself; do nothing on drop.
     fn disarm(&mut self) {
         self.client = None;
+    }
+
+    /// Whether a drop would still send the CLOSE.
+    #[cfg(test)]
+    fn armed(&self) -> bool {
+        self.client.is_some()
     }
 }
 
@@ -209,8 +220,9 @@ pub async fn fetch_events_quorum_multi(
     // nobody to answer it); don't park until the deadline.
     if !quorum_reachable(target, 0) {
         log::debug!("fetch_events_quorum: REQ reached no relay, returning empty");
-        guard.disarm();
+        // CLOSE first, disarm after: cancelled mid-await, the guard still fires.
         let _ = client.unsubscribe(&sub_id).await;
+        guard.disarm();
         return Ok(Vec::new());
     }
     let start = now_ms();
@@ -387,9 +399,211 @@ pub async fn fetch_events_quorum_multi(
         }
         Ok(events)
     };
-    guard.disarm();
+    // CLOSE first, disarm after: cancelled mid-await, the guard still fires.
     let _ = client.unsubscribe(&sub_id).await;
+    guard.disarm();
     result
+}
+
+// ─── Newest replaceable event (liveness quorum + min-collect floor) ─────
+//
+// The other quorum-EOSE shape. [`fetch_events_quorum_multi`] answers "give
+// me everything that matches" and may stop at the first event once its
+// floor has elapsed. This one answers "give me the newest version of one
+// replaceable event" — a preference blob, a settings record — where the
+// cost of stopping early is different in kind: a relay that still holds the
+// newest version has not answered, the older version from a faster relay is
+// returned as the truth, and the next save overwrites the newer event with
+// state derived from the older one. So it never breaks on an event, only on
+// answers, and it keeps the newest version it saw.
+
+/// Minimum time the fetch keeps collecting before a quorum may end it.
+///
+/// The quorum alone is `max(3, 30%)` of the relays the REQ reached, and
+/// three fast relays that hold nothing EOSE within milliseconds — ending the
+/// fetch before the relay that actually stores the event has answered, which
+/// then reads as "nothing on relays" and lets the next save overwrite the
+/// remote event. The floor gives slower relays a chance; a relay that
+/// already answered is never waited for again (see [`newest_quorum_reached`]).
+const NEWEST_MIN_COLLECT_WINDOW: Duration = Duration::from_millis(800);
+
+/// Fewest relays that must EOSE before the quorum exit is considered.
+const NEWEST_MIN_EOSE_RELAYS: usize = 3;
+
+/// The SDK notification stream (`Client::notifications()`).
+type NotificationStream =
+    std::pin::Pin<Box<dyn futures::Stream<Item = nostr_sdk::client::ClientNotification> + Send>>;
+
+/// One-shot fetch: subscribe, collect events + EOSE, early-exit on quorum,
+/// return the newest event (by `created_at`).
+///
+/// The notification stream is created BEFORE subscribing (the SDK only
+/// delivers messages received after the stream exists), and the
+/// subscription is closed on every exit path — including the future being
+/// dropped mid-flight — via [`UnsubscribeOnDrop`].
+pub async fn fetch_newest_with_quorum(
+    client: &Client,
+    filter: Filter,
+    timeout: Duration,
+) -> std::result::Result<Option<nostr::event::Event>, String> {
+    // Listen first: anything a relay sends before this stream exists is
+    // dropped by the SDK's broadcast channel, and a fast relay can answer
+    // within the same tick as the subscribe.
+    let notifications: NotificationStream = client.notifications();
+
+    // Subscribe (no auto-close — the lifecycle is managed here).
+    let sub_output = client
+        .subscribe(filter)
+        .await
+        .map_err(|e| format!("subscribe: {e}"))?;
+    let sub_id = sub_output.value;
+    // From here on the REQ exists on the pool: every exit path must close it.
+    let mut guard = UnsubscribeOnDrop::new(client, sub_id.clone());
+    // Denominator for the quorum: the relays the REQ was actually handed
+    // to. `client.subscribe()` resolves per relay — connected READ relays
+    // (or the gossip outbox breakdown) succeed, disconnected / write-only /
+    // DISCOVERY-only members fail — so this is exact, unlike counting pool
+    // members.
+    let reached = sub_output.success.len();
+    if reached == 0 {
+        log::debug!("fetch_newest_with_quorum: REQ reached no relay");
+        let _ = client.unsubscribe(&sub_id).await;
+        guard.disarm();
+        return Err("subscribe: no relay reached".to_string());
+    }
+
+    let result =
+        collect_newest_with_quorum(notifications, &sub_id, reached, timeout).await;
+    let _ = client.unsubscribe(&sub_id).await;
+    guard.disarm();
+    result
+}
+
+/// Quorum threshold for a REQ that reached `reached` relays: the unified
+/// realtime-liveness policy — `max(3, 30%)`, capped at `reached`.
+fn newest_quorum_threshold(reached: usize) -> usize {
+    super::eose::realtime_liveness_threshold(reached, reached)
+}
+
+/// Exit policy evaluated whenever a relay answers (EOSE or CLOSED).
+///
+/// * Every reached relay answered → done: there is nothing left to collect.
+/// * Otherwise the quorum (`max(threshold, NEWEST_MIN_EOSE_RELAYS)`) must be
+///   met AND [`NEWEST_MIN_COLLECT_WINDOW`] must have elapsed.
+fn newest_quorum_reached(eose_relays: usize, reached: usize, elapsed: Duration) -> bool {
+    if reached > 0 && eose_relays >= reached {
+        return true;
+    }
+    eose_relays >= newest_quorum_threshold(reached).max(NEWEST_MIN_EOSE_RELAYS)
+        && elapsed >= NEWEST_MIN_COLLECT_WINDOW
+}
+
+/// Keep the newest event (by `created_at`) seen for this subscription.
+fn keep_newest(best: &mut Option<nostr::event::Event>, event: nostr::event::Event) {
+    match best {
+        None => *best = Some(event),
+        Some(current) => {
+            if event.created_at > current.created_at {
+                *best = Some(event);
+            }
+        }
+    }
+}
+
+/// Collect events + EOSE for a subscription until quorum or timeout.
+async fn collect_newest_with_quorum(
+    mut notifications: NotificationStream,
+    sub_id: &SubscriptionId,
+    reached: usize,
+    timeout: Duration,
+) -> std::result::Result<Option<nostr::event::Event>, String> {
+    use futures::StreamExt;
+    use nostr::message::relay::RelayMessage;
+
+    let mut best: Option<nostr::event::Event> = None;
+    // Dedup per relay: a relay that sends EOSE (or duplicate EOSE/CLOSED
+    // frames) is counted once.
+    let mut answered: std::collections::HashSet<RelayUrl> = std::collections::HashSet::new();
+    let threshold = newest_quorum_threshold(reached);
+    // A monotonic clock: the min-collect window is a duration, and a wall
+    // clock can be adjusted underneath it.
+    let started = instant::Instant::now();
+
+    let deadline = crate::platform::timer::sleep(timeout);
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut deadline => {
+                log::debug!(
+                    "fetch_newest_with_quorum: timeout (answered={}/{reached}, threshold={threshold})",
+                    answered.len()
+                );
+                break;
+            }
+            recv_result = notifications.next() => {
+                match recv_result {
+                    Some(nostr_sdk::client::ClientNotification::Event {
+                        subscription_id,
+                        event,
+                        ..
+                    }) if subscription_id == *sub_id => {
+                        keep_newest(&mut best, *event);
+                    }
+                    Some(nostr_sdk::client::ClientNotification::Message { relay_url, message }) => {
+                        match message.as_ref() {
+                            // The SDK only emits `ClientNotification::Event`
+                            // the FIRST time an event is seen; events already
+                            // persisted (a blob from a previous load) surface
+                            // ONLY as raw `Message(Event)` — consume them here
+                            // or cached blobs are silently missed.
+                            RelayMessage::Event { subscription_id, event }
+                                if subscription_id.as_ref() == sub_id =>
+                            {
+                                keep_newest(&mut best, (**event).clone());
+                            }
+                            RelayMessage::EndOfStoredEvents(id) if id.as_ref() == sub_id => {
+                                if answered.insert(relay_url)
+                                    && newest_quorum_reached(
+                                        answered.len(),
+                                        reached,
+                                        started.elapsed(),
+                                    )
+                                {
+                                    log::debug!(
+                                        "fetch_newest_with_quorum: quorum reached \
+                                         (answered={}/{reached}, threshold={threshold}, {}ms)",
+                                        answered.len(),
+                                        started.elapsed().as_millis()
+                                    );
+                                    break;
+                                }
+                            }
+                            // A relay that refuses the REQ never EOSEs; count
+                            // it as answered so it does not hold the fetch.
+                            RelayMessage::Closed { subscription_id, .. }
+                                if subscription_id.as_ref() == sub_id
+                                    && answered.insert(relay_url)
+                                    && newest_quorum_reached(
+                                        answered.len(),
+                                        reached,
+                                        started.elapsed(),
+                                    ) =>
+                            {
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(nostr_sdk::client::ClientNotification::Shutdown) => break,
+                    // Stream ended (client shut down / dropped).
+                    None => break,
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    Ok(best)
 }
 
 /// Millisecond clock for fetch windows. `instant::Instant` panics on
@@ -2013,7 +2227,7 @@ mod tests {
     // wasm-bindgen imports. Runs under the desktop/mobile test targets.
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "web")))]
     mod quorum_termination_mock {
-        use super::super::fetch_events_quorum_multi;
+        use super::super::{fetch_events_quorum_multi, fetch_newest_with_quorum};
         use nostr::filter::Filter;
         use nostr_sdk::client::Client;
         use nostr_sdk::local_relay::{
@@ -2185,6 +2399,197 @@ mod tests {
                 "REQ still open after the fetch future was dropped: {:?}",
                 relay_handle.subscriptions().await
             );
+        }
+
+        /// A preference-blob load cancelled mid-flight (a route unmount) is
+        /// dropped the same way; its REQ must not stay open either.
+        #[tokio::test]
+        async fn dropping_the_newest_fetch_closes_the_req() {
+            let relay = LocalRelay::builder().query_policy(NeverAnswers).build();
+            relay.run().await.unwrap();
+            let url = relay.url().await;
+            let client = Client::default();
+            client.add_relay(url.clone()).and_connect().await.unwrap();
+            let relay_handle = client.relays().await.get(&url).cloned().unwrap();
+
+            let fetch_client = client.clone();
+            let fetch = tokio::spawn(async move {
+                fetch_newest_with_quorum(
+                    &fetch_client,
+                    Filter::new().kind(nostr::event::Kind::Custom(30078)),
+                    Duration::from_secs(30),
+                )
+                .await
+            });
+            assert!(
+                wait_subscriptions(&relay_handle, |n| n == 1).await,
+                "subscription was never registered"
+            );
+            fetch.abort();
+            assert!(fetch.await.is_err(), "task was cancelled");
+            assert!(
+                wait_subscriptions(&relay_handle, |n| n == 0).await,
+                "REQ still open after the newest fetch was dropped: {:?}",
+                relay_handle.subscriptions().await
+            );
+        }
+
+        /// Two relays, two versions of one addressable event: one relay still
+        /// holds an older version (it missed the replacement). The fetch must
+        /// answer the newer `created_at`, whichever relay answered first —
+        /// returning the stale one would let the next save overwrite the
+        /// newer event with state derived from the older one.
+        #[tokio::test]
+        async fn newest_fetch_answers_the_newest_version_across_relays() {
+            use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+            use nostr::types::time::Timestamp;
+            use nostr_sdk::prelude::Keys;
+
+            let stale = LocalRelay::builder().build();
+            let fresh = LocalRelay::builder().build();
+            stale.run().await.unwrap();
+            fresh.run().await.unwrap();
+            let stale_url = stale.url().await;
+            let fresh_url = fresh.url().await;
+            let client = Client::default();
+            client
+                .add_relay(stale_url.clone())
+                .and_connect()
+                .await
+                .unwrap();
+            client
+                .add_relay(fresh_url.clone())
+                .and_connect()
+                .await
+                .unwrap();
+
+            let keys = Keys::generate();
+            let version = |content: &str, created_at: u64| {
+                // An addressable event is only valid with its `d` tag: a
+                // relay rejects one without it.
+                EventBuilder::new(Kind::Custom(30078), content)
+                    .tags([Tag::identifier("nostr.blue/test")])
+                    .custom_created_at(Timestamp::from(created_at))
+                    .finalize(&keys)
+                    .unwrap()
+            };
+            let older = version("older", 1_700_000_000);
+            let newer = version("newer", 1_700_000_100);
+            // Only the stale relay ever saw the older version, and only the
+            // fresh relay the replacement (an addressable event replaces the
+            // older version on a relay that sees both).
+            for (event, url) in [(&older, &stale_url), (&newer, &fresh_url)] {
+                let sent = client.send_event(event).to(vec![url.clone()]).await.unwrap();
+                assert_eq!(sent.success.len(), 1, "the relay must accept the fixture event");
+            }
+
+            let filter = Filter::new()
+                .author(keys.public_key())
+                .kind(Kind::Custom(30078))
+                .identifier("nostr.blue/test")
+                .limit(1);
+            let got = fetch_newest_with_quorum(&client, filter, Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert_eq!(
+                got.as_ref().map(|e| e.content.as_str()),
+                Some("newer"),
+                "the newest version must win across relays"
+            );
+            // Every reached relay answered (two of two): both REQs are closed.
+            for url in [&stale_url, &fresh_url] {
+                let handle = client.relays().await.get(url).cloned().unwrap();
+                assert_eq!(handle.subscriptions().await.len(), 0, "REQ closed on {url}");
+            }
+        }
+    }
+
+    // ---- Newest replaceable event: exit policy (pure helpers) ----
+
+    mod newest_replaceable {
+        use super::super::{newest_quorum_reached, newest_quorum_threshold,
+                           NEWEST_MIN_COLLECT_WINDOW};
+        use std::time::Duration;
+
+        const AT_FLOOR: Duration = NEWEST_MIN_COLLECT_WINDOW;
+        const BEFORE_FLOOR: Duration = Duration::from_millis(100);
+
+        #[test]
+        fn three_fast_empty_relays_do_not_end_the_fetch() {
+            // 10 relays reached, threshold 3. Three EOSE within 100 ms must NOT
+            // end the fetch (the relay holding the newest version may still
+            // answer)...
+            assert!(!newest_quorum_reached(3, 10, BEFORE_FLOOR));
+            // ...but the same quorum does once the min-collect window elapsed.
+            assert!(newest_quorum_reached(3, 10, AT_FLOOR));
+        }
+
+        #[test]
+        fn every_relay_answering_ends_immediately() {
+            // Nothing left to wait for — the floor does not apply.
+            assert!(newest_quorum_reached(10, 10, BEFORE_FLOOR));
+            assert!(newest_quorum_reached(1, 1, Duration::ZERO));
+        }
+
+        #[test]
+        fn quorum_below_the_floor_never_ends_even_after_the_window() {
+            // 2 of 10 answered after 5s: below the floor of
+            // NEWEST_MIN_EOSE_RELAYS.
+            assert!(!newest_quorum_reached(2, 10, Duration::from_secs(5)));
+            // Two relays reached, one answered: the policy threshold would
+            // be 2, and the floor keeps a single relay from ever being a
+            // quorum.
+            assert!(!newest_quorum_reached(1, 2, Duration::from_secs(5)));
+        }
+
+        #[test]
+        fn zero_reached_never_quorums() {
+            assert!(!newest_quorum_reached(0, 0, Duration::from_secs(5)));
+        }
+
+        #[test]
+        fn threshold_follows_the_unified_liveness_policy() {
+            assert_eq!(newest_quorum_threshold(10), 3);
+            assert_eq!(newest_quorum_threshold(100), 30);
+            assert_eq!(newest_quorum_threshold(2), 2);
+            assert_eq!(newest_quorum_threshold(1), 1);
+        }
+
+        /// The two collectors deliberately disagree: a first event must not
+        /// end a newest-version fetch on its own.
+        #[test]
+        fn an_event_does_not_short_circuit_the_newest_fetch() {
+            // `quorum_break` (the everything-fetch) stops at the first event
+            // once floored; the newest-version policy has no event arm at all.
+            use super::super::{quorum_break, NEWEST_MIN_EOSE_RELAYS};
+            assert!(quorum_break(3, 10, 3, true, true, 0));
+            let _ = NEWEST_MIN_EOSE_RELAYS;
+            // Same shape for the newest fetch: 3 of 10 answered inside the
+            // window → keep collecting, whatever has arrived.
+            assert!(!newest_quorum_reached(3, 10, BEFORE_FLOOR));
+        }
+    }
+
+    // ---- The one cancellation guard both collectors share ----
+
+    mod unsubscribe_guard {
+        use super::super::UnsubscribeOnDrop;
+        use nostr_sdk::client::Client;
+        use nostr_sdk::prelude::SubscriptionId;
+
+        #[test]
+        fn is_armed_until_the_owner_disarms_it() {
+            // Only the armed state is observable without a relay (an armed
+            // drop schedules a CLOSE via `spawn_detached`); what matters is
+            // that the happy-path `disarm` leaves nothing for `drop` to do,
+            // and that a guard starts armed.
+            let client = Client::new();
+            let guard = UnsubscribeOnDrop::new(&client, SubscriptionId::new("probe"));
+            assert!(guard.armed());
+            let mut guard = guard;
+            guard.disarm();
+            assert!(!guard.armed());
+            drop(guard); // disarmed: nothing scheduled
         }
     }
 

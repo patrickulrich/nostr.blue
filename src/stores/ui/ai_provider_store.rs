@@ -391,7 +391,7 @@ pub async fn sync_provider_state_from_relays() {
         .kind(Kind::from(APP_DATA_KIND))
         .identifier(CREDENTIALS_D_TAG)
         .limit(1);
-    let event = match crate::stores::user_prefs::fetch::fetch_newest_with_quorum(
+    let event = match crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,
         std::time::Duration::from_secs(6),

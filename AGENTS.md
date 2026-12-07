@@ -471,7 +471,7 @@ User preferences are consolidated into two encrypted blobs (kind 30078):
 - Live sync: `user_prefs::sidecar::start_subscriptions()` — persistent subscriptions on both d-tags for cross-device realtime sync. Self-published events are skipped via `LAST_PUBLISHED_EVENT_ID` to prevent phantom-decrypt prompts on NIP-07/46/55.
 - Cleanup: `stop_subscriptions()` + `flush_all()` called from `logout()`.
 
-**Quorum-EOSE fetch** (`stores/user_prefs/fetch.rs`): replaces the old `client.fetch_events(filter, timeout)` (which waits for ALL relays) with a manual subscribe + EOSE-count + early-exit using `feeds/realtime.rs::eose_threshold` (`max(3, 30%)`).
+**Quorum-EOSE fetch** (`nostr_client::fetch_newest_with_quorum`, in `stores/nostr_client/fetching.rs`): replaces the old `client.fetch_events(filter, timeout)` (which waits for ALL relays) with a manual subscribe + EOSE-count + early-exit using `nostr_client::eose::realtime_liveness_threshold` (`max(3, 30%)`, floor of 3 relays) behind an 800 ms min-collect window. It answers the newest version of one replaceable event; `nostr_client::fetch_events_quorum` is the everything-that-matches shape. Both live in the sanctioned fetch module — call them, never re-roll the collector.
 
 ## Protocol documentation
 

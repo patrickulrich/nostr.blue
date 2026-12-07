@@ -197,7 +197,7 @@ pub async fn fetch_and_merge_from_nip78() {
         .identifier("notifications_checked_at")
         .limit(1);
     nostr_client::ensure_relays_ready(&client).await;
-    match crate::stores::user_prefs::fetch::fetch_newest_with_quorum(
+    match crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,
         std::time::Duration::from_secs(6),
