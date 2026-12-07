@@ -231,7 +231,9 @@ impl IcsDateTime {
     pub fn to_event_time(&self) -> EventTime {
         match self {
             IcsDateTime::Date(d) => {
-                if d.len() == 8 {
+                // A basic-format ICS date is eight ASCII digits; anything
+                // else is passed through rather than sliced at raw offsets.
+                if d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()) {
                     let formatted = format!("{}-{}-{}", &d[0..4], &d[4..6], &d[6..8]);
                     EventTime::Date(formatted)
                 } else {
@@ -353,10 +355,12 @@ fn parse_ics_datetime(value: &str, params: &str) -> Option<IcsDateTime> {
     let tzid = params
         .split(';')
         .find(|p| p.to_uppercase().starts_with("TZID="))
-        .map(|p| p[5..].trim_matches('"').to_string());
+        .map(|p| p.get(5..).unwrap_or("").trim_matches('"').to_string());
     if is_date_only {
         if value.len() >= 8 {
-            return Some(IcsDateTime::Date(value[..8].to_string()));
+            return Some(IcsDateTime::Date(
+                crate::utils::format::safe_slice(value, 8).to_string(),
+            ));
         }
     } else if value.ends_with('Z') {
         if let Some(ts) = parse_ics_utc_datetime(value) {

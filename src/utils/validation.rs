@@ -323,67 +323,99 @@ pub fn is_public_media_url(input: &str) -> bool {
     is_public_host(&url)
 }
 
-/// The host rules behind [`validate_blossom_server_url`] and
-/// [`is_public_media_url`]: rejects loopback, unspecified, private,
-/// shared-address (CGNAT) and link-local hosts of both families, including
-/// IPv4-mapped IPv6 addresses. Hostnames are checked by their literal
-/// prefix; numeric hosts by address.
+/// The canonical host rules behind [`validate_blossom_server_url`],
+/// [`is_public_media_url`], [`crate::utils::relay::is_public_relay_url`] and
+/// the outbound-request helpers (LNURL callbacks): rejects loopback,
+/// unspecified, private, shared-address (CGNAT), link-local, benchmarking,
+/// documentation (TEST-NET), multicast, reserved and broadcast hosts of both
+/// families — including IPv4-mapped IPv6 addresses — and the `localhost`,
+/// `*.localhost` and `*.local` names.
 ///
-/// Crate-visible so outbound-request helpers (LNURL callbacks) can apply the
-/// same rules to remote-controlled URLs instead of hand-rolled blocklists.
+/// This is the union of the two blocklists that used to live here and in
+/// `utils::relay.rs`: each had ranges the other lacked (the relay list had no
+/// IPv4-mapped IPv6 rule; this one had no TEST-NET, benchmarking, multicast or
+/// `.local` rule), so a URL could pass one check and fail the other. A single
+/// trailing dot is ignored for the name rules (`localhost.` names the same
+/// host as `localhost`). Hostnames are checked by their literal prefix;
+/// numeric hosts by address.
+///
+/// Crate-visible so outbound-request helpers can apply the same rules to
+/// remote-controlled URLs instead of hand-rolled blocklists.
 pub(crate) fn is_public_host(url: &url::Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host_lower = host.to_lowercase();
-    if host_lower == "localhost"
-        || host_lower.starts_with("127.")
-        || host_lower == "0.0.0.0"
-        || host_lower.starts_with("10.")
-        || host_lower.starts_with("192.168.")
-        || host_lower.starts_with("169.254.")
+    match url.host() {
+        Some(url::Host::Domain(domain)) => is_public_hostname(domain),
+        Some(url::Host::Ipv4(addr)) => is_public_ipv4(&addr),
+        Some(url::Host::Ipv6(addr)) => match addr.to_ipv4_mapped() {
+            Some(v4) => is_public_ipv4(&v4),
+            None => is_public_ipv6(&addr),
+        },
+        None => false,
+    }
+}
+
+/// Loopback by name or by address of either family (IPv4-mapped included).
+/// The one classification the "plain http is fine locally" rules need, so
+/// they do not hand-roll a host list.
+///
+/// Gated with its only caller (the Cashu mint modal): the `playstore`
+/// feature set compiles neither.
+#[cfg(feature = "cashu")]
+pub fn is_loopback_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            domain.strip_suffix('.').unwrap_or(domain).eq_ignore_ascii_case("localhost")
+        }
+        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(url::Host::Ipv6(addr)) => {
+            addr.is_loopback() || addr.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        None => false,
+    }
+}
+
+/// The name rules of both former blocklists. Numeric-looking hosts reach
+/// [`is_public_ipv4`] instead: the URL parser has already turned every
+/// dotted, abbreviated or hexadecimal IPv4 form into an address.
+fn is_public_hostname(domain: &str) -> bool {
+    let domain = domain.strip_suffix('.').unwrap_or(domain).to_ascii_lowercase();
+    !(domain == "localhost"
+        || domain == "0.0.0.0"
+        || domain.ends_with(".localhost")
+        || domain.ends_with(".local")
+        || domain.starts_with("127.")
+        || domain.starts_with("10.")
+        || domain.starts_with("192.168.")
+        || domain.starts_with("169.254."))
+}
+
+/// Public unicast IPv4: everything except the unspecified, loopback, RFC 1918
+/// private, link-local, shared (100.64.0.0/10), benchmarking (198.18.0.0/15)
+/// and documentation (TEST-NET) ranges, and the reserved/multicast/broadcast
+/// block (224.0.0.0 and above).
+fn is_public_ipv4(addr: &std::net::Ipv4Addr) -> bool {
+    if addr.is_unspecified()
+        || addr.is_loopback()
+        || addr.is_private()
+        || addr.is_link_local()
+        || addr.is_documentation()
     {
         return false;
     }
-    if let Some(url::Host::Ipv4(addr)) = url.host() {
-        let octets = addr.octets();
-        if addr.is_loopback() || addr.is_unspecified() {
-            return false;
-        }
-        if octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31 {
-            return false;
-        }
-        if octets[0] == 100 && (octets[1] & 0xc0) == 64 {
-            return false;
-        }
+    let o = addr.octets();
+    !(o[0] == 100 && (o[1] & 0xc0) == 64
+        || o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        || o[0] >= 224)
+}
+
+/// Public unicast IPv6: everything except loopback, the unspecified address,
+/// unique-local (fc00::/7), link-local (fe80::/10) and multicast (ff00::/8).
+/// IPv4-mapped addresses are classified by their embedded IPv4 address.
+fn is_public_ipv6(addr: &std::net::Ipv6Addr) -> bool {
+    if addr.is_loopback() || addr.is_unspecified() {
+        return false;
     }
-    if let Some(url::Host::Ipv6(addr)) = url.host() {
-        if addr.is_loopback() || addr.is_unspecified() {
-            return false;
-        }
-        let segments = addr.segments();
-        if (segments[0] & 0xffc0) == 0xfe80 {
-            return false;
-        }
-        if (segments[0] & 0xfe00) == 0xfc00 {
-            return false;
-        }
-        if segments[0] == 0 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0
-            && segments[4] == 0 && segments[5] == 0xffff
-        {
-            let v4_octets = (segments[6] as u32 >> 8, segments[6] as u32 & 0xff, segments[7] as u32 >> 8, segments[7] as u32 & 0xff);
-            if v4_octets.0 == 127 || v4_octets.0 == 10
-                || (v4_octets.0 == 172 && v4_octets.1 >= 16 && v4_octets.1 <= 31)
-                || (v4_octets.0 == 192 && v4_octets.1 == 168)
-                || (v4_octets.0 == 0 && v4_octets.1 == 0 && v4_octets.2 == 0 && v4_octets.3 == 0)
-                || (v4_octets.0 == 169 && v4_octets.1 == 254)
-                || (v4_octets.0 == 100 && (v4_octets.1 & 0xc0) == 64)
-            {
-                return false;
-            }
-        }
-    }
-    true
+    let s = addr.segments();
+    !((s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xff00) == 0xff00)
 }
 
 static CSS_DIMENSION_PATTERN: Lazy<Regex> = Lazy::new(|| {
@@ -583,6 +615,90 @@ mod tests {
             validate_blossom_server_url("https://0.0.0.0"),
             Err("Private/local addresses not allowed".to_string())
         );
+    }
+
+    #[test]
+    fn host_rules_are_the_union_of_both_former_blocklists() {
+        let public = |url: &str| url::Url::parse(url).is_ok_and(|u| is_public_host(&u));
+
+        // Ranges only the relay list had: now enforced for media, blossom and
+        // callback URLs too.
+        for url in [
+            "https://192.0.2.1",
+            "https://198.51.100.1",
+            "https://203.0.113.1",
+            "https://198.18.0.1",
+            "https://198.19.255.255",
+            "https://224.0.0.1",
+            "https://240.0.0.1",
+            "https://255.255.255.255",
+            "https://[ff02::1]",
+            "https://db.localhost",
+            "https://printer.local",
+            "https://localhost.",
+        ] {
+            assert!(!public(url), "{url} must be rejected");
+            assert!(!is_public_media_url(url), "{url} must be rejected as a media URL");
+        }
+
+        // The rule only this file had: now enforced for relay URLs too, over
+        // the full IPv4 list.
+        for url in [
+            "https://[::ffff:127.0.0.1]",
+            "https://[::ffff:10.0.0.1]",
+            "https://[::ffff:192.0.2.1]",
+            "https://[::ffff:198.18.0.1]",
+            "https://[::ffff:224.0.0.1]",
+        ] {
+            assert!(!public(url), "{url} must be rejected");
+            assert!(
+                !crate::utils::relay::is_public_relay_url(url),
+                "{url} must be rejected as a relay URL"
+            );
+        }
+
+        // Still public: ordinary names and addresses, and a public IPv4
+        // address in mapped form.
+        for url in [
+            "https://example.com",
+            "https://example.com.",
+            "https://93.184.216.34",
+            "https://[2606:4700::6810:84e5]",
+            "https://[::ffff:93.184.216.34]",
+            "https://198.20.0.1",
+            "https://100.128.0.1",
+        ] {
+            assert!(public(url), "{url} must be public");
+            assert!(
+                crate::utils::relay::is_public_relay_url(url),
+                "{url} must be a public relay URL"
+            );
+        }
+        // A URL without a host, or unparseable, is not public.
+        assert!(!public("mailto:someone@example.com"));
+        assert!(!crate::utils::relay::is_public_relay_url("not a url"));
+    }
+
+    #[cfg(feature = "cashu")]
+    #[test]
+    fn loopback_host_covers_both_address_families_and_mapped_forms() {
+        let loopback = |url: &str| url::Url::parse(url).is_ok_and(|u| is_loopback_host(&u));
+        for url in [
+            "http://localhost:11434",
+            "http://LOCALHOST.:11434",
+            "http://127.0.0.1:3338",
+            "http://[::1]:3338",
+            "http://[::ffff:127.0.0.1]:3338",
+        ] {
+            assert!(loopback(url), "{url} is loopback");
+        }
+        for url in [
+            "http://10.0.0.1:3338",
+            "http://example.com",
+            "http://[2606:4700::6810:84e5]",
+        ] {
+            assert!(!loopback(url), "{url} is not loopback");
+        }
     }
 
     #[test]

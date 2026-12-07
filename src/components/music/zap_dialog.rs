@@ -106,6 +106,9 @@ pub fn MusicZapDialog() -> Element {
     let mut comment = use_signal(String::new);
     let mut zap_visibility = use_signal(|| ZapVisibility::Public);
     let mut invoice = use_signal(|| None::<String>);
+    // The amount in whole sats the stored invoice was validated for at
+    // generation; re-checked at the WebLN pay site.
+    let mut invoice_sats = use_signal(|| None::<u64>);
     let mut is_generating = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
     let mut qr_code_url = use_signal(|| None::<String>);
@@ -148,19 +151,22 @@ pub fn MusicZapDialog() -> Element {
         is_generating.set(true);
         error_msg.set(None);
         invoice.set(None);
+        invoice_sats.set(None);
         qr_code_url.set(None);
         v4v_statuses.set(Vec::new());
         v4v_splits.set(Vec::new());
         spawn(async move {
             enum InvoiceResult {
-                Invoice(String, String),
+                /// The invoice, its QR code, and the amount in sats it was
+                /// validated for at generation.
+                Invoice(String, String, u64),
                 V4vDirectPaid,
             }
             let result = match track_source {
                 TrackSource::Wavlake { .. } => {
                     generate_wavlake_lnurl_invoice(&track_id, amount_value, &comment_value)
                         .await
-                        .map(|(inv, qr)| InvoiceResult::Invoice(inv, qr))
+                        .map(|(inv, qr)| InvoiceResult::Invoice(inv, qr, amount_value))
                 }
                 TrackSource::Nostr {
                     ref pubkey,
@@ -176,7 +182,7 @@ pub fn MusicZapDialog() -> Element {
                         visibility,
                     )
                     .await
-                    .map(|(inv, qr)| InvoiceResult::Invoice(inv, qr))
+                    .map(|(inv, qr)| InvoiceResult::Invoice(inv, qr, amount_value))
                 }
                 TrackSource::NostrPodcast {
                     ref pubkey,
@@ -201,7 +207,7 @@ pub fn MusicZapDialog() -> Element {
                         visibility,
                     )
                     .await
-                    .map(|(inv, qr)| InvoiceResult::Invoice(inv, qr))
+                    .map(|(inv, qr)| InvoiceResult::Invoice(inv, qr, amount_value))
                 }
                 TrackSource::RssPodcast { .. } => {
                     if let Some(ref value_block) = track_value_block {
@@ -220,7 +226,7 @@ pub fn MusicZapDialog() -> Element {
                         } else {
                             generate_v4v_single_invoice(value_block, amount_value, &comment_value)
                                 .await
-                                .map(|(inv, qr)| InvoiceResult::Invoice(inv, qr))
+                                .map(|(inv, qr, sats)| InvoiceResult::Invoice(inv, qr, sats))
                         }
                     } else {
                         Err(
@@ -246,7 +252,7 @@ pub fn MusicZapDialog() -> Element {
                         } else {
                             generate_v4v_single_invoice(value_block, amount_value, &comment_value)
                                 .await
-                                .map(|(inv, qr)| InvoiceResult::Invoice(inv, qr))
+                                .map(|(inv, qr, sats)| InvoiceResult::Invoice(inv, qr, sats))
                         }
                     } else {
                         Err(
@@ -269,7 +275,7 @@ pub fn MusicZapDialog() -> Element {
                         visibility,
                     )
                     .await
-                    .map(|(inv, qr)| InvoiceResult::Invoice(inv, qr))
+                    .map(|(inv, qr)| InvoiceResult::Invoice(inv, qr, amount_value))
                 }
                 TrackSource::Bible { .. } => {
                     Err("Bible audio does not support zapping.".to_string())
@@ -279,9 +285,10 @@ pub fn MusicZapDialog() -> Element {
                 }
             };
             match result {
-                Ok(InvoiceResult::Invoice(inv, qr)) => {
+                Ok(InvoiceResult::Invoice(inv, qr, sats)) => {
                     log::info!("Invoice generated successfully");
                     invoice.set(Some(inv));
+                    invoice_sats.set(Some(sats));
                     qr_code_url.set(Some(qr));
                     is_generating.set(false);
                 }
@@ -304,6 +311,19 @@ pub fn MusicZapDialog() -> Element {
                 #[cfg(feature = "web")]
                 {
                     error_msg.set(None);
+                    // Re-check at the pay site, as the zap modal does: the
+                    // invoice may have been displayed for a while (expiry) and
+                    // is handed to a browser extension. An invoice with no
+                    // recorded amount fails closed.
+                    let expected_sats = invoice_sats.read().unwrap_or(0);
+                    let recheck = crate::utils::bolt11::InvoiceExpectation::for_sats(expected_sats)
+                        .and_then(|expected| {
+                            crate::utils::bolt11::validate_invoice(&inv, expected).map(|_| ())
+                        });
+                    if let Err(e) = recheck {
+                        error_msg.set(Some(format!("Invoice check failed: {}", e)));
+                        return;
+                    }
                     let webln = match js_sys::Reflect::get(&js_sys::global(), &"webln".into()) {
                         Ok(webln) if !webln.is_undefined() && !webln.is_null() => webln,
                         _ => {
@@ -366,6 +386,7 @@ pub fn MusicZapDialog() -> Element {
                                     log::info!("WebLN payment completed successfully");
                                     music_player::hide_zap_dialog();
                                     invoice.set(None);
+                                    invoice_sats.set(None);
                                     qr_code_url.set(None);
                                 }
                             }
@@ -766,6 +787,14 @@ async fn generate_wavlake_lnurl_invoice(
             redact_body(&response_text)
         )
     })?;
+    // The callback is remote input: before the invoice is displayed or paid it
+    // must be a mainnet, unexpired invoice for exactly the amount the user
+    // approved (see `utils::bolt11::validate_invoice`).
+    crate::utils::bolt11::validate_invoice(
+        &pr,
+        crate::utils::bolt11::InvoiceExpectation::for_sats(amount_sats)?,
+    )
+    .map_err(|e| format!("Invoice check failed: {}", e))?;
     let qr_code_url =
         generate_qr_code(&pr).map_err(|e| format!("Failed to generate QR code: {}", e))?;
     Ok((pr, qr_code_url))
@@ -954,7 +983,7 @@ async fn generate_v4v_single_invoice(
     value_block: &ValueBlock,
     amount_sats: u64,
     comment: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, u64), String> {
     if value_block.recipients.is_empty() {
         return Err("No payment recipients configured".to_string());
     }
@@ -1033,7 +1062,15 @@ async fn generate_v4v_single_invoice(
     let pr = invoice_response
         .pr
         .ok_or_else(|| "No invoice in response".to_string())?;
+    // The callback is remote input: before the invoice is displayed or paid it
+    // must be a mainnet, unexpired invoice for exactly the recipient's share
+    // the user approved (see `utils::bolt11::validate_invoice`).
+    crate::utils::bolt11::validate_invoice(
+        &pr,
+        crate::utils::bolt11::InvoiceExpectation::for_sats(recipient_share)?,
+    )
+    .map_err(|e| format!("Invoice check failed: {}", e))?;
     let qr_code_url =
         generate_qr_code(&pr).map_err(|e| format!("Failed to generate QR code: {}", e))?;
-    Ok((pr, qr_code_url))
+    Ok((pr, qr_code_url, recipient_share))
 }

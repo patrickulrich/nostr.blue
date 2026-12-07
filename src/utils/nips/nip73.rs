@@ -119,7 +119,17 @@ pub fn get_raw_identifier(content: &ExternalContentId) -> String {
 /// Truncate an ID for display (show first and last 4 characters)
 fn truncate_id(id: &str) -> String {
     if id.len() > 12 {
-        format!("{}...{}", &id[0..6], &id[id.len() - 4..])
+        // Byte offsets land on char boundaries whatever the ID contains.
+        let head = crate::utils::format::safe_slice(id, 6);
+        let tail: String = id
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        format!("{head}...{tail}")
     } else {
         id.to_string()
     }
@@ -131,7 +141,7 @@ fn shorten_url(url: &str) -> String {
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url);
     if without_protocol.len() > 40 {
-        format!("{}...", &without_protocol[0..37])
+        format!("{}...", crate::utils::format::safe_slice(without_protocol, 37))
     } else {
         without_protocol.to_string()
     }

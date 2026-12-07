@@ -154,7 +154,7 @@ pub fn ShopOrders() -> Element {
                                 div { class: "flex items-start justify-between mb-3",
                                     {
                                         let order_id_short = if order.order_id.len() > 8 {
-                                            format!("{}...", &order.order_id[..8])
+                                            format!("{}...", crate::utils::format::safe_slice(&order.order_id, 8))
                                         } else {
                                             order.order_id.clone()
                                         };

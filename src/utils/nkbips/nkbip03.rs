@@ -391,7 +391,7 @@ impl ResolvedCitation {
     fn extract_year(&self) -> Option<String> {
         self.published_on.as_ref().and_then(|date| {
             if date.len() >= 4 {
-                Some(date[..4].to_string())
+                Some(crate::utils::format::safe_slice(date, 4).to_string())
             } else {
                 None
             }
@@ -403,13 +403,14 @@ fn truncate_text(text: &str, max_len: usize) -> String {
     if text.len() <= max_len {
         text.to_string()
     } else {
-        format!("{}…", &text[..max_len - 1])
+        // `saturating_sub`: `max_len == 0` used to underflow here.
+        format!("{}…", crate::utils::format::safe_slice(text, max_len.saturating_sub(1)))
     }
 }
 /// Truncate identifier for display
 fn truncate_identifier(identifier: &str) -> String {
     if identifier.len() > 12 {
-        format!("{}…", &identifier[..12])
+        format!("{}…", crate::utils::format::safe_slice(identifier, 12))
     } else {
         identifier.to_string()
     }

@@ -101,6 +101,9 @@ pub fn parse_video_imeta_tags(event: &Event) -> Vec<VideoMeta> {
 }
 
 fn blurhash_js(hash: &str, width: u32, height: u32) -> String {
+    // The hash comes from the event's imeta tags (remote input): encode it as
+    // a JS string literal so it cannot break out of the script.
+    let hash = crate::platform::editor_dom::js_string_literal(hash);
     format!(
         r#"
         return (function() {{
@@ -120,18 +123,18 @@ fn blurhash_js(hash: &str, width: u32, height: u32) -> String {
             function sRGBToLinear(value) {{ var v = Math.max(0, Math.min(1, value)); return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }}
             function tosRGB(value) {{ var v = Math.max(0, Math.min(1, value)); return v <= 0.0031308 ? Math.round(v * 12.92 * 255 + 0.5) : Math.round((1.055 * Math.pow(v, 1.0 / 2.4) - 0.055) * 255 + 0.5); }}
             try {{
-                var size_flag = Base83.decode("{hash}"[0]);
+                var size_flag = Base83.decode({hash}[0]);
                 var num_y = Math.floor(size_flag / 9) + 1;
                 var num_x = (size_flag % 9) + 1;
-                var quant_max_value = Base83.decode("{hash}"[1]);
+                var quant_max_value = Base83.decode({hash}[1]);
                 var max_value = (quant_max_value + 1) / 166.0;
                 var colors = [];
                 for (var i = 0; i < num_x * num_y; i++) {{
                     if (i === 0) {{
-                        var value = Base83.decode("{hash}".substring(2, 6));
+                        var value = Base83.decode({hash}.substring(2, 6));
                         colors.push([sRGBToLinear((value >> 16) / 255.0), sRGBToLinear(((value >> 8) & 255) / 255.0), sRGBToLinear((value & 255) / 255.0)]);
                     }} else {{
-                        var value = Base83.decode("{hash}".substring(4 + i * 2, 6 + i * 2));
+                        var value = Base83.decode({hash}.substring(4 + i * 2, 6 + i * 2));
                         colors.push([
                             signPow((Math.floor(value / (19 * 19)) - 9.0) / 9.0, 2.0) * max_value,
                             signPow(((Math.floor(value / 19) % 19) - 9.0) / 9.0, 2.0) * max_value,
@@ -181,10 +184,12 @@ async fn eval_blurhash(hash: &str, width: u32, height: u32) -> Option<String> {
 }
 
 fn capture_frame_js(element_id: &str) -> String {
+    // The id is interpolated into a script: encode it as a JS string literal.
+    let element_id = crate::platform::editor_dom::js_string_literal(element_id);
     format!(
         r#"
         return (function() {{
-            var v = document.getElementById("{element_id}");
+            var v = document.getElementById({element_id});
             if (!v || !v.videoWidth) return null;
             try {{
                 var c = document.createElement('canvas');
@@ -393,7 +398,7 @@ pub fn VideoCard(event: Event) -> Element {
         first_video.url.clone()
     };
     let has_thumbnail = first_video.thumbnail.is_some();
-    let video_element_id = format!("vc-{}", &event_id[..8]);
+    let video_element_id = format!("vc-{}", crate::utils::format::safe_slice(&event_id, 8));
     let blurhash_str = first_video.blurhash.clone();
     let mut captured_poster: Signal<Option<String>> = use_signal(|| None);
     let video_element_id_for_capture = video_element_id.clone();

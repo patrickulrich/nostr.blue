@@ -32,11 +32,11 @@ pub fn CashuAddMintModal(
             ));
             return;
         }
-        let is_loopback_http = parsed_url.scheme() == "http"
-            && matches!(
-                parsed_url.host_str(),
-                Some("localhost") | Some("127.0.0.1") | Some("::1")
-            );
+        // Plain http is for loopback mints only; the canonical classification
+        // also recognizes `[::1]`, which the former `matches!` on the host
+        // string never did (it is serialized with brackets).
+        let is_loopback_http =
+            parsed_url.scheme() == "http" && crate::utils::validation::is_loopback_host(&parsed_url);
         if parsed_url.scheme() != "https" && !is_loopback_http {
             error_message.set(Some(
                 "URL must start with https:// (or http:// for localhost, 127.0.0.1, or ::1)"

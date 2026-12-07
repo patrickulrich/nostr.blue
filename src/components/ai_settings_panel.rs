@@ -7,7 +7,6 @@ use crate::stores::ai_provider_store::{
 };
 use dioxus::prelude::*;
 use regex::Regex;
-use std::net::IpAddr;
 use std::sync::LazyLock;
 use url::Url;
 
@@ -549,16 +548,12 @@ fn validate_provider_base_url(base_url: &str) -> Result<(), String> {
     }
     match parsed.scheme() {
         "https" => Ok(()),
-        "http" => {
-            let host = parsed
-                .host_str()
-                .ok_or_else(|| "Base URL must include a host".to_string())?;
-            if is_private_development_host(host) {
-                Ok(())
-            } else {
-                Err("Base URL must use https unless it targets localhost or a private development host".to_string())
-            }
-        }
+        // Plain http is accepted only for non-public hosts (localhost, RFC 1918,
+        // link-local, ...): the canonical host rules decide, not a local list.
+        "http" if !crate::utils::validation::is_public_host(&parsed) => Ok(()),
+        "http" => Err(
+            "Base URL must use https unless it targets localhost or a private development host".to_string(),
+        ),
         _ => Err("Base URL must be an absolute HTTP/HTTPS URL".to_string()),
     }
 }
@@ -576,23 +571,6 @@ fn sanitize_display_base_url(base_url: &str) -> String {
             .replace(base_url, "")
             .trim_end_matches('/')
             .to_string(),
-    }
-}
-
-fn is_private_development_host(host: &str) -> bool {
-    if matches!(host, "localhost" | "127.0.0.1" | "::1") {
-        return true;
-    }
-
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => {
-            let octets = ip.octets();
-            octets[0] == 10
-                || (octets[0] == 192 && octets[1] == 168)
-                || (octets[0] == 172 && (16..=31).contains(&octets[1]))
-        }
-        Ok(IpAddr::V6(ip)) => ip.is_loopback(),
-        Err(_) => false,
     }
 }
 

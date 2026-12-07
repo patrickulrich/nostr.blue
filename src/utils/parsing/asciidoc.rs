@@ -480,17 +480,19 @@ fn render_italic(content: &str) -> String {
         .replace_all(content, |caps: &regex::Captures| {
             let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
             let text = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let leading = if full.starts_with('_') {
-                ""
+            // The boundary characters are taken by char from the original
+            // match, so a multi-byte neighbor can never be split.
+            let leading: String = if full.starts_with('_') {
+                String::new()
             } else {
-                &full[..1]
+                full.chars().next().map(String::from).unwrap_or_default()
             };
-            let trailing = if full.ends_with('_') {
-                ""
+            let trailing: String = if full.ends_with('_') {
+                String::new()
             } else {
-                &full[full.len() - 1..]
+                full.chars().next_back().map(String::from).unwrap_or_default()
             };
-            format!("{}<em>{}</em>{}", leading, text, trailing)
+            format!("{leading}<em>{text}</em>{trailing}")
         })
         .to_string()
 }

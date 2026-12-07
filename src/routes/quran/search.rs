@@ -2,6 +2,7 @@
 //! Client-side search through cached ayahs + API search fallback
 use crate::services::quran_api::DEFAULT_TRANSLATION_EDITION;
 use crate::stores::quran_store::{cached_surah_count, search_cached_ayahs, QuranSearchResult};
+use crate::utils::text::find_match_byte_range;
 use dioxus::html::input_data::keyboard_types::Key;
 use dioxus::prelude::*;
 
@@ -161,7 +162,11 @@ fn SearchResultCard(result: QuranSearchResult, query: String) -> Element {
     } else {
         truncated
     };
-    let highlighted = highlight_match(&display_text, &query);
+    // The match range is computed on the original text, char by char, so a
+    // query whose lowercasing changes byte lengths (e.g. "İman") cannot
+    // misalign the offsets; the three parts render as text nodes, so no HTML
+    // string is built or injected.
+    let match_range = find_match_byte_range(&display_text, &query);
 
     rsx! {
         Link {
@@ -176,34 +181,21 @@ fn SearchResultCard(result: QuranSearchResult, query: String) -> Element {
                 span { "Ayah {result.ayah_in_surah}" }
             }
             div { class: "text-sm leading-relaxed",
-                dangerous_inner_html: "{highlighted}"
+                {
+                    match match_range {
+                        Some((start, end)) => rsx! {
+                            span { "{&display_text[..start]}" }
+                            mark { class: "bg-yellow-200 dark:bg-yellow-800 rounded px-0.5",
+                                "{&display_text[start..end]}"
+                            }
+                            span { "{&display_text[end..]}" }
+                        },
+                        None => rsx! {
+                            span { "{display_text}" }
+                        },
+                    }
+                }
             }
         }
     }
-}
-
-fn highlight_match(text: &str, query: &str) -> String {
-    if query.is_empty() {
-        return html_escape(text);
-    }
-    let query_lower = query.to_lowercase();
-    let text_lower = text.to_lowercase();
-    let mut result = String::new();
-    let mut last_end = 0;
-    if let Some(pos) = text_lower.find(&query_lower) {
-        result.push_str(&html_escape(&text[last_end..pos]));
-        result.push_str("<mark class=\"bg-yellow-200 dark:bg-yellow-800 rounded px-0.5\">");
-        result.push_str(&html_escape(&text[pos..pos + query.len()]));
-        result.push_str("</mark>");
-        last_end = pos + query.len();
-    }
-    result.push_str(&html_escape(&text[last_end..]));
-    result
-}
-
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }

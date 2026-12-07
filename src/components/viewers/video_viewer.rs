@@ -145,7 +145,7 @@ fn use_video_error_detection(video_id: &str) -> Signal<bool> {
             let script = format!(
                 r#"
                 return await new Promise((resolve) => {{
-                    const v = document.getElementById("{id}");
+                    const v = document.getElementById({id});
                     if (!v) {{ dioxus.send("ok"); resolve(); return; }}
                     let settled = false;
                     const settle = (val) => {{
@@ -165,6 +165,7 @@ fn use_video_error_detection(video_id: &str) -> Signal<bool> {
                     setTimeout(() => settle("ok"), 20000);
                 }});
                 "#,
+                id = crate::platform::editor_dom::js_string_literal(&id)
             );
             let mut eval = dioxus::document::eval(&script);
             if let Ok(outcome) = eval.recv::<String>().await {
@@ -832,7 +833,8 @@ fn VerticalVideoPlayer(
         let id = video_id_for_effect.clone();
         spawn(async move {
             let js = format!(
-                r#"(function() {{ var v = document.getElementById("{id}"); if (v) {{ v.muted = {muted}; }} }})()"#
+                r#"(function() {{ var v = document.getElementById({id}); if (v) {{ v.muted = {muted}; }} }})()"#,
+                id = crate::platform::editor_dom::js_string_literal(&id)
             );
             let _ = document::eval(&js).await;
         });

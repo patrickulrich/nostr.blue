@@ -2,8 +2,6 @@ use nostr_sdk::prelude::*;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use ::url::Url;
-/// Minimum length for npub identifiers to be considered valid for display
-const MIN_NPUB_LENGTH: usize = 16;
 /// Minimum length for naddr identifiers to be considered valid
 const MIN_NADDR_LENGTH: usize = 10;
 /// YouTube video IDs are exactly 11 characters
@@ -479,16 +477,6 @@ fn is_video_url(url: &str) -> bool {
         || path.ends_with(".3gp")
         || path.ends_with(".3gpp")
         || path.ends_with(".flv")
-}
-/// Extract profile name from mention string
-#[allow(dead_code)]
-pub fn extract_mention_name(mention: &str, _tags: &[Tag]) -> Option<String> {
-    if let Some(npub) = mention.strip_prefix("nostr:") {
-        if npub.len() > MIN_NPUB_LENGTH {
-            return Some(format!("@{}...{}", &npub[0..8], &npub[npub.len() - 4..]));
-        }
-    }
-    None
 }
 /// Extract tweet ID from Twitter/X URLs
 /// Supports: twitter.com/*/status/{id}, x.com/*/status/{id}, mobile.twitter.com/*/status/{id}
