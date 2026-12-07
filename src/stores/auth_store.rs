@@ -1563,26 +1563,12 @@ pub async fn logout() -> Result<(), String> {
     // the flush so a remote blob cannot land mid-flush, and before the
     // client is rebuilt without a signer. Idempotent.
     crate::stores::user_prefs::sidecar::stop_subscriptions().await;
-    crate::stores::audio::radio_favorites::reset();
-    // Stories are per account: the rail, and the view-receipt lists.
-    if let Some(pk) = get_pubkey() {
-        crate::stores::stories_store::receipts::clear(&pk);
-    }
-    crate::stores::stories_store::STORIES.with_mut(|groups| groups.clear());
-    crate::stores::stories_store::STORIES_LOADED.with_mut(|loaded| *loaded = false);
     // Flush any pending unified blob save before clearing auth state (also
     // resets the queues' in_flight flags), then drop anything that slipped
     // in behind the flush: it belongs to the account being logged out and
     // must not be published under the next account's key.
     crate::stores::user_prefs::sidecar::flush_all().await;
     crate::stores::user_prefs::save::discard_pending();
-    crate::stores::shop_store::clear_caches();
-    crate::stores::dms::clear_caches();
-    crate::stores::ui::search_results_cache::invalidate_all();
-    crate::stores::shop_store::reset_orders_loaded_flag();
-    spawn(async move {
-        crate::services::search_relays::invalidate_search_relay_cache().await;
-    });
     nostr_client::set_read_only()
         .await
         .map_err(|e| format!("Failed to set client to read-only during logout: {}", e))?;
@@ -1601,35 +1587,13 @@ pub async fn logout() -> Result<(), String> {
             .map_err(|e| format!("Failed to delete {} during logout: {}", label, e))?;
     }
     crate::stores::nwc_store::disconnect_nwc(false);
-    // Clear global NIP-78 preference caches so the next login doesn't briefly
-    // show the previous user's sidebar/reactions/settings. These keys are
-    // global (not per-account); proper per-account namespacing arrives with
-    // the unified prefs blob refactor (Phase 0).
-    // (The AI-provider credentials cache is cleared separately by the
-    // account-reset registry's async half —
-    // `ai_provider_store::clear_local_credentials` — which also reaches the
-    // web IndexedDB record this key-value delete never covered.)
-    for nip78_cache_key in [
-        "nostr_blue_settings",
-        "nostr_blue_sidebar_prefs",
-        "nostr_blue_reaction_prefs",
-        "nostr_blue_p2p_settings",
-        "nostr_blue_blossom_servers",
-    ] {
-        let _ = crate::platform::storage::delete(nip78_cache_key);
-    }
-    // Reset NIP-78 GlobalSignals to defaults so the UI doesn't flash stale
-    // data between logout and the next login's cache load.
-    *crate::stores::settings_store::SETTINGS.write() =
-        crate::stores::settings_store::AppSettings::default();
-    *crate::stores::settings_store::SETTINGS_STATE.write() =
-        crate::stores::ui::sidebar_store::Nip78LoadState::default();
-    *crate::stores::sidebar_store::SIDEBAR_STATE.write() =
-        crate::stores::ui::sidebar_store::Nip78LoadState::default();
-    *crate::stores::reactions_store::REACTIONS_STATE.write() =
-        crate::stores::ui::sidebar_store::Nip78LoadState::default();
-    *crate::stores::ui::p2p_settings::MOSTRO_SETTINGS_STATE.write() =
-        crate::stores::ui::sidebar_store::Nip78LoadState::default();
+    // The background trade/dispute monitor subscriptions must not outlive
+    // their owner (S8), and they must be gone before the account-state
+    // registry clears the Mostro stores below: a monitor callback still
+    // queued could otherwise repopulate them for the signed-out state.
+    // It is the one Mostro step that cannot live in the synchronous
+    // registry, because it awaits.
+    crate::stores::mostro::client::unregister_monitors().await;
     clear_auth();
     // Every account-scoped in-memory reset and the per-pubkey cache deletes,
     // in one place (`stores::account_reset`). Runs in this sync span — after
@@ -1646,18 +1610,9 @@ pub async fn logout() -> Result<(), String> {
     // preference-blob save or list decrypt could still prompt / sign with
     // the previous account.
     crate::stores::signer::clear_signer();
-    // S8: the background trade/dispute monitor subscriptions must not outlive
-    // their owner.
-    crate::stores::mostro::client::unregister_monitors().await;
-    crate::stores::mostro::reset_all();
-    // The registry's awaiting resets (the AI-provider credentials' IndexedDB
-    // delete on web).
+    // The registry's awaiting resets (the AI-provider credentials'
+    // IndexedDB delete on web, and the search-relay cache).
     crate::stores::account_reset::reset_all_account_state_async().await;
-    #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-    {
-        *GOOGLE_BACKUP_STATE.write() = crate::services::cloud_backup::GoogleBackupState::Idle;
-    }
-    *PASSWORD_PROMPT.write() = PasswordPromptState::default();
     Ok(())
 }
 /// Clear authentication state

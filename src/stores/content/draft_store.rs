@@ -144,6 +144,13 @@ pub struct LoadedDraft {
 pub static PRIVATE_RELAYS: GlobalSignal<Vec<String>> = Signal::global(Vec::new);
 /// Flag indicating if private relays have been loaded
 pub static PRIVATE_RELAYS_LOADED: GlobalSignal<bool> = Signal::global(|| false);
+
+/// Forget the cached private-relay list (logout): it belongs to the account
+/// and is re-read (kind 10013) on the next login.
+pub fn reset() {
+    *PRIVATE_RELAYS.write() = Vec::new();
+    *PRIVATE_RELAYS_LOADED.write() = false;
+}
 /// Fetch and decrypt Kind 10013 private relay list
 pub async fn get_private_relays() -> Result<Vec<String>, String> {
     if *PRIVATE_RELAYS_LOADED.read() {

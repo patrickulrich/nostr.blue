@@ -234,6 +234,13 @@ impl StoryGroup {
 pub static STORIES: GlobalSignal<Vec<StoryGroup>> = Signal::global(Vec::new);
 /// Whether at least one fetch has completed (successfully or not).
 pub static STORIES_LOADED: GlobalSignal<bool> = Signal::global(|| false);
+
+/// Reset the stories rail (logout): stories and view receipts are per
+/// account (the receipts are cleared by `receipts::clear`).
+pub fn reset() {
+    *STORIES.write() = Vec::new();
+    *STORIES_LOADED.write() = false;
+}
 /// Bumped once a minute so time-dependent UI (expiry) re-renders by itself.
 pub static STORIES_TICK: GlobalSignal<u64> = Signal::global(|| 0);
 

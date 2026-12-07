@@ -12,6 +12,12 @@ pub struct WebBookmarksStore {
 }
 pub static WEB_BOOKMARKS: GlobalSignal<Store<WebBookmarksStore>> =
     Signal::global(|| Store::new(WebBookmarksStore::default()));
+
+/// Reset the bookmarks store (logout): the kind-39701 list is re-fetched for
+/// the next account.
+pub fn reset() {
+    WEB_BOOKMARKS.read().data().write().clear();
+}
 /// Add a new web bookmark
 ///
 /// # Arguments

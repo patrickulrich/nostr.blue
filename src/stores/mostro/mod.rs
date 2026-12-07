@@ -165,25 +165,44 @@ pub use trade_store::{
     upsert as upsert_trade, Trade, TradeRole, TradeStatus, TRADES, TRADES_D_TAG, TRADES_VERSION,
 };
 
-pub fn reset_all() {
-    keys::reset();
-    node_config::reset();
-    trade_store::clear_all();
-    nip78::reset();
-    notification_store::reset();
-    chat_read_state::reset_all();
-    restore::reset();
-    *PENDING_CREATE_SUB.write() = None;
-    *TRADE_UNREAD.write() = 0;
-    crate::stores::social::p2p_store::clear_caches();
+/// The in-memory half of the Mostro reset, with the local node-config cache
+/// included. Pure state writes apart from the storage deletes the individual
+/// stores perform, no async — `stores::account_reset` calls it on logout, in
+/// the span after `clear_auth` and before the next `await`. The step that
+/// must be ordered *before* it (dropping the monitor subscriptions, so a
+/// still-queued monitor callback cannot repopulate the cleared stores) stays
+/// with the caller; see [`reset_mostro`].
+pub fn reset_mostro_state() {
+    reset_mostro_state_inner(true);
 }
 
-pub async fn reset_all_with_publish() -> Result<(), String> {
-    // The trade/dispute monitors hold dispatcher subscriptions bound to the
-    // node and session being reset; drop them so no stale session leaks.
+/// Reset the Mostro stores for the "Reset Mostro data" settings action.
+///
+/// The trade/dispute monitors hold dispatcher subscriptions bound to the node
+/// and session being reset, so they are dropped first. With
+/// `publish_node_config` a deletion request for the daemon configuration is
+/// published (and is the node-config reset); without it the local node-config
+/// cache is reset instead. Logout does not come through here — it needs the
+/// synchronous [`reset_mostro_state`] — but performs the same two steps in
+/// the same order: `client::unregister_monitors`, then the reset.
+pub async fn reset_mostro(publish_node_config: bool) -> Result<(), String> {
     client::unregister_monitors().await;
-    node_config::clear_config().await?;
+    if publish_node_config {
+        node_config::clear_config().await?;
+        reset_mostro_state_inner(false);
+    } else {
+        reset_mostro_state_inner(true);
+    }
+    Ok(())
+}
+
+/// Every Mostro signal and cache, in one list. `reset_node_config` is false
+/// only when a deletion request was published in its place.
+fn reset_mostro_state_inner(reset_node_config: bool) {
     keys::reset();
+    if reset_node_config {
+        node_config::reset();
+    }
     trade_store::clear_all();
     nip78::reset();
     notification_store::reset();
@@ -191,8 +210,10 @@ pub async fn reset_all_with_publish() -> Result<(), String> {
     restore::reset();
     *PENDING_CREATE_SUB.write() = None;
     *TRADE_UNREAD.write() = 0;
+    *MOSTRO_BACKGROUND_TOASTS.write() = Vec::new();
+    dispute_store::clear_all();
+    ratings::clear_ratings();
     crate::stores::social::p2p_store::clear_caches();
-    Ok(())
 }
 
 #[allow(dead_code)]

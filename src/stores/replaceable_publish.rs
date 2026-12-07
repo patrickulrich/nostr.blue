@@ -355,12 +355,22 @@ pub async fn reconcile_rebased_mutations() -> Vec<RebaseConflict> {
     let Some(client) = nostr_client::get_client() else {
         return Vec::new();
     };
-    let Some(pubkey) = current_pubkey() else {
+    let Some(current) = current_pubkey() else {
         return Vec::new();
     };
     let mut conflicts = Vec::new();
     for (key, added) in pending {
-        let Some((kind, d_tag)) = parse_event_key(&key) else {
+        // Only an entry this account recorded is checked. The key names the
+        // account that recorded it; comparing another account's tags against
+        // this account's event would report a false conflict and delete that
+        // account's pending check.
+        let RebaseEntry::Check {
+            pubkey,
+            kind,
+            d_tag,
+        } = classify_rebase_entry(&key, current)
+        else {
+            log::debug!("Dropping pending rebase check for {key}");
             REBASED_MUTATIONS
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -421,8 +431,9 @@ fn current_pubkey() -> Option<PublicKey> {
         .and_then(|hex| PublicKey::parse(&hex).ok())
 }
 
-/// Inverse of [`event_key`].
-fn parse_event_key(key: &str) -> Option<(Kind, Option<String>)> {
+/// Inverse of [`event_key`]: the account that owns the event, its kind and
+/// its `d` tag.
+fn parse_event_key(key: &str) -> Option<(PublicKey, Kind, Option<String>)> {
     let mut parts = key.splitn(3, ':');
     let pubkey = parts.next()?;
     let kind: u16 = parts.next()?.parse().ok()?;
@@ -431,9 +442,88 @@ fn parse_event_key(key: &str) -> Option<(Kind, Option<String>)> {
         return None;
     }
     Some((
+        PublicKey::from_hex(pubkey).ok()?,
         Kind::from(kind),
         (!d_tag.is_empty()).then(|| d_tag.to_string()),
     ))
+}
+
+/// What [`reconcile_rebased_mutations`] does with one pending entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RebaseEntry {
+    /// Compare against the newest remote version of this account's event.
+    Check {
+        pubkey: PublicKey,
+        kind: Kind,
+        d_tag: Option<String>,
+    },
+    /// Forget the entry: its key is unreadable, or another account recorded
+    /// it. An entry is never reinterpreted under the signed-in account.
+    Drop,
+}
+
+fn classify_rebase_entry(key: &str, current: PublicKey) -> RebaseEntry {
+    match parse_event_key(key) {
+        Some((pubkey, kind, d_tag)) if pubkey == current => RebaseEntry::Check { pubkey, kind, d_tag },
+        _ => RebaseEntry::Drop,
+    }
+}
+
+/// Reset the account-scoped bookkeeping: the rebased-mutation queue, the
+/// remembered published events (base resolution) and the per-event mutation
+/// locks. `stores::account_reset` calls it on logout, so one account's
+/// undelivered changes can neither be reconciled nor resolve a base under the
+/// next account.
+pub fn clear_account_state() {
+    *REBASED_MUTATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = HashMap::new();
+    *LAST_PUBLISHED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = HashMap::new();
+    *MUTATION_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = HashMap::new();
+}
+
+/// Hooks for the `account_reset` registry contract test: seed every map the
+/// reset clears, and report whether all are empty.
+#[cfg(test)]
+pub(crate) mod account_state_test_hooks {
+    use super::*;
+
+    pub(crate) fn seed() {
+        let keys = Keys::generate();
+        let key = event_key(&keys.public_key(), Kind::MuteList, None);
+        REBASED_MUTATIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key.clone(), vec!["t\u{1f}seed".to_string()]);
+        let event = EventBuilder::new(Kind::MuteList, "")
+            .finalize(&keys)
+            .expect("signs");
+        LAST_PUBLISHED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key.clone(), event);
+        MUTATION_LOCKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, Arc::new(tokio::sync::Mutex::new(())));
+    }
+
+    pub(crate) fn is_empty() -> bool {
+        let rebased = REBASED_MUTATIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let published = LAST_PUBLISHED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let locks = MUTATION_LOCKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rebased.is_empty() && published.is_empty() && locks.is_empty()
+    }
 }
 
 
@@ -694,13 +784,33 @@ mod tests {
         let pubkey = Keys::generate().public_key();
         assert_eq!(
             parse_event_key(&event_key(&pubkey, Kind::MuteList, None)),
-            Some((Kind::MuteList, None))
+            Some((pubkey, Kind::MuteList, None))
         );
         assert_eq!(
             parse_event_key(&event_key(&pubkey, Kind::Custom(30001), Some("bookmarks"))),
-            Some((Kind::Custom(30001), Some("bookmarks".to_string())))
+            Some((pubkey, Kind::Custom(30001), Some("bookmarks".to_string())))
         );
         assert_eq!(parse_event_key("not-a-key"), None);
+    }
+
+    #[test]
+    fn rebase_checks_are_scoped_to_the_account_that_recorded_them() {
+        let mine = Keys::generate().public_key();
+        let other = Keys::generate().public_key();
+        let own = event_key(&mine, Kind::MuteList, None);
+        assert_eq!(
+            classify_rebase_entry(&own, mine),
+            RebaseEntry::Check {
+                pubkey: mine,
+                kind: Kind::MuteList,
+                d_tag: None,
+            }
+        );
+        // An entry another account recorded is dropped, never reinterpreted
+        // under the signed-in account.
+        let foreign = event_key(&other, Kind::Custom(30001), Some("bookmarks"));
+        assert_eq!(classify_rebase_entry(&foreign, mine), RebaseEntry::Drop);
+        assert_eq!(classify_rebase_entry("not-a-key", mine), RebaseEntry::Drop);
     }
 
     #[test]

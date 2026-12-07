@@ -144,7 +144,6 @@ pub fn filter_for_daemon(daemon_pk: &str) -> Vec<Dispute> {
 }
 
 /// Clear all disputes (used on logout/daemon switch).
-#[allow(dead_code)]
 pub fn clear_all() {
     *DISPUTES.write() = Vec::new();
 }

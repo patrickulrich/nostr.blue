@@ -212,6 +212,45 @@ const GROUP_PINNED_CACHE: GlobalSignal<HashMap<String, Vec<String>>> =
 const GROUP_NOTES_CACHE: GlobalSignal<LruCache<String, GroupNote>> =
     GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(200).unwrap()));
 
+/// Reset the account-scoped group state (logout): the membership cache, the
+/// muted-groups list, the pinned-groups cache and the initialized flag, so the
+/// next account re-initializes instead of reading this account's lists. The
+/// group-content caches (admins, roles, notes, ...) are keyed by group and
+/// stay.
+pub fn reset_account_state() {
+    GROUP_MEMBERSHIP_CACHE.write().clear();
+    MUTED_GROUPS.write().clear();
+    GROUP_PINNED_CACHE.write().clear();
+    *GROUP_INITIALIZED.write() = false;
+}
+
+/// Hooks for the `account_reset` registry contract test: seed every signal
+/// the reset clears, and report whether all are back to their logged-out
+/// value.
+#[cfg(test)]
+pub(crate) mod account_reset_test_hooks {
+    use super::*;
+
+    pub(crate) fn seed() {
+        let group = "wss://groups.example'abc";
+        GROUP_MEMBERSHIP_CACHE
+            .write()
+            .insert(group.to_string(), GroupMembershipStatus::Member);
+        MUTED_GROUPS.write().insert(group.to_string());
+        GROUP_PINNED_CACHE
+            .write()
+            .insert(group.to_string(), vec!["note-id".to_string()]);
+        *GROUP_INITIALIZED.write() = true;
+    }
+
+    pub(crate) fn is_cleared() -> bool {
+        GROUP_MEMBERSHIP_CACHE.read().is_empty()
+            && MUTED_GROUPS.read().is_empty()
+            && GROUP_PINNED_CACHE.read().is_empty()
+            && !*GROUP_INITIALIZED.read()
+    }
+}
+
 pub fn encode_relay_url(url: &str) -> String {
     URL_SAFE_NO_PAD.encode(url.as_bytes())
 }

@@ -229,7 +229,6 @@ pub async fn accept_p2p_terms() -> Result<(), String> {
 }
 
 /// Reset the local cache and in-memory signals. Used when logging out.
-#[allow(dead_code)]
 pub fn reset() {
     let _ = storage::delete(CACHE_KEY_VERSION);
     *P2P_TERMS_ACCEPTED.write() = None;

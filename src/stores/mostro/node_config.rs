@@ -856,7 +856,6 @@ pub async fn clear_config() -> Result<(), String> {
 }
 
 /// Wipe the local cache and global signal. Used on logout.
-#[allow(dead_code)]
 pub fn reset() {
     clear_cache();
     let _ = storage::delete(CLEARED_SENTINEL_KEY);

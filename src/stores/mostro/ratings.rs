@@ -179,7 +179,6 @@ pub fn get_rating(pubkey_hex: &str) -> Option<Rating> {
 }
 
 /// Clear the ratings cache (e.g., on logout).
-#[allow(dead_code)]
 pub fn clear_ratings() {
     RATINGS.write().clear();
 }

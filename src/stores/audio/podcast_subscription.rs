@@ -82,6 +82,12 @@ pub struct PodcastSubscriptionState {
 pub static PODCAST_SUBS: GlobalStore<PodcastSubscriptionState> =
     Global::new(PodcastSubscriptionState::default);
 
+/// Reset the subscriptions store (logout): the kind-30003 list is re-fetched
+/// for the next account.
+pub fn reset() {
+    *PODCAST_SUBS.write() = PodcastSubscriptionState::default();
+}
+
 pub fn get_categories() -> Vec<PodcastCategory> {
     vec![
         PodcastCategory::new("Technology", "Coding, gadgets, and digital trends"),
