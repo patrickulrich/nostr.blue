@@ -103,36 +103,69 @@ pub fn data_dir() -> std::path::PathBuf {
 
 #[cfg(all(target_os = "android", feature = "mobile_platform"))]
 fn get_android_files_dir() -> Option<std::path::PathBuf> {
-    let ctx = ndk_context::android_context();
-    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
+    use crate::platform::android_jni::{app_context, get_jvm, jni_err, LOCAL_FRAME_CAPACITY};
+
+    let vm = get_jvm()?;
     let mut env = vm.attach_current_thread().ok()?;
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
+    let context = app_context();
 
-    // Call context.getFilesDir().getAbsolutePath() directly via JNI.
-    // Avoids find_class("dev/dioxus/main/MainActivity") which fails on native
-    // threads because they use the system classloader (no access to app classes).
-    let files_dir = env
-        .call_method(&context, "getFilesDir", "()Ljava/io/File;", &[])
-        .ok()?
-        .l()
-        .ok()?;
-    if files_dir.is_null() {
-        return None;
-    }
-
-    let abs_path = env
-        .call_method(&files_dir, "getAbsolutePath", "()Ljava/lang/String;", &[])
-        .ok()?
-        .l()
-        .ok()?;
-    if abs_path.is_null() {
-        return None;
-    }
-
-    let jstr = env.get_string((&abs_path).into()).ok()?;
-    Some(std::path::PathBuf::from(
-        jstr.to_string_lossy().into_owned(),
-    ))
+    // Call context.getFilesDir().getAbsolutePath() directly through JNI. No
+    // app-class lookup here: `find_class` uses the system classloader on
+    // native threads, which cannot see app classes. This can run before any
+    // other JNI call in the process, so it takes nothing for granted: one
+    // frame for the references it creates, and every failed call clears the
+    // exception it left pending (JNI on a thread with a pending exception is
+    // undefined) before degrading to `None`.
+    let path: Result<Option<std::path::PathBuf>, jni::errors::Error> = env.with_local_frame(
+        LOCAL_FRAME_CAPACITY,
+        |env| {
+            let files_dir = match env.call_method(&context, "getFilesDir", "()Ljava/io/File;", &[]) {
+                Ok(value) => match value.l() {
+                    Ok(dir) if !dir.is_null() => dir,
+                    Ok(_) => return Ok(None),
+                    Err(e) => {
+                        log::debug!("JNI: getFilesDir result: {}", jni_err(env, e));
+                        return Ok(None);
+                    }
+                },
+                Err(e) => {
+                    log::debug!("JNI: getFilesDir failed: {}", jni_err(env, e));
+                    return Ok(None);
+                }
+            };
+            let abs_path = match env.call_method(
+                &files_dir,
+                "getAbsolutePath",
+                "()Ljava/lang/String;",
+                &[],
+            ) {
+                Ok(value) => match value.l() {
+                    Ok(path) if !path.is_null() => path,
+                    Ok(_) => return Ok(None),
+                    Err(e) => {
+                        log::debug!("JNI: getAbsolutePath result: {}", jni_err(env, e));
+                        return Ok(None);
+                    }
+                },
+                Err(e) => {
+                    log::debug!("JNI: getAbsolutePath failed: {}", jni_err(env, e));
+                    return Ok(None);
+                }
+            };
+            match crate::platform::android_jni::read_optional_java_string(env, &abs_path) {
+                Ok(Some(path)) => Ok(Some(std::path::PathBuf::from(path))),
+                Ok(None) => Ok(None),
+                Err(e) => {
+                    log::debug!("JNI: reading the files dir path failed: {}", e);
+                    Ok(None)
+                }
+            }
+        },
+    );
+    path.unwrap_or_else(|e| {
+        log::debug!("JNI: files dir lookup frame failed: {}", jni_err(&env, e));
+        None
+    })
 }
 
 #[cfg(feature = "native")]

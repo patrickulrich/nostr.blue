@@ -12,13 +12,13 @@ use std::time::Duration;
 
 use instant::Instant;
 
-use jni::objects::{JClass, JObject, JString, JValue};
+use jni::objects::{JObject, JString, JValue};
 use nostr::event::{AsyncSignEvent, Event, Signature, UnsignedEvent};
 use nostr::key::{AsyncGetPublicKey, PublicKey};
 use nostr::nips::nip04::AsyncNip04;
 use nostr::nips::nip44::AsyncNip44;
 
-use super::mobile::clear_pending_exception;
+use super::android_jni::{clear_pending_exception, find_app_class};
 
 /// Local signer error (0.45 removed `nostr::signer::SignerError`).
 #[derive(Debug)]
@@ -57,12 +57,6 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(45);
 /// Class hosting the Kotlin side of the bridge; every JNI call below goes
 /// through one of its `@JvmStatic` methods.
 const MAIN_ACTIVITY_CLASS: &str = "dev.dioxus.main.MainActivity";
-
-/// Local references one bridge call may create (a class lookup, the
-/// context, one string per argument, the returned string). Every call runs
-/// inside a frame of this size, so references never pile up on a thread
-/// that stays attached to the VM.
-const LOCAL_FRAME_CAPACITY: i32 = 16;
 
 /// Intent extra carrying the per-operation nonce.
 const NONCE_INTENT_EXTRA: &str = "nb_nonce";
@@ -991,94 +985,6 @@ fn static_string_descriptor(string_arg_count: usize) -> String {
     )
 }
 
-/// Find an app class using the app classloader (works from native threads).
-///
-/// `env.find_class()` uses the system classloader on native threads, which
-/// can't see app classes. Instead, we get the app's ClassLoader from the
-/// Android context and use `loadClass()`.
-fn find_app_class<'a>(
-    env: &mut jni::JNIEnv<'a>,
-    context: &JObject<'a>,
-    class_name: &str,
-) -> Option<JClass<'a>> {
-    let context_class = match env.get_object_class(context) {
-        Ok(c) => c,
-        Err(e) => {
-            log::error!("NIP-55 JNI: get_object_class failed: {}", e);
-            clear_pending_exception(env);
-            return None;
-        }
-    };
-    let class_loader = match env.call_method(
-        &context_class,
-        "getClassLoader",
-        "()Ljava/lang/ClassLoader;",
-        &[],
-    ) {
-        Ok(v) => match v.l() {
-            Ok(l) => l,
-            Err(e) => {
-                log::error!("NIP-55 JNI: getClassLoader .l() failed: {}", e);
-                clear_pending_exception(env);
-                return None;
-            }
-        },
-        Err(e) => {
-            log::error!("NIP-55 JNI: getClassLoader call failed: {}", e);
-            clear_pending_exception(env);
-            return None;
-        }
-    };
-    let _ = env.delete_local_ref(context_class);
-
-    let j_name = match env.new_string(class_name) {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: new_string('{}') failed: {}",
-                class_name,
-                e
-            );
-            clear_pending_exception(env);
-            return None;
-        }
-    };
-    let loaded = match env.call_method(
-        &class_loader,
-        "loadClass",
-        "(Ljava/lang/String;)Ljava/lang/Class;",
-        &[JValue::Object(&j_name)],
-    ) {
-        Ok(v) => match v.l() {
-            Ok(l) => l,
-            Err(e) => {
-                log::error!(
-                    "NIP-55 JNI: loadClass .l() failed for '{}': {}",
-                    class_name,
-                    e
-                );
-                clear_pending_exception(env);
-                return None;
-            }
-        },
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: loadClass('{}') failed: {}",
-                class_name,
-                e
-            );
-            clear_pending_exception(env);
-            return None;
-        }
-    };
-    // The lookup is done with these two; free them so the frame only ever
-    // holds the class this returns.
-    let _ = env.delete_local_ref(class_loader);
-    let _ = env.delete_local_ref(j_name);
-
-    Some(loaded.into())
-}
-
 /// Attach the calling thread to the JVM for `body` and run it inside a
 /// local-reference frame sized for one bridge call.
 ///
@@ -1091,41 +997,13 @@ fn with_attached_env<T>(
     method: &str,
     body: impl for<'a> FnOnce(&mut jni::JNIEnv<'a>, &JObject<'a>) -> Option<T>,
 ) -> Option<T> {
-    let ctx = ndk_context::android_context();
-    let vm = match unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) } {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: JavaVM::from_raw failed in {}: {}",
-                method,
-                e
-            );
-            return None;
-        }
-    };
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(e) => {
-            log::error!(
-                "NIP-55 JNI: attach_current_thread failed in {}: {}",
-                method,
-                e
-            );
-            return None;
-        }
-    };
-
-    // SAFETY: the context handle from ndk-context is a global reference
-    // that lives for the whole process; it is only read, never deleted.
-    let context: JObject<'static> = unsafe { JObject::from_raw(ctx.context().cast()) };
-
-    let outcome: Result<Option<T>, jni::errors::Error> =
-        env.with_local_frame(LOCAL_FRAME_CAPACITY, |env| Ok(body(env, &context)));
-    outcome.unwrap_or_else(|e| {
-        log::error!("NIP-55 JNI: local frame failed in {}: {}", method, e);
-        clear_pending_exception(&env);
-        None
-    })
+    crate::platform::android_jni::with_attached_env(|env, context| Ok(body(env, context)))
+        .map_err(|e| {
+            log::error!("NIP-55 JNI: {}: {}", method, e);
+            e
+        })
+        .ok()
+        .flatten()
 }
 
 /// Create a Java string per argument. Never logs an argument: they carry

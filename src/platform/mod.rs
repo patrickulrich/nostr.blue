@@ -28,6 +28,9 @@ pub mod timestamp;
 pub use lightning::open_lightning_invoice;
 
 #[cfg(feature = "mobile_platform")]
+pub mod android_jni;
+
+#[cfg(feature = "mobile_platform")]
 pub mod android_signer;
 #[cfg(feature = "mobile_platform")]
 pub use android_signer::{IntentPollResult, Nip55Signer};

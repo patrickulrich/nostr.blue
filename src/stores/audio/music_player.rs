@@ -768,7 +768,11 @@ pub fn play_track(
     }
     log::info!("Playing track: {}", track.title);
     #[cfg(feature = "mobile_platform")]
-    if let Err(e) = android_media::set_queue(&state.playlist, state.current_index, true) {
+    if let Err(e) = android_media::set_queue(
+        &native_queue(&state.playlist),
+        state.current_index,
+        true,
+    ) {
         log::error!("Failed to start native Android playback queue: {}", e);
         state.playback_error = Some(format!("Android playback failed: {}", e));
     }
@@ -855,12 +859,40 @@ pub fn play_or_toggle_track(
     }
 }
 
+/// What the Android native player is told about each track: exactly the
+/// fields its Kotlin parser reads (see `NativeQueueItem`). The platform layer
+/// takes this instead of the player's own track type, so it does not depend
+/// on the store.
+#[cfg(feature = "mobile_platform")]
+fn native_queue(
+    playlist: &[MusicTrack],
+) -> Vec<crate::platform::android_media::NativeQueueItem> {
+    playlist
+        .iter()
+        .map(|track| crate::platform::android_media::NativeQueueItem {
+            id: track.id.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            media_url: track.media_url.clone(),
+            album_art_url: track.album_art_url.clone(),
+            duration: track.duration,
+            is_live_stream: track.is_live_stream,
+            is_podcast: track.is_podcast,
+        })
+        .collect()
+}
+
 pub fn append_to_playlist(tracks: Vec<MusicTrack>) {
     let mut state = MUSIC_PLAYER.write();
     state.playlist.extend(tracks);
     #[cfg(feature = "mobile_platform")]
     if !state.playlist.is_empty() {
-        let _ = android_media::set_queue(&state.playlist, state.current_index, state.is_playing);
+        let _ = android_media::set_queue(
+            &native_queue(&state.playlist),
+            state.current_index,
+            state.is_playing,
+        );
     }
 }
 /// Toggle play/pause
@@ -1573,8 +1605,9 @@ pub fn try_next_stream_mobile() -> bool {
     // push it onto a blocking thread to avoid stalling event dispatch.
     // Signal work is already complete above; the continuation runs on the
     // dioxus runtime (main thread) so error writes stay legal there.
+    let queue = native_queue(&playlist);
     let handle = tokio::task::spawn_blocking(move || {
-        crate::platform::android_media::set_queue(&playlist, index, true)
+        crate::platform::android_media::set_queue(&queue, index, true)
     });
     spawn(async move {
         let result = handle.await.unwrap_or_else(|e| Err(e.to_string()));
