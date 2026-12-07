@@ -47,10 +47,10 @@
 //!
 //! ## Migration
 //!
-//! Phase 1 (dual-read): the unified blob is read first; if absent, legacy
-//! d-tags are fetched in parallel and assembled into a blob. Phase 2
-//! (write migration): all saves write the unified blob. Phase 4 (cleanup):
-//! legacy reads removed.
+//! The unified blobs are the record. At login they are read first; the
+//! legacy per-store d-tags are read only where a blob did not supply the
+//! data ([`migration`] has the order and the reason it matters). Every
+//! save writes the unified blob.
 
 // Phase 0: foundational infrastructure not yet wired into the app.
 // These items become live in Phase 1 (dual-read migration).
@@ -60,6 +60,7 @@ pub mod apply;
 pub mod blob;
 pub mod encrypt;
 pub mod load;
+pub mod migration;
 pub mod mostro_blob;
 pub mod save;
 pub mod sidecar;

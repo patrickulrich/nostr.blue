@@ -121,6 +121,7 @@ pub async fn load_preferred_reactions() {
         }
         *REACTIONS_STATE.write() = Nip78LoadState::Loading;
     }
+    let generation = auth_store::session_generation();
     log::info!("Loading preferred reactions...");
     let mut loaded_from_cache = false;
     if let Some(cached) = load_cached_reactions() {
@@ -210,13 +211,19 @@ pub async fn load_preferred_reactions() {
             }
         }
     }
-    match crate::stores::nostr_client::fetch_newest_with_quorum(
+    let fetched = crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,
         Duration::from_secs(6),
     )
-    .await
-    {
+    .await;
+    // A load that outlived its session must not apply the previous
+    // account's data under the next one.
+    if !auth_store::session_current(generation) {
+        log::info!("Reactions load: session changed during fetch, not applying");
+        return;
+    }
+    match fetched {
         Ok(Some(event)) => {
             log::info!("Found reactions preference event from relays: {}", event.id);
             match serde_json::from_str::<ReactionsData>(&event.content) {

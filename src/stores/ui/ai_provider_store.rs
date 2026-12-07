@@ -29,12 +29,6 @@ pub static PROVIDER_STATE_SAVE_EVENT: GlobalSignal<Option<ProviderStateSaveEvent
 pub static AI_PROVIDER_STATE: GlobalSignal<Nip78LoadState> =
     Signal::global(Nip78LoadState::default);
 
-#[derive(Default)]
-struct PendingProviderStateSave {
-    in_flight: bool,
-    latest: Option<AiProviderState>,
-}
-
 /// Renders as `[REDACTED]` in `Debug` output. Used for every secret field
 /// in the manual `Debug` impls below.
 struct Redacted;
@@ -312,10 +306,8 @@ pub fn clear_relay_state() {
 ///   entry and the web localStorage fallback);
 /// * the web IndexedDB record (`web_db`, the primary web store — the
 ///   plain `storage::delete` at logout never reached it);
-/// * the pending relay snapshot and the pending save snapshot, so a
-///   queued save of the previous account's keys is not published under the
-///   next account's signer. `in_flight` is left alone: the task that owns
-///   it finishes and clears it itself.
+/// * the pending relay snapshot, so it is not handed to the next account's
+///   panels.
 /// * the NIP-78 load-state signal (same reset as [`clear_relay_state`]).
 ///
 /// Async only because the IndexedDB delete is. Best-effort: a failed
@@ -337,13 +329,13 @@ pub async fn clear_local_credentials() {
         }
     }
     *pending_relay_state().lock().expect("relay state lock poisoned") = None;
-    pending_provider_state_save()
-        .lock()
-        .expect("provider state save queue poisoned")
-        .latest = None;
     *AI_PROVIDER_STATE.write() = Nip78LoadState::default();
 }
 
+/// The migration fallback for a main blob that carries no AI credentials:
+/// read the standalone encrypted `nostr.blue/ai_credentials` event. A no-op
+/// once credentials have been applied in this session, from the blob or
+/// from here — which is how `user_prefs::migration` skips it.
 pub async fn sync_provider_state_from_relays() {
     if !crate::stores::auth_store::is_authenticated() {
         return;
@@ -438,12 +430,7 @@ pub async fn sync_provider_state_from_relays() {
                 migrated.selected_provider_id,
                 migrated.custom_providers.len()
             );
-            if let Err(e) = cache_provider_state(&migrated) {
-                log::warn!("sync_provider_state: failed to cache: {}", e);
-            }
-            *pending_relay_state().lock().expect("relay state lock poisoned") =
-                Some(migrated);
-            *AI_PROVIDER_STATE.write() = Nip78LoadState::Loaded;
+            apply_credentials(migrated);
         }
         Err(e) => {
             log::warn!("sync_provider_state: parse failed: {}", e);
@@ -452,65 +439,49 @@ pub async fn sync_provider_state_from_relays() {
     }
 }
 
-async fn save_encrypted_provider_state(state: &AiProviderState) -> Result<(), String> {
-    if !crate::stores::auth_store::is_authenticated() {
-        return Ok(());
-    }
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let pubkey = nostr_client::get_cached_pubkey()?;
-    let json = serde_json::to_string(state).map_err(|e| format!("Serialize: {}", e))?;
-    let encrypted = signer
-        .nip44_encrypt(&pubkey, &json)
-        .await
-        .map_err(|e| format!("Encrypt: {}", e))?;
-    let builder = EventBuilder::new(Kind::from(APP_DATA_KIND), encrypted)
-        .tag(Tag::identifier(CREDENTIALS_D_TAG));
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Other(
-            "ai_credentials".to_string(),
-        ),
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
-    log::info!("save_encrypted_provider_state: published to relay queue");
-    Ok(())
+/// Whether a blob's AI state carries anything at all. A blob written before
+/// the snapshot read the real state holds exactly `AiProviderState::default()`
+/// ("no custom providers, no keys"): applying that would log a device with
+/// working keys out of its AI providers.
+pub(crate) fn has_credentials(state: &AiProviderState) -> bool {
+    *state != AiProviderState::default()
 }
 
-fn pending_provider_state_save() -> &'static Mutex<PendingProviderStateSave> {
-    static PENDING_SAVE: OnceLock<Mutex<PendingProviderStateSave>> = OnceLock::new();
-    PENDING_SAVE.get_or_init(|| Mutex::new(PendingProviderStateSave::default()))
+/// Hand a state loaded from relays to the UI: cache it, park it for the next
+/// [`load_provider_state`] (the panels call that at mount; it lets a relay
+/// state win over the local cache exactly once), and mark the load complete
+/// — which is also what keeps the legacy loader below from running when the
+/// unified blob already supplied the credentials.
+pub(crate) fn apply_credentials(state: AiProviderState) {
+    let state = migrate_legacy_state(state);
+    if let Err(e) = cache_provider_state(&state) {
+        log::warn!("apply_credentials: failed to cache: {e}");
+    }
+    *pending_relay_state().lock().expect("relay state lock poisoned") = Some(state);
+    *AI_PROVIDER_STATE.write() = Nip78LoadState::Loaded;
 }
 
-pub fn queue_provider_state_save(state: AiProviderState) -> Option<AiProviderState> {
-    let mut pending = pending_provider_state_save()
-        .lock()
-        .expect("provider state save queue poisoned");
-    pending.latest = Some(state);
-
-    if pending.in_flight {
-        None
-    } else {
-        pending.in_flight = true;
-        pending.latest.take()
-    }
-}
-
-pub fn finish_provider_state_save() -> Option<AiProviderState> {
-    let mut pending = pending_provider_state_save()
-        .lock()
-        .expect("provider state save queue poisoned");
-
-    if let Some(next_state) = pending.latest.take() {
-        Some(next_state)
-    } else {
-        pending.in_flight = false;
-        None
-    }
+/// Save a provider-state change everywhere it goes, and report the local
+/// result on [`PROVIDER_STATE_SAVE_EVENT`].
+///
+/// The local stores are written now. The relay copy is the unified main
+/// preference blob (`nostr.blue/prefs`), queued through its own debounced
+/// save — which already coalesces rapid edits into one encrypt + publish,
+/// so the separate queue this used to keep is gone, and with it the
+/// standalone `nostr.blue/ai_credentials` event: from now on it is only
+/// read, as the migration fallback for a blob that carries no credentials.
+///
+/// The cache is written before the blob is queued because the blob snapshots
+/// the credentials from that cache.
+pub fn schedule_provider_state_save(state: AiProviderState) {
+    spawn_forever(async move {
+        let result = save_provider_state(&state).await;
+        if let Err(e) = cache_provider_state(&state) {
+            log::warn!("schedule_provider_state_save: failed to cache: {e}");
+        }
+        emit_provider_state_save_event(state.clone(), result);
+        crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+    });
 }
 
 fn emit_provider_state_save_event(snapshot: AiProviderState, result: Result<(), String>) {
@@ -520,36 +491,6 @@ fn emit_provider_state_save_event(snapshot: AiProviderState, result: Result<(), 
         snapshot,
         result,
     });
-}
-
-pub fn process_queued_provider_state_saves(initial_snapshot: AiProviderState) {
-    spawn_forever(async move {
-        let mut next_snapshot = Some(initial_snapshot);
-        while let Some(current_snapshot) = next_snapshot {
-            let result = save_provider_state(&current_snapshot).await;
-            let encrypted_result = save_encrypted_provider_state(&current_snapshot).await;
-            if let Err(e) = encrypted_result {
-                log::warn!("Failed to save encrypted provider state: {}", e);
-            }
-            emit_provider_state_save_event(current_snapshot, result);
-            next_snapshot = finish_provider_state_save();
-        }
-    });
-}
-
-#[cfg(test)]
-fn reset_provider_state_save_queue() {
-    let mut pending = pending_provider_state_save()
-        .lock()
-        .expect("provider state save queue poisoned");
-    pending.in_flight = false;
-    pending.latest = None;
-}
-
-#[cfg(test)]
-fn provider_state_save_test_lock() -> &'static Mutex<()> {
-    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    TEST_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
@@ -942,75 +883,5 @@ mod tests {
             migrate_legacy_state(state).selected_provider_id,
             PPQ_PROVIDER_ID
         );
-    }
-
-    #[test]
-    fn queues_latest_provider_state_save_snapshot() {
-        let _test_lock = provider_state_save_test_lock()
-            .lock()
-            .expect("provider state save test lock poisoned");
-        reset_provider_state_save_queue();
-
-        let mut first = AiProviderState::default();
-        first
-            .selected_model_by_provider
-            .insert("ppq".to_string(), "model-a".to_string());
-
-        let mut second = first.clone();
-        second
-            .selected_model_by_provider
-            .insert("ppq".to_string(), "model-b".to_string());
-
-        let queued_first = queue_provider_state_save(first.clone());
-        assert_eq!(queued_first, Some(first));
-        assert_eq!(queue_provider_state_save(second.clone()), None);
-        assert_eq!(finish_provider_state_save(), Some(second));
-        assert_eq!(finish_provider_state_save(), None);
-
-        reset_provider_state_save_queue();
-    }
-
-    #[test]
-    fn queued_provider_state_save_keeps_latest_custom_provider_snapshot() {
-        let _test_lock = provider_state_save_test_lock()
-            .lock()
-            .expect("provider state save test lock poisoned");
-        reset_provider_state_save_queue();
-
-        let first = AiProviderState {
-            selected_provider_id: "custom-a".to_string(),
-            selected_model_by_provider: HashMap::new(),
-            custom_providers: vec![CustomAiProvider {
-                id: "custom-a".to_string(),
-                name: "Custom A".to_string(),
-                base_url: "https://example.com/v1".to_string(),
-                api_key: "secret-a".to_string(),
-                provider_kind: AiProviderKind::OpenAiCompatible,
-                default_model: None,
-            }],
-            ppq_account: None,
-            routstr_api_key: None,
-        };
-        let second = AiProviderState {
-            selected_provider_id: "custom-b".to_string(),
-            selected_model_by_provider: HashMap::new(),
-            custom_providers: vec![CustomAiProvider {
-                id: "custom-b".to_string(),
-                name: "Custom B".to_string(),
-                base_url: "https://example.net/v1".to_string(),
-                api_key: "secret-b".to_string(),
-                provider_kind: AiProviderKind::OpenAiCompatible,
-                default_model: None,
-            }],
-            ppq_account: None,
-            routstr_api_key: None,
-        };
-
-        assert_eq!(queue_provider_state_save(first.clone()), Some(first));
-        assert_eq!(queue_provider_state_save(second.clone()), None);
-        assert_eq!(finish_provider_state_save(), Some(second));
-        assert_eq!(finish_provider_state_save(), None);
-
-        reset_provider_state_save_queue();
     }
 }

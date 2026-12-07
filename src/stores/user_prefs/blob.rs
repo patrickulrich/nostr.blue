@@ -226,9 +226,18 @@ impl PrefsBlob for UserPrefsBlob {
             }
         }
 
-        // AI credentials — handled by the legacy ai_provider_store loader
-        // during Phase 1 dual-read. The unified blob's ai_credentials will be
-        // applied directly in Phase 4 once the legacy loader is removed.
+        // AI credentials — from an authoritative source only (the relay
+        // blob, a live update), and only when the blob carries some: blobs
+        // written before the snapshot read the real state hold the defaults,
+        // and applying those would log a device with working keys out of
+        // its AI providers. Not from the cached blob either: the local cache
+        // is already the instant-UI source for this field, and a cached blob
+        // older than a key the user has since changed would take it back.
+        if !matches!(source, BlobSource::Cache)
+            && crate::stores::ui::ai_provider_store::has_credentials(&self.ai_credentials)
+        {
+            crate::stores::ui::ai_provider_store::apply_credentials(self.ai_credentials.clone());
+        }
 
         log::debug!(
             "apply (main): applied from {:?} (settings.theme={}, {} reactions, checked_at={})",

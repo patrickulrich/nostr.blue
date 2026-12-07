@@ -367,61 +367,30 @@ fn App() -> Element {
             if !connected || !is_authenticated {
                 return;
             }
-            // Use peek() (not read()) so these checks don't subscribe the
-            // effect to the state signals. Otherwise every state transition
-            // (Loading → Failed → Loading → ...) re-triggers the effect,
-            // creating a tight retry loop.
-            let sidebar_failed = sidebar_store::SIDEBAR_STATE.peek().is_failed();
-            let reactions_failed = reactions_store::REACTIONS_STATE.peek().is_failed();
-            let settings_failed = settings_store::SETTINGS_STATE.peek().is_failed();
-            let p2p_failed = stores::ui::p2p_settings::MOSTRO_SETTINGS_STATE
-                .peek()
-                .is_failed();
-            let ai_failed = stores::ui::ai_provider_store::AI_PROVIDER_STATE
-                .peek()
-                .is_failed();
-            if sidebar_failed
-                || reactions_failed
-                || settings_failed
-                || p2p_failed
-                || ai_failed
-            {
-                // Backoff: don't retry more than once per 60s, even if
-                // RELAY_CONNECTED flaps from the health poll.
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static LAST_RETRY_MS: AtomicU64 = AtomicU64::new(0);
-                let now = crate::platform::timestamp::now_millis();
-                let last = LAST_RETRY_MS.load(Ordering::Relaxed);
-                if now.wrapping_sub(last) < 60_000 {
-                    return;
-                }
-                LAST_RETRY_MS.store(now, Ordering::Relaxed);
-
-                log::info!("Retrying failed NIP-78 loads");
-                spawn(async move {
-                    if sidebar_store::SIDEBAR_STATE.peek().is_failed() {
-                        sidebar_store::load_sidebar_preferences().await;
-                    }
-                    if reactions_store::REACTIONS_STATE.peek().is_failed() {
-                        reactions_store::load_preferred_reactions().await;
-                    }
-                    if settings_store::SETTINGS_STATE.peek().is_failed() {
-                        let _ = settings_store::load_settings().await;
-                    }
-                    if stores::ui::p2p_settings::MOSTRO_SETTINGS_STATE
-                        .peek()
-                        .is_failed()
-                    {
-                        let _ = stores::ui::p2p_settings::load_settings().await;
-                    }
-                    if stores::ui::ai_provider_store::AI_PROVIDER_STATE
-                        .peek()
-                        .is_failed()
-                    {
-                        stores::ui::ai_provider_store::sync_provider_state_from_relays().await;
-                    }
-                });
+            // The trigger and the retry share one rule — a legacy loader is
+            // only a source while its slot's unified blob was not applied —
+            // and both live with that rule (`user_prefs::migration`). `peek()`
+            // (not `read()`) so this check does not subscribe the effect to
+            // the state signals: every transition would otherwise re-trigger
+            // it, in a tight retry loop.
+            if !crate::stores::user_prefs::migration::legacy_load_failed() {
+                return;
             }
+            // Backoff: don't retry more than once per 60s, even if
+            // RELAY_CONNECTED flaps from the health poll.
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LAST_RETRY_MS: AtomicU64 = AtomicU64::new(0);
+            let now = crate::platform::timestamp::now_millis();
+            let last = LAST_RETRY_MS.load(Ordering::Relaxed);
+            if now.wrapping_sub(last) < 60_000 {
+                return;
+            }
+            LAST_RETRY_MS.store(now, Ordering::Relaxed);
+
+            log::info!("Retrying failed NIP-78 loads");
+            spawn(async move {
+                crate::stores::user_prefs::migration::retry_failed_legacy_loads().await;
+            });
         },
     ));
     let tailwind_css: Option<Asset> = option_asset!("/public/tailwind.css");

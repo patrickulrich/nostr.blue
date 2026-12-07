@@ -302,13 +302,7 @@ pub fn PpqSettingsPanel(
                                                         .map(|event| event.event_id)
                                                         .unwrap_or(0),
                                                 );
-                                                if let Some(snapshot) =
-                                                    ai_provider_store::queue_provider_state_save(next_state)
-                                                {
-                                                    ai_provider_store::process_queued_provider_state_saves(
-                                                        snapshot,
-                                                    );
-                                                }
+                                                ai_provider_store::schedule_provider_state_save(next_state);
                                             }
                                         }
                                         Err(err) => save_error.set(Some(err)),
@@ -1190,9 +1184,7 @@ fn persist_state(
             .map(|event| event.event_id)
             .unwrap_or(0),
     );
-    if let Some(snapshot) = ai_provider_store::queue_provider_state_save(next_state) {
-        ai_provider_store::process_queued_provider_state_saves(snapshot);
-    }
+    ai_provider_store::schedule_provider_state_save(next_state);
 }
 
 fn parse_optional_f64(input: &str) -> Result<Option<f64>, String> {

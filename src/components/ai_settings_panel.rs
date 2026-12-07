@@ -470,9 +470,7 @@ fn persist_provider_state(
             .unwrap_or(0),
     );
 
-    if let Some(snapshot) = ai_provider_store::queue_provider_state_save(next_state) {
-        ai_provider_store::process_queued_provider_state_saves(snapshot);
-    }
+    ai_provider_store::schedule_provider_state_save(next_state);
 }
 
 #[allow(clippy::too_many_arguments)]

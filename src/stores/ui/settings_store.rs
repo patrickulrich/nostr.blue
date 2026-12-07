@@ -156,18 +156,17 @@ pub fn init_settings_from_cache() {
         }
     }
 }
-/// Load settings from Nostr relays (NIP-78)
+/// Load settings from the legacy `nostr.blue/settings` event (NIP-78).
 ///
-/// **Phase 4 sunset candidate**: once `nostr.blue/prefs` unified blob is
-/// populated for all users (one release cycle after Phase 2), this legacy
-/// loader will be removed and reads will come exclusively from
-/// `user_prefs::load::load_user_prefs()`. Until then, it serves as the
-/// fallback in the Phase 1 dual-read pattern.
+/// A migration fallback, not a second source: `user_prefs::migration`
+/// calls it only when the unified `nostr.blue/prefs` blob was not applied,
+/// so it never runs alongside the blob it would otherwise race.
 pub async fn load_settings() -> Result<(), String> {
     log::info!("Loading settings from Nostr (NIP-78)...");
     SETTINGS_LOADING.write().clone_from(&true);
     SETTINGS_ERROR.write().clone_from(&None);
     *SETTINGS_STATE.write() = Nip78LoadState::Loading;
+    let generation = auth_store::session_generation();
     if !auth_store::is_authenticated() {
         log::info!("Not authenticated, using local settings");
         SETTINGS_LOADING.write().clone_from(&false);
@@ -200,13 +199,20 @@ pub async fn load_settings() -> Result<(), String> {
     )
     .await;
     nostr_client::ensure_relays_ready(&client).await;
-    match crate::stores::nostr_client::fetch_newest_with_quorum(
+    let fetched = crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,
         Duration::from_secs(6),
     )
-    .await
-    {
+    .await;
+    // A load that outlived its session must not apply the previous
+    // account's data under the next one.
+    if !auth_store::session_current(generation) {
+        log::info!("Settings load: session changed during fetch, not applying");
+        SETTINGS_LOADING.write().clone_from(&false);
+        return Ok(());
+    }
+    match fetched {
         Ok(Some(event)) => {
             log::info!("Found settings event: {}", event.id);
             match serde_json::from_str::<AppSettings>(&event.content) {

@@ -451,8 +451,9 @@ pub fn init_sidebar_from_cache() {
 /// 2. Query local database (nostr-sdk caches events)
 /// 3. Fetch from relays to sync any updates
 ///
-/// **Phase 4 sunset candidate**: once `nostr.blue/prefs` unified blob is
-/// populated for all users, this legacy loader will be removed.
+/// A migration fallback: `user_prefs::migration` calls it only when the
+/// unified `nostr.blue/prefs` blob was not applied, so it never runs
+/// alongside the blob it would otherwise race.
 pub async fn load_sidebar_preferences() {
     {
         let state = SIDEBAR_STATE.read().clone();
@@ -461,6 +462,7 @@ pub async fn load_sidebar_preferences() {
         }
         *SIDEBAR_STATE.write() = Nip78LoadState::Loading;
     }
+    let generation = auth_store::session_generation();
     log::info!("Loading sidebar preferences...");
     let mut loaded_from_cache = false;
     if let Some(cached) = load_cached_sidebar() {
@@ -544,13 +546,19 @@ pub async fn load_sidebar_preferences() {
             }
         }
     }
-    match crate::stores::nostr_client::fetch_newest_with_quorum(
+    let fetched = crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,
         Duration::from_secs(6),
     )
-    .await
-    {
+    .await;
+    // A load that outlived its session must not apply the previous
+    // account's data under the next one.
+    if !auth_store::session_current(generation) {
+        log::info!("Sidebar load: session changed during fetch, not applying");
+        return;
+    }
+    match fetched {
         Ok(Some(event)) => {
             log::info!("Found sidebar preference event from relays: {}", event.id);
             match serde_json::from_str::<SidebarPreferencesData>(&event.content) {

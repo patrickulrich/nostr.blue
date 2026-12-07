@@ -191,19 +191,26 @@ pub async fn fetch_and_merge_from_nip78() {
             return;
         }
     };
+    let generation = auth_store::session_generation();
     let filter = Filter::new()
         .author(my_pubkey)
         .kind(Kind::from(30078_u16))
         .identifier("notifications_checked_at")
         .limit(1);
     nostr_client::ensure_relays_ready(&client).await;
-    match crate::stores::nostr_client::fetch_newest_with_quorum(
+    let fetched = crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,
         std::time::Duration::from_secs(6),
     )
-    .await
-    {
+    .await;
+    // A load that outlived its session must not apply the previous
+    // account's data under the next one.
+    if !auth_store::session_current(generation) {
+        log::info!("Notification pointer load: session changed during fetch, not applying");
+        return;
+    }
+    match fetched {
         Ok(Some(event)) => {
             if let Some(relay_timestamp) = notification_nip78::parse_checked_at_event(&event) {
                 let local_timestamp = get_checked_at();

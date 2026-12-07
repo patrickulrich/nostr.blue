@@ -984,13 +984,7 @@ pub fn AIChat() -> Element {
                                                 );
                                                 pending_provider_save_action
                                                     .set(PendingProviderSaveAction::BootstrapPpq);
-                                                if let Some(snapshot) =
-                                                    ai_provider_store::queue_provider_state_save(
-                                                        next_state,
-                                                    )
-                                                {
-                                                    ai_provider_store::process_queued_provider_state_saves(snapshot);
-                                                }
+                                                ai_provider_store::schedule_provider_state_save(next_state);
                                             }
                                             Err(err) => {
                                                 error.set(Some(err));
@@ -1020,11 +1014,7 @@ pub fn AIChat() -> Element {
                                             .map(|event| event.event_id)
                                             .unwrap_or(0),
                                     );
-                                    if let Some(snapshot) =
-                                        ai_provider_store::queue_provider_state_save(next_state)
-                                    {
-                                        ai_provider_store::process_queued_provider_state_saves(snapshot);
-                                    }
+                                    ai_provider_store::schedule_provider_state_save(next_state);
                                 }
                             }
                         } else if active_provider.id == routstr_provider(None).id {
@@ -1050,11 +1040,7 @@ pub fn AIChat() -> Element {
                                             .map(|event| event.event_id)
                                             .unwrap_or(0),
                                     );
-                                    if let Some(snapshot) =
-                                        ai_provider_store::queue_provider_state_save(next_state)
-                                    {
-                                        ai_provider_store::process_queued_provider_state_saves(snapshot);
-                                    }
+                                    ai_provider_store::schedule_provider_state_save(next_state);
                                 },
                             }
                         } else {

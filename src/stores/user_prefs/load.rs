@@ -1,15 +1,10 @@
 //! Load the unified preference blobs.
 //!
-//! Phase 1 (dual-read): the unified blob is fetched first. If found on
-//! relays, it is decrypted and applied to the existing per-store
-//! GlobalSignals. If not found (the common case during Phase 1, before
-//! Phase 2 starts writing the unified blob), the legacy per-store loaders
-//! handle everything as before.
-//!
-//! The load function is added to `run_post_login_init`'s `futures::join!`
-//! alongside the existing legacy loaders. Both run in parallel; when both
-//! find data (after Phase 2 ships), they write consistent values because
-//! both read from the same user's relays.
+//! One load answers a question with three different answers — the blob is
+//! in the signals, the user has no such blob, or the load could not
+//! complete — and the caller ([`super::migration::load_preferences`])
+//! branches on exactly that, so the answer is a [`SlotLoad`] rather than an
+//! `Option` with the failure cases folded in.
 
 use std::time::Duration;
 
@@ -29,6 +24,25 @@ const RELAY_GATE: Duration = Duration::from_secs(5);
 /// How long the fetch may run before it answers with what it has.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What one slot's load came to.
+#[derive(Debug)]
+pub enum SlotLoad<B> {
+    /// The blob is in the signals. `None` for the one case where it was not
+    /// decrypted now: this very event was already applied earlier in the
+    /// session (a live update got there first), so prompting the signer
+    /// again would buy nothing.
+    Applied(Option<B>),
+    /// No event for this slot came back — a genuine absence, or a fetch that
+    /// ran before the user's relays joined the pool (the load state tells
+    /// those apart). Either way the legacy d-tags are the only source.
+    NotFound,
+    /// The load could not complete: signed out, no client, the session
+    /// changed underneath it, or the fetch or decrypt failed. The slot's
+    /// load state says which, and a `Failed` one is what the boot retry
+    /// picks up.
+    Unavailable,
+}
+
 /// Load one preference blob for the signed-in account.
 ///
 /// Flow:
@@ -38,30 +52,30 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 ///    ([`fetch_newest_with_quorum`]).
 /// 4. Decrypt + apply to the existing per-store GlobalSignals.
 ///
-/// Returns `Ok(Some(blob))` when the blob was found and applied, and
-/// `Ok(None)` when it was not found or could not be loaded — with one
-/// exception: an event that was already applied earlier in this session
-/// (by a live update) is not decrypted again, and the load state says
-/// `Loaded` rather than `Failed`. Callers that branch on "was there a blob"
-/// read the slot's load state, not just the returned value.
+/// Every exit settles the slot's load state: nothing that waits on it (the
+/// terms checks, the retry watchers) is left waiting on a load that already
+/// ended.
 ///
 /// A load that finishes after logout must not apply to the next session's
-/// signals: the session generation is checked after each await that precedes
-/// a write.
-pub async fn load_slot<B: PrefsBlob>() -> Result<Option<B>, String> {
+/// signals: the session generation is checked after each await that
+/// precedes a write.
+pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
+    let slot = B::SLOT;
     if !crate::stores::auth_store::is_authenticated() {
-        return Ok(None);
+        *slot.load_state.write() = Nip78LoadState::LoadedDefaults;
+        return SlotLoad::Unavailable;
     }
     let generation = crate::stores::auth_store::session_generation();
-    let client = match crate::stores::nostr_client::get_client() {
-        Some(c) => c,
-        None => return Ok(None),
+    let (client, pubkey) = match (
+        crate::stores::nostr_client::get_client(),
+        crate::stores::nostr_client::get_cached_pubkey(),
+    ) {
+        (Some(client), Ok(pubkey)) => (client, pubkey),
+        _ => {
+            mark_failed("client or account not ready", slot.load_state);
+            return SlotLoad::Unavailable;
+        }
     };
-    let pubkey = match crate::stores::nostr_client::get_cached_pubkey() {
-        Ok(pk) => pk,
-        Err(_) => return Ok(None),
-    };
-    let slot = B::SLOT;
     let cache_key = format!("{}{pubkey}", slot.cache_prefix);
 
     // Step 1: localStorage cache for instant UI.
@@ -86,26 +100,31 @@ pub async fn load_slot<B: PrefsBlob>() -> Result<Option<B>, String> {
         .kind(Kind::from(30078))
         .identifier(slot.d_tag)
         .limit(1);
-    let event = match fetch_newest_with_quorum(&client, filter, FETCH_TIMEOUT).await {
-        Ok(Some(_)) if !crate::stores::auth_store::session_current(generation) => {
-            log::info!("load {}: session changed during fetch, not applying", slot.name);
-            return Ok(None);
-        }
+    let fetched = fetch_newest_with_quorum(&client, filter, FETCH_TIMEOUT).await;
+    if !crate::stores::auth_store::session_current(generation) {
+        log::info!("load {}: session changed during fetch, not applying", slot.name);
+        return SlotLoad::Unavailable;
+    }
+    let event = match fetched {
         Ok(Some(event)) => event,
         Ok(None) => {
-            // Not on the user's relays. "User relays not applied" is a
-            // `Failed` (the boot retry picks it up); anything else is a
-            // genuine absence.
-            *slot.load_state.write() = if !*USER_RELAYS_APPLIED.peek() {
-                Nip78LoadState::Failed("User relays not applied, retry needed".into())
+            // Nothing came back. If the user's relays had not joined the
+            // pool that is a fetch which never reached the right relays —
+            // a `Failed` the boot retry picks up — and must not be read as
+            // an absence; otherwise it is a genuine one.
+            if !*USER_RELAYS_APPLIED.peek() {
+                mark_failed(
+                    "User relays not applied, retry needed",
+                    slot.load_state,
+                );
             } else {
-                Nip78LoadState::LoadedDefaults
-            };
-            return Ok(None);
+                *slot.load_state.write() = Nip78LoadState::LoadedDefaults;
+            }
+            return SlotLoad::NotFound;
         }
         Err(e) => {
             mark_failed(e, slot.load_state);
-            return Ok(None);
+            return SlotLoad::Unavailable;
         }
     };
 
@@ -121,28 +140,24 @@ pub async fn load_slot<B: PrefsBlob>() -> Result<Option<B>, String> {
     .await;
     if !crate::stores::auth_store::session_current(generation) {
         log::info!("load {}: session changed, not applying", slot.name);
-        return Ok(None);
+        return SlotLoad::Unavailable;
     }
-    let guard = match guard {
-        Some(guard) => guard,
-        None => {
-            // This very event was applied earlier in the session (a live
-            // update got there first): the blob is in the signals, which is
-            // what `Loaded` means.
-            *slot.load_state.write() = Nip78LoadState::Loaded;
-            return Ok(None);
-        }
+    let Some(guard) = guard else {
+        // This very event was applied earlier in the session: the blob is
+        // in the signals, which is what `Loaded` means.
+        *slot.load_state.write() = Nip78LoadState::Loaded;
+        return SlotLoad::Applied(None);
     };
     let blob = match B::open(event.content).await {
         Ok(blob) => blob,
         Err(e) => {
             mark_failed(e, slot.load_state);
-            return Ok(None);
+            return SlotLoad::Unavailable;
         }
     };
     if !crate::stores::auth_store::session_current(generation) {
         log::info!("load {}: session changed during decrypt, not applying", slot.name);
-        return Ok(None);
+        return SlotLoad::Unavailable;
     }
     blob.apply(BlobSource::Relay);
 
@@ -151,17 +166,17 @@ pub async fn load_slot<B: PrefsBlob>() -> Result<Option<B>, String> {
         let _ = crate::platform::storage::set(&cache_key, &json);
     }
     mark_applied(guard, slot.event_id, slot.load_state);
-    Ok(Some(blob))
+    SlotLoad::Applied(Some(blob))
 }
 
 /// Load the unified user preferences blob (`nostr.blue/prefs`), encrypted
 /// with the main signer.
-pub async fn load_user_prefs() -> Result<Option<UserPrefsBlob>, String> {
+pub async fn load_user_prefs() -> SlotLoad<UserPrefsBlob> {
     load_slot::<UserPrefsBlob>().await
 }
 
 /// Load the unified Mostro preferences blob (`nostr.blue/p2p`), encrypted
 /// with the Mostro identity key (sync NIP-44 via `private_app_data`).
-pub async fn load_mostro_prefs() -> Result<Option<MostroPrefsBlob>, String> {
+pub async fn load_mostro_prefs() -> SlotLoad<MostroPrefsBlob> {
     load_slot::<MostroPrefsBlob>().await
 }

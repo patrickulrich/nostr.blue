@@ -117,24 +117,22 @@ pub fn init_from_cache() {
     *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::Pending;
 }
 
-/// Fetch from relays and update state. Safe to call multiple times.
-/// On `Failed` state, retries (the guard only blocks `Loading` and
-/// already-`Loaded` states, matching the sidebar_store pattern).
+/// The migration fallback: read the standalone `nostr.blue/p2p/settings`
+/// event, for an account that has no unified `nostr.blue/p2p` blob yet.
 ///
-/// **Phase 4 sunset candidate**: once `nostr.blue/p2p` unified blob is
-/// populated for all users, this legacy loader will be removed.
-pub async fn load_settings() -> Result<(), String> {
+/// `user_prefs::migration` decides whether this runs at all — only when the
+/// unified blob was not applied — so there is no "already loaded" skip
+/// here: a value seeded from the cache at boot must not stop the event from
+/// being read. `Failed` is retried by the relay-reconnect effect.
+pub async fn load_legacy_settings() -> Result<(), String> {
     {
         let state = MOSTRO_SETTINGS_STATE.read().clone();
         if state.is_loading() {
             return Ok(());
         }
-        // Allow retry on Failed. Block only on definitively-loaded states.
-        if matches!(state, Nip78LoadState::Loaded | Nip78LoadState::LoadedDefaults) {
-            return Ok(());
-        }
         *MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::Loading;
     }
+    let generation = auth_store::session_generation();
 
     let pubkey_str = match auth_store::get_pubkey() {
         Some(pk) => pk,
@@ -173,13 +171,19 @@ pub async fn load_settings() -> Result<(), String> {
     .await;
     nostr_client::ensure_relays_ready(&client).await;
 
-    match crate::stores::nostr_client::fetch_newest_with_quorum(
+    let fetched = crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,
         Duration::from_secs(6),
     )
-    .await
-    {
+    .await;
+    // A load that outlived its session must not apply the previous
+    // account's data under the next one.
+    if !auth_store::session_current(generation) {
+        log::info!("P2P settings load: session changed during fetch, not applying");
+        return Ok(());
+    }
+    match fetched {
         Ok(maybe_event) => {
             let parsed = maybe_event.as_ref().and_then(|e| evaluate_settings_event(e, &pubkey));
             if let Some(settings) = parsed {

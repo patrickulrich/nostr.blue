@@ -968,8 +968,16 @@ fn run_post_login_init() {
     // Each call is a new generation: the most recent login wins, and every
     // older pipeline that is still running sees itself superseded.
     let generation = SESSION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    // From this moment the preference blobs count as loading, so a route
+    // that deep-links in during boot waits for them instead of answering
+    // from an older source (`user_prefs::migration`).
+    crate::stores::user_prefs::migration::mark_load_scheduled();
     dioxus_core::spawn_forever(async move {
         log::info!("Running post-login initialization...");
+        // Settles the preference-load states if this pipeline ends before
+        // it reaches them.
+        let _settle_preference_loads =
+            crate::stores::user_prefs::migration::SettleOnExit::new(generation);
         crate::stores::notifications::load_checked_at();
 
         let Some(pubkey_str) = get_pubkey() else { return; };
@@ -1156,59 +1164,36 @@ fn run_post_login_init() {
             });
         }
 
-        // NIP-78 LOADERS — run immediately after `USER_RELAYS_APPLIED`
+        // PREFERENCE LOADS — run immediately after `USER_RELAYS_APPLIED`
         // flips (above). Their only precondition is the user's NIP-65
         // relays being in the pool + connected; the NIP-51 chain below
         // (favorite/outbox/blocked lists, custom indexers) is NOT needed
-        // by any of these loaders, and previously serialized ~60s of
-        // relay-list fetching ahead of prefs loading (sidebar/settings
-        // visibly late on mobile). All loaders self-gate via
-        // `wait_for_user_relays` anyway.
-        // Mostro + Cashu terms checks are included here so they too
-        // benefit from `wait_for_user_relays` gating.
-        //
-        // The unified blob loaders (`user_prefs::load_user_prefs` and
-        // `load_mostro_prefs`) are Phase 1 dual-read: they try the unified
-        // d-tag first, falling back to the legacy per-store loaders below.
-        // Until Phase 2 starts writing unified blobs, they return Not Found
-        // and the legacy loaders handle everything.
+        // by any of them, and previously serialized ~60s of relay-list
+        // fetching ahead of prefs loading (sidebar/settings visibly late
+        // on mobile). `load_preferences` self-gates via
+        // `wait_for_user_relays` and decides which sources to read: the
+        // unified blobs first, then only the legacy d-tags a blob did not
+        // supply.
         futures::join!(
-            crate::stores::notifications::fetch_and_merge_from_nip78(),
             async {
                 if let Err(e) = crate::stores::blossom_store::fetch_user_servers().await {
                     log::warn!("Failed to fetch Blossom servers: {}", e);
                 }
             },
-            crate::stores::sidebar_store::load_sidebar_preferences(),
-            crate::stores::reactions_store::load_preferred_reactions(),
-            crate::stores::ai_provider_store::sync_provider_state_from_relays(),
+            // Radio favorites (kind 30078 WaveFunc list): load detached from
+            // component scopes here (root-scoped task — component spawns are
+            // cancelled on unmount and used to strand the favorites loading
+            // latch). UI call sites (favorites tab, hearts, viewer) coalesce
+            // onto this attempt or retry after a failure.
             async {
-                if let Err(e) = crate::stores::settings_store::load_settings().await {
-                    log::warn!("Failed to load settings: {}", e);
+                if let Err(e) = crate::stores::audio::radio_favorites::load().await {
+                    log::warn!("Failed to load radio favorites: {}", e);
                 }
             },
+            // The Cashu auto-load follows the preferences: it reads
+            // `cashu_wallet_auto_load` and the resolved terms acceptance.
             async {
-                if let Err(e) = crate::stores::ui::p2p_settings::load_settings().await {
-                    log::warn!("Failed to load P2P settings: {e}");
-                }
-            },
-            async {
-                if let Err(e) = crate::stores::mostro::nip78::check_p2p_terms_accepted().await {
-                    log::warn!("Failed to check Mostro terms: {}", e);
-                }
-            },
-            // Unified NIP-78 blobs + Cashu auto-load, CHAINED (they used to
-            // be three parallel arms of this `join!`):
-            //   `nostr.blue/prefs` → `nostr.blue/p2p` → Cashu auto-load.
-            // The main blob carries the Mostro mnemonic backup, which
-            // applying the main blob restores BEFORE the p2p blob needs the
-            // Mostro identity key to decrypt; and it carries
-            // `cashu_terms_accepted`, which the auto-load consults. In
-            // parallel, the p2p blob and the wallet could run against a
-            // missing identity / un-accepted terms.
-            async {
-                let _ = crate::stores::user_prefs::load::load_user_prefs().await;
-                let _ = crate::stores::user_prefs::load::load_mostro_prefs().await;
+                crate::stores::user_prefs::migration::load_preferences().await;
                 #[cfg(feature = "cashu")]
                 {
                     let settings = crate::stores::settings_store::SETTINGS.read().clone();
@@ -1221,9 +1206,7 @@ fn run_post_login_init() {
                                 }
                             }
                             Ok(false) => {
-                                log::debug!(
-                                    "Cashu terms not yet accepted, skipping auto-load"
-                                );
+                                log::debug!("Cashu terms not yet accepted, skipping auto-load");
                             }
                             Err(e) => {
                                 log::warn!("Failed to check Cashu terms: {}", e);
@@ -1234,16 +1217,6 @@ fn run_post_login_init() {
                 #[cfg(not(feature = "cashu"))]
                 {
                     // Cashu feature disabled at compile time; nothing to do.
-                }
-            },
-            // Radio favorites (kind 30078 WaveFunc list): load detached from
-            // component scopes here (root-scoped task — component spawns are
-            // cancelled on unmount and used to strand the favorites
-            // loading latch). UI call sites (favorites tab, hearts, viewer)
-            // coalesce onto this attempt or retry after a failure.
-            async {
-                if let Err(e) = crate::stores::audio::radio_favorites::load().await {
-                    log::warn!("Failed to load radio favorites: {e}");
                 }
             },
         );
