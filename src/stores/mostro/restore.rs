@@ -14,8 +14,9 @@
 //! The daemon's `restore_session.rs` sends the response back to the
 //! rumor-author pubkey (which is the identity key for restore requests).
 
+use crate::stores::subscription_manager::{ReqWatcher, SubTarget, WatchEnd};
 use dioxus::prelude::*;
-use futures::StreamExt;
+
 use mostro_core::prelude::*;
 use nostr::nips::nip44;
 use nostr::prelude::*;
@@ -1135,8 +1136,8 @@ fn create_trade_from_small_order(
 /// letting the user view/cancel a listing they own but can no longer see.
 ///
 /// Uses the proven request/reply pattern from `create_order.rs`: **subscribe
-/// before send** (so the subscription is open when the reply lands), then
-/// wait on the notification stream racing a timeout. The daemon replies to
+/// before send** (so the REQ is open when the reply lands), then watch it
+/// racing a timeout (`ReqWatcher`). The daemon replies to
 /// `event.sender` (the rumor author = the identity key here), so the
 /// filter is `#p=identity`. Surfaces `CantDo::NotFound` distinctly from a
 /// timeout/relay problem.
@@ -1150,10 +1151,10 @@ pub async fn recover_order_by_id(order_id: uuid::Uuid) -> Result<usize, String> 
     let Some(client) = crate::stores::nostr_client::get_client() else {
         return Err("Nostr client not ready".to_string());
     };
-    let urls: Vec<nostr::types::url::Url> = node
+    let urls: Vec<nostr::types::RelayUrl> = node
         .relays
         .iter()
-        .filter_map(|u| nostr::types::url::Url::parse(u).ok())
+        .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
         .collect();
     if urls.is_empty() {
         return Err("No daemon relays configured".to_string());
@@ -1180,20 +1181,23 @@ pub async fn recover_order_by_id(order_id: uuid::Uuid) -> Result<usize, String> 
             .limit(0),
     };
 
-    // 1. Subscribe BEFORE send (race-free). WaitForEventsAfterEOSE keeps the
+    // 1. Open the REQ for the reply BEFORE send (race-free), its listener
+    //    attached before the REQ goes out. WaitForEventsAfterEOSE keeps the
     //    sub open for the first live event after EOSE (the reply).
     let auto_close = SubscribeAutoCloseOptions::default()
         .exit_policy(ReqExitPolicy::WaitForEventsAfterEOSE(1))
         .timeout(Some(std::time::Duration::from_secs(20)));
-    let targets: Vec<_> = urls
+    let targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = urls
         .iter()
-        .map(|u| (u.as_str(), vec![reply_filter.clone()]))
+        .map(|url| (url.clone(), vec![reply_filter.clone()]))
         .collect();
-    let sub_id = client
-        .subscribe(targets)
-        .close_on(auto_close)
-        .await
-        .map_err(|e| format!("subscribe failed: {e}"))?;
+    let mut reply_watch = ReqWatcher::open(
+        client.clone(),
+        SubTarget::Targeted(targets),
+        Some(auto_close),
+        "mostro recover_order_by_id",
+    )
+    .await?;
 
     // 2. Send Orders-by-ID (identity as rumor author → reply gift-wrapped to
     //    the identity key).
@@ -1209,58 +1213,49 @@ pub async fn recover_order_by_id(order_id: uuid::Uuid) -> Result<usize, String> 
     )
     .await
     {
-        let _ = client.unsubscribe(&sub_id).await;
+        reply_watch.close().await;
         return Err(e);
     }
 
-    // 3. Wait for the reply on the notification stream (race vs 20s timeout).
+    // 3. Wait for the reply, racing the 20s timeout.
     let identity_keys = mostro_keys.identity_keys.clone();
-    let mut notifications = client.notifications();
-    let listen_fut = async {
-        loop {
-            match notifications.next().await {
-                Some(nostr_sdk::client::ClientNotification::Event { event, .. }) => {
-                    if event.kind != nostr::event::Kind::GiftWrap
-                        && event.kind != nostr::event::Kind::PrivateDirectMessage
-                    {
-                        continue;
-                    }
-                    if !event.tags.public_keys().any(|pk| pk == identity_pk) {
-                        continue;
-                    }
-                    let unwrapped =
-                        match unwrap_mostro_response_from(&event, &identity_keys, &daemon_pk).await
-                        {
-                            Ok(Some(u)) => u,
-                            _ => continue,
-                        };
-                    let action = unwrapped
-                        .message
-                        .inner_action()
-                        .unwrap_or(MostroAction::CantDo);
-                    log::info!("recover_order_by_id: received daemon reply action={action:?}");
-                    return Some(unwrapped);
+    let (reply, reply_end) = reply_watch
+        .wait(std::time::Duration::from_secs(20), move |event: nostr::event::Event| {
+            let identity_keys = identity_keys.clone();
+            async move {
+                if event.kind != nostr::event::Kind::GiftWrap
+                    && event.kind != nostr::event::Kind::PrivateDirectMessage
+                {
+                    return None;
                 }
-                // Stream ended (client shut down / dropped).
-                None => return None,
-                Some(_) => continue,
+                if !event.tags.public_keys().any(|pk| pk == identity_pk) {
+                    return None;
+                }
+                let unwrapped =
+                    match unwrap_mostro_response_from(&event, &identity_keys, &daemon_pk).await {
+                        Ok(Some(u)) => u,
+                        _ => return None,
+                    };
+                let action = unwrapped
+                    .message
+                    .inner_action()
+                    .unwrap_or(MostroAction::CantDo);
+                log::info!("recover_order_by_id: received daemon reply action={action:?}");
+                Some(unwrapped)
             }
-        }
-    };
-    let timeout_fut = crate::platform::timer::sleep(std::time::Duration::from_secs(20));
-    futures::pin_mut!(listen_fut, timeout_fut);
-    let outcome = futures::future::select(listen_fut, timeout_fut).await;
-    // Always clean up the subscription.
-    let _ = client.unsubscribe(&sub_id).await;
+        })
+        .await;
+    // The REQ is closed here whatever happened.
+    reply_watch.close().await;
 
-    let unwrapped = match outcome {
-        futures::future::Either::Left((Some(u), _)) => u,
-        futures::future::Either::Left((None, _)) => {
+    let unwrapped = match reply {
+        Some(unwrapped) => unwrapped,
+        None if reply_end == WatchEnd::StreamClosed => {
             return Err(
                 "Notification stream closed before the daemon replied — retry.".to_string(),
             );
         }
-        futures::future::Either::Right(_) => {
+        None => {
             return Err(
                 "Daemon did not reply within 20s — the request may not have reached it \
                  (relay/PoW/transport). Retry, or verify your Mostro daemon connection."

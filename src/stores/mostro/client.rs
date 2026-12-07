@@ -1447,7 +1447,13 @@ pub async fn start_background_trade_monitor() {
     let sub_id = {
         let mut attempts = 0u8;
         loop {
-            match client.subscribe(filter.clone()).await {
+            match crate::stores::subscription_manager::subscribe_target(
+                &client,
+                crate::stores::subscription_manager::SubTarget::Auto(filter.clone()),
+                None,
+            )
+            .await
+            {
                 Ok(output) => break output.value,
                 Err(e) => {
                     if !crate::stores::auth_store::session_current(session) {
@@ -1705,7 +1711,13 @@ async fn start_background_dispute_monitor(
     };
 
     let filter = dispute_status_filter(daemon_pk);
-    let sub_id = match client.subscribe(filter).await {
+    let sub_id = match crate::stores::subscription_manager::subscribe_target(
+        client,
+        crate::stores::subscription_manager::SubTarget::Auto(filter),
+        None,
+    )
+    .await
+    {
         Ok(output) => output.value,
         Err(e) => {
             log::warn!("Failed to start dispute monitor: {e}");

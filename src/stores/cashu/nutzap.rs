@@ -23,10 +23,12 @@ use super::types::{
     ExtendedCashuProof, ExtendedTokenEvent, ProofData, TokenData, WalletTokensStoreStoreExt,
 };
 use super::utils::{mint_matches, normalize_mint_url};
+use crate::stores::notification_dispatcher::DispatcherHandle;
+use crate::stores::subscription_manager::{subscribe_target_with_id, SubTarget};
 use crate::stores::{auth_store, cashu_cdk_bridge, nostr_client};
 use crate::utils::format::safe_slice;
 use dioxus::prelude::*;
-use futures::StreamExt;
+use nostr_sdk::prelude::SubscriptionId;
 use nostr::prelude::{EventId, Filter, Kind, PublicKey, Tag, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -690,51 +692,39 @@ pub async fn start_nutzap_subscription() -> Result<(), String> {
     log::info!("Starting nutzap subscription with filter: {:?}", filter);
     spawn(async move {
         let _guard = SubscriptionGuard::new();
-        let client = match nostr_client::NOSTR_CLIENT.read().as_ref() {
-            Some(c) => c.clone(),
+        let client = match nostr_client::get_client() {
+            Some(c) => c,
             None => {
                 log::error!("Client not initialized for nutzap subscription");
                 return;
             }
         };
-        let sub_output = match client.subscribe(filter).await {
-            Ok(output) => output,
-            Err(e) => {
-                log::error!("Failed to subscribe to nutzaps: {}", e);
-                return;
-            }
+        // The listener is registered before the REQ goes out, so no event
+        // is dropped for want of a subscriber. Events are then processed one
+        // at a time, in arrival order.
+        let sub_id = SubscriptionId::generate();
+        let Some((handle, mut events)) = DispatcherHandle::create(sub_id.clone()) else {
+            log::error!("Nutzap subscription: notification dispatcher not available");
+            return;
         };
-        let sub_id = sub_output.value;
+        if let Err(e) = subscribe_target_with_id(
+            &client,
+            SubTarget::Auto(filter),
+            None,
+            sub_id.clone(),
+        )
+        .await
+        {
+            log::error!("Failed to subscribe to nutzaps: {}", e);
+            handle.unregister().await;
+            return;
+        }
         log::info!("Nutzap subscription started: {:?}", sub_id);
-        // Manual notification loop instead of `client.handle_notifications(...)`.
-        // The SDK's `handle_notifications` uses `while let Ok(...)` which silently
-        // dies on broadcast `Lagged` (a transient slow-consumer error). A manual
-        // loop lets us keep the nutzap watcher alive; in 0.45 the NotificationStream
-        // handles lag internally and ends when the client shuts down.
-        let mut notifications = client.notifications();
-        loop {
-            match notifications.next().await {
-                Some(nostr_sdk::client::ClientNotification::Event {
-                    subscription_id,
-                    event,
-                    ..
-                }) => {
-                    if subscription_id == sub_id && event.kind == Kind::from(9321) {
-                        if let Err(e) = process_nutzap_event(&event).await {
-                            log::warn!("Failed to process nutzap {}: {}", event.id.to_hex(), e);
-                        }
-                    }
+        while let Some(event) = events.recv().await {
+            if event.kind == Kind::from(9321) {
+                if let Err(e) = process_nutzap_event(&event).await {
+                    log::warn!("Failed to process nutzap {}: {}", event.id.to_hex(), e);
                 }
-                Some(nostr_sdk::client::ClientNotification::Shutdown) => {
-                    log::debug!("Nutzap watcher: pool shutdown");
-                    break;
-                }
-                // Stream ended (client shut down / dropped).
-                None => {
-                    log::debug!("Nutzap watcher: stream ended");
-                    break;
-                }
-                Some(_) => {}
             }
         }
     });

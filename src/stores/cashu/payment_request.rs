@@ -31,6 +31,7 @@ use super::mint_mgmt::{get_mint_balance, get_mints};
 use super::proofs::{
     cdk_proof_to_proof_data, proof_data_to_cdk_proof, register_proofs_in_event_map,
 };
+use crate::stores::subscription_manager::{ReqWatcher, SubTarget, WatchEnd};
 use super::signals::{
     try_acquire_mint_lock, PAYMENT_REQUEST_PROGRESS, PENDING_PAYMENT_REQUESTS, WALLET_TOKENS,
 };
@@ -370,6 +371,13 @@ pub async fn pay_payment_request(
                         .await
                         .map_err(|e| format!("Failed to send gift wrap: {}", e))?
                 };
+                // The documented exception to the publish queue: this is a
+                // throwaway client signing with a throwaway key, and the
+                // queue signs with the user's signer.
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "ephemeral client with a throwaway key; the publish queue signs with the user's signer"
+                )]
                 let result = client
                     .send_event(&gift_wrap)
                     .to(nprofile.relays.clone())
@@ -512,8 +520,9 @@ pub async fn pay_payment_request(
 }
 /// Wait for a Nostr payment for a created request
 ///
-/// This listens for gift-wrapped events on the relays and processes
-/// incoming payments.
+/// Opens one REQ for the request's key and watches it (`ReqWatcher`) for
+/// gift-wrapped payments, until one is received, the request is cancelled,
+/// the timeout passes or the stream ends.
 pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Result<u64, String> {
     use nostr_sdk::prelude::*;
     log::info!("Waiting for Nostr payment for request: {}", request_id);
@@ -530,86 +539,100 @@ pub async fn wait_for_nostr_payment(request_id: String, timeout_secs: u64) -> Re
         nostr_sdk::relay::RelayCapabilities::READ,
     )
     .await
-    .map_err(|e| format!("Failed to init payment listener: {}", e))?;
+    .map_err(|e| format!("Failed to init payment listener: {e}"))?;
     let filter = Filter::new().pubkey(wait_info.pubkey);
-    client
-        .subscribe(filter)
-        .await
-        .map_err(|e| format!("Failed to subscribe: {}", e))?;
-    let start = chrono::Utc::now().timestamp() as u64;
-    let mut notifications = client.notifications();
-    loop {
-        if !PENDING_PAYMENT_REQUESTS.read().contains_key(&request_id) {
-            return Err(PAYMENT_CANCELLED_MSG.to_string());
-        }
-        let elapsed = chrono::Utc::now().timestamp() as u64 - start;
-        if elapsed >= timeout_secs {
-            *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::Cancelled);
-            PENDING_PAYMENT_REQUESTS.write().remove(&request_id);
-            return Err("Timeout waiting for payment".to_string());
-        }
-        let notification = {
-            use futures::future::{select, Either};
-            use futures::pin_mut;
-            let remaining_ms = (timeout_secs - elapsed).saturating_mul(1000);
-            let timeout_fut = crate::platform::timer::sleep_ms(remaining_ms.min(5000) as u32);
-            let recv_fut = notifications.next();
-            pin_mut!(timeout_fut);
-            pin_mut!(recv_fut);
-            match select(recv_fut, timeout_fut).await {
-                Either::Left((Some(n), _)) => Some(n),
-                // Stream ended (client shut down / dropped).
-                Either::Left((None, _)) => break,
-                Either::Right((_, _)) => continue,
-            }
-        };
-        if let Some(ClientNotification::Event { event, .. }) = notification {
-            match nostr::nips::nip59::UnwrappedGift::from_gift_wrap_async(&keys, &event).await {
-                Ok(unwrapped) => {
-                    let rumor = unwrapped.rumor;
-                    match serde_json::from_str::<CdkPaymentRequestPayload>(&rumor.content) {
-                        Ok(payload) => {
-                            log::info!("Received payment payload: {} proofs", payload.proofs.len());
-                            let amount: u64 = payload
-                                .proofs
-                                .iter()
-                                .map(|p| u64::from(p.amount))
-                                .try_fold(0u64, |acc, amt| acc.checked_add(amt))
-                                .unwrap_or(u64::MAX);
-                            let proof_data: Vec<ProofData> =
-                                payload.proofs.iter().map(cdk_proof_to_proof_data).collect();
-                            let mint_str = payload.mint.to_string();
-                            match receive_payment_proofs(&mint_str, proof_data).await {
-                                Ok(_) => {
-                                    *PAYMENT_REQUEST_PROGRESS.write() =
-                                        Some(PaymentRequestProgress::Received { amount });
-                                    PENDING_PAYMENT_REQUESTS.write().remove(&request_id);
-                                    return Ok(amount);
+    // The REQ for the payment, its listener attached before the REQ goes
+    // out. Nothing is left open if the subscribe fails.
+    let mut payment_watch = ReqWatcher::open(
+        client,
+        SubTarget::Auto(filter),
+        None,
+        "cashu payment request",
+    )
+    .await
+    .map_err(|e| format!("Failed to subscribe: {e}"))?;
+    // A request can be cancelled while no payment ever arrives, so the
+    // check runs between events too, not only on each one.
+    let cancelled = || !PENDING_PAYMENT_REQUESTS.peek().contains_key(&request_id);
+    let (paid, end) = payment_watch
+        .wait_polling(
+            std::time::Duration::from_secs(timeout_secs),
+            std::time::Duration::from_secs(5),
+            cancelled,
+            move |event: nostr::event::Event| {
+                let keys = keys.clone();
+                async move {
+                    match nostr::nips::nip59::UnwrappedGift::from_gift_wrap_async(&keys, &event)
+                        .await
+                    {
+                        Ok(unwrapped) => {
+                            let rumor = unwrapped.rumor;
+                            match serde_json::from_str::<CdkPaymentRequestPayload>(&rumor.content) {
+                                Ok(payload) => {
+                                    log::info!(
+                                        "Received payment payload: {} proofs",
+                                        payload.proofs.len()
+                                    );
+                                    let amount: u64 = payload
+                                        .proofs
+                                        .iter()
+                                        .map(|p| u64::from(p.amount))
+                                        .try_fold(0u64, |acc, amt| acc.checked_add(amt))
+                                        .unwrap_or(u64::MAX);
+                                    let proof_data: Vec<ProofData> =
+                                        payload.proofs.iter().map(cdk_proof_to_proof_data).collect();
+                                    let mint_str = payload.mint.to_string();
+                                    match receive_payment_proofs(&mint_str, proof_data).await {
+                                        Ok(_) => Some(amount),
+                                        Err(e) => {
+                                            log::error!("Failed to receive payment proofs: {}", e);
+                                            None
+                                        }
+                                    }
                                 }
                                 Err(e) => {
-                                    log::error!("Failed to receive payment proofs: {}", e);
+                                    log::debug!("Failed to parse payment payload: {}", e);
+                                    None
                                 }
                             }
                         }
                         Err(e) => {
-                            log::debug!("Failed to parse payment payload: {}", e);
+                            log::debug!("Failed to unwrap gift wrap: {}", e);
+                            None
                         }
                     }
                 }
-                Err(e) => {
-                    log::debug!("Failed to unwrap gift wrap: {}", e);
-                }
-            }
-        }
-    }
-    if !PENDING_PAYMENT_REQUESTS.read().contains_key(&request_id) {
+            },
+        )
+        .await;
+    // The REQ is closed here whatever happened.
+    payment_watch.close().await;
+
+    if !PENDING_PAYMENT_REQUESTS.peek().contains_key(&request_id) {
         return Err(PAYMENT_CANCELLED_MSG.to_string());
     }
-    *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::Error {
-        message: "Connection closed".to_string(),
-    });
-    PENDING_PAYMENT_REQUESTS.write().remove(&request_id);
-    Err("Connection closed while waiting for payment".to_string())
+    match (paid, end) {
+        (Some(amount), _) => {
+            *PAYMENT_REQUEST_PROGRESS.write() =
+                Some(PaymentRequestProgress::Received { amount });
+            PENDING_PAYMENT_REQUESTS.write().remove(&request_id);
+            Ok(amount)
+        }
+        (_, WatchEnd::TimedOut) => {
+            *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::Cancelled);
+            PENDING_PAYMENT_REQUESTS.write().remove(&request_id);
+            Err("Timeout waiting for payment".to_string())
+        }
+        // The stream ended, or the request was removed while a late
+        // event was still being processed.
+        _ => {
+            *PAYMENT_REQUEST_PROGRESS.write() = Some(PaymentRequestProgress::Error {
+                message: "Connection closed".to_string(),
+            });
+            PENDING_PAYMENT_REQUESTS.write().remove(&request_id);
+            Err("Connection closed while waiting for payment".to_string())
+        }
+    }
 }
 /// Receive proofs from a payment request payload
 async fn receive_payment_proofs(mint_url: &str, proofs: Vec<ProofData>) -> Result<u64, String> {

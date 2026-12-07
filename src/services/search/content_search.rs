@@ -2,6 +2,8 @@ use super::engagement_fetch::{self, EngagementData};
 use super::local_search;
 use super::query_parser::{self, ParsedSearchQuery, SearchType};
 use super::search_relays::get_connected_search_relays;
+use crate::stores::nostr_client::stream_events_from;
+use crate::stores::subscription_manager::SubTarget;
 use crate::stores::nostr_client::{
     ensure_relays_ready, fetch_with_client, FetchProfile, FetchTarget, NOSTR_CLIENT,
 };
@@ -40,6 +42,22 @@ pub const ERR_SEARCH_RELAYS_UNREACHABLE: &str = "__search_relays_unreachable__";
 ///
 /// Returns (resolved pubkeys, unresolved names) — the latter feeds the
 /// "unknown author" query chip.
+/// Where a search filter is streamed from: the connected search relays when
+/// there are any, the pool otherwise.
+fn search_stream_target(search_urls: &[String], filter: Filter) -> SubTarget {
+    if search_urls.is_empty() {
+        SubTarget::Auto(filter)
+    } else {
+        SubTarget::Targeted(
+            search_urls
+                .iter()
+                .filter_map(|url| RelayUrl::parse(url).ok())
+                .map(|url| (url, vec![filter.clone()]))
+                .collect(),
+        )
+    }
+}
+
 pub fn resolve_author_names(names: &[String]) -> (Vec<PublicKey>, Vec<String>) {
     let mut resolved = Vec::new();
     let mut unresolved = Vec::new();
@@ -177,43 +195,29 @@ pub async fn search_content_streaming(
             }
 
             for filter in filters {
-                let stream_result = if search_urls.is_empty() {
-                    client.stream_events(filter).timeout(Duration::from_secs(5)).await
-                } else {
-                    let targets: Vec<_> = search_urls
-                        .clone()
-                        .into_iter()
-                        .map(|u| (u, vec![filter.clone()]))
-                        .collect();
-                    client.stream_events(targets).timeout(Duration::from_secs(5)).await
-                };
-                match stream_result {
-                    Ok(mut stream) => {
-                        use futures::StreamExt;
-                        let collector = DebouncedCollector::<Event>::new(120);
-                        let contacts = contact_pubkeys.to_vec();
-                        let text = parsed.text.clone();
-                        while let Some((_url, res)) = stream.next().await {
-                            let event = match res {
-                                Ok(event) => event,
-                                Err(e) => {
-                                    log::warn!("Search stream item failed: {e}");
-                                    continue;
-                                }
-                            };
-                            let seen = seen_ids.clone();
-                            let all = all_results.clone();
-                            let batch_cb = on_batch.clone();
-                            let contacts = contacts.clone();
-                            let text = text.clone();
-                            collector.extend([event], move |batch: Vec<Event>| {
-                                let converted = convert_events(&batch, &seen, &contacts, &text);
-                                if !converted.is_empty() {
-                                    all.borrow_mut().extend(converted.iter().cloned());
-                                    (batch_cb.borrow_mut())(converted);
-                                }
-                            });
+                // From the connected search relays when there are any, and
+                // from the pool otherwise.
+                let target = search_stream_target(&search_urls, filter);
+                let collector = DebouncedCollector::<Event>::new(120);
+                let contacts = contact_pubkeys.to_vec();
+                let text = parsed.text.clone();
+                let streamed = stream_events_from(&client, target, Duration::from_secs(5), |_, event| {
+                    let seen = seen_ids.clone();
+                    let all = all_results.clone();
+                    let batch_cb = on_batch.clone();
+                    let contacts = contacts.clone();
+                    let text = text.clone();
+                    collector.extend([event], move |batch: Vec<Event>| {
+                        let converted = convert_events(&batch, &seen, &contacts, &text);
+                        if !converted.is_empty() {
+                            all.borrow_mut().extend(converted.iter().cloned());
+                            (batch_cb.borrow_mut())(converted);
                         }
+                    });
+                })
+                .await;
+                match streamed {
+                    Ok(_) => {
                         // Tail: events buffered after the last debounce window.
                         let tail = collector.drain();
                         let converted = convert_events(&tail, &seen_ids, contact_pubkeys, &parsed.text);
@@ -226,6 +230,7 @@ pub async fn search_content_streaming(
                         log::warn!("Search stream failed: {e}");
                     }
                 }
+
             }
 
             // 3. Client-side `-exclude` terms on the final list.
@@ -277,43 +282,30 @@ pub async fn search_content_streaming(
                 .hashtag(tag.as_str())
                 .limit(limit);
             let search_urls = get_connected_search_relays(&client).await;
-            let stream_result = if search_urls.is_empty() {
-                client.stream_events(filter).timeout(Duration::from_secs(5)).await
-            } else {
-                let targets: Vec<_> = search_urls
-                    .into_iter()
-                    .map(|u| (u, vec![filter.clone()]))
-                    .collect();
-                client.stream_events(targets).timeout(Duration::from_secs(5)).await
-            };
-            match stream_result {
-                Ok(mut stream) => {
-                    use futures::StreamExt;
-                    let collector = DebouncedCollector::<Event>::new(120);
-                    let contacts = contact_pubkeys.to_vec();
-                    let tag_text = tag.clone();
-                    while let Some((_url, res)) = stream.next().await {
-                        let event = match res {
-                            Ok(event) => event,
-                            Err(e) => {
-                                log::warn!("Hashtag search stream item failed: {e}");
-                                continue;
-                            }
-                        };
-                        let seen = seen_ids.clone();
-                        let all = all_results.clone();
-                        let batch_cb = on_batch.clone();
-                        let contacts = contacts.clone();
-                        let tag_text = tag_text.clone();
-                        collector.extend([event], move |batch: Vec<Event>| {
-                            let converted =
-                                convert_events(&batch, &seen, &contacts, &tag_text);
-                            if !converted.is_empty() {
-                                all.borrow_mut().extend(converted.iter().cloned());
-                                (batch_cb.borrow_mut())(converted);
-                            }
-                        });
+            // From the connected search relays when there are any, and
+            // from the pool otherwise.
+            let target = search_stream_target(&search_urls, filter);
+            let collector = DebouncedCollector::<Event>::new(120);
+            let contacts = contact_pubkeys.to_vec();
+            let tag_text = tag.clone();
+            let streamed = stream_events_from(&client, target, Duration::from_secs(5), |_, event| {
+                let seen = seen_ids.clone();
+                let all = all_results.clone();
+                let batch_cb = on_batch.clone();
+                let contacts = contacts.clone();
+                let tag_text = tag_text.clone();
+                collector.extend([event], move |batch: Vec<Event>| {
+                    let converted =
+                        convert_events(&batch, &seen, &contacts, &tag_text);
+                    if !converted.is_empty() {
+                        all.borrow_mut().extend(converted.iter().cloned());
+                        (batch_cb.borrow_mut())(converted);
                     }
+                });
+            })
+            .await;
+            match streamed {
+                Ok(_) => {
                     let tail = collector.drain();
                     let converted = convert_events(&tail, &seen_ids, contact_pubkeys, tag);
                     if !converted.is_empty() {
@@ -325,6 +317,7 @@ pub async fn search_content_streaming(
                     log::warn!("Hashtag search stream failed: {e}");
                 }
             }
+
 
             let mut final_results = all_results.borrow().clone();
             final_results.sort_by_key(|b| std::cmp::Reverse(b.relevance));

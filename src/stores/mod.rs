@@ -62,6 +62,7 @@ pub mod cashu_cdk_bridge;
 pub mod directory_store;
 pub mod dvm_store;
 pub mod edit_cache;
+#[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod eose_tracker;
 pub mod embedding_store;
 pub mod feed_cache;
@@ -81,10 +82,12 @@ pub mod shop_database;
 pub mod shop_store;
 pub mod stories_store;
 pub mod signer;
+#[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod notification_dispatcher;
 pub mod notification_event_cache;
 pub mod publish_queue;
 pub mod replaceable_publish;
+#[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod subscription_manager;
 #[cfg(feature = "cashu")]
 pub mod wallet_database;

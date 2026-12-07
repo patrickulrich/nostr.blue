@@ -9,6 +9,7 @@ use crate::components::ClientInitializing;
 use crate::routes::Route;
 use crate::services::{btc_price, payments::yadio};
 use crate::stores::auth_store;
+use crate::stores::subscription_manager::{ReqWatcher, SubTarget, WatchEnd};
 use crate::stores::mostro::nip78 as mostro_terms;
 use crate::stores::mostro::trade_store::{Trade, TradeRole};
 use crate::stores::mostro::{
@@ -17,7 +18,6 @@ use crate::stores::mostro::{
 };
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
-use futures::StreamExt;
 use mostro_core::order::{Kind as MostroKind, SmallOrder, Status as MostroStatus};
 use nostr::prelude::*;
 use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
@@ -315,34 +315,35 @@ pub fn MostroCreateOrder() -> Element {
                 }
             };
 
-            // Step 1: Open the global notification channel FIRST so we don't
-            // miss any events (matches mostro-cli pattern).
-            let mut notifications = client.notifications();
-
-            // Step 2: Subscribe to Mostro DMs for the trade pubkey with
-            // auto-close after 1 event. Transport-aware: v1 daemons → kind
-            // 1059, v2 daemons → kind 14 with `authors=[daemon]` pin. Using
-            // subscribe_to (specific relays) ensures we listen on the same
-            // relays the daemon publishes to.
-            let urls: Vec<nostr::types::url::Url> = node
+            // Step 1: Open the REQ for the daemon's reply. Its listener is
+            // attached before the REQ goes out, so nothing is missed (the
+            // mostro-cli ordering). It covers Mostro DMs for the trade pubkey
+            // and auto-closes after 1 event. Transport-aware: v1 daemons →
+            // kind 1059, v2 daemons → kind 14 with `authors=[daemon]` pin.
+            // Targeted at the daemon's relays, so we listen where the daemon
+            // publishes.
+            let urls: Vec<nostr::types::RelayUrl> = node
                 .relays
                 .iter()
-                .filter_map(|u| nostr::types::url::Url::parse(u).ok())
+                .filter_map(|u| nostr::types::RelayUrl::parse(u).ok())
                 .collect();
             let sub_filter = mostro::active_trade_filter(&[trade_keys.public_key()]);
             let auto_close = SubscribeAutoCloseOptions::default()
                 .exit_policy(ReqExitPolicy::WaitForEventsAfterEOSE(1))
                 .timeout(Some(Duration::from_secs(20)));
-            let sub_targets: Vec<_> = urls
+            let sub_targets: Vec<(nostr::types::RelayUrl, Vec<Filter>)> = urls
                 .iter()
-                .map(|u| (u.as_str(), vec![sub_filter.clone()]))
+                .map(|url| (url.clone(), vec![sub_filter.clone()]))
                 .collect();
-            let sub_id = match client
-                .subscribe(sub_targets)
-                .close_on(auto_close)
-                .await
+            let mut reply_watch = match ReqWatcher::open(
+                client.clone(),
+                SubTarget::Targeted(sub_targets),
+                Some(auto_close),
+                "mostro create_order",
+            )
+            .await
             {
-                Ok(output) => output.value,
+                Ok(watcher) => watcher,
                 Err(e) => {
                     error.set(Some(format!("Subscription failed: {e}")));
                     submitting.set(false);
@@ -350,7 +351,7 @@ pub fn MostroCreateOrder() -> Element {
                 }
             };
 
-            // Step 3: Resolve the effective PoW (proactively fetches from
+            // Step 2: Resolve the effective PoW (proactively fetches from
             // daemon if our cached value is 0), then send the message.
             let pow = mostro::resolve_effective_pow(&node, node_pk).await;
             if let Err(e) = mostro::send_mostro_message(
@@ -363,7 +364,7 @@ pub fn MostroCreateOrder() -> Element {
             )
             .await
             {
-                let _ = client.unsubscribe(&sub_id).await;
+                reply_watch.close().await;
                 mostro::remove_trade(&placeholder_order_id);
                 let _ = mostro::publish_trades().await;
                 error.set(Some(format!("Send failed: {e}")));
@@ -371,143 +372,132 @@ pub fn MostroCreateOrder() -> Element {
                 return;
             }
 
-            // Step 4: Wait up to 15 seconds for the daemon's NewOrder ACK.
-            // Uses futures::select! to race the notification listener against a
-            // timeout, matching the mostro-cli pattern.
+            // Step 3: Wait up to 15 seconds for the daemon's NewOrder ACK.
             let trade_pk_for_filter = trade_keys.public_key();
-            let listen_fut = async {
-                loop {
-                    match notifications.next().await {
-                        Some(nostr_sdk::client::ClientNotification::Event {
-                            event, ..
-                        }) => {
-                            // Phase 2d: accept both Mostro DM transports. v1
-                            // daemons reply with kind 1059; v2 daemons reply
-                            // with kind 14 (authored by the daemon). Other
-                            // kinds (e.g. NIP-17 peer chat on kind 14 from a
-                            // non-daemon author) are skipped here — the
-                            // `unwrap_mostro_response` path below also guards.
-                            if event.kind != Kind::GiftWrap
-                                && event.kind != Kind::PrivateDirectMessage
-                            {
-                                continue;
-                            }
-                            if !event
-                                .tags
-                                .public_keys()
-                                .any(|pk| pk == trade_pk_for_filter)
-                            {
-                                continue;
-                            }
-                            let unwrapped =
-                                match unwrap_mostro_response(&event, &trade_keys).await {
-                                    Ok(Some(u)) => u,
-                                    _ => continue,
-                                };
-                            let action = unwrapped
-                                .message
-                                .inner_action()
-                                .unwrap_or(mostro_core::prelude::Action::CantDo);
-                            return Ok::<_, ()>(Some((action, unwrapped)));
+            let trade_keys_for_unwrap = trade_keys.clone();
+            let (ack, ack_end) = reply_watch
+                .wait(Duration::from_secs(15), move |event: nostr::event::Event| {
+                    let trade_keys = trade_keys_for_unwrap.clone();
+                    async move {
+                        // Phase 2d: accept both Mostro DM transports. v1
+                        // daemons reply with kind 1059; v2 daemons reply
+                        // with kind 14 (authored by the daemon). Other
+                        // kinds (e.g. NIP-17 peer chat on kind 14 from a
+                        // non-daemon author) are skipped here — the
+                        // `unwrap_mostro_response` path below also guards.
+                        if event.kind != Kind::GiftWrap
+                            && event.kind != Kind::PrivateDirectMessage
+                        {
+                            return None;
                         }
-                        // Stream ended (client shut down / dropped).
-                        None => return Ok::<_, ()>(None),
-                        Some(_) => continue,
+                        if !event
+                            .tags
+                            .public_keys()
+                            .any(|pk| pk == trade_pk_for_filter)
+                        {
+                            return None;
+                        }
+                        let unwrapped =
+                            match unwrap_mostro_response(&event, &trade_keys).await {
+                                Ok(Some(u)) => u,
+                                _ => return None,
+                            };
+                        let action = unwrapped
+                            .message
+                            .inner_action()
+                            .unwrap_or(mostro_core::prelude::Action::CantDo);
+                        Some((action, unwrapped))
                     }
-                }
-            };
-
-            let timeout_fut = crate::platform::timer::sleep(Duration::from_secs(15));
-
-            futures::pin_mut!(listen_fut, timeout_fut);
-            let ack = futures::future::select(listen_fut, timeout_fut).await;
-
-            // Unsubscribe — the auto-close should handle it, but be explicit.
-            let _ = client.unsubscribe(&sub_id).await;
+                })
+                .await;
+            // The REQ is closed here whatever happened.
+            reply_watch.close().await;
 
             let mut real_order_id: Option<String> = None;
 
             match ack {
-                futures::future::Either::Left((result, _)) => match result {
-                    Ok(Some((action, unwrapped))) => match action {
-                        mostro_core::prelude::Action::NewOrder => {
-                            if let Some(mostro_core::prelude::Payload::Order(ord)) =
-                                &unwrapped.message.get_inner_message_kind().payload
-                            {
-                                if let Some(id) = ord.id {
-                                    real_order_id = Some(id.to_string());
-                                }
+                Some((action, unwrapped)) => match action {
+                    mostro_core::prelude::Action::NewOrder => {
+                        if let Some(mostro_core::prelude::Payload::Order(ord)) =
+                            &unwrapped.message.get_inner_message_kind().payload
+                        {
+                            if let Some(id) = ord.id {
+                                real_order_id = Some(id.to_string());
                             }
                         }
-                        mostro_core::prelude::Action::CantDo => {
-                            let msg =
-                                if let Some(mostro_core::prelude::Payload::CantDo(reason)) =
-                                    &unwrapped.message.get_inner_message_kind().payload
-                                {
-                                    reason
-                                        .as_ref()
-                                        .map(crate::stores::mostro::cant_do_message)
-                                        .unwrap_or_else(|| "Unknown reason".to_string())
-                                } else {
-                                    "Order rejected".to_string()
-                                };
-                            // Remove the pre-send placeholder trade since the
-                            // daemon rejected the order.
-                            mostro::remove_trade(&placeholder_order_id);
-                            let _ = mostro::publish_trades().await;
-                            let toast = consume_toast();
-                            toast.error(
-                                "Cannot proceed".to_string(),
-                                ToastOptions::new()
-                                    .description(msg)
-                                    .duration(Duration::from_secs(5)),
-                            );
-                            submitting.set(false);
-                            return;
-                        }
-                        _ => {}
-                    },
-                    _ => {
-                        log::info!("Mostro listen ended without result");
                     }
+                    mostro_core::prelude::Action::CantDo => {
+                        let msg =
+                            if let Some(mostro_core::prelude::Payload::CantDo(reason)) =
+                                &unwrapped.message.get_inner_message_kind().payload
+                            {
+                                reason
+                                    .as_ref()
+                                    .map(crate::stores::mostro::cant_do_message)
+                                    .unwrap_or_else(|| "Unknown reason".to_string())
+                            } else {
+                                "Order rejected".to_string()
+                            };
+                        // Remove the pre-send placeholder trade since the
+                        // daemon rejected the order.
+                        mostro::remove_trade(&placeholder_order_id);
+                        let _ = mostro::publish_trades().await;
+                        let toast = consume_toast();
+                        toast.error(
+                            "Cannot proceed".to_string(),
+                            ToastOptions::new()
+                                .description(msg)
+                                .duration(Duration::from_secs(5)),
+                        );
+                        submitting.set(false);
+                        return;
+                    }
+                    _ => {}
                 },
-                futures::future::Either::Right(_) => {
+                None if ack_end == WatchEnd::StreamClosed => {
+                    log::info!("Mostro listen ended without result");
+                }
+                None => {
                     log::info!(
                         "Mostro NewOrder ACK timed out after 15s, navigating with placeholder ID"
                     );
 
-                    // PoW mismatch detection: the daemon silently discards
-                    // messages with insufficient proof-of-work. Re-fetch the
-                    // daemon's actual requirement and compare.  When the
-                    // proactive fetch in Step 3 already set the correct PoW
-                    // this is a no-op (actual_pow == sent_pow).
-                    let sent_pow = pow;
-                    let actual_pow = mostro::client::fetch_daemon_pow(
-                        node_pk,
-                        &node.relays,
-                    )
-                    .await
-                    .unwrap_or(sent_pow);
-                    if actual_pow > sent_pow {
-                        log::warn!(
-                            "PoW mismatch: daemon requires {actual_pow}, we sent {sent_pow}"
-                        );
-                        let toast = consume_toast();
-                        toast.warning(
-                            "Order may have been rejected".to_string(),
-                            ToastOptions::new()
-                                .description(format!(
-                                    "Daemon requires PoW {actual_pow} but we used {sent_pow}. \
-                                     The order was sent but the daemon may have silently discarded it. \
-                                     Try again after the node config refreshes."
-                                ))
-                                .duration(Duration::from_secs(10)),
-                        );
-                        if let Some(mut cfg) = mostro::try_get_node_config() {
-                            cfg.pow = actual_pow;
-                            let _ = mostro::save_node_config(cfg).await;
-                        }
+                log::info!(
+                    "Mostro NewOrder ACK timed out after 15s, navigating with placeholder ID"
+                );
+
+                // PoW mismatch detection: the daemon silently discards
+                // messages with insufficient proof-of-work. Re-fetch the
+                // daemon's actual requirement and compare.  When the
+                // proactive fetch in Step 3 already set the correct PoW
+                // this is a no-op (actual_pow == sent_pow).
+                let sent_pow = pow;
+                let actual_pow = mostro::client::fetch_daemon_pow(
+                    node_pk,
+                    &node.relays,
+                )
+                .await
+                .unwrap_or(sent_pow);
+                if actual_pow > sent_pow {
+                    log::warn!(
+                        "PoW mismatch: daemon requires {actual_pow}, we sent {sent_pow}"
+                    );
+                    let toast = consume_toast();
+                    toast.warning(
+                        "Order may have been rejected".to_string(),
+                        ToastOptions::new()
+                            .description(format!(
+                                "Daemon requires PoW {actual_pow} but we used {sent_pow}. \
+                                 The order was sent but the daemon may have silently discarded it. \
+                                 Try again after the node config refreshes."
+                            ))
+                            .duration(Duration::from_secs(10)),
+                    );
+                    if let Some(mut cfg) = mostro::try_get_node_config() {
+                        cfg.pow = actual_pow;
+                        let _ = mostro::save_node_config(cfg).await;
                     }
+                }
                 }
             }
 

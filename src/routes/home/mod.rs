@@ -12,6 +12,7 @@ use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard, use_use
 use crate::routes::home::feed_list::FeedListBody;
 use crate::services::aggregation::{InteractionCounts, InteractionStreamHandle};
 use crate::stores::feed_cache::{self, FeedCacheKey};
+use crate::stores::subscription_manager::{on_event, spawn_stream_listener, stale_check, sub_filter};
 use crate::stores::relay;
 use crate::stores::{auth_store, nostr_client, subscription_manager};
 use crate::stores::ui::scroll_restore;
@@ -35,7 +36,7 @@ use feed_loaders::{
 use login::LoginSection;
 use nostr_sdk::prelude::{EventId, Filter, Kind, PublicKey, Timestamp};
 
-use futures::StreamExt;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -2856,139 +2857,121 @@ pub fn Home(list: String) -> Element {
                 contacts.len(), num_batches
             );
 
-            {
-                let sub_ids = subscription_ids;
-                let mut pending = pending_posts;
-                let fstate = feed_state;
-                let ftype = current_feed_type.clone();
-                let client_for_listener = client.clone();
-                let rt_stale_inner = rt_stale;
-                let rt_token_inner = rt_token;
-                crate::platform::spawn::spawn_catch_unwind("home_follows", async move {
-                    let mut notifications = client_for_listener.notifications();
-
-                    // Native: register the nostrdb-backed following-feed
-                    // subscription BEFORE the listener loop. The loop only
-                    // exits once this task is stale or the stream ends, so
-                    // anything placed after it either never runs or runs with
-                    // retiring parameters. Stale-gated like the loop's first
-                    // check: a superseded task must not install its filters.
-                    #[cfg(feature = "native")]
-                    if !rt_stale_inner.is_stale(rt_token_inner) {
-                        let ndb_authors: Vec<PublicKey> = contacts
-                            .iter()
-                            .filter_map(|c| PublicKey::parse(c).ok())
-                            .collect();
-                        let ndb_filter = Filter::new()
-                            .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Comment])
-                            .authors(ndb_authors)
-                            .since(since_timestamp)
-                            .limit(0);
-                        let filter_jsons = crate::stores::ndb::queries::sdk_filters_to_ndb_jsons(
-                            &[ndb_filter],
-                        );
-                        if let Err(e) = crate::stores::ndb::subscriptions::subscribe(
-                            crate::stores::ndb::subscriptions::SubKey::FollowingFeed,
-                            filter_jsons,
-                        )
-                        .await
-                        {
-                            log::warn!("NDB subscription failed: {}", e);
-                        } else {
-                            log::info!("NDB subscription active for following feed");
-                        }
-                    }
-
-                    loop {
-                        if rt_stale_inner.is_stale(rt_token_inner) {
-                            break;
-                        }
-                        // Stream end (client shut down / dropped) is a genuine
-                        // termination signal; the NotificationStream handles
-                        // lag internally.
-                        let notification = match notifications.next().await {
-                            Some(n) => n,
-                            None => break,
-                        };
-                        if let nostr_sdk::client::ClientNotification::Event {
-                            subscription_id: event_sub_id,
-                            event,
-                            ..
-                        } = notification
-                        {
-                            let active_ids = sub_ids.read();
-                            if !active_ids.contains(&event_sub_id) {
-                                continue;
-                            }
-                            drop(active_ids);
-
-                            // Unified classifier with this feed type's rules:
-                            // the same predicate as the feed's initial load
-                            // and pagination paths.
-                            let feed_item_opt =
-                                classify_event(&event, ftype.feed_rules());
-                            if let Some(feed_item) = feed_item_opt {
-                                log::info!("New post received in real-time");
-                                let event_id = feed_item.event().id;
-                                let already_buffered = pending
-                                    .read()
-                                    .iter()
-                                    .any(|item| item.event().id == event_id);
-                                let already_in_feed = match &*fstate.peek() {
-                                    DataState::Loaded(ref current_items) => current_items
-                                        .iter()
-                                        .any(|item| item.event().id == event_id),
-                                    _ => false,
-                                };
-                                if !already_buffered && !already_in_feed {
-                                    let author_pk = feed_item.event().pubkey.to_hex();
-                                    spawn(async move {
-                                        let _ = crate::stores::profiles::fetch_profile(
-                                            author_pk,
-                                        )
-                                        .await;
-                                    });
-                                    if let FeedItem::Repost { ref original, .. } = feed_item {
-                                        let original_author_pk = original.pubkey.to_hex();
-                                        spawn(async move {
-                                            let _ = crate::stores::profiles::fetch_profile(
-                                                original_author_pk,
-                                            )
-                                            .await;
-                                        });
-                                    }
-                                    pending.write().push(feed_item);
-                                    log::info!(
-                                        "Buffered new post, total pending: {}",
-                                        pending.read().len()
-                                    );
-                                }
-                            } else if let Some(original_ref) =
-                                crate::utils::repost::repost_original_ref(&event)
-                            {
-                                // NIP-18 empty-content repost (original
-                                // referenced only by the required `e` tag):
-                                // the classifier dropped it above, so the
-                                // banner would never see it. Hydrate the
-                                // original and buffer the reconstructed
-                                // repost when it resolves.
-                                if crate::feeds::repost_hydration::hydration_eligible(
-                                    &original_ref,
-                                ) {
-                                    spawn_repost_hydration_buffer(
-                                        *event,
-                                        original_ref,
-                                        pending,
-                                        fstate,
-                                        rt_stale_inner,
-                                        rt_token_inner,
-                                    );
-                                }
-                            }
+            // Native: register the nostrdb-backed following-feed subscription
+            // BEFORE the listener is attached. Stale-gated: a superseded
+            // start must not install its filters.
+            // Native: register the nostrdb-backed following-feed
+            // subscription BEFORE the listener loop. The loop only
+            // exits once this task is stale or the stream ends, so
+            // anything placed after it either never runs or runs with
+            // retiring parameters. Stale-gated like the loop's first
+            // check: a superseded task must not install its filters.
+            #[cfg(feature = "native")]
+            if !rt_stale.is_stale(rt_token) {
+                let ndb_authors: Vec<PublicKey> = contacts
+                    .iter()
+                    .filter_map(|c| PublicKey::parse(c).ok())
+                    .collect();
+                let ndb_filter = Filter::new()
+                    .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Comment])
+                    .authors(ndb_authors)
+                    .since(since_timestamp)
+                    .limit(0);
+                let filter_jsons = crate::stores::ndb::queries::sdk_filters_to_ndb_jsons(
+                    &[ndb_filter],
+                );
+                if let Err(e) = crate::stores::ndb::subscriptions::subscribe(
+                    crate::stores::ndb::subscriptions::SubKey::FollowingFeed,
+                    filter_jsons,
+                )
+                .await
+                {
+                    log::warn!("NDB subscription failed: {}", e);
+                } else {
+                    log::info!("NDB subscription active for following feed");
                 }
             }
-        });
-            }
+
+
+            // One listener for every batch REQ of this feed — their ids are
+            // pushed into `subscription_ids` as the batches subscribe below —
+            // each event buffering as a pending post. It ends once this start
+            // is stale or the stream does.
+            // This listener's feed type is fixed when it starts, like its
+            // stale token.
+            let ftype = current_feed_type.clone();
+            spawn_stream_listener(
+                client.clone(),
+                stale_check(move || rt_stale.is_stale(rt_token)),
+                sub_filter(move |sub_id: &nostr::message::SubscriptionId| {
+                    subscription_ids.read().contains(sub_id)
+                }),
+                on_event(move |event: &nostr::event::Event| {
+                    // Unified classifier with this feed type's rules:
+                    // the same predicate as the feed's initial load
+                    // and pagination paths.
+                    let feed_item_opt =
+                        classify_event(event, ftype.feed_rules());
+                    if let Some(feed_item) = feed_item_opt {
+                        log::info!("New post received in real-time");
+                        let event_id = feed_item.event().id;
+                        let already_buffered = pending_posts
+                            .read()
+                            .iter()
+                            .any(|item| item.event().id == event_id);
+                        let already_in_feed = match &*feed_state.peek() {
+                            DataState::Loaded(ref current_items) => current_items
+                                .iter()
+                                .any(|item| item.event().id == event_id),
+                            _ => false,
+                        };
+                        if !already_buffered && !already_in_feed {
+                            let author_pk = feed_item.event().pubkey.to_hex();
+                            spawn(async move {
+                                let _ = crate::stores::profiles::fetch_profile(
+                                    author_pk,
+                                )
+                                .await;
+                            });
+                            if let FeedItem::Repost { ref original, .. } = feed_item {
+                                let original_author_pk = original.pubkey.to_hex();
+                                spawn(async move {
+                                    let _ = crate::stores::profiles::fetch_profile(
+                                        original_author_pk,
+                                    )
+                                    .await;
+                                });
+                            }
+                            pending_posts.write().push(feed_item);
+                            log::info!(
+                                "Buffered new post, total pending: {}",
+                                pending_posts.read().len()
+                            );
+                        }
+                    } else if let Some(original_ref) =
+                        crate::utils::repost::repost_original_ref(event)
+                    {
+                        // NIP-18 empty-content repost (original
+                        // referenced only by the required `e` tag):
+                        // the classifier dropped it above, so the
+                        // banner would never see it. Hydrate the
+                        // original and buffer the reconstructed
+                        // repost when it resolves.
+                        if crate::feeds::repost_hydration::hydration_eligible(
+                            &original_ref,
+                        ) {
+                            spawn_repost_hydration_buffer(
+                                event.clone(),
+                                original_ref,
+                                pending_posts,
+                                feed_state,
+                                rt_stale,
+                                rt_token,
+                            );
+                        }
+                    }
+                }),
+            );
 
             // Once the relay pool hits its capacity cap (WASM only, via gossip
             // expansion), switch remaining batches to a targeted subscribe on
@@ -3041,7 +3024,13 @@ pub fn Home(list: String) -> Element {
                 // cap hit, mark gossip exhausted and fall through to the
                 // connected-relay fallback below.
                 let gossip_result = if !gossip_exhausted {
-                    match client.subscribe(filter.clone()).await {
+                    match crate::stores::subscription_manager::subscribe_target(
+                        &client,
+                        crate::stores::subscription_manager::SubTarget::Auto(filter.clone()),
+                        None,
+                    )
+                    .await
+                    {
                         ok @ Ok(_) => Some(ok),
                         Err(e) => {
                             // 0.45: SDK errors are opaque; the pool relay-cap

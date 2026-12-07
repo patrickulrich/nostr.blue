@@ -44,6 +44,7 @@ use crate::feeds::{
 };
 use crate::routes::home::types::FeedType;
 use crate::stores::nostr_client;
+use crate::stores::subscription_manager::{spawn_subscription, OnEvent, SpawnedSubscription, StaleCheck, SubTarget};
 use crate::utils::data_state::DataState;
 use crate::utils::debounced_collector::DebouncedCollector;
 use crate::utils::pagination::is_likely_future;
@@ -87,6 +88,10 @@ pub fn use_feed(feed_type: Signal<FeedType>) -> UseFeed {
     let pending_posts: Signal<Vec<FeedItem>> = use_signal(Vec::new);
     let paging_status: Signal<PagingStatus> = use_signal(PagingStatus::default);
     let refresh_trigger: Signal<u32> = use_signal(|| 0);
+    // The live subscription of the current feed type. Holding the guard is
+    // what keeps its REQ open: a new feed type (or unmount) drops the old
+    // one, which closes it.
+    let realtime_sub: Signal<Option<SpawnedSubscription>> = use_signal(|| None);
 
     // ─── One-time initialization ────────────────────────────────────────
     // StaleGuard: generation counter for cancelling outdated async results
@@ -109,9 +114,14 @@ pub fn use_feed(feed_type: Signal<FeedType>) -> UseFeed {
     let pending_inner = pending_posts;
     let pager_inner = pager_slot.clone();
     let collector_inner = collector.clone();
+    let realtime_sub_inner = realtime_sub;
 
     use_effect(use_reactive!((feed_type, refresh_trigger) => move |(feed_type, _refresh)| {
         let token = stale_guard.bump();
+
+        // Close the previous feed type's live subscription now, rather than
+        // leave its REQ open for the rest of the session.
+        *realtime_sub_inner.write() = None;
 
         // Clear state for new feed type
         feed_state_inner.set(DataState::Loading);
@@ -198,15 +208,16 @@ pub fn use_feed(feed_type: Signal<FeedType>) -> UseFeed {
                     let kind_clone = kind.clone();
                     let feed_state_rt = feed_state_inner;
                     let pending_rt = pending_inner;
-                    let collector_rt = collector_inner.clone();
                     let stale_rt = stale_guard;
+                    let realtime_sub_rt = realtime_sub_inner;
                     spawn_catch_unwind("feed_realtime", async move {
                         start_realtime_subscription(
                             kind_clone,
                             feed_state_rt,
                             pending_rt,
-                            collector_rt,
+                            token,
                             stale_rt,
+                            realtime_sub_rt,
                         )
                         .await;
                     });
@@ -396,14 +407,19 @@ async fn resolve_feed_kind(feed_type: &FeedType) -> Option<FeedKind> {
 
 /// Start the realtime subscription for live updates.
 ///
-/// This function opens a long-lived subscription and routes incoming events
-/// into the `pending_posts` buffer (shown as "Show N new posts" in the UI).
+/// Opens the long-lived subscription through `spawn_subscription` (its
+/// listener is attached before the REQ goes out, and it ends once the feed
+/// type is stale) and routes incoming events into the `pending_posts`
+/// buffer (shown as "Show N new posts" in the UI). The guard is parked in
+/// `realtime_sub`: that is what keeps the REQ open, and dropping it is what
+/// closes it.
 async fn start_realtime_subscription(
     kind: FeedKind,
     feed_state: Signal<DataState<Vec<FeedItem>>>,
     pending_posts: Signal<Vec<FeedItem>>,
-    _collector: DeboundedCollectorWrapper,
+    token: u64,
     stale_guard: crate::hooks::use_stale_guard::StaleGuard,
+    realtime_sub: Signal<Option<SpawnedSubscription>>,
 ) {
     let Some(client) = nostr_client::get_client() else {
         return;
@@ -416,56 +432,35 @@ async fn start_realtime_subscription(
 
     let filter = loader.realtime_filter(&kind, since);
 
-    // Subscribe (long-lived, no auto-close)
-    let sub_result = client.subscribe(filter).await;
-    let Ok(output) = sub_result else {
-        log::warn!("Failed to start realtime subscription");
-        return;
-    };
-    let sub_id = output.value;
+    // Route events to pending_posts
+    let on_event: OnEvent = {
+        Arc::new(Mutex::new(Box::new(move |event: &nostr::event::Event| {
+            // Convert event to FeedItem
+            let items = FeedLoader::events_to_feed_items_public(vec![event.clone()]);
+            for item in items {
+                // Filter future events
+                if is_likely_future(item.sort_timestamp()) {
+                    continue;
+                }
 
-    // Listen for events via the NotificationDispatcher
-    let dispatcher_handle = if let Some(dispatcher) =
-        crate::stores::notification_dispatcher::NotificationDispatcher::instance()
-    {
-        let (handle, mut rx) = dispatcher.subscribe(sub_id.clone());
-        Some((handle, rx))
-    } else {
-        None
-    };
+                // Dedup against pending and loaded feed
+                let event_id = item.event().id;
+                let already_pending = pending_posts.read().iter().any(|p| p.event().id == event_id);
+                let already_in_feed = match feed_state.read().as_ref() {
+                    DataState::Loaded(items) => items.iter().any(|i| i.event().id == event_id),
+                    _ => false,
+                };
 
-    let (handle, mut rx) = match dispatcher_handle {
-        Some(h) => h,
-        None => {
-            let _ = client.unsubscribe(&sub_id).await;
-            return;
-        }
-    };
-
-    // Event loop: route events to pending_posts
-    while let Some(event) = rx.recv().await {
-        // Convert event to FeedItem
-        let items = FeedLoader::events_to_feed_items_public(vec![(*event).clone()]);
-        for item in items {
-            // Filter future events
-            if is_likely_future(item.sort_timestamp()) {
-                continue;
+                if !already_pending && !already_in_feed {
+                    pending_posts.write().push(item);
+                }
             }
+        })))
+    };
+    let is_stale: StaleCheck = Arc::new(Mutex::new(Box::new(move || stale_guard.is_stale(token))));
 
-            // Dedup against pending and loaded feed
-            let event_id = item.event().id;
-            let already_pending = pending_posts.read().iter().any(|p| p.event().id == event_id);
-            let already_in_feed = match feed_state.read().as_ref() {
-                DataState::Loaded(items) => items.iter().any(|i| i.event().id == event_id),
-                _ => false,
-            };
-
-            if !already_pending && !already_in_feed {
-                pending_posts.write().push(item);
-            }
-        }
+    match spawn_subscription(client, SubTarget::Auto(filter), None, is_stale, on_event).await {
+        Ok(sub) => *realtime_sub.write() = Some(sub),
+        Err(e) => log::warn!("use_feed: realtime subscription not started: {e}"),
     }
-
-    // Cleanup: unregister the dispatcher handle (also unsubscribes)
-    handle.unregister().await;
 }

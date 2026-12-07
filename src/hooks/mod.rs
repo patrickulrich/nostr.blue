@@ -12,6 +12,7 @@ pub mod use_mute_block_cache;
 pub mod use_profile;
 pub mod use_profile_typeahead;
 pub mod use_reaction;
+#[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod use_relay_subscription;
 pub mod use_unsaved_changes;
 pub mod use_nest_admin;

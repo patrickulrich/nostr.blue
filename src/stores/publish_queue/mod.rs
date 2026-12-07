@@ -1,4 +1,5 @@
 mod persistence;
+#[allow(clippy::disallowed_methods)] // DRY wrapper: the publish queue is where events leave (see clippy.toml)
 pub mod processor;
 pub mod signing;
 pub mod types;

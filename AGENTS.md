@@ -322,11 +322,15 @@ All nostr-sdk interaction goes through the wrappers in `src/stores/nostr_client/
 | Load profile metadata (kind 0) | `stores::profiles::fetch_profile` / `queue_profile_request` (PROFILE_CACHE → DB → indexers) | `sdk_compat::fetch_metadata` in UI paths |
 | Fetch kind 0/10002/10050 (metadata/relay lists/DM relays) | `relay::nip65::fetch_events_from_indexers` — the ONLY path that reaches DISCOVERY-only indexers | plain REQs (silently miss indexers) |
 | Subscribe from a component | `use_relay_subscription_to` (targeted-capable, pool-membership fallback) | raw `client.notifications()` loops |
-| Subscribe from a store/service task | `subscription_manager::spawn_subscription` (dispatcher-backed, stale-gated, leak-safe guard) | hand-rolled spawn+loop boilerplate |
-| Publish an event | `stores::publish_queue::enqueue` | direct `client.send_event` (exceptions: nip65 indexer advertise, `ephemeral_client`) |
+| Subscribe from a store/service task | `subscription_manager::spawn_subscription` (dispatcher-backed, stale-gated, leak-safe guard); `spawn_stream_listener` for one handler over a *set* of REQs | hand-rolled spawn+loop boilerplate |
+| Wait for the reply to something you send (a Mostro order, a Cashu payment) | `subscription_manager::ReqWatcher`: `open` (listener attached before the REQ), send, `wait` / `wait_polling`, `close` | `subscribe` + `notifications()` + `select!` — a one-shape loop never sees a raw `Message(Event)` echo |
+| Stream one filter as its events arrive | `nostr_client::streaming::stream_events_from` (auto or targeted relays) | raw `client.stream_events` |
+| Publish an event | `stores::publish_queue::enqueue` | direct `client.send_event` (exceptions: nip65 indexer advertise, `ephemeral_client` — each carries an inline allow with its reason) |
 | Build a throwaway client (payment transports, warmup) | `nostr_client::ephemeral::ephemeral_client(keys, relays, caps)` | hand-rolled `Client::builder()` + add_relay + connect |
 | Wait for readiness (signer/relays/any gate) | `nostr_client::wait_for_gate(...)` (used by `wait_for_signer`, `relay::wait_for_user_relays`) | copy-pasted 50ms poll loops |
 | EOSE/quorum thresholds | `nostr_client::eose::{fetch_quorum_threshold, realtime_liveness_threshold}` | re-derived threshold math |
+
+The four SDK denials (`subscribe`, `stream_events`, `notifications`, `send_event`) are active in `clippy.toml`: a raw call outside a wrapper module fails every `clippy -D warnings`. The notification stream is never read at a call site — and both of its shapes matter: the client emits `Event` only the first time it sees an event and never for one it sent itself, so everything else (a reply another listener already persisted, the echo of a request) arrives only as a raw `Message(Event)`.
 
 Results from facade fetches are already deduplicated (SDK `BTreeSet` semantics + pool-level dedup) and re-validated client-side against the originating filter (`Filter::match_event`) — don't re-dedup at call sites.
 

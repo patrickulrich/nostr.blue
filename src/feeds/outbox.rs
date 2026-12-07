@@ -389,14 +389,18 @@ impl OutboxRouter {
         let targeted_urls: HashSet<RelayUrl> =
             targeted.iter().map(|(url, _)| url.clone()).collect();
 
-        // The 0.45 client-level `subscribe(Vec<(url, Vec<Filter>)>)` accepts
-        // a full Vec<Filter> per URL (previously pool-only via
-        // `subscribe_targeted`), flags-independent for pool members.
-        self.client
-            .subscribe(targeted)
-            .with_id(id)
-            .await
-            .map_err(|e| super::repository::FeedError::Client(e.to_string()))?;
+        // One REQ carrying a full Vec<Filter> per URL. The wrapper retries
+        // with the pool members that are still there should a relay drop out
+        // between the snapshot above and here, and falls back to pool-auto
+        // only when none survive.
+        crate::stores::subscription_manager::subscribe_target_with_id(
+            &self.client,
+            crate::stores::subscription_manager::SubTarget::Targeted(targeted),
+            None,
+            id,
+        )
+        .await
+        .map_err(|e| super::repository::FeedError::Client(e.to_string()))?;
 
         Ok(targeted_urls)
     }
