@@ -471,59 +471,9 @@ impl From<IcsEvent> for Option<IcsImportData> {
         })
     }
 }
-/// Trigger browser download of ICS file
-#[cfg(feature = "web")]
-pub fn download_ics(filename: &str, content: &str) -> Result<(), String> {
-    use wasm_bindgen::prelude::*;
-    #[wasm_bindgen]
-    extern "C" {
-        #[wasm_bindgen(js_namespace = URL, js_name = createObjectURL)]
-        fn create_object_url(blob: &web_sys::Blob) -> String;
-        #[wasm_bindgen(js_namespace = URL, js_name = revokeObjectURL)]
-        fn revoke_object_url(url: &str);
-    }
-    let window = web_sys::window().ok_or("No window available")?;
-    let document = window.document().ok_or("No document available")?;
-    let parts = js_sys::Array::new();
-    parts.push(&wasm_bindgen::JsValue::from_str(content));
-    let options = js_sys::Object::new();
-    js_sys::Reflect::set(
-        &options,
-        &"type".into(),
-        &"text/calendar;charset=utf-8".into(),
-    )
-    .map_err(|e| format!("Failed to set blob type: {:?}", e))?;
-    let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &options.unchecked_into())
-        .map_err(|e| format!("Failed to create blob: {:?}", e))?;
-    let url = create_object_url(&blob);
-    let result = (|| {
-        let a = document
-            .create_element("a")
-            .map_err(|e| format!("Failed to create anchor: {:?}", e))?;
-        a.set_attribute("href", &url)
-            .map_err(|e| format!("Failed to set href: {:?}", e))?;
-        a.set_attribute("download", filename)
-            .map_err(|e| format!("Failed to set download: {:?}", e))?;
-        let click_fn = js_sys::Reflect::get(&a, &"click".into())
-            .map_err(|e| format!("No click method on anchor: {:?}", e))?;
-        let click_fn: js_sys::Function = click_fn.unchecked_into();
-        click_fn
-            .call0(&a)
-            .map_err(|e| format!("Failed to trigger download: {:?}", e))?;
-        Ok(())
-    })();
-    revoke_object_url(&url);
-    result
-}
-
-/// Trigger download of ICS file (desktop - uses file dialog)
-#[cfg(feature = "desktop")]
-pub fn download_ics(filename: &str, content: &str) -> Result<(), String> {
-    crate::platform::download::save_file(filename, content, "text/calendar;charset=utf-8")
-}
-
-/// Trigger download of ICS file (mobile - uses Share Intent)
-#[cfg(feature = "mobile_platform")]
+/// Trigger download of ICS file. One download path on every platform; on
+/// web it keeps the Blob URL alive until the browser has started the
+/// download (see `platform::download`).
 pub fn download_ics(filename: &str, content: &str) -> Result<(), String> {
     crate::platform::download::save_file(filename, content, "text/calendar;charset=utf-8")
 }

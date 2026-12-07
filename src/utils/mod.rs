@@ -46,7 +46,6 @@ pub mod data_state;
 pub mod db_corruption;
 pub mod date_helpers;
 pub mod debounced_collector;
-pub mod download;
 pub mod duration;
 pub mod error;
 pub mod event;

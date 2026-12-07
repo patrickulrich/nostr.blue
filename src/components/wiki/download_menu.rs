@@ -7,10 +7,19 @@
 use crate::components::icons::{ChevronDownIcon, DownloadIcon, FileTextIcon, PrinterIcon};
 use crate::stores::wiki_store::CachedWikiPage;
 #[cfg(feature = "web")]
-use crate::utils::download::{download_markdown, trigger_print};
+use crate::platform::download::{self, trigger_print};
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
+
+/// Export a wiki page as a Markdown file: convert the AsciiDoc source and
+/// hand it to the shared download path.
+#[cfg(feature = "web")]
+fn download_markdown(filename: &str, title: &str, content: &str) -> Result<(), String> {
+    let markdown =
+        crate::utils::parsing::asciidoc_markdown::asciidoc_to_markdown(title, content);
+    download::download_blob(filename, &markdown, "text/markdown;charset=utf-8")
+}
 
 #[derive(Props, Clone, PartialEq)]
 pub struct WikiDownloadMenuProps {
@@ -126,14 +135,21 @@ pub fn WikiDownloadMenu(props: WikiDownloadMenuProps) -> Element {
                                     {
                                         use dioxus_primitives::toast::ToastOptions;
                                         use std::time::Duration;
-                                        download_markdown(&filename, &title_md, &content_md);
-                                        toast_api.success(
-                                            "Downloaded!".to_string(),
-                                            ToastOptions::new()
-                                                .description(format!("Saved as {}", filename))
-                                                .duration(Duration::from_secs(2))
-                                                .permanent(false),
-                                        );
+                                        match download_markdown(&filename, &title_md, &content_md) {
+                                            Ok(()) => toast_api.success(
+                                                "Downloaded!".to_string(),
+                                                ToastOptions::new()
+                                                    .description(format!("Saved as {}", filename))
+                                                    .duration(Duration::from_secs(2))
+                                                    .permanent(false),
+                                            ),
+                                            Err(e) => toast_api.error(
+                                                format!("Download failed: {}", e),
+                                                ToastOptions::new()
+                                                    .duration(Duration::from_secs(5))
+                                                    .permanent(false),
+                                            ),
+                                        }
                                     }
                                     #[cfg(not(feature = "web"))]
                                     {

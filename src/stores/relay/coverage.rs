@@ -670,21 +670,21 @@ fn is_dormant_gossip_relay(caps: RelayCapabilities, status: RelayStatus, in_use:
 /// Preserves user-configured relays (which have READ/WRITE capabilities),
 /// discovery relays (which have the DISCOVERY capability) and any GOSSIP-only
 /// relay a view is still using (connected, or listed by an ephemeral fetch or
-/// an active Nest room). Only a dormant relay with the GOSSIP capability and
-/// no READ, WRITE, or DISCOVERY capability is removed.
+/// an active room/page view). Only a dormant relay with the GOSSIP capability
+/// and no READ, WRITE, or DISCOVERY capability is removed.
 ///
 /// Returns the number of relays removed.
 pub async fn cleanup_gossip_relays(client: &Client) -> usize {
     let all = client.relays().all().await;
-    // Relays a subscription or an active Nest room is still using are not
-    // dormant: removing them mid-use fails every targeted call that
-    // snapshotted them.
-    let active_rooms = super::room_relays::active_room_relay_urls();
+    // Relays a subscription or an active view (a nest room, a group page) is
+    // still using are not dormant: removing them mid-use fails every targeted
+    // call that snapshotted them.
+    let active_views = super::room_relays::active_view_relay_urls();
     let mut removed = 0;
     for (url, relay) in all {
         let caps = relay.capabilities();
         let normalized = crate::utils::relay::normalize_known_relay_url(url.as_str());
-        let in_use = is_ephemeral_relay(&normalized) || active_rooms.contains(&normalized);
+        let in_use = is_ephemeral_relay(&normalized) || active_views.contains(&normalized);
         if is_dormant_gossip_relay(caps.load(), relay.status(), in_use) {
             let _ = client.remove_relay(url.as_str()).force().await;
             removed += 1;

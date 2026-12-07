@@ -33,9 +33,10 @@
 //!   never collaterally removed;
 //! * a GOSSIP-only member nobody owns any more is evictable by
 //!   `coverage::cleanup_gossip_relays`. Relays an active view still depends
-//!   on must be exempt from that sweep — [`active_room_relay_urls`] is this
-//!   module's exemption registry (the active nest room), consumed by the
-//!   sweep alongside `EPHEMERAL_IN_USE`.
+//!   on must be exempt from that sweep: the nest room registers in
+//!   [`active_room_relay_urls`], every other view (a group page) with
+//!   [`retain_view_relays`]; the sweep consumes their union,
+//!   [`active_view_relay_urls`], alongside `EPHEMERAL_IN_USE`.
 //!
 //! Pure pieces of that contract live here: [`diff_pool_membership]] (which
 //! URLs a caller must add), [`is_gossip_only`]/[`is_ephemeral_subscription_relay`]
@@ -247,6 +248,48 @@ pub fn active_room_relay_urls() -> HashSet<String> {
         }
     };
     normalize_relay_url_set(&tracked)
+}
+
+/// Relays an active view outside the nest room added through
+/// [`ensure_room_relays`] and still depends on — a group page holds its
+/// relay this way. The nest room tracks its own in `NEST_ROOM`
+/// ([`active_room_relay_urls`]); every other view registers here. Both exist
+/// for one reason: `coverage::cleanup_gossip_relays` must not sweep a
+/// GOSSIP-only relay a live subscription still targets.
+static VIEW_RELAYS_IN_USE: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+/// Exempt `urls` from the dormant-relay sweep until the matching
+/// [`release_view_relays`]. Register only relays the caller itself added
+/// (`RoomRelayMembership::newly_added`).
+pub fn retain_view_relays(urls: &[String]) {
+    let mut held = VIEW_RELAYS_IN_USE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    held.extend(normalize_relay_url_set(urls));
+}
+
+/// Drop the exemption taken by [`retain_view_relays`]. Call once the relays
+/// were removed or the view no longer subscribes to them.
+pub fn release_view_relays(urls: &[String]) {
+    let mut held = VIEW_RELAYS_IN_USE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for url in normalize_relay_url_set(urls) {
+        held.remove(&url);
+    }
+}
+
+/// Every relay an active view still depends on: the nest room's and those
+/// registered with [`retain_view_relays`]. The set
+/// `coverage::cleanup_gossip_relays` consults.
+pub fn active_view_relay_urls() -> HashSet<String> {
+    let mut set = active_room_relay_urls();
+    let held = VIEW_RELAYS_IN_USE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set.extend(held.iter().cloned());
+    set
 }
 
 /// Pure core of [`active_room_relay_urls`]: canonicalize and deduplicate a
@@ -564,5 +607,31 @@ mod tests {
     fn test_normalize_relay_url_set_keeps_unparseable_verbatim() {
         let set = normalize_relay_url_set(&["not a url".into()]);
         assert_eq!(set, HashSet::from(["not a url".to_string()]));
+    }
+
+    #[test]
+    fn test_view_relay_exemption_is_held_until_released() {
+        // The nest-room half of the union reads a global store, which needs a
+        // Dioxus runtime and a current scope. The dom must outlive the guard:
+        // it owns the runtime.
+        use dioxus::prelude::*;
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus_core::ScopeId::ROOT, || {
+            // URLs no other test uses; released again at the end so the
+            // shared registry is left as it was found.
+            let urls = vec!["wss://view-exemption.example".to_string()];
+            let canonical = HashSet::from(["wss://view-exemption.example/".to_string()]);
+            assert!(active_view_relay_urls().is_disjoint(&canonical));
+
+            // Spelled without the trailing slash on purpose: the registry
+            // normalizes, so it must still match the canonical pool-key form.
+            retain_view_relays(&urls);
+            assert!(active_view_relay_urls().is_superset(&canonical));
+
+            release_view_relays(&urls);
+            assert!(active_view_relay_urls().is_disjoint(&canonical));
+        });
     }
 }

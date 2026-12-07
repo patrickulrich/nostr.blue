@@ -1,7 +1,7 @@
 use crate::components::icons::{BookmarkIcon, MessageCircleIcon, Repeat2Icon, ZapIcon};
 use crate::components::text_with_links::TextWithLinks;
 use crate::components::{ReactionButton, SensitiveContent, ZapModal};
-use crate::hooks::use_reaction;
+use crate::hooks::{use_author_metadata, use_reaction};
 use crate::routes::Route;
 use crate::services::aggregation::InteractionCounts;
 use crate::stores::bookmarks;
@@ -104,7 +104,6 @@ pub fn PhotoCard(
     let title = get_title(&event);
     let description = &event.content;
     let author_pubkey = event.pubkey.to_string();
-    let author_pubkey_for_fetch = author_pubkey.clone();
     let author_pubkey_like = author_pubkey.clone();
     let author_pubkey_comment = author_pubkey.clone();
     let author_pubkey_comment_btn = author_pubkey.clone();
@@ -135,7 +134,7 @@ pub fn PhotoCard(
     let mut zap_amount_sats = use_signal(|| 0u64);
     let mut is_reposting = use_signal(|| false);
     let mut is_reposted = use_signal(|| false);
-    let mut author_metadata = use_signal(|| None::<nostr::nips::nip01::Metadata>);
+    let author_metadata = use_author_metadata(author_pubkey.clone());
     let mut comment_text = use_signal(String::new);
     let mut is_posting_comment = use_signal(|| false);
     let mut show_zap_modal = use_signal(|| false);
@@ -271,25 +270,6 @@ pub fn PhotoCard(
                     is_zapped.set(user_has_zapped);
                 }
             });
-        },
-    ));
-    // Author metadata: derived from PROFILE_CACHE, re-evaluated on either a
-    // cache version bump or a pubkey change. If the profile is missing,
-    // enqueue it for the app-shell batch drain (single REQ for the whole
-    // batch instead of N per-card REQs). The version is read into a local
-    // *before* `use_memo` so the `ReadRef` is dropped at the end of the
-    // `let` line — otherwise it would still be alive when the memo polls
-    // the closure synchronously, and the inner `queue_profile_request` ->
-    // `bump_cache_version` -> `with_mut` would panic with `AlreadyBorrowed`.
-    let author_version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
-    let _ = use_memo(use_reactive(
-        (&author_version, &author_pubkey_for_fetch),
-        move |(_v, pk): (u64, String)| {
-            if let Some(p) = crate::stores::profiles::get_profile(&pk) {
-                author_metadata.set(Some(p));
-            } else {
-                crate::stores::profiles::queue_profile_request(pk);
-            }
         },
     ));
     let timestamp = format_relative_time_or(created_at.as_secs(), "just now");

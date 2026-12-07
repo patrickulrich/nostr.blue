@@ -3,7 +3,7 @@ use crate::components::groups::members::GroupMembersList;
 use crate::components::groups::posts::GroupPostsView;
 use crate::components::groups::settings::GroupSettings;
 use crate::components::groups::share::GroupShareModal;
-use crate::hooks::use_group_subscription;
+use crate::hooks::use_relay_subscription_to;
 use crate::hooks::use_infinite_scroll_with_generation;
 use crate::stores::auth_store;
 use crate::stores::nostr_client::CLIENT_INITIALIZED;
@@ -50,8 +50,60 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
 
     let user_pubkey = auth_store::get_pubkey();
 
-    let relay_for_sub = relay_url.clone();
-    let group_id_for_sub = group_id.clone();
+    // The group's relay is a subscription-target relay: in the pool only to
+    // be read from, for as long as this view is open. It is added before the
+    // subscription starts — the filter stays `None` until then and the hook
+    // subscribes on the `None` -> `Some` transition — tracked for cleanup,
+    // and exempt from the dormant-relay sweep while this view holds it.
+    let group_relays_ready = use_signal(|| false);
+    let mut added_group_relays: Signal<Vec<String>> = use_signal(Vec::new);
+    {
+        let relay_for_pool = relay_url.clone();
+        let mut relays_ready = group_relays_ready;
+        let mut added = added_group_relays;
+        use_effect(use_reactive(&relay_for_pool, move |relay_url: String| {
+            relays_ready.set(false);
+            spawn(async move {
+                let Some(client) = crate::stores::nostr_client::get_client() else {
+                    return;
+                };
+                let membership =
+                    crate::stores::relay::room_relays::ensure_room_relays(&client, &[relay_url])
+                        .await;
+                crate::stores::relay::room_relays::retain_view_relays(&membership.newly_added);
+                // Accumulated across relay switches: the view still owns what
+                // it added for an earlier relay until it unmounts.
+                let mut tracked = added.peek().clone();
+                for url in membership.newly_added {
+                    if !tracked.contains(&url) {
+                        tracked.push(url);
+                    }
+                }
+                added.set(tracked);
+                relays_ready.set(true);
+            });
+        }));
+    }
+    use_drop(move || {
+        // Take the tracked relays out of the signal first, then clean up on
+        // the root scope: a task spawned on the component's own scope inside
+        // `use_drop` is never polled.
+        let added = added_group_relays
+            .try_write()
+            .ok()
+            .map(|mut w| std::mem::take(&mut *w))
+            .unwrap_or_default();
+        crate::platform::spawn::spawn_forever_catch_unwind("group_relays_cleanup", async move {
+            crate::stores::relay::room_relays::release_view_relays(&added);
+            if let Some(client) = crate::stores::nostr_client::get_client() {
+                crate::stores::relay::room_relays::cleanup_room_relays(&client, &added).await;
+            }
+        });
+    });
+
+    let subscription_filter = group_relays_ready
+        .peek()
+        .then(|| crate::stores::social::group_store::group_subscription_filter(&group_id));
     {
         let mut messages_signal = messages;
         let mut group_signal = group;
@@ -63,7 +115,7 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
         let sub_relay = relay_url.clone();
         let sub_group_id = group_id.clone();
 
-        use_group_subscription(&relay_for_sub, &group_id_for_sub, move |event| {
+        use_relay_subscription_to(subscription_filter, None, vec![relay_url.clone()], move |event| {
             let kind = event.kind.as_u16();
             match kind {
                 9 | 10 => {
@@ -104,36 +156,52 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                     }
                 }
                 KIND_ZAP_RECEIPT => {
-                    let target_id = event.tags.iter().find(|t| {
-                        let s = t.as_slice();
-                        s.first().map(|s| s.as_str()) == Some("e")
-                    }).and_then(|t| t.as_slice().get(1).cloned());
-                    if let Some(_target_id) = target_id {
-                        let amount: u64 = event.tags.iter()
-                            .find(|t| {
-                                let s = t.as_slice();
-                                s.first().map(|s| s.as_str()) == Some("amount")
-                            })
-                            .and_then(|t| t.as_slice().get(1).and_then(|v| v.parse().ok()))
-                            .unwrap_or(0);
-                        if amount > 0 {
-                            let zapper = event.pubkey.to_hex();
-                            let zap_msg = GroupMessage {
-                                id: format!("zap-{}-{}", event.id.to_hex(), amount),
-                                group_id: sub_group_id.clone(),
-                                author: zapper,
-                                content: format!("⚡ zapped {} sats", amount),
-                                created_at: event.created_at.as_secs(),
-                                reply_to: None,
-                                reactions: std::collections::HashMap::new(),
-                                event: event.clone(),
-                                is_system: true,
-                                system_type: None,
-                                edited: false,
-                            };
-                            let mut current = messages_signal.write();
-                            current.insert(0, zap_msg);
-                        }
+                    // A zap receipt is remote input: the amount is shown only
+                    // from a receipt that verifies — its invoice matches its
+                    // zap request and it is signed by the recipient's LNURL
+                    // provider. That key may not be cached yet, so the check
+                    // runs after a bounded key lookup instead of dropping the
+                    // zap.
+                    let zapped = event
+                        .tags
+                        .iter()
+                        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("e"))
+                        .and_then(|t| t.as_slice().get(1).cloned())
+                        .and_then(|id| nostr::event::EventId::parse(&id).ok());
+                    if let Some(zapped) = zapped {
+                        let receipt = event.clone();
+                        let group_for_zap = sub_group_id.clone();
+                        crate::platform::spawn::spawn_forever_catch_unwind(
+                            "group_zap_receipt",
+                            async move {
+                                let receipts = vec![receipt.clone()];
+                                crate::services::aggregation::prime_zap_recipient_keys(&receipts).await;
+                                let Some(zap) = crate::services::aggregation::verified_zap(
+                                    &receipt,
+                                    Some(&zapped),
+                                ) else {
+                                    return;
+                                };
+                                let amount = zap.amount_sats();
+                                if amount == 0 {
+                                    return;
+                                }
+                                let zap_msg = GroupMessage {
+                                    id: format!("zap-{}-{}", receipt.id.to_hex(), amount),
+                                    group_id: group_for_zap,
+                                    author: receipt.pubkey.to_hex(),
+                                    content: format!("⚡ zapped {} sats", amount),
+                                    created_at: receipt.created_at.as_secs(),
+                                    reply_to: None,
+                                    reactions: std::collections::HashMap::new(),
+                                    event: receipt,
+                                    is_system: true,
+                                    system_type: None,
+                                    edited: false,
+                                };
+                                messages_signal.write().insert(0, zap_msg);
+                            },
+                        );
                     }
                 }
                 39000 => {

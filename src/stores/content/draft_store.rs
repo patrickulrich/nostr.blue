@@ -151,7 +151,25 @@ pub fn reset() {
     *PRIVATE_RELAYS.write() = Vec::new();
     *PRIVATE_RELAYS_LOADED.write() = false;
 }
-/// Fetch and decrypt Kind 10013 private relay list
+/// Store the private relay list this module just read or wrote.
+fn cache_private_relays(relays: Vec<String>) {
+    *PRIVATE_RELAYS.write() = relays;
+    *PRIVATE_RELAYS_LOADED.write() = true;
+}
+
+/// Read the private relay list (kind 10013, NIP-37): where drafts are
+/// published.
+///
+/// The relay layer's unified own-lists loader reads the same kind into
+/// `nip65::OUTBOX_RELAYS`; its result is used when it already has one. Failing
+/// that the list is fetched on demand, so a draft is never published against
+/// the defaults merely because the post-login load has not finished — and
+/// `ensure_private_relays` can then never overwrite a real list with them.
+/// The newest version wins (the fetch result is a set, so its first element
+/// says nothing about which is newest).
+///
+/// Decryption goes through the shared NIP-51 codec: public `relay` tags are
+/// merged in and a legacy NIP-04 payload is still read.
 pub async fn get_private_relays() -> Result<Vec<String>, String> {
     if *PRIVATE_RELAYS_LOADED.read() {
         let relays = PRIVATE_RELAYS.read().clone();
@@ -159,10 +177,12 @@ pub async fn get_private_relays() -> Result<Vec<String>, String> {
             return Ok(relays);
         }
     }
+    let loaded = crate::stores::relay::nip65::OUTBOX_RELAYS.peek().clone();
+    if !loaded.is_empty() {
+        cache_private_relays(loaded.clone());
+        return Ok(loaded);
+    }
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
     let pubkey = nostr_client::get_cached_pubkey()?;
     let filter = Filter::new()
         .author(pubkey)
@@ -175,7 +195,7 @@ pub async fn get_private_relays() -> Result<Vec<String>, String> {
     )
     .await
     .map_err(|e| format!("Failed to fetch private relay list: {}", e))?;
-    let Some(event) = events.into_iter().next() else {
+    let Some(event) = events.into_iter().max_by_key(|event| event.created_at) else {
         log::info!("No Kind 10013 found, will use defaults");
         return Ok(default_private_relays());
     };
@@ -183,52 +203,29 @@ pub async fn get_private_relays() -> Result<Vec<String>, String> {
         log::info!("Kind 10013 has empty content, using defaults");
         return Ok(default_private_relays());
     }
-    let decrypted = signer
-        .nip44_decrypt(&event.pubkey, &event.content)
-        .await
-        .map_err(|e| format!("Failed to decrypt Kind 10013: {}", e))?;
-    let tag_arrays: Vec<Vec<String>> = serde_json::from_str(&decrypted)
-        .map_err(|e| format!("Invalid Kind 10013 format: {}", e))?;
-    let mut relays = Vec::new();
-    for arr in tag_arrays {
-        if arr.len() >= 2 && arr[0] == "relay" {
-            relays.push(arr[1].clone());
+    let relays = match crate::stores::relay::nip51_lists::merge_relay_list_event(&event).await {
+        crate::stores::relay::nip51_lists::MergedRelayList::Complete(urls) => urls,
+        crate::stores::relay::nip51_lists::MergedRelayList::Partial(public) => {
+            // A half-read list is neither cached nor treated as empty: the
+            // caller sees the failure instead of `ensure_private_relays`
+            // republishing defaults over the user's real list.
+            return Err(format!(
+                "Failed to decrypt private relay list (kind 10013); only {} public relay tag(s) were readable",
+                public.len()
+            ));
         }
-    }
-    *PRIVATE_RELAYS.write() = relays.clone();
-    *PRIVATE_RELAYS_LOADED.write() = true;
+    };
     log::info!("Loaded {} private relays from Kind 10013", relays.len());
+    cache_private_relays(relays.clone());
     Ok(relays)
 }
-/// Set and publish Kind 10013 private relay list
+/// Set and publish the private relay list (kind 10013) through the shared
+/// NIP-51 publisher: NIP-44-encrypted content and a NIP-31 `alt` tag.
 pub async fn set_private_relays(relays: Vec<String>) -> Result<String, String> {
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let pubkey = nostr_client::get_cached_pubkey()?;
-    let tag_arrays: Vec<Vec<String>> = relays
-        .iter()
-        .map(|url| vec!["relay".to_string(), url.clone()])
-        .collect();
-    let json = serde_json::to_string(&tag_arrays)
-        .map_err(|e| format!("Failed to serialize relays: {}", e))?;
-    let encrypted = signer
-        .nip44_encrypt(&pubkey, &json)
-        .await
-        .map_err(|e| format!("Failed to encrypt: {}", e))?;
-    let builder = EventBuilder::new(Kind::from(KIND_PRIVATE_RELAY_LIST), encrypted);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Other("draft".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
-    *PRIVATE_RELAYS.write() = relays;
-    *PRIVATE_RELAYS_LOADED.write() = true;
+    let client = nostr_client::get_client().ok_or("Client not initialized")?;
+    let event_id =
+        crate::stores::relay::nip65::publish_outbox_relays(relays.clone(), client).await?;
+    cache_private_relays(relays);
     Ok(event_id)
 }
 /// Ensure user has private relays configured, creating default if needed
