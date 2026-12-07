@@ -15,7 +15,6 @@
 //! event (pre-encryption-upgrade) and returns the parsed value. This is
 //! the same pattern as `private_app_data::decrypt_from_self_or_legacy`.
 
-use nostr::event::EventId;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -40,10 +39,7 @@ pub async fn encrypt_to_self_signer(json: &str) -> Result<String, String> {
 
 /// Decrypt content from self using the user's main signer, with legacy
 /// plaintext fallback for pre-encryption-upgrade events.
-pub async fn decrypt_from_self_signer<T: DeserializeOwned>(
-    content: &str,
-    _event_id: EventId,
-) -> Result<T, String> {
+pub async fn decrypt_from_self_signer<T: DeserializeOwned>(content: &str) -> Result<T, String> {
     let signer = crate::stores::signer::get_signer()
         .ok_or("No signer available")?
         .as_nostr_signer();

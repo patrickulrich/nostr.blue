@@ -289,7 +289,7 @@ pub async fn save_settings(settings: &AppSettings) -> Result<(), String> {
     ).await;
     cache_settings(&settings_to_save);
     // Write the signal FIRST, then enqueue the unified-blob sidecar
-    // (Phase 2 write migration): `snapshot_main_blob` reads `SETTINGS`, so
+    // (Phase 2 write migration): `UserPrefsBlob::snapshot` reads `SETTINGS`, so
     // enqueueing before the write let the debounced snapshot pick up the
     // previous settings.
     SETTINGS.write().clone_from(&settings_to_save);

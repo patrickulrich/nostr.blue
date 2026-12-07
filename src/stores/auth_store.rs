@@ -1201,7 +1201,7 @@ fn run_post_login_init() {
             // be three parallel arms of this `join!`):
             //   `nostr.blue/prefs` → `nostr.blue/p2p` → Cashu auto-load.
             // The main blob carries the Mostro mnemonic backup, which
-            // `apply_blob_to_signals` restores BEFORE the p2p blob needs the
+            // applying the main blob restores BEFORE the p2p blob needs the
             // Mostro identity key to decrypt; and it carries
             // `cashu_terms_accepted`, which the auto-load consults. In
             // parallel, the p2p blob and the wallet could run against a

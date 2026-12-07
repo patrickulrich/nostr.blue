@@ -14,7 +14,9 @@ use crate::stores::nostr_client;
 use crate::stores::relay::{wait_for_user_relays, USER_RELAYS_APPLIED};
 use crate::stores::ui::sidebar_store::Nip78LoadState;
 
-const STORAGE_KEY: &str = "nostr_blue_ai_provider_state";
+/// The key the AI provider state is cached under. Shared with the unified
+/// preference blob, which snapshots the credentials from this cache.
+pub(crate) const STORAGE_KEY: &str = "nostr_blue_ai_provider_state";
 const SHAKESPEARE_PROVIDER_ID: &str = "shakespeare";
 const PPQ_PROVIDER_ID: &str = "ppq";
 pub const ROUTSTR_PROVIDER_ID: &str = "routstr";
