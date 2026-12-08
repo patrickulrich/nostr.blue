@@ -3,8 +3,6 @@ use crate::stores::{auth_store, nostr_client};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL, Engine as _};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
-#[cfg(target_arch = "wasm32")]
-use gloo_storage::{LocalStorage, Storage};
 use image::ImageFormat;
 use nostr_blossom::prelude::*;
 use nostr_sdk::prelude::{EventBuilder, Filter, FromBech32, Kind, PublicKey, Tag, Timestamp, Url};
@@ -20,23 +18,18 @@ pub const DEFAULT_SERVER: &str = "https://blossom.primal.net";
 /// Kind 10063 - User Blossom Server List (NIP-B7)
 pub const KIND_USER_BLOSSOM_SERVERS: u16 = 10063;
 /// Local storage key for blossom servers (persists across page reloads)
-#[allow(dead_code)]
 const BLOSSOM_SERVERS_STORAGE_KEY: &str = "nostr_blue_blossom_servers";
-/// Save servers to local storage (WASM only)
-#[cfg(target_arch = "wasm32")]
+/// Save servers to local storage.
 fn save_servers_to_storage(servers: &[String]) {
-    if let Err(e) = LocalStorage::set(BLOSSOM_SERVERS_STORAGE_KEY, servers.to_vec()) {
-        log::warn!("Failed to save blossom servers to local storage: {:?}", e);
+    if let Err(e) = crate::platform::storage::set(BLOSSOM_SERVERS_STORAGE_KEY, servers) {
+        log::warn!("Failed to save blossom servers to local storage: {}", e);
     } else {
         log::debug!("Saved {} blossom servers to local storage", servers.len());
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
-fn save_servers_to_storage(_servers: &[String]) {}
-/// Load servers from local storage (WASM only)
-#[cfg(target_arch = "wasm32")]
+/// Load servers from local storage.
 pub fn load_servers_from_storage() -> Option<Vec<String>> {
-    match LocalStorage::get::<Vec<String>>(BLOSSOM_SERVERS_STORAGE_KEY) {
+    match crate::platform::storage::get::<Vec<String>>(BLOSSOM_SERVERS_STORAGE_KEY) {
         Ok(servers) if !servers.is_empty() => {
             log::info!(
                 "Loaded {} blossom servers from local storage",
@@ -46,14 +39,10 @@ pub fn load_servers_from_storage() -> Option<Vec<String>> {
         }
         Ok(_) => None,
         Err(e) => {
-            log::debug!("No blossom servers in local storage: {:?}", e);
+            log::debug!("No blossom servers in local storage: {}", e);
             None
         }
     }
-}
-#[cfg(not(target_arch = "wasm32"))]
-pub fn load_servers_from_storage() -> Option<Vec<String>> {
-    None
 }
 /// Global signal for the list of configured Blossom servers
 /// Store for blossom servers with fine-grained reactivity

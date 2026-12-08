@@ -1074,7 +1074,7 @@ fn run_post_login_init() {
                 log::warn!("No relays connected after 15s, proceeding anyway");
                 break;
             }
-            crate::stores::nostr_client::platform_sleep_ms(200).await;
+            crate::platform::timer::sleep_ms(200).await;
             superseded!();
         }
 

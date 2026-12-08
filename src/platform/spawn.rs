@@ -32,6 +32,10 @@ where
     wasm_bindgen_futures::spawn_local(future);
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a caught panic must not depend on the app's storage layer: if that is what panicked, the report would be lost with it"
+)]
 fn log_caught_panic(name: &str, panic: Box<dyn std::any::Any>) {
     let msg = panic
         .downcast_ref::<&str>()

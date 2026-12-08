@@ -27,8 +27,17 @@
 #                        advertise, and a throwaway client signing with a
 #                        throwaway key.
 #
-# Still open — switch on when the count outside the wrappers reaches zero
-# (count: `git grep -n 'write_text(' -- src | grep -v '^src/platform/'`):
+# Platform checklist — ACTIVE, with the platform layer's own use of what it
+# wraps carrying an inline allow and its reason (the panic hooks in main.rs
+# and platform/spawn.rs, the timer and storage modules, the one callback-style
+# timer in utils/timed_serializer.rs):
+#   [x] web_sys::Window::local_storage — platform::storage
+#   [x] gloo_storage (Storage::get/set/delete/clear) — platform::storage
+#   [x] gloo_timers (future::sleep, TimeoutFuture::new, callback::Timeout::new)
+#                        — platform::timer
+#
+# Still open — switch on when the count outside the platform layer reaches
+# zero (count: `git grep -n 'write_text(' -- src | grep -v '^src/platform/'`):
 #   [ ] web_sys::Clipboard::write_text — the raw copy buttons; lands with
 #                        the shared CopyButton.
 disallowed-methods = [
@@ -47,4 +56,12 @@ disallowed-methods = [
   { path = "nostr_sdk::client::Client::stream_events", reason = "use nostr_client::streaming (stream_events_from for a targeted one)" },
   { path = "nostr_sdk::client::Client::notifications", reason = "never read the raw stream at a call site: spawn_subscription, spawn_stream_listener, ReqWatcher, or a DispatcherHandle" },
   { path = "nostr_sdk::client::Client::send_event", reason = "use publish_queue (exceptions: nip65 indexer advertise, ephemeral_client — inline allow with reason)" },
+  { path = "web_sys::Window::local_storage", reason = "use platform::storage (the panic hooks are the documented exceptions, each with an inline allow)" },
+  { path = "gloo_storage::Storage::get", reason = "use platform::storage" },
+  { path = "gloo_storage::Storage::set", reason = "use platform::storage" },
+  { path = "gloo_storage::Storage::delete", reason = "use platform::storage" },
+  { path = "gloo_storage::Storage::clear", reason = "use platform::storage" },
+  { path = "gloo_timers::future::sleep", reason = "use platform::timer::sleep / sleep_ms" },
+  { path = "gloo_timers::future::TimeoutFuture::new", reason = "use platform::timer::sleep / sleep_ms" },
+  { path = "gloo_timers::callback::Timeout::new", reason = "use a platform::timer future; a callback-style timer needs an inline allow with its reason" },
 ]

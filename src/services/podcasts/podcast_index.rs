@@ -599,7 +599,8 @@ async fn fetch_via_proxy<T: for<'de> Deserialize<'de>>(
             .header("Authorization", &auth_result.header)
             .send()
             .fuse();
-        let timeout = gloo_timers::future::TimeoutFuture::new(15_000).fuse();
+        let timeout = crate::platform::timer::sleep(std::time::Duration::from_secs(15))
+            .fuse();
         futures::pin_mut!(req_fut, timeout);
         futures::select! {
             resp = req_fut => resp,
@@ -645,7 +646,8 @@ async fn fetch_text_via_proxy(url: &str, resource_type: &str) -> Result<String, 
             .header("Authorization", &auth_result.header)
             .send()
             .fuse();
-        let timeout = gloo_timers::future::TimeoutFuture::new(15_000).fuse();
+        let timeout = crate::platform::timer::sleep(std::time::Duration::from_secs(15))
+            .fuse();
         futures::pin_mut!(req_fut, timeout);
         futures::select! {
             resp = req_fut => resp,

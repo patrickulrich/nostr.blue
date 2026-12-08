@@ -127,30 +127,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
         let pubkey = repo_pubkey_signal.read().clone();
         let id = repo_id_signal.read().clone();
         let coord_str = format!("{}:{}", pubkey, id);
-        #[cfg(feature = "web")]
-        {
-            if let Some(window) = web_sys::window() {
-                if let Ok(Some(storage)) = window.local_storage() {
-                    if let Ok(Some(watched_json)) = storage.get_item("nostr_blue_watched_repos") {
-                        if let Ok(watched) = serde_json::from_str::<Vec<String>>(&watched_json) {
-                            is_watching.set(watched.contains(&coord_str));
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-        #[cfg(not(feature = "web"))]
-        {
-            match crate::platform::storage::get::<Vec<String>>("nostr_blue_watched_repos") {
-                Ok(watched) => {
-                    is_watching.set(watched.contains(&coord_str));
-                    return;
-                }
-                Err(e) => log::debug!("Failed to restore watched repos: {}", e),
-            }
-        }
-        is_watching.set(false);
+        is_watching.set(crate::stores::code_store::is_repo_watched(&coord_str));
     });
     let handle_star = {
         move |_| {
@@ -209,28 +186,11 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
     let handle_watch = {
         move |_| {
             let currently_watching = *is_watching.read();
-            #[cfg(feature = "web")]
-            {
-                let repo_coord =
-                    format!("{}:{}", repo_pubkey_signal.read(), repo_id_signal.read(),);
-                if let Some(window) = web_sys::window() {
-                    if let Ok(Some(storage)) = window.local_storage() {
-                        let mut watched: Vec<String> = storage
-                            .get_item("nostr_blue_watched_repos")
-                            .ok()
-                            .flatten()
-                            .and_then(|s| serde_json::from_str(&s).ok())
-                            .unwrap_or_default();
-                        if currently_watching {
-                            watched.retain(|x| x != &repo_coord);
-                        } else if !watched.contains(&repo_coord) {
-                            watched.push(repo_coord.clone());
-                        }
-                        if let Ok(json) = serde_json::to_string(&watched) {
-                            let _ = storage.set_item("nostr_blue_watched_repos", &json);
-                        }
-                    }
-                }
+            let coord_str = format!("{}:{}", repo_pubkey_signal.read(), repo_id_signal.read());
+            if currently_watching {
+                crate::stores::code_store::unwatch_repo(&coord_str);
+            } else {
+                crate::stores::code_store::watch_repo(&coord_str);
             }
             is_watching.set(!currently_watching);
             if !currently_watching {

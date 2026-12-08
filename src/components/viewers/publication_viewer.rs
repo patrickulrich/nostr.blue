@@ -607,8 +607,9 @@ pub fn PublicationViewer(naddr: String) -> Element {
                                                 content: section.content.clone(),
                                                 on_heading_click: move |id: String| {
                                                     let js = format!(
-                                                        "document.getElementById('{}')?.scrollIntoView({{ behavior: 'smooth', block: 'start' }})",
-                                                        id,
+                                                        "document.getElementById({})?.scrollIntoView({{ behavior: 'smooth', block: 'start' }})",
+                                                        // A heading id is derived from article content.
+                                                        crate::platform::editor_dom::js_string_literal(&id),
                                                     );
                                                     let _ = document::eval(&js);
                                                 },

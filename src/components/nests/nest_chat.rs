@@ -148,7 +148,7 @@ pub fn NestChat(props: NestChatProps) -> Element {
         let container_id = chat_id_for_scroll.clone();
         spawn(async move {
             if msg_count > 0 {
-                crate::stores::nostr_client::platform_sleep_ms(50).await;
+                crate::platform::timer::sleep_ms(50).await;
                 #[cfg(feature = "web")]
                 {
                     if let Some(window) = web_sys::window() {

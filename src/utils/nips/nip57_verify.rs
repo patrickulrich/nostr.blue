@@ -187,12 +187,16 @@ pub fn verify_zap_receipt(receipt: &Event, expected: &ZapExpectation<'_>) -> Res
     })
 }
 
+/// Receipt fixtures for the verifier's consumers (test-only): the same
+/// invoice, request and receipt builders its own tests use.
 #[cfg(test)]
-mod tests {
+pub(crate) mod fixtures {
     use super::*;
     use bitcoin::secp256k1::{Message, Secp256k1, SecretKey, ecdsa::RecoverableSignature};
+    use bitcoin::hashes::sha256::Hash as Sha256;
     use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
     use nostr::event::FinalizeEvent;
+    use nostr::nips::nip01::Coordinate;
     use nostr::key::Keys;
     use nostr::nips::nip57::ZapRequestData;
     use nostr_sdk::prelude::{EventBuilder, IntoEventBuilder, RelayUrl, Tag};
@@ -201,7 +205,7 @@ mod tests {
 
     /// Receipts are verified against the process-wide provider-key cache,
     /// so tests seed it directly for the recipient they use.
-    fn seed_provider_key(recipient: &PublicKey, provider: Option<PublicKey>) {
+    pub(crate) fn seed_provider_key(recipient: &PublicKey, provider: Option<PublicKey>) {
         crate::services::payments::lnurl::remember_lnurl_pubkey_for_tests(*recipient, provider);
     }
 
@@ -211,24 +215,16 @@ mod tests {
         SEEDED.get_or_init(|| Mutex::new(HashSet::new()))
     }
 
-    fn clear_seeded() {
+    pub(crate) fn clear_seeded() {
         let keys: Vec<PublicKey> = seeded().lock().unwrap().drain().collect();
         for key in keys {
             crate::services::payments::lnurl::forget_lnurl_pubkey_for_tests(&key);
         }
     }
 
-    struct Fixture {
-        receipt: Event,
-        request_json: String,
-        recipient: PublicKey,
-        zapper: Keys,
-        note: EventId,
-    }
-
     /// Build a bolt11 invoice whose `description_hash` is `sha256(description)`
     /// and whose amount is `msats`, signed with a fixed key.
-    fn invoice(msats: u64, description: &str, currency: Currency) -> String {
+    pub(crate) fn invoice(msats: u64, description: &str, currency: Currency) -> String {
         let secp = Secp256k1::new();
         let secret = SecretKey::from_slice(&[0x11; 32]).unwrap();
         InvoiceBuilder::new(currency)
@@ -248,7 +244,7 @@ mod tests {
     }
 
     /// Build a receipt around a zap request, signed by `signer`.
-    fn receipt(
+    pub(crate) fn receipt(
         signer: &Keys,
         _request: &Event,
         bolt11: Option<String>,
@@ -267,7 +263,7 @@ mod tests {
             .unwrap()
     }
 
-    fn zap_request(zapper: &Keys, recipient: &PublicKey, note: Option<EventId>, msats: u64) -> Event {
+    pub(crate) fn zap_request(zapper: &Keys, recipient: &PublicKey, note: Option<EventId>, msats: u64) -> Event {
         let relay = RelayUrl::parse("wss://relay.example").unwrap();
         let mut data = ZapRequestData::new(*recipient, [relay]);
         data = data.amount(msats);
@@ -275,6 +271,41 @@ mod tests {
             data = data.event_id(note);
         }
         data.into_event_builder().finalize(zapper).unwrap()
+    }
+
+    /// A zap request naming an addressable event (an `a` tag) — the shape
+    /// of a zap to a recipe or a track.
+    pub(crate) fn zap_request_for_coordinate(
+        zapper: &Keys,
+        recipient: &PublicKey,
+        coordinate: &Coordinate,
+        msats: u64,
+    ) -> Event {
+        let relay = RelayUrl::parse("wss://relay.example").unwrap();
+        ZapRequestData::new(*recipient, [relay])
+            .amount(msats)
+            .event_coordinate(coordinate.clone())
+            .into_event_builder()
+            .finalize(zapper)
+            .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
+    use lightning_invoice::Currency;
+    use nostr::event::FinalizeEvent;
+    use nostr::key::Keys;
+    use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
+
+    struct Fixture {
+        receipt: Event,
+        request_json: String,
+        recipient: PublicKey,
+        zapper: Keys,
+        note: EventId,
     }
 
     fn fixture(provider: &Keys) -> Fixture {

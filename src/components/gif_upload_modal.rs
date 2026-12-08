@@ -49,10 +49,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
         uploading.set(false);
         current_upload_id.set(None);
         show.set(false);
-        #[cfg(feature = "web")]
-        if let Some((_, _, _, Some(url))) = selected_file.read().as_ref() {
-            let _ = web_sys::Url::revoke_object_url(url);
-        }
+                release_preview_url(&selected_file.read());
         selected_file.set(None);
         caption.set(String::new());
         error.set(None);
@@ -87,11 +84,9 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                         return;
                     }
                     let mime_type = "image/gif".to_string();
-                    #[cfg(feature = "web")]
-                    if let Some((_, _, _, Some(old_url))) = selected_file.read().as_ref() {
-                        let _ = web_sys::Url::revoke_object_url(old_url);
-                    }
-                    let preview_url = create_object_url(&data, &mime_type);
+                    release_preview_url(&selected_file.read());
+                    let preview_url =
+                        crate::platform::download::create_object_url(&data, &mime_type);
                     log::info!("Selected GIF: {} ({} bytes)", filename, data.len());
                     selected_file.set(Some((filename, data, mime_type, preview_url)));
                 }
@@ -235,12 +230,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                                     if current_upload_id.peek().as_ref() != Some(&upload_id) {
                                         return;
                                     }
-                                    #[cfg(feature = "web")]
-                                    if let Some((_, _, _, Some(url))) =
-                                        selected_file.read().as_ref()
-                                    {
-                                        let _ = web_sys::Url::revoke_object_url(url);
-                                    }
+                                    release_preview_url(&selected_file.read());
                                     show.set(false);
                                     uploading.set(false);
                                     selected_file.set(None);
@@ -279,10 +269,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
         uploading.set(false);
         current_upload_id.set(None);
         success.set(false);
-        #[cfg(feature = "web")]
-        if let Some((_, _, _, Some(url))) = selected_file.read().as_ref() {
-            let _ = web_sys::Url::revoke_object_url(url);
-        }
+                release_preview_url(&selected_file.read());
         selected_file.set(None);
         error.set(None);
         clear_file_input(&input_id.read());
@@ -581,22 +568,11 @@ fn format_file_size(bytes: usize) -> String {
         format!("{} bytes", bytes)
     }
 }
-/// Create an Object URL from raw bytes (more memory efficient than base64 for large files)
-#[cfg(feature = "web")]
-fn create_object_url(data: &[u8], mime_type: &str) -> Option<String> {
-    use web_sys::BlobPropertyBag;
-    let uint8_array = js_sys::Uint8Array::from(data);
-    let blob_parts = js_sys::Array::new();
-    blob_parts.push(&uint8_array);
-    let blob_options = BlobPropertyBag::new();
-    blob_options.set_type(mime_type);
-    let blob =
-        web_sys::Blob::new_with_u8_array_sequence_and_options(&blob_parts, &blob_options).ok()?;
-    web_sys::Url::create_object_url_with_blob(&blob).ok()
-}
-
-/// Create an Object URL - native stub
-#[cfg(not(feature = "web"))]
-fn create_object_url(_data: &[u8], _mime_type: &str) -> Option<String> {
-    None
+/// Release the preview object URL of the selected file, if it has one —
+/// when it is replaced, cleared, uploaded or the modal closes. Off the web
+/// there is never one.
+fn release_preview_url(selected: &Option<(String, Vec<u8>, String, Option<String>)>) {
+    if let Some((_, _, _, preview_url)) = selected {
+        crate::platform::download::revoke_object_url(preview_url.as_deref());
+    }
 }

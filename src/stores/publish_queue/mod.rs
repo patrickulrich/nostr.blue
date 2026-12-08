@@ -421,33 +421,58 @@ pub async fn drain_before_shutdown(deadline: std::time::Duration) -> usize {
         if let Err(e) = processor::process_once_guarded().await {
             log::warn!("Drain pass failed: {e}");
         }
-        crate::stores::nostr_client::platform_sleep_ms(150).await;
+        crate::platform::timer::sleep_ms(150).await;
     }
+}
+
+/// Whether `event` was signed by `account` (a hex pubkey, any case). Signed
+/// out (`None`): by nobody.
+fn signed_by(account: Option<&str>, event: &QueuedEvent) -> bool {
+    account.is_some_and(|account| account.eq_ignore_ascii_case(&event.pubkey))
+}
+
+/// Empty the in-memory queue: the session that owned it has ended.
+///
+/// Called from `set_read_only` once [`drain_before_shutdown`] has returned.
+/// What the drain could not deliver is already persisted for its account —
+/// every queue mutation is written through — so nothing is lost, and nothing
+/// of that account may stay in memory: [`load_from_storage`] merges into
+/// whatever is there, and the processor publishes every pending event
+/// without asking who signed it.
+pub fn forget_in_memory() {
+    let queue = PUBLISH_QUEUE.write();
+    *queue.events().write() = Vec::new();
 }
 
 /// Load the persisted queue for the signed-in account.
 ///
 /// The persisted store is shared across accounts (one IndexedDB database /
 /// one file), and every queued event carries its signer's pubkey: only the
-/// current account's events are loaded, so another account's signed,
+/// current account's events are in memory, so another account's signed,
 /// undelivered events are never published from this session. They stay in
 /// the store for that account's next login. Signed out, nothing is loaded.
 pub async fn load_from_storage() {
     let account = crate::stores::auth_store::get_pubkey()
-        .map(|pubkey| pubkey.to_ascii_lowercase())
         .filter(|_| *crate::stores::nostr_client::HAS_SIGNER.read());
+    let account = account.as_deref();
     match persistence::get_all_queued_events().await {
         Ok(loaded) => {
             let queue = PUBLISH_QUEUE.write();
-            let mut current = queue.events().read().clone();
+            // Only this account's events may be in memory, whichever side they
+            // arrive from. Logout empties the queue ([`forget_in_memory`]); a
+            // login that did not follow a logout must not carry the previous
+            // account's events into this session.
+            let mut current: Vec<QueuedEvent> = queue
+                .events()
+                .read()
+                .iter()
+                .filter(|event| signed_by(account, event))
+                .cloned()
+                .collect();
 
             let mut loaded: Vec<QueuedEvent> = loaded
                 .into_iter()
-                .filter(|event| {
-                    account
-                        .as_deref()
-                        .is_some_and(|account| account == event.pubkey.to_ascii_lowercase())
-                })
+                .filter(|event| signed_by(account, event))
                 .collect();
             for event in &mut loaded {
                 if matches!(event.status, QueueEventStatus::Publishing) {
@@ -560,7 +585,7 @@ pub async fn enqueue_and_await(
         if attempts >= 100 {
             return Err("Timed out waiting for event to be published to relays".to_string());
         }
-        crate::stores::nostr_client::platform_sleep_ms(200).await;
+        crate::platform::timer::sleep_ms(200).await;
     }
 }
 
@@ -570,3 +595,54 @@ pub fn start_processor() {
 }
 
 type StdResult<T, E> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queued(pubkey: &str) -> QueuedEvent {
+        QueuedEvent {
+            id: format!("queue-{pubkey}"),
+            event_json: "{}".to_string(),
+            event_type: QueueEventType::Note,
+            event_id: "event".to_string(),
+            pubkey: pubkey.to_string(),
+            status: QueueEventStatus::Pending,
+            target_relays: None,
+            created_at: 1,
+            retry_count: 0,
+            max_retries: 5,
+            last_retry_at: None,
+            metadata: HashMap::new(),
+            kind: None,
+            d_tag: None,
+        }
+    }
+
+    /// The in-memory queue is one account's. It used to survive logout, and
+    /// the next login merged its own events into it.
+    #[test]
+    fn forget_in_memory_empties_the_queue() {
+        // The queue is a global signal, which belongs to a runtime.
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            *PUBLISH_QUEUE.write().events().write() = vec![queued("aa"), queued("bb")];
+            assert_eq!(pending_count(), 2);
+
+            forget_in_memory();
+
+            assert!(PUBLISH_QUEUE.read().events().read().is_empty());
+        });
+    }
+
+    #[test]
+    fn signed_by_matches_the_account_in_any_case_and_nobody_when_signed_out() {
+        let event = queued(&"AA".repeat(32));
+        assert!(signed_by(Some(&"aa".repeat(32)), &event));
+        assert!(signed_by(Some(&"AA".repeat(32)), &event));
+        assert!(!signed_by(Some(&"bb".repeat(32)), &event));
+        assert!(!signed_by(None, &event));
+    }
+}

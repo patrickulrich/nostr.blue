@@ -116,8 +116,8 @@ pub async fn observe_with_client(
                     let pending = requery_pending.clone();
                     dioxus::prelude::spawn(async move {
                         loop {
-                            crate::stores::nostr_client::platform_sleep_ms(
-                                REQUERY_DEBOUNCE_MS,
+                            crate::platform::timer::sleep_ms(
+                                REQUERY_DEBOUNCE_MS as u32,
                             )
                             .await;
                             if !pending.load(std::sync::atomic::Ordering::Acquire) {

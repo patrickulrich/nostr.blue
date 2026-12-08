@@ -161,8 +161,8 @@ pub fn AIChat() -> Element {
         let id = messages_container_id.read().clone();
         spawn(async move {
             let script = format!(
-                "(() => {{ const el = document.getElementById({:?}); if (el) {{ el.scrollTop = el.scrollHeight; return true; }} return false; }})()",
-                id
+                "(() => {{ const el = document.getElementById({}); if (el) {{ el.scrollTop = el.scrollHeight; return true; }} return false; }})()",
+                crate::platform::editor_dom::js_string_literal(&id)
             );
             let _ = document::eval(&script).await;
         });

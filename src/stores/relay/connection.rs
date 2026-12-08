@@ -276,7 +276,7 @@ pub async fn wait_for_user_relays(timeout: Duration, context: &str) -> bool {
             return false;
         }
         polls += 1;
-        crate::stores::nostr_client::platform_sleep_ms(USER_RELAYS_POLL_MS).await;
+        crate::platform::timer::sleep_ms(USER_RELAYS_POLL_MS as u32).await;
     }
 }
 

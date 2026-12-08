@@ -1,6 +1,7 @@
 use crate::platform::editor_dom;
 use crate::stores::{auth_store, note_draft_store};
 use crate::utils::custom_emoji::EmojiSelection;
+use crate::utils::format::floor_char_boundary;
 use crate::utils::mention_ranges::{materialize_mentions, shift_ranges, MentionRange};
 use dioxus::prelude::*;
 use std::rc::Rc;
@@ -165,7 +166,7 @@ pub fn new_textarea_id(prefix: &str) -> Rc<String> {
 /// Compute the result of inserting `text` at `caret` (UTF-8 byte index) into `content`.
 /// Returns the new content and the new caret position (just after the insertion).
 pub fn apply_insert(content: &str, caret: usize, text: &str) -> (String, usize) {
-    let pos = to_char_boundary(content, caret);
+    let pos = floor_char_boundary(content, caret);
     let mut out = String::with_capacity(content.len() + text.len());
     out.push_str(&content[..pos]);
     out.push_str(text);
@@ -176,7 +177,7 @@ pub fn apply_insert(content: &str, caret: usize, text: &str) -> (String, usize) 
 /// Wrap `text` in single spaces when the characters adjacent to the insertion
 /// point (in `content` at `caret`) are not already whitespace.
 pub fn spacing_wrap(content: &str, caret: usize, text: &str) -> String {
-    let pos = to_char_boundary(content, caret);
+    let pos = floor_char_boundary(content, caret);
     let mut spaced = text.to_string();
     if pos > 0 {
         if let Some(prev) = content[..pos].chars().last() {
@@ -212,7 +213,7 @@ impl UseComposerEditor {
         {
             let current = content.read().clone();
             let caret = editor_dom::read_caret_sync(&id, &current)
-                .unwrap_or_else(|| to_char_boundary(&current, tracked_caret));
+                .unwrap_or_else(|| floor_char_boundary(&current, tracked_caret));
             let ins = if with_spacing {
                 spacing_wrap(&current, caret, &text)
             } else {
@@ -337,21 +338,6 @@ impl UseComposerEditor {
     }
 }
 
-pub fn to_char_boundary(s: &str, pos: usize) -> usize {
-    if pos >= s.len() {
-        return s.len();
-    }
-    if s.is_char_boundary(pos) {
-        return pos;
-    }
-    for offset in 1..=3 {
-        if pos >= offset && s.is_char_boundary(pos - offset) {
-            return pos - offset;
-        }
-    }
-    0
-}
-
 pub fn restore_draft_or_empty(draft_context: &str) -> (String, Vec<MentionRange>) {
     auth_store::get_pubkey()
         .and_then(|pk| note_draft_store::read_note_draft(&pk, draft_context))
@@ -385,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_insert_snaps_to_char_boundary() {
+    fn apply_insert_snaps_floor_char_boundary() {
         // "😀" is 4 bytes; caret inside the emoji snaps back to 0
         let (out, caret) = apply_insert("\u{1F600}x", 2, "a");
         assert_eq!(out, "a\u{1F600}x");
@@ -405,11 +391,4 @@ mod tests {
         assert_eq!(spacing_wrap(" ", 0, "X"), "X"); // prev is start
     }
 
-    #[test]
-    fn to_char_boundary_snap() {
-        assert_eq!(to_char_boundary("h\u{e9}llo", 100), 6); // h(1) + é(2) + l + l + o
-        assert_eq!(to_char_boundary("h\u{e9}llo", 1), 1);
-        assert_eq!(to_char_boundary("h\u{e9}llo", 2), 1); // inside é (2 bytes)
-        assert_eq!(to_char_boundary("\u{1F600}", 2), 0); // inside emoji
-    }
 }

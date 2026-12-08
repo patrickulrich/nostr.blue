@@ -36,6 +36,13 @@ pub fn push_optimistic_feed_item(item: FeedItem) {
     OPTIMISTIC_FEED_INSERTS.write().push(item);
 }
 
+/// Drop every optimistic feed insert. Called at logout: the items are the
+/// account's own posts, shown as pending until the relays echo them back,
+/// and must not stay in the next account's feeds.
+pub fn clear_optimistic_feed_items() {
+    OPTIMISTIC_FEED_INSERTS.write().clear();
+}
+
 /// Atomically remove and return only the optimistic items matching `pred`.
 /// Items that don't match remain queued for other consumers, letting each
 /// feed drain only the kinds it renders (e.g. the notes home feed skips

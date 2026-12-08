@@ -1,0 +1,816 @@
+//! Source-level guardrails: rules about *where* certain code may live, which
+//! neither the compiler nor clippy can express.
+//!
+//! Every rule is a pure function over a scan root, so each runs two ways:
+//! against the real `src/` tree, where what it flags must equal an explicit
+//! allowlist, and against `tests/fixtures/source_hygiene/`, a small tree that
+//! deliberately violates every rule — a rule that cannot fail is not a rule.
+//! Each fixture is stored as `X.rs.txt`: with an `X.rs` name, `dx check`
+//! reads the deliberately broken file as source and fails on it.
+//!
+//! What these rules are: a way for a new violation to be *noticed*. What they
+//! are not: a seal. An allowlist rots (a file is renamed and its entry must
+//! follow — each list is checked for that too), and a rule that reads text is
+//! defeated by indirection: a script assembled somewhere the rule does not
+//! look, a raw call behind a local wrapper. They deter.
+//!
+//! Commented-out code is not judged: every line is read with its `//`
+//! comment removed, string-aware (a `//` inside `"https://…"` or `r#"…"#` is
+//! content).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// One flagged place: path relative to the scan root, 1-based line, and why.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Violation {
+    path: String,
+    line: usize,
+    reason: &'static str,
+}
+
+impl Violation {
+    fn new(path: &str, line: usize, reason: &'static str) -> Self {
+        Self {
+            path: path.to_string(),
+            line,
+            reason,
+        }
+    }
+}
+
+fn shown(violations: &[Violation]) -> BTreeSet<String> {
+    violations
+        .iter()
+        .map(|v| format!("{}:{}: {}", v.path, v.line, v.reason))
+        .collect()
+}
+
+// ─── reading the tree ───────────────────────────────────────────────────
+
+/// Every source file under `root`, as `(path relative to root, contents)`.
+///
+/// In the real tree a source file is `*.rs`. A fixture is the same text
+/// under a `X.rs.txt` name — so that neither cargo nor `dx check` reads a
+/// deliberately broken file as source — and is reported under the `X.rs`
+/// path it stands for, which is what the rules and their allowlists compare.
+/// Paths use `/` on every platform.
+fn source(root: &Path) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    collect_files(root, &mut files);
+    files
+        .iter()
+        .filter_map(|file| {
+            let rel = file
+                .strip_prefix(root)
+                .unwrap_or(file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let path = match rel.strip_suffix(".rs.txt") {
+                Some(stands_for) => format!("{stands_for}.rs"),
+                None if rel.ends_with(".rs") => rel,
+                None => return None,
+            };
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            Some((path, text))
+        })
+        .collect()
+}
+
+/// Every file under `dir`, in a stable order.
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() {
+            collect_files(&entry, out);
+        } else {
+            out.push(entry);
+        }
+    }
+}
+
+/// Every `.rs` file under `dir`.
+fn collect_rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut all = Vec::new();
+    collect_files(dir, &mut all);
+    out.extend(all.into_iter().filter(|path| path.extension().is_some_and(|ext| ext == "rs")));
+}
+
+/// `line` up to its `//` comment. String-aware: a `//` inside a normal or a
+/// raw string (`"https://…"`, `r#"…"#`) is content, not a comment.
+fn without_comment(line: &str) -> &str {
+    let mut i = 0;
+    let mut in_string = false;
+    let mut raw_end = "";
+    while i < line.len() {
+        let rest = &line[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if !raw_end.is_empty() {
+            if rest.starts_with(raw_end) {
+                i += raw_end.len();
+                raw_end = "";
+            } else {
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if in_string {
+            if ch == '\\' {
+                // The escaped character follows; it may be more than one byte.
+                i += 1 + rest[ch.len_utf8()..].chars().next().map_or(0, char::len_utf8);
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        let starts_raw = ch == 'r'
+            && rest[ch.len_utf8()..]
+                .chars()
+                .next()
+                .is_some_and(|next| next == '"' || next == '#')
+            && (i == 0 || !(line[..i].chars().next_back().is_some_and(|prev| {
+                prev.is_alphanumeric() || prev == '_'
+            })));
+        if starts_raw {
+            let mut hashes = 0;
+            let mut after = &rest[ch.len_utf8()..];
+            while after.starts_with('#') {
+                hashes += 1;
+                after = &after[1..];
+            }
+            raw_end = match (hashes, after.starts_with('"')) {
+                (0, true) => "\"",
+                (1, true) => "\"#",
+                (2, true) => "\"##",
+                _ => "",
+            };
+            if !raw_end.is_empty() {
+                i = line.len() - after[1..].len();
+                continue;
+            }
+        }
+        if ch == '"' {
+            in_string = true;
+            i += ch.len_utf8();
+            continue;
+        }
+        if rest.starts_with("//") {
+            return &line[..i];
+        }
+        i += ch.len_utf8();
+    }
+    line
+}
+
+/// Whether the byte at `at` in `text` is code rather than comment.
+fn is_code(text: &str, at: usize) -> bool {
+    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    at - line_start < without_comment(&text[line_start..]).len()
+}
+
+/// The text inside the bracket that starts at `text[open]` (a `(` or `{`),
+/// up to its matching close. String-aware, so brackets inside a normal
+/// string literal do not count.
+fn delimited(text: &str, open: usize) -> &str {
+    let (open_ch, close_ch) = if text.as_bytes()[open] == b'(' {
+        (b'(', b')')
+    } else {
+        (b'{', b'}')
+    };
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    let mut in_string = false;
+    while i < bytes.len() {
+        if in_string {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'"' {
+            in_string = true;
+        } else if b == open_ch {
+            depth += 1;
+        } else if b == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return &text[open + 1..i];
+            }
+        }
+        i += 1;
+    }
+    &text[open + 1..]
+}
+
+fn line_of(text: &str, byte: usize) -> usize {
+    text[..byte].bytes().filter(|b| *b == b'\n').count() + 1
+}
+
+/// Whether `literal` holds a `{…}` interpolation, as opposed to the escaped
+/// braces `{{` and `}}`.
+fn has_placeholder(literal: &str) -> bool {
+    let bytes = literal.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'{' && bytes[i + 1] != b'{' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != b'}' && bytes[j] != b'{' {
+                j += 1;
+            }
+            if j < bytes.len()
+                && bytes[j] == b'}'
+                && (j + 1 >= bytes.len() || bytes[j + 1] != b'}')
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The first string literal in `s` (a normal or a raw one), its quotes
+/// removed, starting where `s` begins.
+fn first_string_literal(s: &str) -> Option<&str> {
+    let s = s.trim_start();
+    let raw = s.starts_with('r') && !s.starts_with("\"") && s.strip_prefix('r') != Some("");
+    let (hashes, after_prefix) = if raw {
+        let body = &s[1..];
+        let hashes = body.bytes().take_while(|b| *b == b'#').count();
+        (hashes, &body[hashes..])
+    } else {
+        (0, s)
+    };
+    let inner = after_prefix.strip_prefix('"')?;
+    if hashes == 0 {
+        let bytes = inner.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return Some(&inner[..i]);
+            }
+            i += 1;
+        }
+        None
+    } else {
+        let close = format!("\"{}", "#".repeat(hashes));
+        inner.find(close.as_str()).map(|end| &inner[..end])
+    }
+}
+
+/// Byte offsets of every code occurrence of `needle` in `text`.
+fn code_occurrences<'a>(text: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
+    text.match_indices(needle)
+        .filter(move |(i, _)| is_code(text, *i))
+        .map(|(i, _)| i)
+}
+
+// ─── rule 1: a use_drop body must not spawn a scope-bound task ─────────
+//
+// `use_drop` runs while the component's scope is being torn down. A task it
+// starts with the scope-bound `spawn` belongs to that scope and is dropped
+// before it is ever polled, so the cleanup silently never runs. The forever
+// spawns take their own scope.
+
+const SCOPE_BOUND_SPAWNS: &[&str] = &["spawn(", "spawn_catch_unwind("];
+
+fn scope_bound_spawn_in_use_drop(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "a use_drop call spawns a scope-bound task: it is dropped with the scope before it runs; use spawn_forever_catch_unwind";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        for at in code_occurrences(text, "use_drop(") {
+            let Some(open) = text[at..].find('(').map(|o| at + o) else {
+                continue;
+            };
+            let call = delimited(text, open);
+            let call: String = call.lines().map(without_comment).collect::<Vec<_>>().join("\n");
+            for name in SCOPE_BOUND_SPAWNS {
+                for (index, _) in call.match_indices(name) {
+                    // Not the tail of a longer name (`forever_spawn(`).
+                    let starts_word = call[..index]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                    if starts_word {
+                        found.push(Violation::new(
+                            path,
+                            line_of(text, at) + call[..index].matches('\n').count(),
+                            REASON,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+// ─── rule 2: the platform layer does not import upward ──────────────────
+//
+// `src/platform/` hides the platform behind one API and sits below hooks,
+// routes, components and stores. A platform file that reaches up into one of
+// them makes the platform layer depend on the UI it is supposed to serve.
+// From `utils` it takes only the leaves that depend on no platform themselves.
+
+const UPWARD_MODULES: &[&str] = &["hooks", "routes", "components", "stores"];
+const LATERAL_UTILS_LEAVES: &[&str] = &["text", "format", "nips::nip101e", "workout_merger"];
+
+fn platform_imports_upward(root: &Path) -> Vec<Violation> {
+    const UPWARD: &str = "src/platform imports an upper layer (hooks, routes, components, stores): pass the behaviour in, or move the code up";
+    const LATERAL: &str = "src/platform imports a utils module that is not a sanctioned lateral leaf (text, format, nips::nip101e, workout_merger)";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        if !path.starts_with("platform/") {
+            continue;
+        }
+        let lines: Vec<&str> = text.lines().map(without_comment).collect();
+        for (i, code) in lines.iter().enumerate() {
+            for module in UPWARD_MODULES {
+                let needle = format!("{module}::");
+                for (index, _) in code.match_indices(&needle) {
+                    let is_path_segment = code[..index]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c == ':' || c == '{' || c == ' ' || c == ',');
+                    if is_path_segment {
+                        found.push(Violation::new(path, i + 1, UPWARD));
+                    }
+                }
+            }
+            for (index, _) in code.match_indices("crate::utils::") {
+                let rest = &code[index + "crate::utils::".len()..];
+                let imported: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+                    .collect();
+                // `use crate::utils::text;` names the leaf itself; a path
+                // through it starts with `leaf::`.
+                let is_leaf = LATERAL_UTILS_LEAVES
+                    .iter()
+                    .any(|leaf| imported == *leaf || imported.starts_with(&format!("{leaf}::")));
+                if !is_leaf {
+                    found.push(Violation::new(path, i + 1, LATERAL));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+// ─── rule 3: zap receipts are matched only by the verifier ──────────────
+//
+// A kind-9735 receipt is remote input. Pairing a receipt with what it claims
+// to have paid — reading its `bolt11` or `preimage` tag to take an amount or
+// check a payment — is verification, and lives in `utils/nips/nip57_verify.rs`
+// and in the aggregation service that wraps it. Anywhere else, a verified
+// receipt comes from `aggregation::verified_zap`.
+
+const ZAP_SANCTIONED: &[&str] = &["utils/nips/nip57_verify.rs", "services/aggregation/"];
+
+fn zap_receipt_matching_outside_verifier(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "reads a zap receipt's bolt11/preimage tag outside the verifier: take amounts and identities from aggregation::verified_zap";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        if ZAP_SANCTIONED.iter().any(|s| path.starts_with(s)) {
+            continue;
+        }
+        let lines: Vec<(usize, &str)> = text
+            .lines()
+            .enumerate()
+            .map(|(i, line)| (i + 1, without_comment(line)))
+            .collect();
+        let names_receipt = lines.iter().any(|(_, code)| {
+            code.contains("Kind::ZapReceipt") || code.contains("9735")
+        });
+        if !names_receipt {
+            continue;
+        }
+        for (line, code) in lines {
+            if code.contains("\"bolt11\"") || code.contains("\"preimage\"") {
+                found.push(Violation::new(path, line, REASON));
+            }
+        }
+    }
+    found
+}
+
+// ─── rule 4: dangerous_inner_html only in reviewed files ────────────────
+//
+// `dangerous_inner_html` renders whatever it is given. The files below are
+// the ones that used it when this rule was introduced — the set the view
+// layer's security pass left in place (content sanitized with ammonia, or
+// HTML the code built itself). The list is the point of the rule: a new file
+// cannot start using it without being added here, and adding it is the
+// moment to look at what that file hands to it.
+
+const INNER_HTML_SANCTIONED: &[&str] = &[
+    "components/animated_qr.rs",
+    "components/article_content.rs",
+    "components/blossom_payment_modal.rs",
+    "components/cashu/onchain_modal.rs",
+    "components/cashu/receive_lightning_modal.rs",
+    "components/code/qr_share_modal.rs",
+    "components/code/readme_viewer.rs",
+    "components/code/repo_action_bar.rs",
+    "components/code/repo_tab_nav.rs",
+    "components/downloads/download_button.rs",
+    "components/downloads/downloaded_section.rs",
+    "components/downloads/show_auto_download_button.rs",
+    "components/external_content_card.rs",
+    "components/markdown_editor.rs",
+    "components/mostro/hold_invoice_panel.rs",
+    "components/music/explore_track_card.rs",
+    "components/music/player/player_bar.rs",
+    "components/music/player/player_expanded.rs",
+    "components/music/player/player_floating.rs",
+    "components/music/radio_card.rs",
+    "components/music/track_card.rs",
+    "components/music/unified_track_card.rs",
+    "components/payto_section.rs",
+    "components/podcast/chapters.rs",
+    "components/podcast/discovery_rail.rs",
+    "components/podcast/episode_card.rs",
+    "components/podcast/persons.rs",
+    "components/podcast/show_card.rs",
+    "components/podcast/soundbites.rs",
+    "components/podcast/transcript.rs",
+    "components/podcast/v4v.rs",
+    "components/ppq_settings_panel.rs",
+    "components/publication/asciidoc_content.rs",
+    "components/publish_confirm_dialog.rs",
+    "components/rich_content/embeds.rs",
+    "components/rich_content/minicards.rs",
+    "components/rich_content/nostr_blue_renderers.rs",
+    "components/routstr_settings_panel.rs",
+    "components/sidebar_customizer_modal.rs",
+    "components/viewers/calendar_event_viewer.rs",
+    "components/viewers/code_discussion_viewer.rs",
+    "components/viewers/code_issue_viewer.rs",
+    "components/viewers/code_pull_viewer.rs",
+    "components/viewers/code_repo_viewer.rs",
+    "components/viewers/code_snippet_viewer.rs",
+    "components/viewers/music_track_viewer.rs",
+    "components/viewers/podcast_episode_viewer.rs",
+    "components/viewers/podcast_nostr_viewer.rs",
+    "components/viewers/profile_viewer.rs",
+    "components/viewers/radio_viewer.rs",
+    "components/zap_modal.rs",
+    "routes/about_donate.rs",
+    "routes/ai_chat/mod.rs",
+    "routes/code/code_bounties.rs",
+    "routes/code/code_discussion_new.rs",
+    "routes/code/code_explore.rs",
+    "routes/code/code_global_issues.rs",
+    "routes/code/code_global_pulls.rs",
+    "routes/code/code_import.rs",
+    "routes/code/code_issue_new.rs",
+    "routes/code/code_new.rs",
+    "routes/code/code_notifications.rs",
+    "routes/code/code_pull_new.rs",
+    "routes/code/code_repo_blame.rs",
+    "routes/code/code_repo_commit.rs",
+    "routes/code/code_repo_commits.rs",
+    "routes/code/code_repo_compare.rs",
+    "routes/code/code_repo_discussions.rs",
+    "routes/code/code_repo_edit_file.rs",
+    "routes/code/code_repo_insights.rs",
+    "routes/code/code_repo_issues.rs",
+    "routes/code/code_repo_new_file.rs",
+    "routes/code/code_repo_pulls.rs",
+    "routes/code/code_repo_releases.rs",
+    "routes/code/code_repo_settings.rs",
+    "routes/code/code_repo_upload.rs",
+    "routes/code/code_repositories.rs",
+    "routes/code/code_search.rs",
+    "routes/code/code_snippet_new.rs",
+    "routes/code/code_snippets.rs",
+    "routes/code/code_stars.rs",
+    "routes/code/home.rs",
+    "routes/nests/create.rs",
+    "routes/nests/home.rs",
+    "routes/nests/servers.rs",
+    "routes/podcast/home.rs",
+    "routes/podcast/podcast_rss_detail.rs",
+    "routes/podcast/podcast_trending.rs",
+    "routes/radio/radio_home.rs",
+    "routes/radio/radio_station_new.rs",
+    "routes/shop/shop_checkout.rs",
+];
+
+fn dangerous_inner_html_outside_sanctioned(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "dangerous_inner_html in a file that has not been reviewed for it: sanitize first, then add the file to the sanctioned list";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        if INNER_HTML_SANCTIONED.contains(&path.as_str()) {
+            continue;
+        }
+        for at in code_occurrences(text, "dangerous_inner_html") {
+            found.push(Violation::new(path, line_of(text, at), REASON));
+        }
+    }
+    found
+}
+
+// ─── rule 5: object URLs are created and released by the platform layer ─
+//
+// An object URL that is never revoked leaks its Blob for the life of the
+// document; one revoked too early makes what it feeds silently fail (a
+// download on Safari and Firefox, a preview that never paints). Both are
+// mistakes in the lifetime, so the lifetime has one owner.
+
+const OBJECT_URL_OWNER: &str = "platform/download.rs";
+
+fn object_url_calls_outside_platform(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "a raw object-URL call: create and release object URLs through platform::download";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        if path == OBJECT_URL_OWNER {
+            continue;
+        }
+        for needle in ["web_sys::Url::create_object_url", "web_sys::Url::revoke_object_url"] {
+            for at in code_occurrences(text, needle) {
+                found.push(Violation::new(path, line_of(text, at), REASON));
+            }
+        }
+    }
+    found
+}
+
+// ─── rule 6: a constructed eval script routes values through an escaper ─
+//
+// `document::eval` runs whatever text it is given. A value interpolated into
+// that text with `format!` is script unless it is made a JS string literal
+// first (`js_string_literal`) or JSON-encoded (`serde_json`); a number needs
+// neither. A file that builds a script must use one of the escapers — or be
+// on the list below, which records, file by file, that every value it
+// interpolates is a number.
+//
+// Two looks: at the call itself, and at every `format!` in a file that calls
+// eval whose literal names a browser global — that second one is what
+// catches a script assembled before the call, through a local wrapper.
+
+const SCRIPT_ESCAPERS: &[&str] = &[
+    "js_string_literal",
+    "serde_json::to_string",
+    "serde_json::to_value",
+];
+const BROWSER_GLOBALS: &[&str] = &[
+    "document.",
+    "window.",
+    "navigator.",
+    "localStorage",
+    "sessionStorage",
+];
+const NUMBER_ONLY_EVAL_FILES: &[(&str, &str)] = &[
+    ("components/mention_autocomplete.rs", "interpolates a list index"),
+    ("components/music/player/expanded_seek_bar.rs", "interpolates a pointer coordinate"),
+    ("components/podcast/transcript.rs", "interpolates a cue index"),
+    ("stores/ui/scroll_restore.rs", "interpolates a scroll offset"),
+];
+
+fn eval_scripts_without_escaper(root: &Path) -> Vec<Violation> {
+    const REASON: &str = "builds a document::eval script without making interpolated values JS string literals (js_string_literal or serde_json)";
+    let mut found = Vec::new();
+    for (path, text) in &source(root) {
+        let calls_eval = code_occurrences(text, "document::eval").next().is_some();
+        if !calls_eval || SCRIPT_ESCAPERS.iter().any(|e| text.contains(e)) {
+            continue;
+        }
+        let mut first_hit: Option<usize> = None;
+        let mut note = |line: usize| first_hit = Some(first_hit.map_or(line, |h| h.min(line)));
+        // At the call: the argument is a constructed script.
+        for at in code_occurrences(text, "document::eval") {
+            let Some(open) = text[at..].find('(').map(|o| at + o) else {
+                continue;
+            };
+            let arg = delimited(text, open);
+            if (arg.contains("format!(") || arg.contains("concat!(")) && has_placeholder(arg) {
+                note(line_of(text, at));
+            }
+        }
+        // In the file: a `format!` whose literal is script.
+        for at in code_occurrences(text, "format!") {
+            let Some(open) = text[at + "format!".len()..]
+                .find('(')
+                .map(|o| at + "format!".len() + o)
+            else {
+                continue;
+            };
+            let args = delimited(text, open);
+            if let Some(literal) = first_string_literal(args) {
+                if has_placeholder(literal)
+                    && BROWSER_GLOBALS.iter().any(|g| literal.contains(g))
+                {
+                    note(line_of(text, at));
+                }
+            }
+        }
+        if let Some(line) = first_hit {
+            found.push(Violation::new(path, line, REASON));
+        }
+    }
+    found
+}
+
+// ─── the real tree ──────────────────────────────────────────────────────
+
+fn src_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")
+}
+
+#[test]
+fn no_use_drop_call_spawns_a_scope_bound_task() {
+    assert_eq!(
+        shown(&scope_bound_spawn_in_use_drop(&src_root())),
+        BTreeSet::new(),
+        "a use_drop body must use spawn_forever_catch_unwind (or spawn_detached)"
+    );
+}
+
+#[test]
+fn the_platform_layer_does_not_import_upward() {
+    assert_eq!(
+        shown(&platform_imports_upward(&src_root())),
+        BTreeSet::new(),
+        "src/platform must not import hooks, routes, components or stores, and from utils only the lateral leaves"
+    );
+}
+
+#[test]
+fn zap_receipts_are_matched_only_by_the_verifier() {
+    assert_eq!(
+        shown(&zap_receipt_matching_outside_verifier(&src_root())),
+        BTreeSet::new(),
+        "take zap amounts and identities from aggregation::verified_zap"
+    );
+}
+
+#[test]
+fn dangerous_inner_html_is_confined_to_reviewed_files() {
+    assert_eq!(
+        shown(&dangerous_inner_html_outside_sanctioned(&src_root())),
+        BTreeSet::new()
+    );
+    // The list must not rot in the other direction either: every entry is a
+    // real file that still uses it.
+    let files: BTreeSet<String> = {
+        let mut v = Vec::new();
+        collect_rust_files(&src_root(), &mut v);
+        v.iter()
+            .map(|f| {
+                f.strip_prefix(src_root())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    };
+    for entry in INNER_HTML_SANCTIONED {
+        assert!(
+            files.contains(*entry),
+            "stale sanctioned-inner-html entry: `{entry}` no longer exists"
+        );
+        let text = std::fs::read_to_string(src_root().join(entry)).unwrap();
+        assert!(
+            code_occurrences(&text, "dangerous_inner_html").next().is_some(),
+            "stale sanctioned-inner-html entry: `{entry}` no longer uses dangerous_inner_html"
+        );
+    }
+}
+
+#[test]
+fn object_urls_are_owned_by_the_platform_layer() {
+    assert_eq!(
+        shown(&object_url_calls_outside_platform(&src_root())),
+        BTreeSet::new()
+    );
+}
+
+#[test]
+fn a_constructed_eval_script_routes_values_through_an_escaper() {
+    let violations = eval_scripts_without_escaper(&src_root());
+    let files: BTreeSet<&str> = violations.iter().map(|v| v.path.as_str()).collect();
+    let numeric_only: BTreeSet<&str> = NUMBER_ONLY_EVAL_FILES.iter().map(|(f, _)| *f).collect();
+    assert_eq!(
+        files,
+        numeric_only,
+        "a file that builds a document::eval script must use js_string_literal / serde_json, or be recorded as interpolating numbers only\n{}",
+        shown(&violations).into_iter().collect::<Vec<_>>().join("\n")
+    );
+}
+
+// ─── the fixtures: every rule fails on a deliberate violation ───────────
+
+fn fixture_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/source_hygiene")
+}
+
+#[test]
+fn every_rule_fails_on_its_fixture() {
+    let root = fixture_root();
+    let flagged = |what: &str, got: &BTreeSet<String>, needle: &str| {
+        assert!(
+            got.iter().any(|v| v.contains(needle)),
+            "{what}: the rule did not flag its fixture\n{:?}",
+            got
+        );
+    };
+
+    let drops = shown(&scope_bound_spawn_in_use_drop(&root));
+    flagged("use_drop", &drops, "component.rs:5");
+
+    let upward = shown(&platform_imports_upward(&root));
+    flagged("platform upward", &upward, "platform/upward.rs:2");
+    flagged("platform lateral", &upward, "platform/upward.rs:3");
+
+    let zaps = shown(&zap_receipt_matching_outside_verifier(&root));
+    flagged("zap receipts", &zaps, "other/zap.rs:4");
+    let paths: BTreeSet<&str> = zaps.iter().map(|v| v.split(':').next().unwrap_or("")).collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["other/zap.rs"]),
+        "only the unsanctioned fixture is flagged: {zaps:?}"
+    );
+
+    let html = shown(&dangerous_inner_html_outside_sanctioned(&root));
+    flagged("dangerous_inner_html", &html, "component.rs:9");
+
+    let urls = shown(&object_url_calls_outside_platform(&root));
+    flagged("object urls", &urls, "other/object_url.rs:2");
+    let paths: BTreeSet<&str> = urls.iter().map(|v| v.split(':').next().unwrap_or("")).collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["other/object_url.rs"]),
+        "only the unsanctioned fixture is flagged: {urls:?}"
+    );
+
+    let evals = shown(&eval_scripts_without_escaper(&root));
+    flagged("eval", &evals, "component.rs:8");
+
+    // …and commented-out code is none of the rules' business.
+    for set in [&drops, &html, &evals] {
+        assert!(
+            !set.iter().any(|v| v.contains("commented.rs")),
+            "a commented-out line is not code: {set:?}"
+        );
+    }
+}
+
+#[test]
+fn the_line_reader_knows_a_comment_from_a_string() {
+    assert_eq!(
+        without_comment("let x = \"https://x//y\"; // tail"),
+        "let x = \"https://x//y\"; "
+    );
+    assert_eq!(without_comment("let s = r#\"a // b\"#; // c"), "let s = r#\"a // b\"#; ");
+    assert_eq!(without_comment("f(\"// not a comment\")"), "f(\"// not a comment\")");
+    assert_eq!(without_comment("x; // dangerous_inner_html: no"), "x; ");
+    // An escape followed by a multi-byte character: stepping by bytes here
+    // landed inside the character.
+    assert_eq!(
+        without_comment("s = \"\\é\" ; // tail"),
+        "s = \"\\é\" ; "
+    );
+    assert_eq!(without_comment("// é // ü"), "");
+}
+
+#[test]
+fn a_placeholder_is_not_an_escaped_brace() {
+    assert!(has_placeholder("a {} b"));
+    assert!(has_placeholder("a {x:?} b"));
+    assert!(!has_placeholder("a {{ b }} c"));
+    assert_eq!(first_string_literal("\"a {}\", x"), Some("a {}"));
+    assert_eq!(first_string_literal("  r#\"x \"q\" {a}\"# , a"), Some("x \"q\" {a}"));
+    assert_eq!(first_string_literal("\"esc \\\" {}\", x"), Some("esc \\\" {}"));
+    assert_eq!(first_string_literal("name.len()"), None);
+}
+
+#[test]
+fn a_bracketed_body_stops_at_its_own_close() {
+    assert_eq!(delimited("f(a, (b)) + 1", 1), "a, (b)");
+    assert_eq!(delimited("{ x: \"}\" }", 0), " x: \"}\" ");
+}

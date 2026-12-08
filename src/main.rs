@@ -155,6 +155,12 @@ fn persist_panic_to_local_storage(info: &std::panic::PanicHookInfo<'_>) {
     web_sys::console::error_1(&js_val);
     web_sys::console::log_1(&js_val);
     if let Some(window) = web_sys::window() {
+        // A panic hook must not depend on the app's storage layer: if that
+        // is what panicked, the report would be lost with it.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "panic hook: must not depend on the app's storage layer"
+        )]
         if let Ok(Some(storage)) = window.local_storage() {
             let _ = storage.set_item("__rust_panic__", &full);
         }
@@ -305,6 +311,8 @@ fn App() -> Element {
         reactions_store::init_reactions_from_cache();
         relay::init_local_relays_from_cache();
         settings_store::init_settings_from_cache();
+        stores::code_store::load_watched_repos();
+        stores::code_store::load_forked_repos();
         stores::weather::location_store::init_from_cache();
         stores::weather::weather_store::init_from_cache();
         stores::weather::weather_settings::init_settings();

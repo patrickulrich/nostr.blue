@@ -1,0 +1,2 @@
+// Sanctioned: the verifier is where a receipt's tags are read.
+fn invoice_of(event: &Event) -> Option<&str> { event.tags.iter().find(|t| t.kind() == "bolt11").and_then(|t| t.content()) }

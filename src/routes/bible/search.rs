@@ -1,5 +1,6 @@
 //! Bible Search Page
 //! Client-side search through cached chapters
+use crate::utils::format::{ceil_char_boundary, floor_char_boundary};
 use crate::stores::bible_store::{cached_chapter_count, search_cached_verses, BibleSearchResult};
 use crate::utils::text::find_match_byte_range;
 use dioxus::html::input_data::keyboard_types::Key;
@@ -128,29 +129,6 @@ pub fn BibleSearch() -> Element {
             }
         }
     }
-}
-/// Find the nearest valid UTF-8 char boundary at or before the given byte index.
-/// This prevents panics when slicing strings with multi-byte characters (Hebrew, Greek, etc.)
-fn floor_char_boundary(s: &str, byte_idx: usize) -> usize {
-    if byte_idx >= s.len() {
-        return s.len();
-    }
-    let mut idx = byte_idx;
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-/// Find the nearest valid UTF-8 char boundary at or after the given byte index.
-fn ceil_char_boundary(s: &str, byte_idx: usize) -> usize {
-    if byte_idx >= s.len() {
-        return s.len();
-    }
-    let mut idx = byte_idx;
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
 }
 /// Truncate a string to approximately n characters, respecting char boundaries.
 fn truncate_chars(s: &str, max_chars: usize) -> &str {

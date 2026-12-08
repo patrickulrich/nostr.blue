@@ -1108,7 +1108,7 @@ pub async fn wait_for_indexer_connected(client: &Client, timeout: Duration) -> b
             );
             return false;
         }
-        crate::stores::nostr_client::platform_sleep_ms(500).await;
+        crate::platform::timer::sleep_ms(500).await;
     }
 }
 

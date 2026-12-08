@@ -56,42 +56,37 @@ pub fn PackNew() -> Element {
             return;
         }
 
-        #[cfg(feature = "web")]
         {
-            if let Some(window) = web_sys::window() {
-                if let Ok(Some(storage)) = window.local_storage() {
-                    if let Ok(Some(naddr)) = storage.get_item("pack_edit_naddr") {
-                        // Clear it immediately
-                        let _ = storage.remove_item("pack_edit_naddr");
-                        if !naddr.is_empty() {
-                            is_edit.set(true);
-                            loading_edit.set(true);
-                            spawn(async move {
-                                match packs_store::fetch_pack_by_naddr(&naddr).await {
-                                    Ok(Some(pack)) => {
-                                        name.set(pack.name.clone());
-                                        description
-                                            .set(pack.description.clone().unwrap_or_default());
-                                        image_url.set(pack.image_url.clone().unwrap_or_default());
-                                        members.set(pack.members.clone());
-                                        edit_d_tag.set(Some(pack.d_tag.clone()));
+            if let Some(naddr) = crate::platform::storage::get_string("pack_edit_naddr") {
+                // Clear it immediately
+                let _ = crate::platform::storage::delete("pack_edit_naddr");
+                if !naddr.is_empty() {
+                    is_edit.set(true);
+                    loading_edit.set(true);
+                    spawn(async move {
+                        match packs_store::fetch_pack_by_naddr(&naddr).await {
+                            Ok(Some(pack)) => {
+                                name.set(pack.name.clone());
+                                description
+                                    .set(pack.description.clone().unwrap_or_default());
+                                image_url.set(pack.image_url.clone().unwrap_or_default());
+                                members.set(pack.members.clone());
+                                edit_d_tag.set(Some(pack.d_tag.clone()));
 
-                                        // Prefetch member profiles
-                                        let pubkeys: Vec<String> =
-                                            pack.members.iter().map(|m| m.pubkey.clone()).collect();
-                                        profiles::prefetch_profiles(pubkeys).await;
-                                    }
-                                    Ok(None) => {
-                                        error.set(Some("Pack not found for editing".to_string()));
-                                    }
-                                    Err(e) => {
-                                        error.set(Some(format!("Failed to load pack: {}", e)));
-                                    }
-                                }
-                                loading_edit.set(false);
-                            });
+                                // Prefetch member profiles
+                                let pubkeys: Vec<String> =
+                                    pack.members.iter().map(|m| m.pubkey.clone()).collect();
+                                profiles::prefetch_profiles(pubkeys).await;
+                            }
+                            Ok(None) => {
+                                error.set(Some("Pack not found for editing".to_string()));
+                            }
+                            Err(e) => {
+                                error.set(Some(format!("Failed to load pack: {}", e)));
+                            }
                         }
-                    }
+                        loading_edit.set(false);
+                    });
                 }
             }
         }

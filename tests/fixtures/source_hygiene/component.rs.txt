@@ -1,0 +1,10 @@
+// Fixture: violates the use_drop, dangerous_inner_html and eval rules on purpose.
+fn component() {
+    use_drop(move || {
+        // The scope is going away: this task will never be polled.
+        spawn(async move { cleanup().await; });
+    });
+    let name = "untrusted";
+    let _ = document::eval(&format!("window.x = '{}'", name));
+    div { dangerous_inner_html: "<b>raw</b>" }
+}

@@ -239,37 +239,21 @@ pub fn start_publish_queue_processor() {
         log::debug!("Publish queue processor already running");
         return;
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        use gloo_timers::future::TimeoutFuture;
-        spawn(async {
-            loop {
-                TimeoutFuture::new(2_000).await;
-                if !PROCESSOR_RUNNING.load(Ordering::SeqCst) {
-                    log::info!("Publish queue processor stopped");
-                    break;
-                }
-                if let Err(e) = process_once_guarded().await {
-                    log::error!("Publish queue processor error: {}", e);
-                }
+    // One loop on every platform: a pass, then the interval, on a task that
+    // outlives whatever scope started it. (The web build used to wait the
+    // interval before its first pass, and ran on a scope-bound task.)
+    dioxus_core::spawn_forever(async {
+        loop {
+            if !PROCESSOR_RUNNING.load(Ordering::SeqCst) {
+                log::info!("Publish queue processor stopped");
+                break;
             }
-        });
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        dioxus_core::spawn_forever(async {
-            loop {
-                if !PROCESSOR_RUNNING.load(Ordering::SeqCst) {
-                    log::info!("Publish queue processor stopped");
-                    break;
-                }
-                if let Err(e) = process_once_guarded().await {
-                    log::error!("Publish queue processor error: {}", e);
-                }
-                crate::stores::nostr_client::platform_sleep_ms(2_000).await;
+            if let Err(e) = process_once_guarded().await {
+                log::error!("Publish queue processor error: {}", e);
             }
-        });
-    }
+            crate::platform::timer::sleep_ms(2_000).await;
+        }
+    });
     log::info!("Started publish queue processor");
 }
 
@@ -766,21 +750,10 @@ fn schedule_auto_remove(id: &str, delay_secs: u64) {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    {
-        use gloo_timers::future::TimeoutFuture;
-        spawn(async move {
-            TimeoutFuture::new((delay_secs * 1000) as u32).await;
-            deque(&id).await;
-        });
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        dioxus_core::spawn_forever(async move {
-            crate::stores::nostr_client::platform_sleep_ms(delay_secs * 1000).await;
-            deque(&id).await;
-        });
-    }
+    dioxus_core::spawn_forever(async move {
+        crate::platform::timer::sleep_ms((delay_secs * 1000) as u32).await;
+        deque(&id).await;
+    });
 }
 
 pub async fn deque(id: &str) {

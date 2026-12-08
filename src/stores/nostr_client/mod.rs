@@ -193,7 +193,7 @@ pub async fn wait_for_client_rebuild(seen: u64) {
     if client_generation() != seen {
         return;
     }
-    let watchdog = platform_sleep_ms(CLIENT_REBUILD_WATCHDOG_MS);
+    let watchdog = crate::platform::timer::sleep_ms(CLIENT_REBUILD_WATCHDOG_MS as u32);
     let mut notified = notified.as_mut().fuse();
     futures::select! {
         _ = notified => {}
@@ -203,12 +203,6 @@ pub async fn wait_for_client_rebuild(seen: u64) {
     }
 }
 
-pub async fn platform_sleep_ms(ms: u64) {
-    #[cfg(target_arch = "wasm32")]
-    gloo_timers::future::TimeoutFuture::new(ms as u32).await;
-    #[cfg(not(target_arch = "wasm32"))]
-    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-}
 /// Wait for `HAS_SIGNER` to flip true, polling at 50ms intervals.
 /// Mirrors `relay::wait_for_user_relays` (connection.rs) — callers poll in
 /// bounded windows and decide whether to retry or give up.
@@ -242,7 +236,7 @@ pub async fn wait_for_gate(
     log::debug!("{context}: waiting (polling every {poll_ms}ms, bounded by {timeout:?})...");
     let start = instant::Instant::now();
     while !gate() && start.elapsed() < timeout {
-        platform_sleep_ms(poll_ms).await;
+        crate::platform::timer::sleep_ms(poll_ms as u32).await;
     }
     let ready = gate();
     if ready {
@@ -945,7 +939,7 @@ async fn rebuild_client(
     if let Some(old_client) = old {
         // Give re-readers a moment to observe the new signal, then stop the
         // old pool. Streams end, stale tasks wind down.
-        platform_sleep_ms(150).await;
+        crate::platform::timer::sleep_ms(150).await;
         old_client.shutdown().await;
         log::info!("Old client shut down after rebuild");
     }
@@ -1123,6 +1117,9 @@ pub async fn set_read_only() -> std::result::Result<(), String> {
             crate::stores::publish_queue::PublishNotice::Undelivered { count: undelivered },
         );
     }
+    // What the drain left is persisted for the account; none of it stays in
+    // memory for the next login to merge into and publish.
+    crate::stores::publish_queue::forget_in_memory();
     rebuild_client(None).await?;
     *HAS_SIGNER.write() = false;
     *CURRENT_SIGNER.write() = None;

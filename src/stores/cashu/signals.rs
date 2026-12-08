@@ -546,6 +546,10 @@ pub fn reset_wallet_state() {
     *TERMS_ACCEPTED.write() = None;
     MINT_OPERATION_LOCK.write().clear();
     PROOF_EVENT_MAP.write().clear();
+    // The proof counters of the mints this wallet removed. They belong to the
+    // wallet being wiped: left here, a wallet created after the next login
+    // that adds one of those mints starts from the previous wallet's counter.
+    COUNTER_BACKUPS.write().clear();
     ACTIVE_TRANSACTIONS.write().clear();
     PENDING_BY_MINT_SECRETS.write().clear();
     IN_FLIGHT_MELT_REQUESTS.write().clear();

@@ -401,7 +401,7 @@ pub fn start_health_poll(_client: Arc<Client>) {
             let mut tick: u32 = 0;
             let mut pruned: std::collections::HashSet<String> = Default::default();
             loop {
-                crate::stores::nostr_client::platform_sleep_ms(POLL_INTERVAL_MS).await;
+                crate::platform::timer::sleep_ms(POLL_INTERVAL_MS as u32).await;
                 let Some(client) = crate::stores::nostr_client::get_client() else {
                     continue;
                 };
@@ -423,7 +423,7 @@ pub fn start_health_poll(_client: Arc<Client>) {
             let mut tick: u32 = 0;
             let mut pruned: std::collections::HashSet<String> = Default::default();
             loop {
-                crate::stores::nostr_client::platform_sleep_ms(POLL_INTERVAL_MS).await;
+                crate::platform::timer::sleep_ms(POLL_INTERVAL_MS as u32).await;
                 let Some(client) = crate::stores::nostr_client::get_client() else {
                     continue;
                 };

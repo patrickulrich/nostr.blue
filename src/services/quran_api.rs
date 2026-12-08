@@ -230,7 +230,8 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
             .get(url)
             .send()
             .fuse();
-        let timeout = gloo_timers::future::TimeoutFuture::new(15_000).fuse();
+        let timeout = crate::platform::timer::sleep(std::time::Duration::from_secs(15))
+            .fuse();
         futures::pin_mut!(request, timeout);
         futures::select! {
             resp = request => resp,

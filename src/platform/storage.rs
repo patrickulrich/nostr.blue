@@ -11,6 +11,7 @@ compile_error!("Must enable either 'web' or 'native' feature");
 static STORAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Get a value from persistent key-value storage.
+#[allow(clippy::disallowed_methods, reason = "this module is the storage layer every other module goes through")]
 pub fn get<T: DeserializeOwned>(key: &str) -> Result<T, String> {
     #[cfg(feature = "web")]
     {
@@ -28,6 +29,7 @@ pub fn get<T: DeserializeOwned>(key: &str) -> Result<T, String> {
 }
 
 /// Set a value in persistent key-value storage.
+#[allow(clippy::disallowed_methods, reason = "this module is the storage layer every other module goes through")]
 pub fn set<T: Serialize + ?Sized>(key: &str, value: &T) -> Result<(), String> {
     #[cfg(feature = "web")]
     {
@@ -46,6 +48,7 @@ pub fn set<T: Serialize + ?Sized>(key: &str, value: &T) -> Result<(), String> {
 
 /// Delete a key from persistent storage.
 #[allow(clippy::result_unit_err)]
+#[allow(clippy::disallowed_methods, reason = "this module is the storage layer every other module goes through")]
 pub fn delete(key: &str) -> Result<(), String> {
     #[cfg(feature = "web")]
     {

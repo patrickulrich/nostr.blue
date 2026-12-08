@@ -304,11 +304,13 @@ pub fn flush(author: Option<&str>) {
     });
 }
 
-/// Empty both lists for `me` (logout).
+/// Empty both lists for `me` (logout), and the count of the batches that
+/// were dropped from them.
 pub fn clear(me: &str) {
     *PENDING.write() = Pending::default();
     *SENT.write() = Vec::new();
     *OWNER.write() = None;
+    *DROPPED_BATCHES.write() = 0;
     let _ = crate::platform::storage::delete(&pending_key(me));
     let _ = crate::platform::storage::delete(&sent_key(me));
 }

@@ -698,22 +698,19 @@ pub async fn fetch_track_zap_totals(
     let zap_events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(6))
         .await
         .map_err(|e| format!("Failed to fetch zap receipts: {}", e))?;
+    // Resolve the recipients' LNURL provider keys first, so the receipts can
+    // be verified in this pass (see `aggregation::verified_zap`).
+    let receipts: Vec<_> = zap_events.to_vec();
+    crate::services::aggregation::prime_zap_recipient_keys(&receipts).await;
+    // A receipt is remote input: only a verified one counts, and it credits
+    // the track its (verified) zap request names — not whatever `a` tag the
+    // receipt itself carries.
     let mut totals: HashMap<String, u64> = HashMap::new();
-    for zap in zap_events {
-        let a_tag = zap
-            .tags
-            .iter()
-            .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("a"))
-            .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()));
-        let amount = zap
-            .tags
-            .iter()
-            .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("bolt11"))
-            .and_then(|t| t.as_slice().get(1))
-            .and_then(|bolt11| crate::utils::bolt11::parse_bolt11_amount_msats(bolt11));
-        if let (Some(coord), Some(msats)) = (a_tag, amount) {
-            *totals.entry(coord).or_default() += msats;
-        }
+    for (zap, coordinate) in zap_events
+        .iter()
+        .filter_map(crate::services::aggregation::verified_zap_for_coordinate)
+    {
+        *totals.entry(coordinate).or_default() += zap.amount_msats;
     }
     {
         let mut cache = ZAP_TOTALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());

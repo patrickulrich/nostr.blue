@@ -51,6 +51,10 @@ impl Debouncer {
         F: FnOnce() + 'static,
     {
         *self.timeout.borrow_mut() = None;
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "a callback-style timer with no platform wrapper yet; a future timer would need a Dioxus runtime (see the native arm)"
+        )]
         let timeout = Timeout::new(self.delay_ms, callback);
         *self.timeout.borrow_mut() = Some(timeout);
     }

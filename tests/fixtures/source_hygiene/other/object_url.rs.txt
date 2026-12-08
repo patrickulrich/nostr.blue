@@ -1,0 +1,2 @@
+// Fixture: a raw object-URL call outside the platform layer.
+fn release(url: &str) { let _ = web_sys::Url::revoke_object_url(url); }

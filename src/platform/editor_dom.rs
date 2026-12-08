@@ -63,7 +63,7 @@ pub async fn read_caret(textarea_id: &str, text: &str, fallback: usize) -> usize
     #[cfg(feature = "web")]
     {
         read_caret_sync(textarea_id, text)
-            .unwrap_or_else(|| crate::hooks::use_composer_editor::to_char_boundary(text, fallback))
+            .unwrap_or_else(|| crate::utils::format::floor_char_boundary(text, fallback))
     }
     #[cfg(not(feature = "web"))]
     {
@@ -73,10 +73,10 @@ pub async fn read_caret(textarea_id: &str, text: &str, fallback: usize) -> usize
                 let pos = v.as_f64().filter(|&p| p >= 0.0).map(|p| p as usize);
                 match pos {
                     Some(p) => utf16_to_utf8_index(text, p),
-                    None => crate::hooks::use_composer_editor::to_char_boundary(text, fallback),
+                    None => crate::utils::format::floor_char_boundary(text, fallback),
                 }
             }
-            Err(_) => crate::hooks::use_composer_editor::to_char_boundary(text, fallback),
+            Err(_) => crate::utils::format::floor_char_boundary(text, fallback),
         }
     }
 }

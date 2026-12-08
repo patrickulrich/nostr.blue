@@ -170,7 +170,7 @@ impl NotificationDispatcher {
                         let Some(client) =
                             crate::stores::nostr_client::get_client()
                         else {
-                            crate::stores::nostr_client::platform_sleep_ms(1000).await;
+                            crate::platform::timer::sleep_ms(1000).await;
                             continue;
                         };
                         let generation = crate::stores::nostr_client::client_generation();
@@ -343,7 +343,7 @@ impl NotificationDispatcher {
             // `get_client()` and continue with the new client.
             loop {
                 let Some(client) = crate::stores::nostr_client::get_client() else {
-                    crate::stores::nostr_client::platform_sleep_ms(1000).await;
+                    crate::platform::timer::sleep_ms(1000).await;
                     continue;
                 };
                 let generation = crate::stores::nostr_client::client_generation();

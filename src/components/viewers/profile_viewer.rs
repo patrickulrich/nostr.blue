@@ -2290,7 +2290,9 @@ fn VertsVideoCard(event: NostrEvent) -> Element {
         spawn(async move {
             let action = if hovering { "play" } else { "pause" };
             let js = format!(
-                r#"(function() {{ var v = document.getElementById("{id}"); if (v) {{ if ("{action}" === "play") {{ v.play().catch(function(){{}}); }} else {{ v.pause(); v.currentTime = 0; }} }} }})()"#
+                r#"(function() {{ var v = document.getElementById({id}); if (v) {{ if ({action} === "play") {{ v.play().catch(function(){{}}); }} else {{ v.pause(); v.currentTime = 0; }} }} }})()"#,
+                id = crate::platform::editor_dom::js_string_literal(&id),
+                action = crate::platform::editor_dom::js_string_literal(action),
             );
             let _ = document::eval(&js).await;
         });

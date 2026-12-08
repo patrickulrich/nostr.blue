@@ -1,0 +1,2 @@
+// Sanctioned: the owner of object URLs.
+fn release(url: &str) { let _ = web_sys::Url::revoke_object_url(url); }

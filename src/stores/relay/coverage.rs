@@ -711,7 +711,7 @@ pub fn start_provenance_recorder(_client: Arc<Client>) {
         // `get_client()` and continue with the new client instead of exiting.
         loop {
             let Some(client) = nostr_client::get_client() else {
-                nostr_client::platform_sleep_ms(1000).await;
+                crate::platform::timer::sleep_ms(1000).await;
                 continue;
             };
             let generation = nostr_client::client_generation();

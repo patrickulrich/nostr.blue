@@ -64,6 +64,18 @@ fn bump_version() {
     *CREATION_LEDGER_VERSION.write() = current.wrapping_add(1);
 }
 
+/// Clear the ledger. Called at logout and on "Reset Mostro".
+///
+/// The ledger is *merged* — never replaced — from whichever blob is loaded,
+/// and every Mostro save snapshots it. Entries left here by the account
+/// that logged out would therefore be merged into the next account's ledger
+/// and written into the next account's blob: the next account would be
+/// shown, and try to recover, the previous account's orders.
+pub fn reset() {
+    CREATION_LEDGER.write().clear();
+    *CREATION_LEDGER_VERSION.write() = 0;
+}
+
 /// Append or update a ledger entry. Dedup is by `(trade_index, role)` when
 /// the index is known (so a placeholder `maker-{N}` is migrated in-place to
 /// its real UUID on ACK), otherwise by `(order_id, role)`. Newest first;
@@ -131,4 +143,42 @@ pub fn entries_for_order(order_id: &str) -> Vec<CreationLedgerEntry> {
         .filter(|e| e.order_id == order_id)
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(order_id: &str) -> CreationLedgerEntry {
+        CreationLedgerEntry {
+            order_id: order_id.to_string(),
+            role: TradeRole::Maker,
+            kind: "sell".to_string(),
+            trade_index: Some(7),
+            my_trade_pubkey: None,
+            daemon_pubkey: "daemon".to_string(),
+            created_at: 1,
+            confirmed: false,
+        }
+    }
+
+    /// The ledger used to be the one Mostro store with no reset: after a
+    /// logout its entries were merged into the next account's ledger.
+    #[test]
+    fn reset_empties_the_ledger_and_its_version() {
+        // The ledger is a pair of global signals, which belong to a runtime.
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            append(entry("order-a"));
+            assert_eq!(CREATION_LEDGER.peek().len(), 1);
+            assert!(*CREATION_LEDGER_VERSION.peek() > 0);
+
+            reset();
+
+            assert!(CREATION_LEDGER.peek().is_empty());
+            assert_eq!(*CREATION_LEDGER_VERSION.peek(), 0);
+        });
+    }
 }

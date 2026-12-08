@@ -1358,6 +1358,25 @@ pub fn verified_zap(event: &Event, target: Option<&EventId>) -> Option<VerifiedZ
     }
 }
 
+/// Verify a kind-9735 zap receipt and pair it with the addressable event
+/// its zap request names — for receipts that credit an `a`-tagged event (a
+/// recipe, a track).
+///
+/// `None` when the receipt does not verify or its request names no
+/// coordinate. The coordinate is read from the *verified* request, never
+/// from the receipt's own `a` tag: anyone may write that.
+pub fn verified_zap_for_coordinate(receipt: &Event) -> Option<(VerifiedZap, String)> {
+    let verified = verified_zap(receipt, None)?;
+    let request = nip57_verify::zap_request_from_receipt(receipt).ok()?;
+    let coordinate = request
+        .tags
+        .iter()
+        .find(|tag| tag.kind() == "a")
+        .and_then(|tag| tag.content())?
+        .to_string();
+    Some((verified, coordinate))
+}
+
 /// The zap amount in whole satoshis from a verified kind-9735 receipt.
 ///
 /// `None` when the receipt does not verify. The bolt11 invoice is the only
@@ -1614,6 +1633,69 @@ pub async fn fetch_trending_interactions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The coordinate a verified zap is credited to is the one its zap
+    /// request names — never a tag on the receipt, which anyone may write.
+    #[test]
+    fn a_verified_zap_credits_the_coordinate_its_request_names() {
+        use crate::utils::nips::nip57_verify::fixtures::*;
+        use lightning_invoice::Currency;
+        use nostr::event::FinalizeEvent;
+        use nostr::key::Keys;
+        use nostr::nips::nip01::Coordinate;
+        use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
+
+        clear_seeded();
+        let provider = Keys::generate();
+        let recipient = Keys::generate();
+        let zapper = Keys::generate();
+        seed_provider_key(&recipient.public_key(), Some(provider.public_key()));
+
+        let track = Coordinate::new(Kind::Custom(30440), recipient.public_key())
+            .identifier("track-a".to_string());
+        let request = zap_request_for_coordinate(
+            &zapper,
+            &recipient.public_key(),
+            &track,
+            21_000,
+        );
+        let request_json = request.as_json();
+        let bolt11 = invoice(21_000, &request_json, Currency::Bitcoin);
+        let receipt = receipt(&provider, &request, Some(bolt11.clone()), Some(request_json.clone()));
+
+        let (verified, coordinate) = verified_zap_for_coordinate(&receipt).unwrap();
+        assert_eq!(coordinate, track.to_string());
+        assert_eq!(verified.amount_msats, 21_000);
+        assert_eq!(verified.sender, Some(zapper.public_key()));
+
+        // The same valid receipt, carrying an `a` tag for another track on
+        // its own: the credited coordinate does not follow it.
+        let other = Coordinate::new(Kind::Custom(30440), recipient.public_key())
+            .identifier("track-b".to_string());
+        let mislabeled = EventBuilder::new(Kind::ZapReceipt, "")
+            .tags(vec![
+                Tag::parse(["a", &other.to_string()]).unwrap(),
+                Tag::parse(["bolt11", &bolt11]).unwrap(),
+                Tag::parse(["description", &request_json]).unwrap(),
+            ])
+            .finalize(&provider)
+            .unwrap();
+        assert_eq!(
+            verified_zap_for_coordinate(&mislabeled).unwrap().1,
+            track.to_string()
+        );
+
+        // Not verified — signed by an impostor: nothing is credited.
+        let forged = EventBuilder::new(Kind::ZapReceipt, "")
+            .tags(vec![
+                Tag::parse(["bolt11", &bolt11]).unwrap(),
+                Tag::parse(["description", &request_json]).unwrap(),
+            ])
+            .finalize(&Keys::generate())
+            .unwrap();
+        assert!(verified_zap_for_coordinate(&forged).is_none());
+        clear_seeded();
+    }
     use nostr::event::{EventBuilder, FinalizeEvent, Tag};
     use nostr::key::Keys;
 

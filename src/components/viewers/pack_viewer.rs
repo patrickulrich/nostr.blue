@@ -332,14 +332,10 @@ pub fn PackViewer(naddr: String) -> Element {
                                             to: Route::PackNew {},
                                             class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition text-sm",
                                             onclick: move |_| {
-                                                #[cfg(feature = "web")]
-                                                {
-                                                    if let Some(window) = web_sys::window() {
-                                                        if let Ok(Some(storage)) = window.local_storage() {
-                                                            let _ = storage.set_item("pack_edit_naddr", &edit_naddr);
-                                                        }
-                                                    }
-                                                }
+                                                let _ = crate::platform::storage::set_string(
+                                                    "pack_edit_naddr",
+                                                    &edit_naddr,
+                                                );
                                             },
                                             "Edit"
                                         }

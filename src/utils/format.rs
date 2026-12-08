@@ -48,6 +48,30 @@ pub fn safe_slice(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// The nearest valid UTF-8 char boundary at or before `byte_idx`.
+///
+/// Snapping a caret or a slice index this way is what keeps multi-byte
+/// characters — Hebrew, Greek, emoji — from panicking a slice or being cut
+/// in half. `byte_idx` past the end clamps to the end.
+pub fn floor_char_boundary(s: &str, byte_idx: usize) -> usize {
+    let mut idx = byte_idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// The nearest valid UTF-8 char boundary at or after `byte_idx` — the
+/// other end of a slice whose start was snapped with
+/// [`floor_char_boundary`]. `byte_idx` past the end clamps to the end.
+pub fn ceil_char_boundary(s: &str, byte_idx: usize) -> usize {
+    let mut idx = byte_idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
 /// Format bytes into a human-readable binary size string.
 pub fn format_bytes(bytes: usize) -> String {
     let units = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
@@ -294,6 +318,31 @@ pub fn generate_unique_id() -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn char_boundary_snaps() {
+        // h(1) + é(2) + l + l + o
+        assert_eq!(floor_char_boundary("h\u{e9}llo", 100), 6);
+        assert_eq!(floor_char_boundary("h\u{e9}llo", 1), 1);
+        assert_eq!(floor_char_boundary("h\u{e9}llo", 2), 1, "inside é (2 bytes)");
+        assert_eq!(floor_char_boundary("\u{1F600}", 2), 0, "inside emoji");
+        assert_eq!(floor_char_boundary("", 3), 0);
+
+        assert_eq!(ceil_char_boundary("h\u{e9}llo", 2), 3, "inside é: on to the next char");
+        assert_eq!(ceil_char_boundary("\u{1F600}", 2), 4);
+        assert_eq!(ceil_char_boundary("h\u{e9}llo", 100), 6);
+        assert_eq!(ceil_char_boundary("h\u{e9}llo", 1), 1);
+        // A slice between the two snaps never panics: slicing at a
+        // non-boundary would, so every pair of offsets getting through the
+        // loop is the assertion.
+        let text = "a\u{1F600}b\u{e9}";
+        for start in 0..=text.len() {
+            for end in 0..=text.len() {
+                let from = floor_char_boundary(text, start);
+                let _slice = &text[from..ceil_char_boundary(text, end).max(from)];
+            }
+        }
+    }
     use super::*;
 
     #[test]

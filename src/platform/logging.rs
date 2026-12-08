@@ -148,6 +148,10 @@ pub fn init() {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "reads one raw key before the log facade exists, so it cannot go through the storage layer's logging"
+)]
 fn configured_level() -> LevelFilter {
     web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())

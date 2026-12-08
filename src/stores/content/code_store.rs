@@ -390,38 +390,19 @@ pub fn get_watched_repos() -> Vec<Repository> {
         .filter_map(|c| cache.peek(c).cloned())
         .collect()
 }
-/// Load watched repos from localStorage
+/// Local storage key of the watched-repository list.
+const WATCHED_REPOS_STORAGE_KEY: &str = "nostr_blue_watched_repos";
+/// Load watched repos from local storage. Called at boot, like the other
+/// caches.
 pub fn load_watched_repos() {
-    #[cfg(feature = "web")]
-    {
-        if let Some(window) = web_sys::window() {
-            if let Ok(Some(storage)) = window.local_storage() {
-                if let Ok(Some(watched_json)) = storage.get_item("nostr_blue_watched_repos") {
-                    if let Ok(watched) = serde_json::from_str::<Vec<String>>(&watched_json) {
-                        let mut signal = WATCHED_REPOS.write();
-                        signal.clear();
-                        for coord in watched {
-                            signal.insert(coord);
-                        }
-                    }
-                }
-            }
-        }
+    if let Ok(watched) = crate::platform::storage::get::<Vec<String>>(WATCHED_REPOS_STORAGE_KEY) {
+        *WATCHED_REPOS.write() = watched.into_iter().collect();
     }
 }
-/// Persist watched repos to localStorage
+/// Persist watched repos to local storage.
 fn persist_watched_repos() {
-    #[cfg(feature = "web")]
-    {
-        if let Some(window) = web_sys::window() {
-            if let Ok(Some(storage)) = window.local_storage() {
-                let watched: Vec<String> = WATCHED_REPOS.read().iter().cloned().collect();
-                if let Ok(json) = serde_json::to_string(&watched) {
-                    let _ = storage.set_item("nostr_blue_watched_repos", &json);
-                }
-            }
-        }
-    }
+    let watched: Vec<String> = WATCHED_REPOS.read().iter().cloned().collect();
+    let _ = crate::platform::storage::set(WATCHED_REPOS_STORAGE_KEY, &watched);
 }
 /// Forked repository coordinates (localStorage-persisted)
 pub static FORKED_REPOS: GlobalSignal<HashSet<String>> = GlobalSignal::new(HashSet::new);
@@ -434,38 +415,19 @@ pub fn track_fork(coordinate: &str) {
     FORKED_REPOS.write().insert(coordinate.to_string());
     persist_forked_repos();
 }
-/// Load forked repos from localStorage
+/// Local storage key of the forked-repository list.
+const FORKED_REPOS_STORAGE_KEY: &str = "nostr_blue_forked_repos";
+/// Load forked repos from local storage. Called at boot, like the other
+/// caches.
 pub fn load_forked_repos() {
-    #[cfg(feature = "web")]
-    {
-        if let Some(window) = web_sys::window() {
-            if let Ok(Some(storage)) = window.local_storage() {
-                if let Ok(Some(forked_json)) = storage.get_item("nostr_blue_forked_repos") {
-                    if let Ok(forked) = serde_json::from_str::<Vec<String>>(&forked_json) {
-                        let mut signal = FORKED_REPOS.write();
-                        signal.clear();
-                        for coord in forked {
-                            signal.insert(coord);
-                        }
-                    }
-                }
-            }
-        }
+    if let Ok(forked) = crate::platform::storage::get::<Vec<String>>(FORKED_REPOS_STORAGE_KEY) {
+        *FORKED_REPOS.write() = forked.into_iter().collect();
     }
 }
-/// Persist forked repos to localStorage
+/// Persist forked repos to local storage.
 fn persist_forked_repos() {
-    #[cfg(feature = "web")]
-    {
-        if let Some(window) = web_sys::window() {
-            if let Ok(Some(storage)) = window.local_storage() {
-                let forked: Vec<String> = FORKED_REPOS.read().iter().cloned().collect();
-                if let Ok(json) = serde_json::to_string(&forked) {
-                    let _ = storage.set_item("nostr_blue_forked_repos", &json);
-                }
-            }
-        }
-    }
+    let forked: Vec<String> = FORKED_REPOS.read().iter().cloned().collect();
+    let _ = crate::platform::storage::set(FORKED_REPOS_STORAGE_KEY, &forked);
 }
 const README_CACHE_SIZE: usize = 50;
 /// README content cache (keyed by coordinate string)

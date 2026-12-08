@@ -1,0 +1,5 @@
+// Fixture: reads a zap receipt's bolt11 tag outside the verifier.
+use nostr_sdk::prelude::*;
+fn invoice_of(events: &[Event]) -> usize {
+    events.iter().filter(|e| e.kind == Kind::ZapReceipt).filter(|e| e.tags.iter().any(|t| t.kind() == "bolt11")).count()
+}

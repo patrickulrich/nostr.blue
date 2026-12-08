@@ -332,6 +332,19 @@ All nostr-sdk interaction goes through the wrappers in `src/stores/nostr_client/
 
 The four SDK denials (`subscribe`, `stream_events`, `notifications`, `send_event`) are active in `clippy.toml`: a raw call outside a wrapper module fails every `clippy -D warnings`. The notification stream is never read at a call site — and both of its shapes matter: the client emits `Event` only the first time it sees an event and never for one it sent itself, so everything else (a reply another listener already persisted, the echo of a request) arrives only as a raw `Message(Event)`.
 
+The same is true of the raw web-platform APIs, each of which has one owner in `src/platform/`:
+
+| You need to… | Use | Denial active for |
+|---|---|---|
+| Read / write / delete a persistent key-value | `platform::storage::{get, get_string, set, set_string, delete}` | `web_sys::Window::local_storage`, `gloo_storage::Storage::{get,set,delete,clear}` |
+| Sleep | `platform::timer::{sleep, sleep_ms}` | `gloo_timers::future::sleep`, `gloo_timers::future::TimeoutFuture::new`, `gloo_timers::callback::Timeout::new` |
+| Create / revoke an object URL | `platform::download::{create_object_url, revoke_object_url}` | — (source-hygiene rule) |
+| Match a kind-9735 receipt to what it paid for | `services::aggregation::verified_zap_for_coordinate` | — (source-hygiene rule) |
+
+The platform layer's own use of what it wraps carries an inline allow and its reason, as do the panic hooks (`main.rs`, `platform/spawn.rs`: a hook must not depend on the layer that may have panicked), `platform/logging.rs` (one key read before the log facade exists) and the one callback-style timer in `utils/timed_serializer.rs`. Still open: `web_sys::Clipboard::write_text` — seven raw copy sites, which leave with the shared CopyButton.
+
+Rules about *where* code may live, which neither the compiler nor clippy can express, are source-scanning tests in `tests/source_hygiene.rs`. Each runs two ways — against `src/`, where what it flags must equal an explicit allowlist, and against a fixture tree that must fail: a `use_drop` body may not call a scope-bound `spawn`; `src/platform/` may not import upward (`crate::hooks`, `crate::routes`, `crate::components`, `crate::stores`) and takes from `crate::utils` only the lateral leaves the test lists; zap receipts are matched only in `nip57_verify` and the aggregation service; `dangerous_inner_html` only in the reviewed files; object URLs only in `platform::download`; a constructed `document::eval` script only in files that route values through `js_string_literal` or `serde_json`. Run `cargo test --test source_hygiene` when you touch any of these; a new legitimate site is an allowlist edit, made on purpose.
+
 Results from facade fetches are already deduplicated (SDK `BTreeSet` semantics + pool-level dedup) and re-validated client-side against the originating filter (`Filter::match_event`) — don't re-dedup at call sites.
 
 ## Key Patterns
@@ -384,7 +397,7 @@ Events are published via `stores/publish_queue/` which handles enqueue, signing,
 
 ### Account-Scoped State Resets (logout)
 
-Every in-memory signal/static that belongs to the signed-in account is reset in ONE place: `stores/account_reset.rs` (`reset_all_account_state`, called from `auth_store::logout` right after `clear_auth`). A new account-scoped signal must be added to `reset_account_signals` AND to the `LISTED` contract in that file's test — the test seeds every listed signal, runs the reset, and fails if any survives. Keep the registry call after `clear_auth()` and after the publish-queue drain (inside `set_read_only`): the relay admission policy reads the relay-list signals while a signer is attached, and no reactive effect may run between the resets while the account is still signed in. Order-sensitive steps stay in `logout` itself (queue drain + client rebuild, prefs flush/stop, `signer::clear_signer`).
+Every in-memory signal/static that belongs to the signed-in account is reset in ONE place: `stores/account_reset.rs` (`reset_all_account_state`, called from `auth_store::logout` right after `clear_auth`). A new account-scoped signal must be added to `reset_account_signals` AND to the `LISTED` contract in that file's test — the test seeds every listed signal, runs the reset, and fails if any survives. Every `Signal::global` static is also on exactly one of two tables in that file — `CLEARED_AT_LOGOUT` (naming the file that writes it, which the test checks) or `NOT_CLEARED_AT_LOGOUT` — and `every_global_signal_is_classified` fails until a new static is on one: clear it in the registry and add it to the first, or record on the second that it is not account state. The registry's contract-tested half must stay pure signal writes — on a native host the storage layer writes real files — so a store whose reset also deletes storage sits outside it; split the store's reset on that line rather than leaving a memory reset untested (Mostro's is `reset_mostro_memory` / `reset_mostro_state`). The list that is not cleared is where the account-scoped misses have been found: an account list that is *republished from memory* (the emoji list, bookmarks, pins) is cleared at logout for that reason — a toggle must never rebuild a public list from the previous account's entries. Keep the registry call after `clear_auth()` and after the publish-queue drain (inside `set_read_only`): the relay admission policy reads the relay-list signals while a signer is attached, and no reactive effect may run between the resets while the account is still signed in. Order-sensitive steps stay in `logout` itself (queue drain + client rebuild, prefs flush/stop, `signer::clear_signer`).
 
 ### Feed Caching
 

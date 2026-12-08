@@ -108,6 +108,51 @@ fn blob_options(mime_type: &str) -> Result<js_sys::Object, String> {
     Ok(options)
 }
 
+// ─── Object URLs: created and released here, nowhere else ───────────────
+//
+// An object URL that is never revoked leaks its Blob for the life of the
+// document; one revoked too early makes what it feeds silently fail (a
+// download on Safari and Firefox, a preview that never paints). Both are
+// mistakes in the lifetime, so the lifetime has one owner.
+
+/// An object URL for `bytes` — a preview, not a download. The caller keeps
+/// the URL and releases it with [`revoke_object_url`] once the preview goes
+/// away. `None` off the web.
+pub fn create_object_url(bytes: &[u8], mime_type: &str) -> Option<String> {
+    #[cfg(feature = "web")]
+    {
+        let parts = js_sys::Array::new();
+        parts.push(&js_sys::Uint8Array::from(bytes));
+        let options = web_sys::BlobPropertyBag::new();
+        options.set_type(mime_type);
+        let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &options)
+            .ok()?;
+        object_url_of(&blob)
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        let _ = (bytes, mime_type);
+        None
+    }
+}
+
+/// Release an object URL from [`create_object_url`]. A no-op for `None` and
+/// off the web, so a caller need not know whether there was a preview.
+pub fn revoke_object_url(url: Option<&str>) {
+    #[cfg(feature = "web")]
+    if let Some(url) = url {
+        let _ = web_sys::Url::revoke_object_url(url);
+    }
+    #[cfg(not(feature = "web"))]
+    let _ = url;
+}
+
+/// The one place a Blob becomes an object URL.
+#[cfg(feature = "web")]
+fn object_url_of(blob: &web_sys::Blob) -> Option<String> {
+    web_sys::Url::create_object_url_with_blob(blob).ok()
+}
+
 /// The one web download: object URL for `blob`, a hidden anchor, a click,
 /// deferred revoke.
 ///
@@ -125,8 +170,7 @@ fn trigger_blob_download(filename: &str, blob: &web_sys::Blob) -> Result<(), Str
         .body()
         .ok_or("No document body available for download")?;
 
-    let url = web_sys::Url::create_object_url_with_blob(blob)
-        .map_err(|e| format!("Failed to create object URL: {:?}", e))?;
+    let url = object_url_of(blob).ok_or("Failed to create object URL")?;
 
     // From here the object URL exists: every failure before the click must
     // revoke it, or the Blob leaks for the life of the page.
@@ -148,13 +192,13 @@ fn trigger_blob_download(filename: &str, blob: &web_sys::Blob) -> Result<(), Str
     let anchor = match prepared {
         Ok(anchor) => anchor,
         Err(e) => {
-            let _ = web_sys::Url::revoke_object_url(&url);
+            revoke_object_url(Some(&url));
             return Err(e);
         }
     };
 
     body.append_child(&anchor).map_err(|e| {
-        let _ = web_sys::Url::revoke_object_url(&url);
+        revoke_object_url(Some(&url));
         format!("Failed to attach the download link: {:?}", e)
     })?;
 
@@ -185,8 +229,12 @@ pub(crate) const OBJECT_URL_REVOKE_DELAY_MS: u32 = 1_000;
 /// so keeping it would defeat the deferral.
 #[cfg(feature = "web")]
 pub(crate) fn revoke_object_url_later(url: String) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the platform layer owns timers; this one is callback-style, with no wrapper of its own"
+    )]
     gloo_timers::callback::Timeout::new(OBJECT_URL_REVOKE_DELAY_MS, move || {
-        let _ = web_sys::Url::revoke_object_url(&url);
+        revoke_object_url(Some(&url));
     })
     .forget();
 }
