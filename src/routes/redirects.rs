@@ -1,0 +1,124 @@
+//! The routes that only send the visitor on. Each of these pages used to live
+//! at its own path; the page now lives at `/:address` (`Route::AddressViewer`),
+//! which reads the kind off the address. The old paths stay, so that links to
+//! them keep working — as one entry each here, where they used to be a file.
+
+use super::Route;
+use crate::utils::nip19_urls;
+use dioxus::prelude::*;
+use nostr_sdk::prelude::{Coordinate, ToBech32};
+
+/// A route whose page is elsewhere. The body is the route it goes to. It
+/// replaces the current history entry, so that Back does not land on a page
+/// that only sends the visitor on again.
+macro_rules! redirect {
+    ($(
+        fn $name:ident ($($arg:ident: $ty:ty),* $(,)?) -> Route $target:block
+    )+) => {
+        $(
+            #[component]
+            pub fn $name($($arg: $ty),*) -> Element {
+                // A parameter the target does not name is still part of the path.
+                let _ = ($(&$arg,)*);
+                let target: Route = $target;
+                navigator().replace(target);
+                rsx! {}
+            }
+        )+
+    };
+}
+
+/// A profile as a route parameter names it: a NIP-19 profile id as it stands,
+/// or a hex pubkey, encoded.
+fn profile_address(pubkey: &str) -> String {
+    if pubkey.starts_with("npub") || pubkey.starts_with("nprofile") {
+        pubkey.to_string()
+    } else {
+        nip19_urls::profile_route_id(pubkey)
+    }
+}
+
+redirect! {
+    // Articles and long-form notes.
+    fn ArticleDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    fn PublicationDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+
+    // An address that is a page of its own: badges, emoji packs, pin boards,
+    // polls, radio stations, recipes, shop pages, playlists, podcasts, nests,
+    // citations and repositories.
+    fn BadgeDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    fn PackDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    fn PinBoardDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    fn PollView(noteid: String) -> Route { Route::AddressViewer { address: noteid } }
+    fn RadioStation(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    fn RecipeDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    fn ShopCollection(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    fn ShopProductDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    fn MusicPlaylistDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    fn PodcastNostrDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    fn PodcastNostrEpisodeDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    fn NestDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    fn CitationDetail(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+    fn CodeRepo(naddr: String) -> Route { Route::AddressViewer { address: naddr } }
+
+    // A community by its `naddr`, or by its `kind:pubkey:d` coordinate.
+    fn CommunityPage(naddr: String) -> Route {
+        Route::AddressViewer {
+            address: if naddr.starts_with("naddr1") {
+                naddr
+            } else if naddr.contains(':') {
+                Coordinate::parse(&naddr)
+                    .ok()
+                    .and_then(|coordinate| coordinate.to_bech32().ok())
+                    .unwrap_or(naddr)
+            } else {
+                naddr
+            },
+        }
+    }
+
+    // Notes by their id: photos, videos, and the issues, pulls, discussions
+    // and snippets of a repository.
+    fn PhotoDetail(photo_id: String) -> Route {
+        Route::AddressViewer { address: nip19_urls::note_route_id(&photo_id, None) }
+    }
+    fn VideoDetail(video_id: String) -> Route {
+        Route::AddressViewer { address: nip19_urls::note_route_id(&video_id, None) }
+    }
+    fn CodeIssueDetail(note_id: String) -> Route {
+        Route::AddressViewer { address: nip19_urls::note_route_id(&note_id, None) }
+    }
+    fn CodePullDetail(note_id: String) -> Route {
+        Route::AddressViewer { address: nip19_urls::note_route_id(&note_id, None) }
+    }
+    fn CodeDiscussionDetail(note_id: String) -> Route {
+        Route::AddressViewer { address: nip19_urls::note_route_id(&note_id, None) }
+    }
+    fn CodeSnippetDetail(note_id: String) -> Route {
+        Route::AddressViewer { address: nip19_urls::note_route_id(&note_id, None) }
+    }
+    fn LiveStreamDetail(note_id: String) -> Route { Route::AddressViewer { address: note_id } }
+
+    // A voice message. An id that is already `note` or `nevent` is kept as
+    // it is.
+    fn VoiceMessageDetail(voice_id: String) -> Route {
+        Route::AddressViewer {
+            address: if voice_id.starts_with("nevent") || voice_id.starts_with("note") {
+                voice_id
+            } else {
+                nip19_urls::note_route_id(&voice_id, None)
+            },
+        }
+    }
+
+    // Profiles.
+    fn Profile(pubkey: String) -> Route { Route::AddressViewer { address: pubkey } }
+    fn CodeUserProfile(pubkey: String) -> Route { Route::AddressViewer { address: profile_address(&pubkey) } }
+    fn WikiAuthor(pubkey: String) -> Route { Route::AddressViewer { address: profile_address(&pubkey) } }
+
+    // A note. `from_voice` only says where it was opened from; the address
+    // viewer reads that context itself.
+    fn Note(note_id: String, from_voice: Option<String>) -> Route {
+        Route::AddressViewer { address: note_id }
+    }
+}

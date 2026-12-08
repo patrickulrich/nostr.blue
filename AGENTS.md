@@ -367,6 +367,10 @@ pub mod my_component;
 pub use my_component::MyComponent;
 ```
 
+### Routes
+
+A route belongs to exactly one section (`Route::section()`, in `src/routes/mod.rs`), and everything that classifies pages is derived from it: `is_wide_layout()` (the layout's width), `fallback_route()` (where the system back button goes) and `NavLink`'s bold state. `section()` matches every variant with no rest arm, so adding a route means placing it — never add an `is_*_page` list or a `(link, page)` table beside it. A page that only sends the visitor on (`/:address` reads the kind off the address) is an entry in `src/routes/redirects.rs`, not a file.
+
 ### State
 
 - **Local**: `use_signal(|| value)`
