@@ -100,7 +100,7 @@ pub fn TopicPostMenu(
                                                 pin_loading.set(true);
                                                 spawn(async move {
                                                     let result = if is_pinned {
-                                                        unpin_post(&topic, &post_id, &pins).await
+                                                        unpin_post(&topic, &post_id).await
                                                     } else if !at_limit {
                                                         pin_post(&topic, &post_id, &pins).await
                                                     } else {

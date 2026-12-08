@@ -8,20 +8,18 @@
 //! name is carried over, so relay hints, `a` bookmarks and another device's
 //! changes survive an edit. The local signal is updated optimistically and
 //! reverted exactly for the change whose publish failed.
-use crate::stores::publish_queue::types::{
-    PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType,
-};
+use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::replaceable_publish::{
-    publish_verified_replaceable, ListMutation, Published, VerifiedPublishError,
+    ListChange, ListMutation, ListSyncCell, ListSyncStatus, OptimisticList, OptimisticListSync,
 };
-use crate::stores::{auth_store, nostr_client, publish_queue};
+use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use dioxus_stores::Store;
 use nostr::nips::nip01::Coordinate;
 use nostr_sdk::prelude::{Event, EventId, Filter, Kind, PublicKey, Tag, Tags};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::future::Future;
 
 #[cfg(all(feature = "web", feature = "desktop"))]
 compile_error!("Cannot enable both 'web' and 'desktop' features");
@@ -44,46 +42,9 @@ pub struct BookmarkedEventsStore {
 /// Global signal to track bookmarked references
 pub static BOOKMARKED_EVENTS: GlobalSignal<Store<BookmarkedEventsStore>> =
     Signal::global(|| Store::new(BookmarkedEventsStore::default()));
-/// Sync status for bookmark publishing
-#[derive(Clone, Debug, PartialEq)]
-pub enum BookmarkSyncStatus {
-    /// No pending operations
-    Idle,
-    /// Publishing to relays in progress
-    Syncing,
-    /// Publish failed with error message and retry count
-    Failed { error: String, retry_count: u32 },
-}
 /// Global signal to track bookmark sync status
-pub static BOOKMARK_SYNC_STATUS: GlobalSignal<BookmarkSyncStatus> =
-    Signal::global(|| BookmarkSyncStatus::Idle);
-
-/// One change to the bookmark list, applied as a delta to the newest
-/// version of kind 10003.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum BookmarkDelta {
-    /// Bookmark `reference`: `["e", <id>]` or `["a", <coordinate>]`.
-    Add(String),
-    /// Remove every tag bookmarking `reference`, whatever else it carries.
-    Remove(String),
-}
-
-/// Changes whose publish failed, kept for [`retry_bookmark_publish`]. They
-/// are reverted in the local signal until then.
-static FAILED_DELTAS: std::sync::Mutex<Vec<BookmarkDelta>> = std::sync::Mutex::new(Vec::new());
-
-/// Serializes bookmark-list publishes. The helper's own lock covers signing
-/// and enqueueing only; delivery is asynchronous, and the publish queue
-/// keeps only the newest queued version of a replaceable event — two
-/// changes in flight at once would drop the first.
-static PUBLISH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Retries for a publish that failed for a reason that can clear on its own.
-const MAX_RETRIES: u32 = 3;
-/// How long to wait for the publish queue to deliver an event before the
-/// next change is published anyway.
-const DELIVERY_WAIT: Duration = Duration::from_secs(10);
-const DELIVERY_POLL: Duration = Duration::from_millis(100);
+pub static BOOKMARK_SYNC_STATUS: GlobalSignal<ListSyncStatus> =
+    Signal::global(|| ListSyncStatus::Idle);
 
 /// Whether `reference` is a `kind:pubkey:d` coordinate rather than an event ID.
 fn is_coordinate(reference: &str) -> bool {
@@ -187,162 +148,45 @@ pub fn is_bookmarked(event_id: &str) -> bool {
         .any(|id| id == event_id)
 }
 
-impl BookmarkDelta {
-    fn reference(&self) -> &str {
-        match self {
-            Self::Add(reference) | Self::Remove(reference) => reference,
-        }
-    }
+/// The bookmark list as [`OptimisticListSync`] drives it.
+struct BookmarkList;
 
-    /// The change as the helper applies it. An add removes nothing: a tag
-    /// already naming the reference is left exactly as it is, relay hint
-    /// included. A remove drops only the tags naming the reference.
-    fn mutation(&self) -> ListMutation {
-        match self {
-            Self::Add(reference) => ListMutation::add(bookmark_tag(reference)),
-            Self::Remove(reference) => ListMutation::remove_where(names_bookmark(reference)),
-        }
-    }
+/// The list's bookkeeping for the shared sync.
+static SYNC: ListSyncCell<String> = ListSyncCell::new();
 
-    /// Reflect the change in the local signal before it is published.
-    fn apply_locally(&self) {
-        let mut bookmarks = BOOKMARKED_EVENTS.peek().data().peek().clone();
-        match self {
-            Self::Add(reference) => {
-                if !bookmarks.contains(reference) {
-                    bookmarks.push(reference.clone());
-                }
-            }
-            Self::Remove(reference) => bookmarks.retain(|bookmarked| bookmarked != reference),
-        }
+type ListSync = OptimisticListSync<BookmarkList>;
+
+impl OptimisticList for BookmarkList {
+    type Entry = String;
+    const KIND: Kind = Kind::Bookmarks;
+    const EVENT_TYPE: QueueEventType = QueueEventType::Bookmark;
+    const NAME: &'static str = "bookmark list";
+
+    fn read() -> Vec<String> {
+        BOOKMARKED_EVENTS.peek().data().peek().clone()
+    }
+    fn write(bookmarks: Vec<String>) {
         *BOOKMARKED_EVENTS.peek().data().write() = bookmarks;
     }
-
-    /// Undo the change in the local signal after its publish failed.
-    fn revert_locally(&self) {
-        let mut bookmarks = BOOKMARKED_EVENTS.peek().data().peek().clone();
-        match self {
-            Self::Add(reference) => bookmarks.retain(|bookmarked| bookmarked != reference),
-            Self::Remove(reference) => {
-                if !bookmarks.contains(reference) {
-                    bookmarks.push(reference.clone());
-                }
-            }
-        }
-        *BOOKMARKED_EVENTS.peek().data().write() = bookmarks;
+    fn set_status(status: ListSyncStatus) {
+        *BOOKMARK_SYNC_STATUS.write() = status;
     }
-}
-
-fn failed_deltas() -> std::sync::MutexGuard<'static, Vec<BookmarkDelta>> {
-    FAILED_DELTAS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Whether a failed publish is worth retrying right away: the relays could
-/// not be asked, or no longer serve a list the device still holds. A
-/// missing signer, a dismissed signature or an unverifiable base is for
-/// the user to resolve.
-fn is_transient(error: &VerifiedPublishError) -> bool {
-    matches!(
-        error,
-        VerifiedPublishError::FetchFailed(_) | VerifiedPublishError::EmptyBaseWhileLocalDataExists
-    )
-}
-
-/// Wait, bounded, for the publish queue to deliver (or give up on) the
-/// event a verified publish returned, so the next change resolves its base
-/// with this one already in the database: the queue saves an event right
-/// before broadcasting it.
-async fn wait_for_delivery(event_id: EventId) {
-    let event_id = event_id.to_hex();
-    let mut waited = Duration::ZERO;
-    while publish_queue::PUBLISH_QUEUE
-        .peek()
-        .events()
-        .peek()
-        .iter()
-        .any(|queued| {
-            queued.event_id == event_id
-                && matches!(
-                    queued.status,
-                    QueueEventStatus::Pending | QueueEventStatus::Publishing
-                )
-        })
-    {
-        if waited >= DELIVERY_WAIT {
-            log::warn!(
-                "Bookmark list event {event_id} is still queued after {waited:?}; continuing"
-            );
-            return;
-        }
-        crate::platform::timer::sleep(DELIVERY_POLL).await;
-        waited += DELIVERY_POLL;
+    fn reload() -> impl Future<Output = Result<(), String>> {
+        init_bookmarks()
     }
-}
 
-/// Publish one change on the newest version of the bookmark list, retrying
-/// transient failures with backoff and waiting for delivery.
-async fn publish_delta(delta: &BookmarkDelta) -> Result<Published, VerifiedPublishError> {
-    let _serialized = PUBLISH_LOCK.lock().await;
-    *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Syncing;
-    let mut retry_count = 0u32;
-    let result = loop {
-        match publish_verified_replaceable(
-            Kind::Bookmarks,
-            None,
-            delta.mutation(),
-            QueueEventType::Bookmark,
-        )
-        .await
-        {
-            Err(error) if is_transient(&error) && retry_count < MAX_RETRIES => {
-                let delay = Duration::from_millis(1000 << retry_count);
-                log::warn!("Bookmark publish failed ({error}); retrying in {delay:?}");
-                crate::platform::timer::sleep(delay).await;
-                retry_count += 1;
-            }
-            result => break result,
-        }
-    };
-    match &result {
-        Ok(published) => {
-            wait_for_delivery(published.event_id).await;
-            *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Idle;
-        }
-        Err(error) => {
-            *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Failed {
-                error: error.to_string(),
-                retry_count,
-            };
+    /// An add removes nothing: a tag already naming the reference is left
+    /// exactly as it is, relay hint included. A remove drops only the tags
+    /// naming the reference — whatever else they carry, and only under the
+    /// reference's own tag kind, so an event ID never matches a coordinate.
+    fn mutation(change: &ListChange<String>) -> ListMutation {
+        match change {
+            ListChange::Add(reference) => ListMutation::add(bookmark_tag(reference)),
+            ListChange::Remove(reference) => ListMutation::remove_where(names_bookmark(reference)),
         }
     }
-    result
-}
-
-/// Reflect `delta` in the signal, publish it, and revert it locally if the
-/// publish failed — so the UI never shows a bookmark that is not on the
-/// user's relays. A publish that changed nothing means the verified list
-/// already matched the request and the signal did not: reload it.
-async fn apply_delta(delta: BookmarkDelta) -> Result<(), String> {
-    delta.apply_locally();
-    match publish_delta(&delta).await {
-        Ok(published) if published.changed => {
-            failed_deltas().retain(|failed| failed.reference() != delta.reference());
-            Ok(())
-        }
-        Ok(_) => {
-            failed_deltas().retain(|failed| failed.reference() != delta.reference());
-            if let Err(e) = init_bookmarks().await {
-                log::warn!("Could not reload bookmarks after an unchanged publish: {e}");
-            }
-            Ok(())
-        }
-        Err(error) => {
-            delta.revert_locally();
-            failed_deltas().push(delta);
-            Err(error.to_string())
-        }
+    fn cell() -> &'static ListSyncCell<String> {
+        &SYNC
     }
 }
 
@@ -351,67 +195,51 @@ async fn apply_delta(delta: BookmarkDelta) -> Result<(), String> {
 /// # Arguments
 /// * `event_id` - The event ID to bookmark, or a `kind:pubkey:d` coordinate
 pub async fn bookmark_event(event_id: String) -> Result<(), String> {
-    let reference = parse_bookmark_reference(&event_id)?;
-    if is_bookmarked(&reference) {
+    let event_id = parse_bookmark_reference(&event_id)?;
+    if is_bookmarked(&event_id) {
         return Ok(());
     }
-    apply_delta(BookmarkDelta::Add(reference)).await
+    ListSync::apply(ListChange::Add(event_id)).await
 }
-
 /// Remove event from bookmarks
 ///
 /// # Arguments
 /// * `event_id` - The bookmarked event ID or `kind:pubkey:d` coordinate
 pub async fn unbookmark_event(event_id: String) -> Result<(), String> {
-    let reference = parse_bookmark_reference(&event_id)?;
-    apply_delta(BookmarkDelta::Remove(reference)).await
+    let event_id = parse_bookmark_reference(&event_id)?;
+    ListSync::apply(ListChange::Remove(event_id)).await
 }
 
-/// Undo, in the local signal, every change whose publish failed (they were
-/// reverted as they failed) and clear the failure.
+/// Undo, in the signal, every change whose publish failed (they were undone
+/// as they failed) and clear the failure.
 #[allow(dead_code)]
 pub fn rollback_bookmarks() {
-    let deltas = std::mem::take(&mut *failed_deltas());
-    for delta in &deltas {
-        delta.revert_locally();
-    }
-    *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Idle;
+    ListSync::rollback()
 }
 
 /// Retry the changes whose publish failed, in order. Each is applied
-/// optimistically again and reverted again if it still fails; the changes
+/// optimistically again and undone again if it still fails; the changes
 /// after a failing one stay queued for the next retry.
 #[allow(dead_code)]
 pub async fn retry_bookmark_publish() {
-    let mut pending = std::mem::take(&mut *failed_deltas());
-    while let Some(delta) = pending.first().cloned() {
-        pending.remove(0);
-        if apply_delta(delta).await.is_err() {
-            // `apply_delta` queued the failing change again; keep the rest with it.
-            failed_deltas().extend(pending);
-            return;
-        }
-    }
+    ListSync::retry().await
 }
 
 /// Dismiss the failure: the failed changes stay undone and are forgotten.
 #[allow(dead_code)]
 pub fn dismiss_bookmark_error() {
-    failed_deltas().clear();
-    *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Idle;
+    ListSync::dismiss()
 }
 
 /// Reset the in-memory list for the logout registry
-/// (`stores::account_reset`): the optimistic signal, the sync status and the
-/// failed deltas — a change that failed for the account being logged out
-/// must not be retried, and so published, under the next account's key. The
+/// (`stores::account_reset`): the list, the sync status and the failed
+/// changes — a change that failed for the account being logged out must not
+/// be retried, and so published, under the next account's key. The
 /// kind-10003 event on the relays is untouched; the next login reloads it.
 pub fn reset_bookmarks() {
     *BOOKMARKED_EVENTS.peek().data().write() = Vec::new();
-    *BOOKMARK_SYNC_STATUS.write() = BookmarkSyncStatus::Idle;
-    failed_deltas().clear();
+    ListSync::dismiss()
 }
-
 /// Fetch bookmarked events with pagination support
 ///
 /// Only event-ID bookmarks are fetched; coordinate (`a`) bookmarks resolve
@@ -509,6 +337,7 @@ pub fn get_bookmarks_count() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stores::replaceable_publish::preview_mutation;
     use nostr::event::{EventBuilder, FinalizeEvent};
     use nostr::key::Keys;
 
@@ -564,6 +393,48 @@ mod tests {
         assert!(!names_bookmark(ARTICLE)(&tag(&["e", ARTICLE])));
         assert!(!names_note(&tag(&["e", &id(2)])));
         assert!(!names_note(&tag(&["p", ARTICLE])));
+    }
+
+    /// What reaches the wire: the change, on the whole list — a relay hint
+    /// on a kept entry, a tag this client does not read, and every other
+    /// entry stay. The list's first entry creates the event.
+    #[test]
+    fn a_change_reaches_the_wire_as_a_delta_on_the_whole_list() {
+        let (note, other) = (id(1), id(2));
+        let base = list_event(&[
+            tag(&["alt", "Bookmarks"]),
+            tag(&["e", &note, "wss://relay.example"]),
+            tag(&["x", "not-read-by-this-client"]),
+        ]);
+        let added = preview_mutation(
+            Some(&base),
+            &BookmarkList::mutation(&ListChange::Add(other.clone())),
+            None,
+        );
+        assert_eq!(
+            added,
+            vec![
+                tag(&["alt", "Bookmarks"]),
+                tag(&["e", &note, "wss://relay.example"]),
+                tag(&["x", "not-read-by-this-client"]),
+                tag(&["e", &other]),
+            ]
+        );
+        let removed = preview_mutation(
+            Some(&base),
+            &BookmarkList::mutation(&ListChange::Remove(note.clone())),
+            None,
+        );
+        assert_eq!(
+            removed,
+            vec![tag(&["alt", "Bookmarks"]), tag(&["x", "not-read-by-this-client"])]
+        );
+        let first = preview_mutation(
+            None,
+            &BookmarkList::mutation(&ListChange::Add(ARTICLE.to_string())),
+            None,
+        );
+        assert_eq!(first, vec![tag(&["a", ARTICLE])]);
     }
 
     #[test]

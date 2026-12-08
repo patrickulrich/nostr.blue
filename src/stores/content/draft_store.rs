@@ -381,7 +381,8 @@ pub async fn load_draft(identifier: &str) -> Result<Option<ArticleDraft>, String
     )
     .await
     .map_err(|e| format!("Failed to fetch draft: {}", e))?;
-    let Some(event) = events.into_iter().next() else {
+    // An addressable event: when relays disagree, the newest version wins.
+    let Some(event) = events.into_iter().max_by_key(|event| event.created_at) else {
         return Ok(None);
     };
     if event.content.is_empty() {

@@ -11,22 +11,20 @@
 //! survive an edit. The local signal is updated optimistically and reverted
 //! exactly for the change whose publish failed; delivery retries are the
 //! publish queue's.
-use crate::stores::publish_queue::types::{
-    PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType,
-};
+use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::replaceable_publish::{
-    publish_verified_replaceable, ListMutation, Published, VerifiedPublishError,
+    ListChange, ListMutation, ListSyncCell, ListSyncStatus, OptimisticList, OptimisticListSync,
 };
-use crate::stores::{auth_store, nostr_client, publish_queue};
+use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use dioxus_stores::Store;
 use nostr::nips::nip01::Coordinate;
-use nostr_sdk::prelude::{EventId, Filter, Kind, PublicKey, Tag, Tags};
+use nostr_sdk::prelude::{Filter, Kind, PublicKey, Tag, Tags};
 
 use super::community_store::KIND_COMMUNITY_DEFINITION;
 use std::collections::HashSet;
-use std::time::Duration;
+use std::future::Future;
 
 /// Store for pinned community a_tags with fine-grained reactivity
 #[derive(Clone, Debug, Default, Store)]
@@ -36,48 +34,9 @@ pub struct PinnedCommunitiesStore {
 /// Global signal to track pinned community a_tags (current user's pins)
 pub static PINNED_COMMUNITIES: GlobalSignal<Store<PinnedCommunitiesStore>> =
     Signal::global(|| Store::new(PinnedCommunitiesStore::default()));
-/// Sync status for pinned communities publishing
-#[derive(Clone, Debug, PartialEq)]
-pub enum PinnedCommunitiesSyncStatus {
-    /// No pending operations
-    Idle,
-    /// Publishing to relays in progress
-    Syncing,
-    /// Publish failed with error message
-    Failed { error: String },
-}
 /// Global signal to track pinned communities sync status
-pub static PINNED_COMMUNITIES_SYNC_STATUS: GlobalSignal<PinnedCommunitiesSyncStatus> =
-    Signal::global(|| PinnedCommunitiesSyncStatus::Idle);
-
-/// One change to the pinned-communities list, applied as a delta to the
-/// newest version of kind 10004.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum CommunityDelta {
-    /// Pin `a_tag`: `["a", <34550:pubkey:d>]`.
-    Pin(String),
-    /// Remove every tag pinning `a_tag`, whatever else it carries.
-    Unpin(String),
-}
-
-/// Changes whose publish failed, kept for
-/// [`retry_pinned_communities_publish`]. They are reverted in the local
-/// signal until then.
-static FAILED_DELTAS: std::sync::Mutex<Vec<CommunityDelta>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// Serializes pinned-communities publishes. The helper's own lock covers
-/// signing and enqueueing only; delivery is asynchronous, and the publish
-/// queue keeps only the newest queued version of a replaceable event — two
-/// changes in flight at once would drop the first.
-static PUBLISH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Retries for a publish that failed for a reason that can clear on its own.
-const MAX_RETRIES: u32 = 3;
-/// How long to wait for the publish queue to deliver an event before the
-/// next change is published anyway.
-const DELIVERY_WAIT: Duration = Duration::from_secs(10);
-const DELIVERY_POLL: Duration = Duration::from_millis(100);
+pub static PINNED_COMMUNITIES_SYNC_STATUS: GlobalSignal<ListSyncStatus> =
+    Signal::global(|| ListSyncStatus::Idle);
 
 /// Initialize pinned communities by fetching from relays for the current user
 pub async fn init_pinned_communities() -> Result<(), String> {
@@ -186,164 +145,44 @@ fn names_community(a_tag: &str) -> impl Fn(&Tag) -> bool + Send + Sync + 'static
     move |tag| is_community_tag_for(&a_tag, tag)
 }
 
-fn failed_deltas() -> std::sync::MutexGuard<'static, Vec<CommunityDelta>> {
-    FAILED_DELTAS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+/// The pinned-communities list as [`OptimisticListSync`] drives it.
+struct CommunityPinList;
 
-/// Whether a failed publish is worth retrying right away: the relays could
-/// not be asked, or no longer serve a list the device still holds. A
-/// missing signer, a dismissed signature or an unverifiable base is for
-/// the user to resolve.
-fn is_transient(error: &VerifiedPublishError) -> bool {
-    matches!(
-        error,
-        VerifiedPublishError::FetchFailed(_) | VerifiedPublishError::EmptyBaseWhileLocalDataExists
-    )
-}
+/// The list's bookkeeping for the shared sync.
+static SYNC: ListSyncCell<String> = ListSyncCell::new();
 
-/// Wait, bounded, for the publish queue to deliver (or give up on) the
-/// event a verified publish returned, so the next change resolves its base
-/// with this one already in the database: the queue saves an event right
-/// before broadcasting it.
-async fn wait_for_delivery(event_id: EventId) {
-    let event_id = event_id.to_hex();
-    let mut waited = Duration::ZERO;
-    while publish_queue::PUBLISH_QUEUE
-        .peek()
-        .events()
-        .peek()
-        .iter()
-        .any(|queued| {
-            queued.event_id == event_id
-                && matches!(
-                    queued.status,
-                    QueueEventStatus::Pending | QueueEventStatus::Publishing
-                )
-        })
-    {
-        if waited >= DELIVERY_WAIT {
-            log::warn!(
-                "Pinned communities event {event_id} is still queued after {waited:?}; \
-                 continuing"
-            );
-            return;
-        }
-        crate::platform::timer::sleep(DELIVERY_POLL).await;
-        waited += DELIVERY_POLL;
+type ListSync = OptimisticListSync<CommunityPinList>;
+
+impl OptimisticList for CommunityPinList {
+    type Entry = String;
+    const KIND: Kind = Kind::Communities;
+    const EVENT_TYPE: QueueEventType = QueueEventType::Community;
+    const NAME: &'static str = "pinned-communities list";
+
+    fn read() -> Vec<String> {
+        PINNED_COMMUNITIES.peek().data().peek().clone()
     }
-}
-
-impl CommunityDelta {
-    fn a_tag(&self) -> &str {
-        match self {
-            Self::Pin(a_tag) | Self::Unpin(a_tag) => a_tag,
-        }
-    }
-
-    /// The change as the helper applies it. A pin removes nothing: a tag
-    /// already naming the community is left exactly as it is, relay hint
-    /// included. An unpin drops only the tags naming the community.
-    fn mutation(&self) -> ListMutation {
-        match self {
-            Self::Pin(a_tag) => ListMutation::add(community_tag(a_tag)),
-            Self::Unpin(a_tag) => ListMutation::remove_where(names_community(a_tag)),
-        }
-    }
-
-    /// Reflect the change in the local signal before it is published.
-    fn apply_locally(&self) {
-        let mut pins = PINNED_COMMUNITIES.peek().data().peek().clone();
-        match self {
-            Self::Pin(a_tag) => {
-                if !pins.contains(a_tag) {
-                    pins.push(a_tag.clone());
-                }
-            }
-            Self::Unpin(a_tag) => pins.retain(|pinned| pinned != a_tag),
-        }
+    fn write(pins: Vec<String>) {
         *PINNED_COMMUNITIES.peek().data().write() = pins;
     }
-
-    /// Undo the change in the local signal after its publish failed.
-    fn revert_locally(&self) {
-        let mut pins = PINNED_COMMUNITIES.peek().data().peek().clone();
-        match self {
-            Self::Pin(a_tag) => pins.retain(|pinned| pinned != a_tag),
-            Self::Unpin(a_tag) => {
-                if !pins.contains(a_tag) {
-                    pins.push(a_tag.clone());
-                }
-            }
-        }
-        *PINNED_COMMUNITIES.peek().data().write() = pins;
+    fn set_status(status: ListSyncStatus) {
+        *PINNED_COMMUNITIES_SYNC_STATUS.write() = status;
     }
-}
+    fn reload() -> impl Future<Output = Result<(), String>> {
+        init_pinned_communities()
+    }
 
-/// Publish one change on the newest version of the pinned-communities list,
-/// retrying transient failures with backoff and waiting for delivery.
-async fn publish_delta(
-    delta: &CommunityDelta,
-) -> Result<Published, VerifiedPublishError> {
-    let _serialized = PUBLISH_LOCK.lock().await;
-    *PINNED_COMMUNITIES_SYNC_STATUS.write() = PinnedCommunitiesSyncStatus::Syncing;
-    let mut retry_count = 0u32;
-    let result = loop {
-        match publish_verified_replaceable(
-            Kind::Communities,
-            None,
-            delta.mutation(),
-            QueueEventType::Community,
-        )
-        .await
-        {
-            Err(error) if is_transient(&error) && retry_count < MAX_RETRIES => {
-                let delay = Duration::from_millis(1000 << retry_count);
-                log::warn!("Pinned communities publish failed ({error}); retrying in {delay:?}");
-                crate::platform::timer::sleep(delay).await;
-                retry_count += 1;
-            }
-            result => break result,
-        }
-    };
-    match &result {
-        Ok(published) => {
-            wait_for_delivery(published.event_id).await;
-            *PINNED_COMMUNITIES_SYNC_STATUS.write() = PinnedCommunitiesSyncStatus::Idle;
-        }
-        Err(error) => {
-            *PINNED_COMMUNITIES_SYNC_STATUS.write() = PinnedCommunitiesSyncStatus::Failed {
-                error: error.to_string(),
-            };
+    /// A pin removes nothing: a tag already naming the community is left
+    /// exactly as it is, relay hint included. An unpin drops only the tags
+    /// naming the community.
+    fn mutation(change: &ListChange<String>) -> ListMutation {
+        match change {
+            ListChange::Add(a_tag) => ListMutation::add(community_tag(a_tag)),
+            ListChange::Remove(a_tag) => ListMutation::remove_where(names_community(a_tag)),
         }
     }
-    result
-}
-
-/// Reflect `delta` in the signal, publish it, and revert it locally if the
-/// publish failed — so the UI never shows a pin that is not on the user's
-/// relays. A publish that changed nothing means the verified list already
-/// matched the request and the signal did not: reload it.
-async fn apply_delta(delta: CommunityDelta) -> Result<(), String> {
-    delta.apply_locally();
-    match publish_delta(&delta).await {
-        Ok(published) if published.changed => {
-            failed_deltas().retain(|failed| failed.a_tag() != delta.a_tag());
-            Ok(())
-        }
-        Ok(_) => {
-            failed_deltas().retain(|failed| failed.a_tag() != delta.a_tag());
-            if let Err(e) = init_pinned_communities().await {
-                log::warn!("Could not reload pinned communities after an unchanged publish: {e}");
-            }
-            Ok(())
-        }
-        Err(error) => {
-            delta.revert_locally();
-            failed_deltas().push(delta);
-            Err(error.to_string())
-        }
+    fn cell() -> &'static ListSyncCell<String> {
+        &SYNC
     }
 }
 
@@ -356,7 +195,7 @@ pub async fn pin_community(a_tag: String) -> Result<(), String> {
     if is_community_pinned(&a_tag) {
         return Ok(());
     }
-    apply_delta(CommunityDelta::Pin(a_tag)).await
+    ListSync::apply(ListChange::Add(a_tag)).await
 }
 
 /// Unpin a community
@@ -365,7 +204,7 @@ pub async fn pin_community(a_tag: String) -> Result<(), String> {
 /// * `a_tag` - The community coordinate, `34550:<pubkey>:<id>`
 pub async fn unpin_community(a_tag: String) -> Result<(), String> {
     let a_tag = parse_community_a_tag(&a_tag)?;
-    apply_delta(CommunityDelta::Unpin(a_tag)).await
+    ListSync::apply(ListChange::Remove(a_tag)).await
 }
 
 /// Parse a_tag string to Coordinate
@@ -384,49 +223,35 @@ fn parse_a_tag_to_coordinate(a_tag: &str) -> Option<Coordinate> {
     Some(Coordinate::new(Kind::Custom(kind_num), pubkey).identifier(identifier))
 }
 
-/// Undo, in the local signal, every change whose publish failed (they were
-/// reverted as they failed) and clear the failure.
+/// Undo, in the signal, every change whose publish failed (they were undone
+/// as they failed) and clear the failure.
 #[allow(dead_code)]
 pub fn rollback_pinned_communities() {
-    let deltas = std::mem::take(&mut *failed_deltas());
-    for delta in &deltas {
-        delta.revert_locally();
-    }
-    *PINNED_COMMUNITIES_SYNC_STATUS.write() = PinnedCommunitiesSyncStatus::Idle;
+    ListSync::rollback()
 }
 
 /// Retry the changes whose publish failed, in order. Each is applied
-/// optimistically again and reverted again if it still fails; the changes
+/// optimistically again and undone again if it still fails; the changes
 /// after a failing one stay queued for the next retry.
 #[allow(dead_code)]
 pub async fn retry_pinned_communities_publish() {
-    let mut pending = std::mem::take(&mut *failed_deltas());
-    while let Some(delta) = pending.first().cloned() {
-        pending.remove(0);
-        if apply_delta(delta).await.is_err() {
-            // `apply_delta` queued the failing change again; keep the rest with it.
-            failed_deltas().extend(pending);
-            return;
-        }
-    }
+    ListSync::retry().await
 }
 
 /// Dismiss the failure: the failed changes stay undone and are forgotten.
 #[allow(dead_code)]
 pub fn dismiss_pinned_communities_error() {
-    failed_deltas().clear();
-    *PINNED_COMMUNITIES_SYNC_STATUS.write() = PinnedCommunitiesSyncStatus::Idle;
+    ListSync::dismiss()
 }
 
 /// Reset the in-memory list for the logout registry
-/// (`stores::account_reset`): the optimistic signal, the sync status and the
-/// failed deltas — a change that failed for the account being logged out
-/// must not be retried, and so published, under the next account's key. The
+/// (`stores::account_reset`): the list, the sync status and the failed
+/// changes — a change that failed for the account being logged out must not
+/// be retried, and so published, under the next account's key. The
 /// kind-10004 event on the relays is untouched; the next login reloads it.
 pub fn reset_pinned_communities() {
     *PINNED_COMMUNITIES.peek().data().write() = Vec::new();
-    *PINNED_COMMUNITIES_SYNC_STATUS.write() = PinnedCommunitiesSyncStatus::Idle;
-    failed_deltas().clear();
+    ListSync::dismiss()
 }
 
 /// Get the total number of pinned communities
@@ -438,6 +263,8 @@ pub fn get_pinned_communities_count() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stores::replaceable_publish::preview_mutation;
+    use nostr::event::{EventBuilder, FinalizeEvent};
 
     const COMMUNITY: &str =
         "34550:63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a:my-community";
@@ -483,6 +310,45 @@ mod tests {
     #[test]
     fn a_pin_is_the_bare_coordinate_tag() {
         assert_eq!(community_tag(COMMUNITY).to_vec(), vec!["a", COMMUNITY]);
+    }
+
+    /// What reaches the wire: the change, on the whole list — a relay hint
+    /// on a kept pin and a tag this client does not read stay.
+    #[test]
+    fn a_change_reaches_the_wire_as_a_delta_on_the_whole_list() {
+        let other = "34550:63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a:other";
+        let base = EventBuilder::new(Kind::Communities, "")
+            .tags(tags(&[
+                &["alt", "Communities"],
+                &["a", COMMUNITY, "wss://relay.example"],
+                &["x", "not-read-by-this-client"],
+            ]))
+            .finalize(&nostr::key::Keys::generate())
+            .unwrap();
+        let added = preview_mutation(
+            Some(&base),
+            &CommunityPinList::mutation(&ListChange::Add(other.to_string())),
+            None,
+        );
+        assert_eq!(
+            added,
+            tags(&[
+                &["alt", "Communities"],
+                &["a", COMMUNITY, "wss://relay.example"],
+                &["x", "not-read-by-this-client"],
+                &["a", other],
+            ])
+            .to_vec()
+        );
+        let removed = preview_mutation(
+            Some(&base),
+            &CommunityPinList::mutation(&ListChange::Remove(COMMUNITY.to_string())),
+            None,
+        );
+        assert_eq!(
+            removed,
+            tags(&[&["alt", "Communities"], &["x", "not-read-by-this-client"]]).to_vec()
+        );
     }
 
     #[test]

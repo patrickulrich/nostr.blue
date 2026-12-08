@@ -1,9 +1,8 @@
 use super::*;
-use crate::stores::publish_queue::types::{
-    PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType,
+use crate::stores::publish_queue::types::QueueEventType;
+use crate::stores::replaceable_publish::{
+    publish_verified_replaceable, wait_for_delivery, ListMutation,
 };
-use crate::stores::replaceable_publish::{publish_verified_replaceable, ListMutation};
-use dioxus::signals::ReadableExt;
 
 pub async fn send_group_reaction(
     relay_url: &str,
@@ -525,42 +524,6 @@ fn lists_group(relay_url: &str, group_id: &str, tag: &Tag) -> bool {
 /// changes in flight at once would drop the first.
 static GROUPS_LIST_PUBLISH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// How long to wait for the publish queue to deliver an event before the
-/// next change is published anyway.
-const DELIVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-const DELIVERY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// Wait, bounded, for the publish queue to deliver (or give up on) the
-/// event a verified publish returned, so the next change resolves its base
-/// with this one already in the database: the queue saves an event right
-/// before broadcasting it.
-async fn wait_for_delivery(event_id: nostr::event::EventId) {
-    let event_id = event_id.to_hex();
-    let mut waited = std::time::Duration::ZERO;
-    while crate::stores::publish_queue::PUBLISH_QUEUE
-        .peek()
-        .events()
-        .peek()
-        .iter()
-        .any(|queued| {
-            queued.event_id == event_id
-                && matches!(
-                    queued.status,
-                    QueueEventStatus::Pending | QueueEventStatus::Publishing
-                )
-        })
-    {
-        if waited >= DELIVERY_WAIT {
-            log::warn!(
-                "Groups list event {event_id} is still queued after {waited:?}; continuing"
-            );
-            return;
-        }
-        crate::platform::timer::sleep(DELIVERY_POLL).await;
-        waited += DELIVERY_POLL;
-    }
-}
-
 /// Publish a change to the user's groups list on its newest verified
 /// version and wait for it to be delivered. Returns the id of the event
 /// that reaches the relays; nothing is published when the base could not
@@ -575,7 +538,7 @@ async fn publish_groups_list(mutation: ListMutation) -> std::result::Result<Stri
     )
     .await
     .map_err(|e| e.to_string())?;
-    wait_for_delivery(published.event_id).await;
+    wait_for_delivery(published.event_id, "groups list").await;
     Ok(published.event_id.to_hex())
 }
 

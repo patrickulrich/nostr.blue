@@ -882,6 +882,7 @@ mod tests {
     use crate::stores::social::pinned_notes::PinnedEventsStoreStoreExt;
     use crate::stores::social::dms::LastDmSyncStoreStoreExt;
     use crate::stores::webbookmarks::WebBookmarksStoreStoreExt;
+    use crate::stores::replaceable_publish::ListSyncStatus;
     use crate::stores::ui::emoji_store::{
         CustomEmojisStoreStoreExt, EmojiPackRefsStoreStoreExt, EmojiSetsStoreStoreExt,
     };
@@ -1095,7 +1096,7 @@ mod tests {
 
     fn seed_bookmarks() {
         *bookmarks::BOOKMARKED_EVENTS.peek().data().write() = vec!["aa".repeat(32)];
-        *bookmarks::BOOKMARK_SYNC_STATUS.write() = bookmarks::BookmarkSyncStatus::Failed {
+        *bookmarks::BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Failed {
             error: "seed".into(),
             retry_count: 1,
         };
@@ -1104,19 +1105,19 @@ mod tests {
         bookmarks::get_bookmarks_count() == 0
             && matches!(
                 *bookmarks::BOOKMARK_SYNC_STATUS.peek(),
-                bookmarks::BookmarkSyncStatus::Idle
+                ListSyncStatus::Idle
             )
     }
 
     fn seed_pinned_notes() {
         *pinned_notes::PINNED_EVENTS.peek().data().write() = vec!["bb".repeat(32)];
-        *pinned_notes::PINNED_SYNC_STATUS.write() = pinned_notes::PinnedSyncStatus::Syncing;
+        *pinned_notes::PINNED_SYNC_STATUS.write() = ListSyncStatus::Syncing;
     }
     fn pinned_notes_cleared() -> bool {
         pinned_notes::get_pinned_count() == 0
             && matches!(
                 *pinned_notes::PINNED_SYNC_STATUS.peek(),
-                pinned_notes::PinnedSyncStatus::Idle
+                ListSyncStatus::Idle
             )
     }
 
@@ -1124,15 +1125,16 @@ mod tests {
         *pinned_communities::PINNED_COMMUNITIES.peek().data().write() =
             vec!["34550:cc:seed".to_string()];
         *pinned_communities::PINNED_COMMUNITIES_SYNC_STATUS.write() =
-            pinned_communities::PinnedCommunitiesSyncStatus::Failed {
+            ListSyncStatus::Failed {
                 error: "seed".into(),
+                retry_count: 1,
             };
     }
     fn pinned_communities_cleared() -> bool {
         pinned_communities::get_pinned_communities_count() == 0
             && matches!(
                 *pinned_communities::PINNED_COMMUNITIES_SYNC_STATUS.peek(),
-                pinned_communities::PinnedCommunitiesSyncStatus::Idle
+                ListSyncStatus::Idle
             )
     }
 

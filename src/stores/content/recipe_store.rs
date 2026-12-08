@@ -5,6 +5,8 @@
 #![allow(dead_code)]
 use dioxus::prelude::*;
 use lru::LruCache;
+use crate::stores::publish_queue::types::QueueEventType;
+use crate::stores::replaceable_publish::{publish_verified_replaceable, ListMutation};
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
 use std::num::NonZeroUsize;
@@ -753,9 +755,23 @@ pub async fn comment_on_recipe(recipe: &CachedRecipe, content: &str) -> StdResul
     ).await;
     Ok(event_id)
 }
-/// Recipe bookmark list kind (NIP-51)
+/// Recipe bookmark list kind (NIP-51): a curation set holding `a` tags
+/// that name recipes.
 pub const KIND_BOOKMARK_LIST: u16 = 30001;
-/// Fetch user's recipe bookmarks
+/// The `d` tag of the recipe bookmark set.
+const RECIPE_BOOKMARKS_D_TAG: &str = "recipes";
+
+/// The recipe bookmarks a set's tags hold: its `a` entries naming a recipe.
+fn recipe_bookmarks_from_tags<'a>(tags: impl IntoIterator<Item = &'a Tag>) -> Vec<String> {
+    tags.into_iter()
+        .filter(|tag| tag.kind() == "a")
+        .filter_map(|tag| tag.content())
+        .filter(|a_tag| a_tag.starts_with(&format!("{}:", KIND_RECIPE)))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Fetch a user's recipe bookmarks
 pub async fn fetch_recipe_bookmarks(user_pubkey: &str) -> StdResult<Vec<String>, String> {
     let pubkey = PublicKey::from_hex(user_pubkey).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let filter = Filter::new()
@@ -766,48 +782,61 @@ pub async fn fetch_recipe_bookmarks(user_pubkey: &str) -> StdResult<Vec<String>,
     let events =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(5))
             .await?;
-    if let Some(event) = events.first() {
-        let bookmarks: Vec<String> = event
-            .tags
-            .iter()
-            .filter(|t| t.kind() == "a")
-            .filter_map(|t| t.content().map(|s| s.to_string()))
-            .filter(|a| a.starts_with(&format!("{}:", KIND_RECIPE)))
-            .collect();
-        return Ok(bookmarks);
-    }
-    Ok(Vec::new())
+    // A replaceable event: when relays disagree, the newest version wins.
+    Ok(events
+        .into_iter()
+        .max_by_key(|event| event.created_at)
+        .map(|event| recipe_bookmarks_from_tags(event.tags.iter()))
+        .unwrap_or_default())
 }
-/// Toggle recipe bookmark
+
+/// The change to the set that bookmarks `a_tag`. The set's `t` tag comes
+/// with its first bookmark.
+fn add_recipe_bookmark(a_tag: &str) -> ListMutation {
+    ListMutation::add(Tag::custom("a", [a_tag.to_string()])).and_add_tag_unless(
+        Tag::hashtag(RECIPE_TAG_PREFIX),
+        |tag| tag.kind() == "t" && tag.content() == Some(RECIPE_TAG_PREFIX),
+    )
+}
+
+/// The change that removes the bookmark: the entries naming `a_tag`, and
+/// nothing else.
+fn remove_recipe_bookmark(a_tag: &str) -> ListMutation {
+    let a_tag = a_tag.to_string();
+    ListMutation::remove_where(move |tag| {
+        tag.kind() == "a" && tag.content() == Some(a_tag.as_str())
+    })
+}
+
+/// Toggle a recipe bookmark. The change is a delta on the set's newest
+/// verified version, so whatever else the set holds — another kind of
+/// bookmark, a tag this client does not write — stays. Returns whether the
+/// recipe is bookmarked now, as the published set has it.
 pub async fn toggle_recipe_bookmark(recipe: &CachedRecipe) -> StdResult<bool, String> {
     let _client = crate::stores::nostr_client::get_client().ok_or("Client not initialized")?;
     if !*crate::stores::nostr_client::HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    let mut bookmarks = fetch_recipe_bookmarks(&current_pubkey).await?;
-    let is_bookmarked = bookmarks.contains(&recipe.a_tag);
-    if is_bookmarked {
-        bookmarks.retain(|b| b != &recipe.a_tag);
+    let bookmarked = fetch_recipe_bookmarks(&current_pubkey)
+        .await?
+        .contains(&recipe.a_tag);
+    let mutation = if bookmarked {
+        remove_recipe_bookmark(&recipe.a_tag)
     } else {
-        bookmarks.push(recipe.a_tag.clone());
-    }
-    let mut tags: Vec<Tag> = vec![Tag::identifier("recipes"), Tag::hashtag(RECIPE_TAG_PREFIX)];
-    for bookmark in &bookmarks {
-        tags.push(Tag::custom("a", vec![bookmark.clone()]));
-    }
-    let builder = EventBuilder::new(Kind::Custom(KIND_BOOKMARK_LIST), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Other("recipe".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
-    log::info!("Bookmark toggled for {}: {}", recipe.a_tag, !is_bookmarked);
-    Ok(!is_bookmarked)
+        add_recipe_bookmark(&recipe.a_tag)
+    };
+    let published = publish_verified_replaceable(
+        Kind::Custom(KIND_BOOKMARK_LIST),
+        Some(RECIPE_BOOKMARKS_D_TAG.to_string()),
+        mutation,
+        QueueEventType::Other("recipe".to_string()),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let now = recipe_bookmarks_from_tags(published.tags.iter()).contains(&recipe.a_tag);
+    log::info!("Bookmark toggled for {}: {}", recipe.a_tag, now);
+    Ok(now)
 }
 /// Check if recipe is bookmarked
 pub async fn is_recipe_bookmarked(
@@ -925,4 +954,76 @@ pub async fn compute_popular_tags(limit: usize) -> StdResult<Vec<TagWithCount>, 
     tags.truncate(limit);
     log::info!("Computed {} popular tags", tags.len());
     Ok(tags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stores::replaceable_publish::preview_mutation;
+    use nostr::event::{EventBuilder, FinalizeEvent};
+
+    const RECIPE: &str = "30023:63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a:a-recipe";
+    const OTHER: &str = "30023:63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a:another";
+
+    fn slices(tags: &[Tag]) -> Vec<Vec<String>> {
+        tags.iter()
+            .map(|tag| tag.as_slice().iter().map(|s| s.to_string()).collect())
+            .collect()
+    }
+
+    fn event(tags: &[Tag]) -> NostrEvent {
+        EventBuilder::new(Kind::Custom(KIND_BOOKMARK_LIST), "")
+            .tags(tags.to_vec())
+            .finalize(&Keys::generate())
+            .unwrap()
+    }
+
+    /// A toggle is one bookmark's worth of a delta. The toggle used to
+    /// rebuild the set from the recipe bookmarks it had read, which dropped
+    /// every other entry the set held.
+    #[test]
+    fn a_toggle_is_one_bookmark_of_a_delta() {
+        let base = event(&[
+            Tag::identifier(RECIPE_BOOKMARKS_D_TAG),
+            Tag::hashtag(RECIPE_TAG_PREFIX),
+            Tag::custom("a", ["30004:aa:not-a-recipe".to_string()]),
+            Tag::custom("a", [RECIPE.to_string()]),
+            Tag::custom("x", ["not-read-by-this-client".to_string()]),
+        ]);
+        let removed = preview_mutation(
+            Some(&base),
+            &remove_recipe_bookmark(RECIPE),
+            Some(RECIPE_BOOKMARKS_D_TAG),
+        );
+        assert_eq!(
+            slices(&removed),
+            vec![
+                vec!["d".to_string(), RECIPE_BOOKMARKS_D_TAG.to_string()],
+                vec!["t".to_string(), RECIPE_TAG_PREFIX.to_string()],
+                vec!["a".to_string(), "30004:aa:not-a-recipe".to_string()],
+                vec!["x".to_string(), "not-read-by-this-client".to_string()],
+            ]
+        );
+
+        let added = preview_mutation(
+            Some(&event(&removed)),
+            &add_recipe_bookmark(OTHER),
+            Some(RECIPE_BOOKMARKS_D_TAG),
+        );
+        assert_eq!(recipe_bookmarks_from_tags(added.iter()), vec![OTHER.to_string()]);
+        // One `t` tag, not two.
+        assert_eq!(added.iter().filter(|tag| tag.kind() == "t").count(), 1);
+
+        // The first bookmark creates the set, with its `t` tag.
+        let first = preview_mutation(None, &add_recipe_bookmark(RECIPE), Some(RECIPE_BOOKMARKS_D_TAG));
+        assert_eq!(
+            slices(&first),
+            vec![
+                vec!["d".to_string(), RECIPE_BOOKMARKS_D_TAG.to_string()],
+                vec!["a".to_string(), RECIPE.to_string()],
+                vec!["t".to_string(), RECIPE_TAG_PREFIX.to_string()],
+            ]
+        );
+        assert_eq!(recipe_bookmarks_from_tags(first.iter()), vec![RECIPE.to_string()]);
+    }
 }

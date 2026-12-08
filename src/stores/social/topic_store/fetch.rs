@@ -54,8 +54,10 @@ pub async fn fetch_topic_pins(topic: &str, creator_pubkey: &str) -> Vec<String> 
 
     match result {
         Ok(events) => {
+            // A replaceable event: when relays disagree, the newest version wins.
             let pins: Vec<String> = events
-                .first()
+                .into_iter()
+                .max_by_key(|e| e.created_at)
                 .map(|e| {
                     e.tags
                         .iter()
@@ -230,7 +232,12 @@ pub async fn fetch_subscriptions(pubkey: PublicKey) -> std::result::Result<Vec<S
 
     match result {
         Ok(events) => {
-            let topics = events.first().map(parse_subscriptions).unwrap_or_default();
+            // A replaceable event: when relays disagree, the newest version wins.
+            let topics = events
+                .into_iter()
+                .max_by_key(|event| event.created_at)
+                .map(|event| parse_subscriptions(&event))
+                .unwrap_or_default();
 
             // Update the subscriptions cache
             let mut cache = SUBSCRIBED_TOPICS.write();

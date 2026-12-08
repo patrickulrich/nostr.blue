@@ -36,13 +36,19 @@
 //!   it instead of replacing it.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::marker::PhantomData;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use dioxus::prelude::ReadableExt;
 use nostr::prelude::*;
 
 use super::nostr_client::{self, FetchProfile, FetchTarget};
-use super::publish_queue::{self, types::QueueEventType};
+use super::publish_queue::{
+    self,
+    types::{PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType, QueuedEvent},
+};
 
 /// A predicate over tags.
 type TagPredicate = Box<dyn Fn(&Tag) -> bool + Send + Sync>;
@@ -624,6 +630,360 @@ pub async fn publish_verified_replaceable(
     })
 }
 
+// ─── Optimistic lists ───────────────────────────────────────────────────
+//
+// Some of the account's lists are kept in a signal and mirrored to one
+// replaceable event. A change to any of them follows the same steps: move
+// the signal first, publish the change as a delta on the event's newest
+// verified version, wait for the queue to deliver it (the next change
+// resolves its base against it), and undo the signal move exactly if the
+// publish failed. The steps are here, once; what differs between the lists
+// is [`OptimisticList`].
+
+/// One change to an optimistic list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ListChange<E> {
+    /// Put `entry` on the list. An entry already there is left as it is.
+    Add(E),
+    /// Take `entry` off the list.
+    Remove(E),
+}
+
+/// What a [`ListChange::apply`] did to a list — what its undo has to take
+/// back. An undo is exact only against this: an add of an entry that was
+/// already there moved nothing, and undoing it as if it had would take the
+/// entry off a list it never got put on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// The entry went onto the list.
+    Added,
+    /// The entry came off the list, where it stood at this position.
+    Removed(usize),
+    /// The list already matched the change.
+    AlreadySo,
+}
+
+impl<E: Clone + PartialEq> ListChange<E> {
+    /// The entry the change concerns.
+    pub fn entry(&self) -> &E {
+        match self {
+            Self::Add(entry) | Self::Remove(entry) => entry,
+        }
+    }
+
+    /// Whether the change concerns `entry`.
+    pub fn concerns(&self, entry: &E) -> bool {
+        self.entry() == entry
+    }
+
+    /// Reflect the change in `list`.
+    pub fn apply(&self, list: &mut Vec<E>) -> Applied {
+        match self {
+            Self::Add(entry) => {
+                if list.contains(entry) {
+                    Applied::AlreadySo
+                } else {
+                    list.push(entry.clone());
+                    Applied::Added
+                }
+            }
+            Self::Remove(entry) => match list.iter().position(|listed| listed == entry) {
+                Some(stood_at) => {
+                    list.remove(stood_at);
+                    Applied::Removed(stood_at)
+                }
+                None => Applied::AlreadySo,
+            },
+        }
+    }
+
+    /// Take back what [`apply`](Self::apply) did: an added entry comes off,
+    /// a removed one goes back where it stood. A change that moved nothing
+    /// is not undone.
+    pub fn undo(&self, list: &mut Vec<E>, applied: Applied) {
+        match (self, applied) {
+            (Self::Add(entry), Applied::Added) => {
+                if let Some(at) = list.iter().position(|listed| listed == entry) {
+                    list.remove(at);
+                }
+            }
+            (Self::Remove(entry), Applied::Removed(stood_at)) if !list.contains(entry) => {
+                list.insert(stood_at.min(list.len()), entry.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where the latest change to an optimistic list stands.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ListSyncStatus {
+    /// No publish in flight and none failed.
+    Idle,
+    /// Publishing to the relays.
+    Syncing,
+    /// The publish failed; the change was undone locally.
+    Failed { error: String, retry_count: u32 },
+}
+
+/// What the shared sync keeps for one list between its changes. One static
+/// per list; [`OptimisticList::cell`] hands it out.
+pub struct ListSyncCell<E> {
+    /// The changes whose publish failed, in order, each with what it did to
+    /// the signal before it was undone there.
+    failed: std::sync::Mutex<Vec<(ListChange<E>, Applied)>>,
+    /// Serializes this list's publishes. The verified-publish helper's own
+    /// lock covers signing and enqueueing only; delivery is asynchronous,
+    /// and the publish queue keeps only the newest queued version of a
+    /// replaceable event — two changes in flight at once would drop the
+    /// first.
+    serialized: tokio::sync::Mutex<()>,
+}
+
+impl<E> Default for ListSyncCell<E> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<E> ListSyncCell<E> {
+    pub const fn new() -> Self {
+        Self {
+            failed: std::sync::Mutex::new(Vec::new()),
+            serialized: tokio::sync::Mutex::const_new(()),
+        }
+    }
+
+    fn failed(&self) -> std::sync::MutexGuard<'_, Vec<(ListChange<E>, Applied)>> {
+        self.failed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Keep `change`, and what it did to the signal, for a retry.
+    pub fn record(&self, change: ListChange<E>, applied: Applied) {
+        self.failed().push((change, applied));
+    }
+
+    /// Forget every failed change concerning `entry`: a later change to it
+    /// succeeded, or superseded them.
+    pub fn forget(&self, entry: &E)
+    where
+        E: Clone + PartialEq,
+    {
+        self.failed().retain(|(failed, _)| !failed.concerns(entry));
+    }
+
+    /// Take every failed change back, for a retry.
+    pub fn take_failed(&self) -> Vec<(ListChange<E>, Applied)> {
+        std::mem::take(&mut *self.failed())
+    }
+
+    /// Forget the failed changes without retrying them.
+    pub fn clear_failed(&self) {
+        self.failed().clear();
+    }
+
+    async fn serialized(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.serialized.lock().await
+    }
+}
+
+/// An account list kept in a signal and mirrored to one replaceable event,
+/// changed through [`OptimisticListSync`].
+pub trait OptimisticList: 'static {
+    /// One entry of the list, as kept in the signal. Two entries are the
+    /// same entry when they compare equal.
+    type Entry: Clone + PartialEq + Eq + Send + Sync + 'static;
+    /// The replaceable event that holds the list.
+    const KIND: Kind;
+    /// How the publish queue labels a new version of the event.
+    const EVENT_TYPE: QueueEventType;
+    /// The list's name for logs ("bookmark list").
+    const NAME: &'static str;
+    /// The list as currently shown.
+    fn read() -> Vec<Self::Entry>;
+    /// Replace the list as currently shown.
+    fn write(list: Vec<Self::Entry>);
+    /// Record where the latest change stands.
+    fn set_status(status: ListSyncStatus);
+    /// Read the list back from the relays. Called when a publish changed
+    /// nothing because the verified list already matched the request and
+    /// the signal did not.
+    fn reload() -> impl Future<Output = Result<(), String>>;
+    /// The change as the verified-publish helper applies it to the event:
+    /// what it adds, and which tags it takes to name the entry it removes.
+    fn mutation(change: &ListChange<Self::Entry>) -> ListMutation;
+    /// The list's bookkeeping.
+    fn cell() -> &'static ListSyncCell<Self::Entry>;
+}
+
+/// Whether a failed publish is worth retrying right away: the relays could
+/// not be asked, or no longer serve a list the device still holds. A
+/// missing signer, a dismissed signature or an unverifiable base is for the
+/// user to resolve.
+fn is_transient(error: &VerifiedPublishError) -> bool {
+    matches!(
+        error,
+        VerifiedPublishError::FetchFailed(_) | VerifiedPublishError::EmptyBaseWhileLocalDataExists
+    )
+}
+
+/// Retries for a publish that failed for a reason that can clear on its own.
+const MAX_RETRIES: u32 = 3;
+/// How long to wait for the publish queue to deliver an event before the
+/// next change is published anyway.
+const DELIVERY_WAIT: Duration = Duration::from_secs(10);
+const DELIVERY_POLL: Duration = Duration::from_millis(100);
+
+/// Whether `event_id` is still waiting in the queue to be delivered (or
+/// given up on).
+fn still_queued(queued: &[QueuedEvent], event_id: &str) -> bool {
+    queued.iter().any(|event| {
+        event.event_id == event_id
+            && matches!(
+                event.status,
+                QueueEventStatus::Pending | QueueEventStatus::Publishing
+            )
+    })
+}
+
+/// Wait, bounded, for the publish queue to deliver (or give up on) the
+/// event a verified publish returned, so the next change resolves its base
+/// with this one already in the database: the queue saves an event right
+/// before broadcasting it. `list` names the list, for the log.
+pub async fn wait_for_delivery(event_id: EventId, list: &str) {
+    let event_id = event_id.to_hex();
+    let mut waited = Duration::ZERO;
+    while still_queued(&publish_queue::PUBLISH_QUEUE.read().events().read(), &event_id) {
+        if waited >= DELIVERY_WAIT {
+            log::warn!("{list} event {event_id} is still queued after {waited:?}; continuing");
+            return;
+        }
+        crate::platform::timer::sleep(DELIVERY_POLL).await;
+        waited += DELIVERY_POLL;
+    }
+}
+
+/// The shared change flow of an [`OptimisticList`]: `L` says which list.
+pub struct OptimisticListSync<L: OptimisticList>(PhantomData<L>);
+
+impl<L: OptimisticList> OptimisticListSync<L> {
+    /// Reflect `change` in the signal, publish it, and undo it locally if
+    /// the publish failed — so the UI never shows an entry that is not on
+    /// the user's relays. A publish that changed nothing means the verified
+    /// list already matched the request and the signal did not: reload it.
+    pub async fn apply(change: ListChange<L::Entry>) -> Result<(), String> {
+        let mut list = L::read();
+        let applied = change.apply(&mut list);
+        L::write(list);
+        match Self::publish(&change).await {
+            Ok(published) if published.changed => {
+                L::cell().forget(change.entry());
+                Ok(())
+            }
+            Ok(_) => {
+                L::cell().forget(change.entry());
+                if let Err(e) = L::reload().await {
+                    log::warn!("Could not reload the {} after an unchanged publish: {e}", L::NAME);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let mut list = L::read();
+                change.undo(&mut list, applied);
+                L::write(list);
+                L::cell().record(change, applied);
+                Err(error.to_string())
+            }
+        }
+    }
+
+    /// Publish one change on the newest version of the list, retrying
+    /// transient failures with backoff and waiting for delivery.
+    async fn publish(change: &ListChange<L::Entry>) -> Result<Published, VerifiedPublishError> {
+        let _serialized = L::cell().serialized().await;
+        L::set_status(ListSyncStatus::Syncing);
+        let mut retry_count = 0u32;
+        let result = loop {
+            match publish_verified_replaceable(
+                L::KIND,
+                None,
+                L::mutation(change),
+                L::EVENT_TYPE,
+            )
+            .await
+            {
+                Err(error) if is_transient(&error) && retry_count < MAX_RETRIES => {
+                    let delay = Duration::from_millis(1000 << retry_count);
+                    log::warn!("{} publish failed ({error}); retrying in {delay:?}", L::NAME);
+                    crate::platform::timer::sleep(delay).await;
+                    retry_count += 1;
+                }
+                result => break result,
+            }
+        };
+        match &result {
+            Ok(published) => {
+                wait_for_delivery(published.event_id, L::NAME).await;
+                L::set_status(ListSyncStatus::Idle);
+            }
+            Err(error) => L::set_status(ListSyncStatus::Failed {
+                error: error.to_string(),
+                retry_count,
+            }),
+        }
+        result
+    }
+
+    /// Undo, in the signal, every change whose publish failed (they were
+    /// undone as they failed, so this is for an undo that a later change
+    /// moved again) and clear the failure.
+    pub fn rollback() {
+        let mut list = L::read();
+        for (change, applied) in L::cell().take_failed() {
+            change.undo(&mut list, applied);
+        }
+        L::write(list);
+        L::set_status(ListSyncStatus::Idle);
+    }
+
+    /// Retry the changes whose publish failed, in order. Each is applied
+    /// optimistically again and undone again if it still fails; the changes
+    /// after a failing one stay queued for the next retry.
+    pub async fn retry() {
+        let mut pending = L::cell().take_failed();
+        while let Some((change, _)) = pending.first().cloned() {
+            pending.remove(0);
+            if Self::apply(change).await.is_err() {
+                // `apply` queued the failing change again; keep the rest with it.
+                for failed in pending {
+                    L::cell().record(failed.0, failed.1);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Dismiss the failure: the failed changes stay undone and are
+    /// forgotten.
+    pub fn dismiss() {
+        L::cell().clear_failed();
+        L::set_status(ListSyncStatus::Idle);
+    }
+}
+
+/// Test-only: the tags a publish of `mutation` on `base` would produce, for
+/// a store's own tests to pin what its deltas do to its list.
+#[cfg(test)]
+pub(crate) fn preview_mutation(
+    base: Option<&Event>,
+    mutation: &ListMutation,
+    d_tag: Option<&str>,
+) -> Vec<Tag> {
+    apply_mutation(base, mutation, d_tag).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,5 +1182,93 @@ mod tests {
             decide_base(Ok(Some(forged)), None).unwrap_err(),
             VerifiedPublishError::InvalidBase(_)
         ));
+    }
+
+    fn queued(event_id: &str, status: QueueEventStatus) -> QueuedEvent {
+        QueuedEvent {
+            id: format!("queue-{event_id}"),
+            event_json: "{}".to_string(),
+            event_type: QueueEventType::Other("seed".to_string()),
+            event_id: event_id.to_string(),
+            pubkey: "pubkey".to_string(),
+            status,
+            target_relays: None,
+            created_at: 1,
+            retry_count: 0,
+            max_retries: 5,
+            last_retry_at: None,
+            metadata: HashMap::new(),
+            kind: None,
+            d_tag: None,
+        }
+    }
+
+    /// The signal move and its undo are exact inverses — a removed entry
+    /// goes back where it stood, not at the end; an add of an entry already
+    /// there moves nothing, and its undo takes nothing off.
+    #[test]
+    fn a_change_and_its_undo_leave_the_list_as_it_was() {
+        let before = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        for entry in ["a", "b", "c"] {
+            let mut list = before.clone();
+            let applied = ListChange::Remove(entry.to_string()).apply(&mut list);
+            assert_eq!(applied, Applied::Removed(before.iter().position(|e| e == entry).unwrap()));
+            ListChange::Remove(entry.to_string()).undo(&mut list, applied);
+            assert_eq!(list, before, "remove {entry}");
+        }
+        for (entry, applied) in [("d", Applied::Added), ("a", Applied::AlreadySo)] {
+            let mut list = before.clone();
+            assert_eq!(ListChange::Add(entry.to_string()).apply(&mut list), applied);
+            ListChange::Add(entry.to_string()).undo(&mut list, applied);
+            assert_eq!(list, before, "add {entry}");
+        }
+        // The removal of an entry that is not there moved nothing.
+        let mut list = before.clone();
+        assert_eq!(
+            ListChange::Remove("d".to_string()).apply(&mut list),
+            Applied::AlreadySo
+        );
+        // An undo is not made twice, and a position past the end lands at it.
+        let mut list = before.clone();
+        ListChange::Remove("a".to_string()).undo(&mut list, Applied::Removed(9));
+        assert_eq!(list[0], "a".to_string());
+        ListChange::Add("d".to_string()).undo(&mut list, Applied::Added);
+        assert_eq!(list, before);
+    }
+
+    #[test]
+    fn a_cell_keeps_the_failed_changes_in_order_until_they_are_retried_or_forgotten() {
+        let cell = ListSyncCell::<String>::new();
+        cell.record(ListChange::Add("a".to_string()), Applied::Added);
+        cell.record(ListChange::Add("b".to_string()), Applied::Added);
+        cell.record(ListChange::Remove("a".to_string()), Applied::Removed(0));
+        // A later change to "a" supersedes both of its failed changes.
+        cell.forget(&"a".to_string());
+        assert_eq!(
+            cell.take_failed(),
+            vec![(ListChange::Add("b".to_string()), Applied::Added)]
+        );
+        assert!(cell.take_failed().is_empty(), "taken is taken");
+        cell.record(ListChange::Add("c".to_string()), Applied::Added);
+        cell.clear_failed();
+        assert!(cell.take_failed().is_empty(), "cleared is cleared");
+    }
+
+    #[test]
+    fn delivery_is_waited_for_only_while_the_event_is_still_on_its_way() {
+        let id = "aa".repeat(32);
+        assert!(still_queued(&[queued(&id, QueueEventStatus::Pending)], &id));
+        assert!(still_queued(&[queued(&id, QueueEventStatus::Publishing)], &id));
+        // Delivered, failed or given up on: nothing left to wait for.
+        for done in [
+            QueueEventStatus::Success,
+            QueueEventStatus::Failed { error: "relay".to_string() },
+            QueueEventStatus::Aborted,
+        ] {
+            assert!(!still_queued(&[queued(&id, done)], &id));
+        }
+        // Another event's delivery says nothing about this one.
+        assert!(!still_queued(&[queued(&"bb".repeat(32), QueueEventStatus::Pending)], &id));
+        assert!(!still_queued(&[], &id));
     }
 }
