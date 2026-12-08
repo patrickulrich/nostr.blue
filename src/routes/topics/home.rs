@@ -25,7 +25,7 @@ pub fn TopicsHome() -> Element {
     let mut pending_posts = use_signal(Vec::<TopicPost>::new);
     let pending_count = use_memo(move || pending_posts.read().len());
     let mut subscription_ids = use_signal(Vec::<subscription_manager::SpawnedSubscription>::new);
-    let mut stale = use_stale_guard();
+    let stale = use_stale_guard();
 
     let _subscriptions = use_resource(move || async move {
         if let Some(pk) = auth_store::get_pubkey() {

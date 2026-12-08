@@ -4,6 +4,7 @@ use crate::stores::nostr_client;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, Filter, Kind, Timestamp};
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[component]
 pub fn Hashtag(tag: String) -> Element {
     let mut events = use_signal(Vec::<Event>::new);
@@ -12,7 +13,7 @@ pub fn Hashtag(tag: String) -> Element {
     let mut refresh_trigger = use_signal(|| 0);
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     let tag_for_load = tag.clone();
     let tag_display = tag.clone();
@@ -30,7 +31,7 @@ pub fn Hashtag(tag: String) -> Element {
         // A tag change, refresh, empty result, or error swaps the list branch
         // and can unmount the sentinel while `has_more` stays true. Bump the
         // generation to re-attach the observer to the re-mounted sentinel.
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
         spawn(async move {
             match load_hashtag_feed(&hashtag, None).await {
                 Ok(feed_events) => {

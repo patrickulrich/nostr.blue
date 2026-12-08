@@ -30,6 +30,7 @@ use dioxus::prelude::*;
 
 use types::*;
 use logic::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 pub const DEFAULT_CONVERSATION_TITLE: &str = "New Chat";
 const AI_CHAT_HISTORY_LOAD_ENABLED: bool = true;
@@ -60,13 +61,13 @@ pub fn AIChat() -> Element {
     let mut ppq_bootstrap_loading = use_signal(|| false);
     let mut chat_history_loaded = use_signal(|| false);
     let mut chat_history_loading = use_signal(|| false);
-    let mut chat_history_generation = use_signal(|| 0u32);
+    let chat_history_generation = use_stale_guard();
     let mut persisted_messages_dirty = use_signal(|| false);
-    let persisted_messages_save_generation = use_signal(|| 0u32);
+    let persisted_messages_save_generation = use_stale_guard();
     let persisted_messages_save_in_flight = use_signal(|| false);
     let mut persisted_messages_failed_snapshot = use_signal(|| None::<FailedHistorySnapshot>);
-    let mut failed_snapshot_retry_generation = use_signal(|| 0u32);
-    let mut provider_models_generation = use_signal(|| 0u32);
+    let failed_snapshot_retry_generation = use_stale_guard();
+    let provider_models_generation = use_stale_guard();
     let mut initial_loaded_state = use_signal(PersistedChatState::default);
     let messages_container_id = use_signal(|| "ai-chat-messages".to_string());
     let mut last_account_key = use_signal(|| None::<String>);
@@ -214,8 +215,7 @@ pub fn AIChat() -> Element {
         if !AI_CHAT_HISTORY_LOAD_ENABLED && !AI_CHAT_HISTORY_SAVE_ENABLED {
             return;
         }
-        let next_generation = chat_history_generation.read().wrapping_add(1);
-        chat_history_generation.set(next_generation);
+        chat_history_generation.bump();
     });
 
     use_effect(move || {
@@ -233,10 +233,7 @@ pub fn AIChat() -> Element {
             persisted_messages_failed_snapshot.set(None);
             return;
         }
-        let generation = failed_snapshot_retry_generation.with_mut(|value| {
-            *value = value.wrapping_add(1);
-            *value
-        });
+        let generation = failed_snapshot_retry_generation.bump();
         let elapsed =
             crate::platform::timestamp::now_millis().saturating_sub(failed_snapshot.failed_at_ms);
         let remaining_ms = AI_CHAT_HISTORY_SAVE_FAILURE_COOLDOWN_MS.saturating_sub(elapsed);
@@ -244,7 +241,7 @@ pub fn AIChat() -> Element {
             if remaining_ms > 0 {
                 crate::platform::timer::sleep_ms(remaining_ms as u32).await;
             }
-            if *failed_snapshot_retry_generation.read() != generation {
+            if failed_snapshot_retry_generation.current() != generation {
                 return;
             }
             if persisted_messages_failed_snapshot
@@ -267,7 +264,7 @@ pub fn AIChat() -> Element {
         }
         let provider_state_ready = *provider_state_loaded.read();
         let chat_history_ready = *chat_history_loaded.read();
-        let generation = *chat_history_generation.read();
+        let generation = chat_history_generation.track();
         let account_key = ai_chat_store::current_account_key();
 
         if !provider_state_ready || chat_history_ready || *chat_history_loading.peek() {
@@ -418,24 +415,21 @@ pub fn AIChat() -> Element {
         }
 
         let mut persisted_messages_dirty_signal = persisted_messages_dirty;
-        let mut persisted_messages_save_generation_signal = persisted_messages_save_generation;
+        let persisted_messages_save_generation_signal = persisted_messages_save_generation;
         let mut persisted_messages_save_in_flight_signal = persisted_messages_save_in_flight;
         let persisted_state_signal = persisted_chat_state;
         let chat_history_generation_signal = chat_history_generation;
         let mut initial_loaded_state_signal = initial_loaded_state;
         let mut persisted_messages_failed_snapshot_signal = persisted_messages_failed_snapshot;
-        let generation = persisted_messages_save_generation_signal
-            .read()
-            .wrapping_add(1);
-        let chat_generation = *chat_history_generation_signal.read();
+        let generation = persisted_messages_save_generation_signal.bump();
+        let chat_generation = chat_history_generation_signal.track();
         persisted_messages_save_in_flight_signal.set(true);
-        persisted_messages_save_generation_signal.set(generation);
         spawn(async move {
             const MAX_SAVE_ATTEMPTS: u32 = 4;
 
             for attempt in 0..MAX_SAVE_ATTEMPTS {
-                if *persisted_messages_save_generation_signal.read() != generation
-                    || *chat_history_generation_signal.read() != chat_generation
+                if persisted_messages_save_generation_signal.current() != generation
+                    || chat_history_generation_signal.current() != chat_generation
                     || ai_chat_store::current_account_key() != account_key
                 {
                     persisted_messages_save_in_flight_signal.set(false);
@@ -450,8 +444,8 @@ pub fn AIChat() -> Element {
 
                 match result {
                     Ok(()) => {
-                        if *persisted_messages_save_generation_signal.read() == generation
-                            && *chat_history_generation_signal.read() == chat_generation
+                        if persisted_messages_save_generation_signal.current() == generation
+                            && chat_history_generation_signal.current() == chat_generation
                             && ai_chat_store::current_account_key() == account_key
                         {
                             let latest_persisted_state = persisted_state_signal.read().clone();
@@ -466,8 +460,8 @@ pub fn AIChat() -> Element {
                     }
                     Err(e) => {
                         if attempt + 1 == MAX_SAVE_ATTEMPTS {
-                            if *persisted_messages_save_generation_signal.read() == generation
-                                && *chat_history_generation_signal.read() == chat_generation
+                            if persisted_messages_save_generation_signal.current() == generation
+                                && chat_history_generation_signal.current() == chat_generation
                                 && ai_chat_store::current_account_key() == account_key
                             {
                                 error.set(Some(e));
@@ -498,10 +492,7 @@ pub fn AIChat() -> Element {
         }
 
         let available_providers = providers.read().clone();
-        let local_generation = provider_models_generation.with_mut(|generation| {
-            *generation = generation.wrapping_add(1);
-            *generation
-        });
+        let local_generation = provider_models_generation.bump();
         spawn(async move {
             let Some(provider) = available_providers
                 .into_iter()
@@ -519,7 +510,7 @@ pub fn AIChat() -> Element {
 
             match get_available_models(&provider).await {
                 Ok(available_models) => {
-                    if *provider_models_generation.peek() != local_generation
+                    if provider_models_generation.current() != local_generation
                         || provider_state.read().selected_provider_id != provider.id
                     {
                         return;
@@ -535,7 +526,7 @@ pub fn AIChat() -> Element {
                         &available_models,
                     );
 
-                    if *provider_models_generation.peek() != local_generation
+                    if provider_models_generation.current() != local_generation
                         || provider_state.read().selected_provider_id != provider.id
                     {
                         return;
@@ -562,7 +553,7 @@ pub fn AIChat() -> Element {
                     error.set(None);
                 }
                 Err(e) => {
-                    if *provider_models_generation.peek() != local_generation
+                    if provider_models_generation.current() != local_generation
                         || provider_state.read().selected_provider_id != provider.id
                     {
                         return;

@@ -18,6 +18,7 @@ use nostr_sdk::prelude::*;
 use nostr_sdk::prelude::{Event, EventId, PublicKey};
 
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum FeedType {
     Following,
@@ -133,13 +134,13 @@ fn use_video_error_detection(video_id: &str) -> Signal<bool> {
     // timeout) from a previous video poisoning the current one: players are
     // reused across navigation (same render fn, new props), so the signal
     // survives — only the generation check makes the verdict trustworthy.
-    let mut generation = use_signal(|| 0u64);
+    let generation = use_stale_guard();
     let id = video_id.to_string();
     use_effect(use_reactive(&id, move |id| {
         // A new id means a new element and a fresh verdict.
         failed.set(false);
-        generation += 1;
-        let task_generation = *generation.peek();
+        generation.bump();
+        let task_generation = generation.current();
         let mut failed_sig = failed;
         spawn(async move {
             let script = format!(
@@ -169,7 +170,7 @@ fn use_video_error_detection(video_id: &str) -> Signal<bool> {
             );
             let mut eval = dioxus::document::eval(&script);
             if let Ok(outcome) = eval.recv::<String>().await {
-                if outcome == "error" && *generation.peek() == task_generation {
+                if outcome == "error" && generation.current() == task_generation {
                     log::warn!("Video element {id} failed to load its source");
                     failed_sig.set(true);
                 }
@@ -437,7 +438,7 @@ pub(crate) fn VertsPlayer(
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut touch_start_y = use_signal(|| None::<f64>);
     let mut wheel_accumulator = use_signal(|| 0.0f64);
-    let mut request_generation = use_signal(|| 0u64);
+    let request_generation = use_stale_guard();
     let initial_event_id = initial_event.as_ref().map(|event| event.id);
 
     use_effect(use_reactive(
@@ -458,8 +459,7 @@ pub(crate) fn VertsPlayer(
 
             let initial_evt = initial_event.clone();
             let has_initial = initial_evt.is_some();
-            let current_request = *request_generation.peek() + 1;
-            request_generation.set(current_request);
+            let current_request = request_generation.bump();
             current_video_index.set(0);
             has_more.set(true);
             oldest_timestamp.set(None);
@@ -487,7 +487,7 @@ pub(crate) fn VertsPlayer(
                         .collect();
                         if !cached_events.is_empty() {
                         log::info!("Loaded {} verts from cache", cached_events.len());
-                        if *request_generation.peek() != current_request {
+                        if request_generation.current() != current_request {
                             return;
                         }
                         {
@@ -516,7 +516,7 @@ pub(crate) fn VertsPlayer(
                     None,
                     fallback_to_global_on_empty,
                     &mut move |batch: Vec<Event>| {
-                        if *request_gen.peek() != current_request {
+                        if request_gen.current() != current_request {
                             return;
                         }
                         let mut current = evts_signal.cloned();
@@ -534,7 +534,7 @@ pub(crate) fn VertsPlayer(
                 )
                 .await;
 
-                if *request_generation.peek() != current_request {
+                if request_generation.current() != current_request {
                     log::debug!(
                         "Discarding stale verts feed load {} after feed switch",
                         current_request
@@ -611,14 +611,13 @@ pub(crate) fn VertsPlayer(
             current_video_index.set(current + 1);
         } else if *has_more.read() && !*loading.read() {
             let until = *oldest_timestamp.read();
-            let current_request = *request_generation.peek() + 1;
-            request_generation.set(current_request);
+            let current_request = request_generation.bump();
             loading.set(true);
             load_error.set(None);
             empty_message.set(None);
             spawn(async move {
                 let result = stream_verts_feed_deep(feed_type, until, fallback_to_global_on_empty, &mut |_| {}).await;
-                if *request_generation.peek() != current_request {
+                if request_generation.current() != current_request {
                     log::debug!(
                         "Discarding stale verts pagination request {} after feed switch",
                         current_request

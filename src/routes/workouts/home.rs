@@ -14,6 +14,7 @@ use nostr_sdk::prelude::{Event, EventId, Filter, Kind, PublicKey, Timestamp};
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 // 100 per aggregated page is a good density
 // for rich cards while keeping the REQ light.
@@ -50,8 +51,8 @@ pub fn WorkoutsHome() -> Element {
     let mut interaction_counts = use_signal(HashMap::<String, InteractionCounts>::new);
     let mut interaction_stream_handles: Signal<Vec<InteractionStreamHandle>> = use_signal(Vec::new);
     let mut all_streamed_ids = use_signal(HashSet::<EventId>::new);
-    let mut request_id = use_signal(|| 0u64);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let request_id = use_stale_guard();
+    let feed_reset_generation = use_stale_guard();
     use_effect(move || {
         let _ = refresh_trigger.read();
         let current_feed_type = *feed_type.read();
@@ -71,15 +72,15 @@ pub fn WorkoutsHome() -> Element {
         loading.set(true);
         error.set(None);
         events.set(Vec::new());
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
         oldest_timestamp.set(None);
         last_event_id.set(None);
         has_more.set(true);
         let old_handles = std::mem::take(&mut *interaction_stream_handles.write());
         interaction_counts.set(HashMap::new());
         all_streamed_ids.set(HashSet::new());
-        request_id.with_mut(|v| *v = v.wrapping_add(1));
-        let current_id = *request_id.peek();
+        request_id.bump();
+        let current_id = request_id.current();
         spawn(async move {
             for handle in old_handles {
                 handle.unsubscribe().await;
@@ -129,14 +130,14 @@ pub fn WorkoutsHome() -> Element {
             let mut seen_ids = HashSet::new();
             let collector = DebouncedCollector::<Event>::new(50);
             let result = stream_events_immediate(filter, Duration::from_secs(10), |event| {
-                if *request_id.peek() != current_id {
+                if request_id.current() != current_id {
                     return;
                 }
                 if seen_ids.insert(event.id) {
                     collector.extend([event], {
                         let mut events = events;
                         move |batch| {
-                            if *request_id.peek() != current_id {
+                            if request_id.current() != current_id {
                                 return;
                             }
                             let mut current = events.peek().clone();
@@ -148,7 +149,7 @@ pub fn WorkoutsHome() -> Element {
                 }
             })
             .await;
-            if *request_id.peek() == current_id {
+            if request_id.current() == current_id {
                 let tail = collector.drain();
                 if !tail.is_empty() {
                     let mut current = events.peek().clone();
@@ -157,7 +158,7 @@ pub fn WorkoutsHome() -> Element {
                     events.set(current);
                 }
             }
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 loading.set(false);
                 return;
             }
@@ -194,7 +195,7 @@ pub fn WorkoutsHome() -> Element {
                         .await
                         {
                             Ok(counts) => {
-                                if *request_id.peek() != current_id {
+                                if request_id.current() != current_id {
                                     loading.set(false);
                                     return;
                                 }
@@ -204,7 +205,7 @@ pub fn WorkoutsHome() -> Element {
                                 log::warn!("Failed to fetch interaction counts: {e}");
                             }
                         }
-                        if *request_id.peek() != current_id {
+                        if request_id.current() != current_id {
                             loading.set(false);
                             return;
                         }
@@ -212,7 +213,7 @@ pub fn WorkoutsHome() -> Element {
                             .await
                         {
                             Ok(handle) => {
-                                if *request_id.peek() == current_id
+                                if request_id.current() == current_id
                                     && *feed_type.read() == current_feed_type
                                 {
                                     interaction_stream_handles
@@ -254,7 +255,7 @@ pub fn WorkoutsHome() -> Element {
         let last_id = *last_event_id.read();
         let current_feed_type = *feed_type.read();
         loading.set(true);
-        let rid = *request_id.peek();
+        let rid = request_id.current();
         spawn(async move {
             let result = match current_feed_type {
                 FeedType::Following => load_following_workouts(until, last_id).await,
@@ -262,7 +263,7 @@ pub fn WorkoutsHome() -> Element {
             };
             match result {
                 Ok(new_events) => {
-                    if *request_id.peek() != rid {
+                    if request_id.current() != rid {
                         loading.set(false);
                         return;
                     }
@@ -300,7 +301,7 @@ pub fn WorkoutsHome() -> Element {
                         )
                         .await
                         {
-                            if *request_id.peek() != rid {
+                            if request_id.current() != rid {
                                 loading.set(false);
                                 return;
                             }
@@ -314,7 +315,7 @@ pub fn WorkoutsHome() -> Element {
                                 new_event_ids.len()
                             );
                         }
-                        if *request_id.peek() != rid {
+                        if request_id.current() != rid {
                             loading.set(false);
                             return;
                         }
@@ -334,7 +335,7 @@ pub fn WorkoutsHome() -> Element {
                             .await
                             {
                                 Ok(handle) => {
-                                    if *request_id.peek() == rid
+                                    if request_id.current() == rid
                                         && *feed_type.read() == current_feed_type
                                     {
                                         interaction_stream_handles

@@ -12,6 +12,7 @@ use crate::utils::FeedItem;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, Filter, PublicKey, Timestamp};
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum FeedType {
     Following,
@@ -41,7 +42,7 @@ pub fn Videos() -> Element {
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut error = use_signal(|| None::<String>);
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
     let mut last_loaded_trigger = use_signal(|| (0u32, FeedType::Following));
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -158,8 +159,7 @@ pub fn Videos() -> Element {
             return;
         }
         last_loaded_trigger.set((refresh, current_feed_type));
-        let current_id = *request_id.peek() + 1;
-        request_id.set(current_id);
+        let current_id = request_id.bump();
         loading_feed.set(true);
         if feed_type_changed {
             feed_events.set(Vec::new());
@@ -168,7 +168,7 @@ pub fn Videos() -> Element {
         oldest_timestamp.set(None);
         has_more.set(true);
         spawn(async move {
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!("Discarding stale videos feed request {}", current_id);
                 return;
             }
@@ -180,7 +180,7 @@ pub fn Videos() -> Element {
             let cached_items = feed_cache::load_cached_feed(&cache_key, 100)
                 .await
                 .unwrap_or_default();
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!(
                     "Discarding stale videos feed request {} after cache load",
                     current_id
@@ -202,7 +202,7 @@ pub fn Videos() -> Element {
             let result = match current_feed_type {
                 FeedType::Following => {
                     load_following_horizontal_videos(None, |batch| {
-                        if *request_id.peek() != current_id {
+                        if request_id.current() != current_id {
                             return;
                         }
                         let mut current = feed_events.cloned();
@@ -215,7 +215,7 @@ pub fn Videos() -> Element {
                     .await
                 }
                 FeedType::Global => load_global_horizontal_videos(None, |batch| {
-                    if *request_id.peek() != current_id {
+                    if request_id.current() != current_id {
                         return;
                     }
                     let mut current = feed_events.cloned();
@@ -228,7 +228,7 @@ pub fn Videos() -> Element {
                 .await
                 .map(|(e, h)| (e, h, false)),
             };
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!(
                     "Discarding stale videos feed request {} after network load",
                     current_id

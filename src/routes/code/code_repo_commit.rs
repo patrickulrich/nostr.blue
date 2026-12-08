@@ -15,6 +15,7 @@ use dioxus::prelude::*;
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Single commit detail with diff
 #[derive(Debug, Clone, PartialEq)]
@@ -71,7 +72,7 @@ struct GitHubCommitFile {
 pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
     let mut commit_result = use_signal(|| None::<Result<CommitDetail, String>>);
 
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
 
     let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
     use_effect(use_reactive(
@@ -80,12 +81,11 @@ pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
             if !initialized {
                 return;
             }
-            let current_id = request_id.peek().wrapping_add(1);
-            request_id.set(current_id);
+            let current_id = request_id.bump();
             commit_result.set(None);
             spawn(async move {
                 let result = fetch_repository(&n).await;
-                if *request_id.peek() != current_id {
+                if request_id.current() != current_id {
                     return;
                 }
                 match &result {
@@ -98,7 +98,7 @@ pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
                                 parsed_any = true;
                                 match fetch_commit_detail(&owner, &repo_name, &s).await {
                                     Ok(detail) => {
-                                        if *request_id.peek() != current_id {
+                                        if request_id.current() != current_id {
                                             return;
                                         }
                                         commit_result.set(Some(Ok(detail)));
@@ -113,7 +113,7 @@ pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
                             }
                         }
                         if !found {
-                            if *request_id.peek() != current_id {
+                            if request_id.current() != current_id {
                                 return;
                             }
                             let msg = if parsed_any && !last_err.is_empty() {
@@ -125,7 +125,7 @@ pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
                         }
                     }
                     Err(e) => {
-                        if *request_id.peek() != current_id {
+                        if request_id.current() != current_id {
                             return;
                         }
                         commit_result.set(Some(Err(format!("Failed to fetch repository: {}", e))));

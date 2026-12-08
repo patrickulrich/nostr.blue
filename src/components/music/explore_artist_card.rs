@@ -3,6 +3,7 @@ use crate::routes::Route;
 use crate::services::music_explore::ExploreArtist;
 use crate::stores::profiles;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[derive(Props, Clone, PartialEq)]
 pub struct ExploreArtistCardProps {
@@ -20,18 +21,15 @@ pub fn ExploreArtistCard(props: ExploreArtistCardProps) -> Element {
     };
     let mut display_name = use_signal(String::new);
     let mut avatar_url = use_signal(|| None::<String>);
-    let mut lookup_gen = use_signal(|| 0u32);
+    let lookup_gen = use_stale_guard();
     use_effect(use_reactive((&nostr_pubkey,), move |(pubkey_opt,)| {
         display_name.set(String::new());
         avatar_url.set(None);
         let Some(pubkey) = pubkey_opt else { return };
-        let gen = lookup_gen.with_mut(|g| {
-            *g = g.wrapping_add(1);
-            *g
-        });
+        let gen = lookup_gen.bump();
         spawn(async move {
             if let Ok(profile) = profiles::fetch_profile(pubkey).await {
-                if *lookup_gen.peek() == gen {
+                if lookup_gen.current() == gen {
                     display_name.set(profile.get_display_name());
                     avatar_url.set(profile.picture.clone().filter(|p| !p.is_empty()));
                 }

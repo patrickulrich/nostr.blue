@@ -8,6 +8,7 @@ use crate::stores::publication_store::{
 use crate::utils::nkbip08::BookReference;
 use dioxus::prelude::*;
 use dioxus_core::Task;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Validate book identifier (d-tag or chapter) against NKBIP-08 format.
 /// Only lowercase letters, digits, and hyphens are allowed.
 fn is_valid_book_id(input: &str) -> bool {
@@ -120,14 +121,13 @@ pub fn BookPickerModal(mut props: BookPickerModalProps) -> Element {
     let mut loading = use_signal(|| false);
     let mut fetch_error = use_signal(|| None::<String>);
     let mut publications_version = use_signal(|| 0usize);
-    let mut fetch_generation = use_signal(|| 0u64);
+    let fetch_generation = use_stale_guard();
     let mut fetch_task: Signal<Option<Task>> = use_signal(|| None);
     use_effect(use_reactive(&*props.show.read(), move |is_shown| {
         if is_shown {
             let has_cached_publications = has_cached_publications_snapshot();
             // Increment generation token to invalidate any in-flight requests
-            let current_generation = fetch_generation.peek().wrapping_add(1);
-            fetch_generation.set(current_generation);
+            let current_generation = fetch_generation.bump();
             if let Some(task) = fetch_task.take() {
                 task.cancel();
             }
@@ -138,7 +138,7 @@ pub fn BookPickerModal(mut props: BookPickerModalProps) -> Element {
                 let result = fetch_publications(100, None).await;
 
                 // Check staleness before state updates
-                if *fetch_generation.peek() != current_generation {
+                if fetch_generation.current() != current_generation {
                     return;
                 }
 

@@ -19,6 +19,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 #[cfg(feature = "web")]
 use web_sys::{HtmlElement, HtmlInputElement};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Maximum file size: 50 MB
 const MAX_FILE_SIZE: usize = 50_000_000;
@@ -61,19 +62,18 @@ pub fn CodeRepoUpload(naddr: String) -> Element {
     let input_id = "code-repo-upload-file-input";
 
     // Fetch repository data
-    let mut request_gen = use_signal(|| 0u64);
+    let request_gen = use_stale_guard();
     use_effect(use_reactive(&naddr, move |naddr| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
+        let gen = request_gen.bump();
         repo_result.set(None);
         let n = naddr.clone();
         spawn(async move {
             let result = fetch_repository(&n).await;
-            if *request_gen.peek() != gen {
+            if request_gen.current() != gen {
                 return;
             }
             repo_result.set(Some(result));

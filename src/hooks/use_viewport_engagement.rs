@@ -2,6 +2,7 @@ use crate::hooks::use_global_interaction::LARGE_INTERACTION_BATCH_SKIP;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::EventId;
 use std::collections::HashSet;
+use crate::hooks::use_stale_guard::StaleGuard;
 
 pub static ENGAGED_IDS: GlobalSignal<HashSet<String>> = Signal::global(HashSet::new);
 /// Enqueue visible event anchors for the idle-deferred coalesced count
@@ -30,7 +31,7 @@ pub static ENGAGED_IDS: GlobalSignal<HashSet<String>> = Signal::global(HashSet::
 pub async fn enqueue_counts_for_visible(
     event_ids: Vec<String>,
     mut pending: Signal<Vec<EventId>>,
-    mut flush_nonce: Signal<u64>,
+    flush_nonce: StaleGuard,
 ) {
     if event_ids.is_empty() {
         return;
@@ -71,7 +72,7 @@ pub async fn enqueue_counts_for_visible(
     if added {
         // Re-arm the trailing debounce: the flush effect's newest spawn
         // owns the (now larger) coalesced round.
-        *flush_nonce.write() += 1;
+        flush_nonce.bump();
     }
 }
 

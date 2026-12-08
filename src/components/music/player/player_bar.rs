@@ -6,6 +6,7 @@ use dioxus::prelude::*;
 
 use super::format_time;
 use super::super::FALLBACK_ART_URL;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[component]
 pub fn PlayerBar() -> Element {
@@ -43,7 +44,7 @@ pub fn PlayerBar() -> Element {
     #[allow(unused_mut)]
     let mut is_seeking = use_signal(|| false);
     #[allow(unused_mut)]
-    let mut seek_gen = use_signal(|| 0u32);
+    let seek_gen = use_stale_guard();
     let mut show_share_modal = use_signal(|| false);
 
     let share_url = track.share_url();
@@ -58,7 +59,6 @@ pub fn PlayerBar() -> Element {
     let on_seek_click = {
         #[cfg(feature = "web")]
         {
-            let mut seek_gen = seek_gen;
             let mut is_seeking = is_seeking;
             move |evt: Event<MouseData>| {
                 evt.stop_propagation();
@@ -80,14 +80,11 @@ pub fn PlayerBar() -> Element {
                                 let percent = ((client_x - left) / width).clamp(0.0, 1.0);
                                 let new_time = percent * duration;
                                 if new_time.is_finite() {
-                                    let gen = seek_gen.with_mut(|g| {
-                                        *g = g.wrapping_add(1);
-                                        *g
-                                    });
+                                    let gen = seek_gen.bump();
                                     is_seeking.set(true);
                                     music_player::seek_to(new_time);
                                     crate::platform::timer::sleep_ms(500).await;
-                                    if *seek_gen.peek() == gen {
+                                    if seek_gen.current() == gen {
                                         is_seeking.set(false);
                                     }
                                 }
@@ -99,7 +96,6 @@ pub fn PlayerBar() -> Element {
         }
         #[cfg(all(not(feature = "web"), feature = "mobile_platform"))]
         {
-            let mut seek_gen = seek_gen;
             let mut is_seeking = is_seeking;
             move |evt: Event<MouseData>| {
                 evt.stop_propagation();
@@ -125,14 +121,11 @@ pub fn PlayerBar() -> Element {
                             .or_else(|| result.as_str().and_then(|s| s.parse::<f64>().ok()))
                             .unwrap_or(-1.0);
                         if new_time >= 0.0 && new_time.is_finite() {
-                            let gen = seek_gen.with_mut(|g| {
-                                *g = g.wrapping_add(1);
-                                *g
-                            });
+                            let gen = seek_gen.bump();
                             is_seeking.set(true);
                             music_player::seek_to(new_time);
                             crate::platform::timer::sleep_ms(500).await;
-                            if *seek_gen.peek() == gen {
+                            if seek_gen.current() == gen {
                                 is_seeking.set(false);
                             }
                         }
@@ -142,7 +135,6 @@ pub fn PlayerBar() -> Element {
         }
         #[cfg(all(not(feature = "web"), not(feature = "mobile_platform")))]
         {
-            let mut seek_gen = seek_gen;
             let mut is_seeking = is_seeking;
             move |evt: Event<MouseData>| {
                 evt.stop_propagation();
@@ -180,14 +172,11 @@ pub fn PlayerBar() -> Element {
                             .or_else(|| result.as_str().and_then(|s| s.parse::<f64>().ok()))
                             .unwrap_or(-1.0);
                         if new_time >= 0.0 && new_time.is_finite() {
-                            let gen = seek_gen.with_mut(|g| {
-                                *g = g.wrapping_add(1);
-                                *g
-                            });
+                            let gen = seek_gen.bump();
                             is_seeking.set(true);
                             music_player::seek_to(new_time);
                             crate::platform::timer::sleep_ms(500).await;
-                            if *seek_gen.peek() == gen {
+                            if seek_gen.current() == gen {
                                 is_seeking.set(false);
                             }
                         }

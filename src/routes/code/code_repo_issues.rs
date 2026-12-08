@@ -8,6 +8,7 @@ use crate::services::git_hosting::fetch_repo_issues;
 use crate::stores::nostr_client;
 use crate::utils::nip34::IssueStatus;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Repository issues page component
 #[component]
@@ -18,15 +19,14 @@ pub fn CodeRepoIssues(naddr: String) -> Element {
     let mut status_filter = use_signal(|| StatusFilter::Open);
     let mut search_query = use_signal(String::new);
     let mut selected_labels = use_signal(Vec::<String>::new);
-    let mut fetch_gen = use_signal(|| 0u32);
+    let fetch_gen = use_stale_guard();
 
     use_effect(use_reactive(&naddr, move |n| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let gen = fetch_gen.peek().wrapping_add(1);
-        fetch_gen.set(gen);
+        let gen = fetch_gen.bump();
         all_issues.set(Vec::new());
         selected_labels.set(Vec::new());
         status_filter.set(StatusFilter::Open);
@@ -36,14 +36,14 @@ pub fn CodeRepoIssues(naddr: String) -> Element {
         spawn(async move {
             match fetch_repo_issues(&n).await {
                 Ok(fetched) => {
-                    if *fetch_gen.peek() != gen {
+                    if fetch_gen.current() != gen {
                         return;
                     }
                     all_issues.set(fetched);
                     error.set(None);
                 }
                 Err(e) => {
-                    if *fetch_gen.peek() != gen {
+                    if fetch_gen.current() != gen {
                         return;
                     }
                     error.set(Some(e));

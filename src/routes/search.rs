@@ -77,7 +77,7 @@ pub fn Search(q: String) -> Element {
     let mut sort_order = use_signal(|| SortOrder::FollowingFirst);
     let mut show_sort_dropdown = use_signal(|| false);
     let mut search_task: Signal<Option<dioxus_core::Task>> = use_signal(|| None);
-    let mut stale_guard = use_stale_guard();
+    let stale_guard = use_stale_guard();
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
 
     let detected_type = use_memo(move || query_parser::detect_search_type(&query.read()));

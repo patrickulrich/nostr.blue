@@ -16,6 +16,7 @@ use dioxus::prelude::*;
 use nostr::nips::nip19::ToBech32;
 use nostr::key::PublicKey;
 use std::collections::HashMap;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum CodeProfileTab {
@@ -59,7 +60,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
     let mut snippets = use_signal(Vec::<DisplaySnippet>::new);
 
     // Request staleness guard
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
 
     // Clipboard copied state
     #[allow(unused_mut)]
@@ -81,7 +82,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
 
     // Follow/unfollow error + request tracking (declared before effect so closure can capture)
     let mut follow_error = use_signal(|| None::<String>);
-    let mut follow_request_id = use_signal(|| 0u64);
+    let follow_request_id = use_stale_guard();
 
     // Phase 1: Load profile metadata + all counts on mount/pubkey change
     let pubkey_for_load = pubkey.clone();
@@ -110,12 +111,10 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
         is_following.set(false);
         follow_loading.set(false);
         follow_error.set(None);
-        let next_follow_id = follow_request_id.peek().wrapping_add(1);
-        follow_request_id.set(next_follow_id);
+        follow_request_id.bump();
         profile_meta_error.set(None);
 
-        let current_id = request_id.peek().wrapping_add(1);
-        request_id.set(current_id);
+        let current_id = request_id.bump();
 
         spawn(async move {
             // Wait for client
@@ -124,18 +123,18 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                     break;
                 }
                 crate::platform::timer::sleep_ms(100).await;
-                if *request_id.peek() != current_id {
+                if request_id.current() != current_id {
                     return;
                 }
             }
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 return;
             }
 
             let parsed = match PublicKey::parse(&pk) {
                 Ok(pk) => pk,
                 Err(e) => {
-                    if *request_id.peek() != current_id {
+                    if request_id.current() != current_id {
                         return;
                     }
                     error.set(Some(format!("Invalid public key: {}", e)));
@@ -147,13 +146,13 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
             // Load profile metadata
             match profiles::fetch_profile(parsed.to_hex()).await {
                 Ok(profile) => {
-                    if *request_id.peek() != current_id {
+                    if request_id.current() != current_id {
                         return;
                     }
                     profile_data.set(Some(profile));
                 }
                 Err(e) => {
-                    if *request_id.peek() == current_id {
+                    if request_id.current() == current_id {
                         profile_meta_error.set(Some(format!("Failed to load profile: {}", e)));
                     }
                     log::warn!("Failed to load profile: {}", e);
@@ -163,7 +162,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
             // Check following status
             if auth_store::is_authenticated() {
                 if let Ok(following) = nostr_client::is_following(parsed.to_hex()).await {
-                    if *request_id.peek() != current_id {
+                    if request_id.current() != current_id {
                         return;
                     }
                     is_following.set(following);
@@ -179,7 +178,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
             );
 
             // Discard stale results if pubkey changed during async fetch
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!("Discarding stale profile result");
                 return;
             }
@@ -225,8 +224,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
             return;
         }
         let pk = pubkey_for_follow.clone();
-        let captured = follow_request_id.peek().wrapping_add(1);
-        follow_request_id.set(captured);
+        let captured = follow_request_id.bump();
         follow_loading.set(true);
         follow_error.set(None);
         spawn(async move {
@@ -235,14 +233,14 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
             if is_following() {
                 match nostr_client::unfollow_user(hex).await {
                     Ok(()) => {
-                        if *follow_request_id.peek() != captured {
+                        if follow_request_id.current() != captured {
                             follow_loading.set(false);
                             return;
                         }
                         is_following.set(false);
                     }
                     Err(e) => {
-                        if *follow_request_id.peek() != captured {
+                        if follow_request_id.current() != captured {
                             follow_loading.set(false);
                             return;
                         }
@@ -253,14 +251,14 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
             } else {
                 match nostr_client::follow_user(hex).await {
                     Ok(()) => {
-                        if *follow_request_id.peek() != captured {
+                        if follow_request_id.current() != captured {
                             follow_loading.set(false);
                             return;
                         }
                         is_following.set(true);
                     }
                     Err(e) => {
-                        if *follow_request_id.peek() != captured {
+                        if follow_request_id.current() != captured {
                             follow_loading.set(false);
                             return;
                         }
@@ -269,7 +267,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                     }
                 }
             }
-            if *follow_request_id.peek() == captured {
+            if follow_request_id.current() == captured {
                 follow_loading.set(false);
             }
         });

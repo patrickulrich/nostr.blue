@@ -9,6 +9,7 @@ use super::add_to_playlist_sheet::AddToPlaylistSheet;
 use super::FALLBACK_ART_URL;
 use dioxus::prelude::*;
 use std::sync::Arc;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[derive(Props, Clone, PartialEq)]
 pub struct UnifiedTrackCardProps {
@@ -41,21 +42,18 @@ pub fn UnifiedTrackCard(props: UnifiedTrackCardProps) -> Element {
     let artist_pubkey = track.artist_npub.clone();
     let artist_is_empty = track.artist.is_empty();
     let mut artist_name = use_signal(|| track.artist.clone());
-    let mut artist_lookup_gen = use_signal(|| 0u32);
+    let artist_lookup_gen = use_stale_guard();
     use_effect(use_reactive(
         (&track.id, &track.artist, &artist_pubkey, &artist_is_empty),
         move |(track_id, track_artist, pubkey_opt, is_empty)| {
             let _ = track_id;
             artist_name.set(track_artist.clone());
-            let gen = artist_lookup_gen.with_mut(|g| {
-                *g = g.wrapping_add(1);
-                *g
-            });
+            let gen = artist_lookup_gen.bump();
             if let Some(pubkey) = pubkey_opt.clone() {
                 if is_empty {
                     spawn(async move {
                         if let Ok(profile) = profiles::fetch_profile(pubkey).await {
-                            if *artist_lookup_gen.peek() == gen {
+                            if artist_lookup_gen.current() == gen {
                                 artist_name.set(profile.get_display_name());
                             }
                         }

@@ -13,6 +13,7 @@ use crate::utils::nip36;
 use crate::utils::{format_relative_time_or, format_sats_compact, truncate_pubkey};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, Filter, Kind};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Skeleton loader for PhotoCard - prevents layout shift during loading
 #[component]
@@ -138,7 +139,7 @@ pub fn PhotoCard(
     let mut comment_text = use_signal(String::new);
     let mut is_posting_comment = use_signal(|| false);
     let mut show_zap_modal = use_signal(|| false);
-    let mut counts_fetch_gen = use_signal(|| 0u32);
+    let counts_fetch_gen = use_stale_guard();
     if images.is_empty() {
         return rsx! {
             div { class: "hidden" }
@@ -161,10 +162,7 @@ pub fn PhotoCard(
             if has_precomputed || !client_ready {
                 return;
             }
-            let fetch_gen = counts_fetch_gen.with_mut(|gen| {
-                *gen = gen.wrapping_add(1);
-                *gen
-            });
+            let fetch_gen = counts_fetch_gen.bump();
             spawn(async move {
                 let client = match get_client() {
                     Some(c) => c,
@@ -218,7 +216,7 @@ pub fn PhotoCard(
                         _ => {}
                     }
                 }
-                if *counts_fetch_gen.peek() != fetch_gen {
+                if counts_fetch_gen.current() != fetch_gen {
                     return;
                 }
                 reply_count.set(replies);
@@ -263,7 +261,7 @@ pub fn PhotoCard(
                             zap.amount_sats()
                         })
                         .sum();
-                    if *counts_fetch_gen.peek() != fetch_gen {
+                    if counts_fetch_gen.current() != fetch_gen {
                         return;
                     }
                     zap_amount_sats.set(total_sats);

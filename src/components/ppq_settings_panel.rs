@@ -8,6 +8,8 @@ use crate::stores::ai_provider_store::{
 use crate::stores::nwc_store;
 use dioxus::prelude::*;
 use qrcode::{render::svg, QrCode};
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_stale_guard::StaleGuard;
 
 #[component]
 pub fn PpqSettingsPanel(
@@ -42,7 +44,7 @@ pub fn PpqSettingsPanel(
     let mut key_form_loading = use_signal(|| false);
     let mut key_form_error = use_signal(|| None::<String>);
     let mut last_loaded_credit_id = use_signal(|| None::<String>);
-    let mut request_generation = use_signal(|| 0u32);
+    let request_generation = use_stale_guard();
     let mut show_import_form = use_signal(|| false);
     let mut pending_save_snapshot = use_signal(|| None::<AiProviderState>);
     let mut pending_save_min_event_id = use_signal(|| 0u64);
@@ -67,8 +69,7 @@ pub fn PpqSettingsPanel(
         nwc.set(None);
         topup_invoice.set(None);
         topup_error.set(None);
-        let generation = request_generation.peek().wrapping_add(1);
-        request_generation.set(generation);
+        let generation = request_generation.bump();
 
         let Some(credit_id) = current_credit_id else {
             return;
@@ -1017,7 +1018,7 @@ fn load_balance(
     mut balance_loading: Signal<bool>,
     mut balance_error: Signal<Option<String>>,
     credit_id: String,
-    request_generation: Option<(Signal<u32>, u32)>,
+    request_generation: Option<(StaleGuard, u64)>,
 ) {
     balance_loading.set(true);
     balance_error.set(None);
@@ -1025,7 +1026,7 @@ fn load_balance(
         let current = || {
             request_generation
                 .as_ref()
-                .is_none_or(|(signal, generation)| *signal.peek() == *generation)
+                .is_none_or(|(signal, generation)| signal.current() == *generation)
         };
         match ppq::get_balance(&credit_id).await {
             Ok(next_balance) => {
@@ -1050,7 +1051,7 @@ fn load_api_keys(
     mut keys_loading: Signal<bool>,
     mut keys_error: Signal<Option<String>>,
     credit_id: String,
-    request_generation: Option<(Signal<u32>, u32)>,
+    request_generation: Option<(StaleGuard, u64)>,
 ) {
     keys_loading.set(true);
     keys_error.set(None);
@@ -1058,7 +1059,7 @@ fn load_api_keys(
         let current = || {
             request_generation
                 .as_ref()
-                .is_none_or(|(signal, generation)| *signal.peek() == *generation)
+                .is_none_or(|(signal, generation)| signal.current() == *generation)
         };
         match ppq::list_api_keys(&credit_id).await {
             Ok(keys) => {
@@ -1083,7 +1084,7 @@ fn load_nwc(
     mut nwc_loading: Signal<bool>,
     mut nwc_error: Signal<Option<String>>,
     credit_id: String,
-    request_generation: Option<(Signal<u32>, u32)>,
+    request_generation: Option<(StaleGuard, u64)>,
 ) {
     nwc_loading.set(true);
     nwc_error.set(None);
@@ -1091,7 +1092,7 @@ fn load_nwc(
         let current = || {
             request_generation
                 .as_ref()
-                .is_none_or(|(signal, generation)| *signal.peek() == *generation)
+                .is_none_or(|(signal, generation)| signal.current() == *generation)
         };
         match ppq::get_nwc_auto_topup(&credit_id).await {
             Ok(next_nwc) => {

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "web")]
 use wasm_bindgen::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[cfg(feature = "web")]
 #[wasm_bindgen(inline_js = r#"
 export function scroll_dms_to_bottom(elementId) {
@@ -560,7 +561,7 @@ fn ConversationView(pubkey: String) -> Element {
     let mut profile = use_signal(|| None::<profiles::Profile>);
     let messages_container_id = use_signal(|| format!("messages-{}", uuid::Uuid::new_v4()));
     let mut send_feedback = use_signal(|| Option::<(bool, String)>::None);
-    let mut feedback_version = use_signal(|| 0u32);
+    let feedback_version = use_stale_guard();
     let mut is_first_load = use_signal(|| true);
     let pubkey_for_effect = pubkey.clone();
     let pubkey_for_send = pubkey.clone();
@@ -678,18 +679,18 @@ fn ConversationView(pubkey: String) -> Element {
                     sending.set(false);
                     let rate = result.success_rate();
                     if !result.is_success() {
-                        feedback_version.set(feedback_version() + 1);
-                        let current_version = feedback_version();
+                        feedback_version.bump();
+                        let current_version = feedback_version.current();
                         send_feedback.set(Some((false, "Failed to send to any relay".to_string())));
                         crate::platform::timer::sleep_ms(3000).await;
-                        if feedback_version() == current_version {
+                        if feedback_version.current() == current_version {
                             send_feedback.set(None);
                         }
                     } else if result.has_failures() {
                         message_input.set(String::new());
                         log::info!("Message sent successfully");
-                        feedback_version.set(feedback_version() + 1);
-                        let current_version = feedback_version();
+                        feedback_version.bump();
+                        let current_version = feedback_version.current();
                         send_feedback.set(Some((
                             true,
                             format!(
@@ -700,7 +701,7 @@ fn ConversationView(pubkey: String) -> Element {
                             ),
                         )));
                         crate::platform::timer::sleep_ms(3000).await;
-                        if feedback_version() == current_version {
+                        if feedback_version.current() == current_version {
                             send_feedback.set(None);
                         }
                     } else {
@@ -711,11 +712,11 @@ fn ConversationView(pubkey: String) -> Element {
                 Err(e) => {
                     sending.set(false);
                     log::error!("Failed to send message: {}", e);
-                    feedback_version.set(feedback_version() + 1);
-                    let current_version = feedback_version();
+                    feedback_version.bump();
+                    let current_version = feedback_version.current();
                     send_feedback.set(Some((false, format!("Error: {}", e))));
                     crate::platform::timer::sleep_ms(5000).await;
-                    if feedback_version() == current_version {
+                    if feedback_version.current() == current_version {
                         send_feedback.set(None);
                     }
                 }

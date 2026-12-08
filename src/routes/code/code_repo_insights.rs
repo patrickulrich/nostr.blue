@@ -15,12 +15,13 @@ use crate::utils::format_relative_time_or;
 use crate::utils::nip34::{Issue, IssueStatus, PullRequest, Repository};
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Repository insights page component
 #[component]
 pub fn CodeRepoInsights(naddr: String) -> Element {
     let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
-    let mut repo_gen = use_signal(|| 0u32);
+    let repo_gen = use_stale_guard();
     let naddr_for_render = naddr.clone();
 
     use_effect(use_reactive(&naddr, move |naddr| {
@@ -28,12 +29,11 @@ pub fn CodeRepoInsights(naddr: String) -> Element {
         if !client_initialized {
             return;
         }
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
+        let gen = repo_gen.bump();
         repo_result.set(None);
         spawn(async move {
             let result = fetch_repository(&naddr).await;
-            if *repo_gen.peek() != gen {
+            if repo_gen.current() != gen {
                 return;
             }
             repo_result.set(Some(result));
@@ -94,14 +94,13 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
     let mut prs = use_signal(Vec::<PullRequest>::new);
     let mut commit_count = use_signal(|| None::<usize>);
     let mut data_loading = use_signal(|| true);
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
     let mut issues_error = use_signal(|| None::<String>);
     let mut prs_error = use_signal(|| None::<String>);
     let mut commits_error = use_signal(|| None::<String>);
 
     use_effect(use_reactive((&naddr, &repo), move |(n, r)| {
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
+        let gen = request_gen.bump();
         data_loading.set(true);
         issues.set(Vec::new());
         prs.set(Vec::new());
@@ -122,7 +121,7 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
             // Fetch issues, PRs, and commits in parallel
             let (issues_result, prs_result, commits_result) =
                 futures::join!(fetch_repo_issues(&n), fetch_repo_prs(&n), commit_future);
-            if *request_gen.peek() != gen {
+            if request_gen.current() != gen {
                 return;
             }
             match issues_result {

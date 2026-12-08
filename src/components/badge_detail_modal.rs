@@ -10,6 +10,7 @@ use crate::utils::validation::is_valid_http_url;
 use dioxus::dioxus_core::Task;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Processing state for accept/decline buttons
 #[derive(Clone, Copy, PartialEq, Default)]
 enum ProcessingState {
@@ -62,13 +63,12 @@ pub fn BadgeDetailModal(
     let badge_pubkey = badge.pubkey.clone();
     let mut fetch_task: Signal<Option<Task>> = use_signal(|| None);
     let mut target_pubkey: Signal<String> = use_signal(|| badge_pubkey.clone());
-    let mut gen_counter = use_signal(|| 0u32);
+    let gen_counter = use_stale_guard();
     use_effect(use_reactive!(|badge_pubkey| {
         if let Some(existing_task) = fetch_task.write().take() {
             existing_task.cancel();
         }
-        let current_gen = gen_counter.peek().wrapping_add(1);
-        gen_counter.set(current_gen);
+        let current_gen = gen_counter.bump();
         target_pubkey.set(badge_pubkey.clone());
         issuer_profile.set(None);
         if let Some(profile) = profiles::get_profile(&badge_pubkey) {
@@ -82,7 +82,7 @@ pub fn BadgeDetailModal(
                 match profiles::fetch_profile(pubkey_str.clone()).await {
                     Ok(profile) => {
                         // Use peek() to avoid subscription in async context
-                        if *target_pubkey.peek() == pubkey_str && *gen_counter.peek() == current_gen
+                        if *target_pubkey.peek() == pubkey_str && gen_counter.current() == current_gen
                         {
                             issuer_profile.set(Some(profiles::profile_to_metadata(&profile)));
                         }

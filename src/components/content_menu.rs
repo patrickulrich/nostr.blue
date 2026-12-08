@@ -10,6 +10,7 @@ use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr::nips::nip19::ToBech32;
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Content type for the menu - determines labels and behavior
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[allow(dead_code)]
@@ -72,7 +73,7 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
     let mut is_following = use_signal(|| false);
     let mut is_loading_follow_state = use_signal(|| true);
     let mut is_updating_follow = use_signal(|| false);
-    let mut follow_check_gen = use_signal(|| 0u32);
+    let follow_check_gen = use_stale_guard();
     let mut show_report_modal = use_signal(|| false);
     let mut show_add_to_list_modal = use_signal(|| false);
     let mut show_pin_to_board_modal = use_signal(|| false);
@@ -101,10 +102,7 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
     use_effect(use_reactive(
         (&author_pubkey_follow_check, &*HAS_SIGNER.read()),
         move |(pubkey, has_signer)| {
-            let gen = follow_check_gen.with_mut(|current| {
-                *current = current.wrapping_add(1);
-                *current
-            });
+            let gen = follow_check_gen.bump();
             if !has_signer {
                 is_following.set(false);
                 is_loading_follow_state.set(false);
@@ -114,14 +112,14 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
             spawn(async move {
                 match nostr_client::is_following(pubkey).await {
                     Ok(following) => {
-                        if *follow_check_gen.peek() != gen {
+                        if follow_check_gen.current() != gen {
                             return;
                         }
                         is_following.set(following);
                         is_loading_follow_state.set(false);
                     }
                     Err(e) => {
-                        if *follow_check_gen.peek() != gen {
+                        if follow_check_gen.current() != gen {
                             return;
                         }
                         log::warn!("Failed to check follow status: {}", e);

@@ -13,12 +13,13 @@ use crate::stores::nostr_client;
 use crate::utils::format_relative_time_or;
 use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Repository detail page component
 #[component]
 pub fn CodeRepoViewer(naddr: String) -> Element {
     let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
     let mut loading = use_signal(|| true);
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
     let naddr_for_render = naddr.clone();
     use_effect(use_reactive(&naddr, move |naddr_val| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -26,13 +27,12 @@ pub fn CodeRepoViewer(naddr: String) -> Element {
             log::info!("CodeRepo: Waiting for client initialization...");
             return;
         }
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
+        let gen = request_gen.bump();
         repo_result.set(None);
         spawn(async move {
             loading.set(true);
             let result = fetch_repository(&naddr_val).await;
-            if *request_gen.peek() != gen {
+            if request_gen.current() != gen {
                 return;
             }
             repo_result.set(Some(result));

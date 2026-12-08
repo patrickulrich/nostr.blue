@@ -10,6 +10,7 @@ use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::pin_boards_store::{self, Pinboard};
 use crate::stores::recipe_store::{self, CachedRecipe, TagWithCount};
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 const PAGE_SIZE: usize = 24;
 #[component]
 pub fn RecipesHome() -> Element {
@@ -25,9 +26,9 @@ pub fn RecipesHome() -> Element {
     let mut show_create_cookbook_modal = use_signal(|| false);
     let mut search_query = use_signal(String::new);
     let mut search_results = use_signal(|| None::<Vec<CachedRecipe>>);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     let mut search_loading = use_signal(|| false);
-    let mut search_version = use_signal(|| 0u64);
+    let search_version = use_stale_guard();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
@@ -115,7 +116,7 @@ pub fn RecipesHome() -> Element {
     // generation to re-attach the observer when the list view returns.
     use_effect(move || {
         let _ = search_results.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
     use_effect(move || {
         let query = search_query.read().clone();
@@ -124,26 +125,23 @@ pub fn RecipesHome() -> Element {
             search_loading.set(false);
             return;
         }
-        let version = search_version.with_mut(|v| {
-            *v += 1;
-            *v
-        });
+        let version = search_version.bump();
         search_loading.set(true);
         spawn(async move {
             crate::platform::timer::sleep_ms(300).await;
-            if *search_version.peek() != version {
+            if search_version.current() != version {
                 return;
             }
             match recipe_store::search_recipes(&query, 50).await {
                 Ok(results) => {
-                    if *search_version.peek() == version {
+                    if search_version.current() == version {
                         search_results.set(Some(results));
                         search_loading.set(false);
                     }
                 }
                 Err(e) => {
                     log::error!("Search failed: {}", e);
-                    if *search_version.peek() == version {
+                    if search_version.current() == version {
                         search_loading.set(false);
                     }
                 }

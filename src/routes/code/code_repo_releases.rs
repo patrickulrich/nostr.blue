@@ -18,6 +18,7 @@ use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::EventId;
 use std::collections::HashMap;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Repository releases page component
 #[component]
 pub fn CodeRepoReleases(naddr: String) -> Element {
@@ -28,15 +29,14 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
     let mut repo_data = use_signal(|| None::<Repository>);
     let mut repo_error = use_signal(|| None::<String>);
     let mut fetch_trigger = use_signal(|| 0u32);
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
     use_effect(use_reactive(&naddr, move |n| {
         let _trigger = *fetch_trigger.read();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let captured_gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(captured_gen);
+        let captured_gen = request_gen.bump();
         repo_data.set(None);
         repo_error.set(None);
         releases.set(vec![]);
@@ -45,7 +45,7 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
             let n_clone = n.clone();
             let (repo_res, releases_res) =
                 futures::join!(fetch_repository(&n), fetch_repo_releases(&n_clone));
-            if *request_gen.peek() != captured_gen {
+            if request_gen.current() != captured_gen {
                 return;
             }
             match repo_res {

@@ -9,6 +9,7 @@ use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip34::{Issue, IssueStatus};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::PublicKey;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[derive(Clone, Copy, PartialEq)]
 enum FilterTab {
@@ -33,7 +34,7 @@ pub fn CodeGlobalIssues() -> Element {
     let mut status_filter = use_signal(|| StatusFilter::Open);
     let mut search_query = use_signal(String::new);
     let mut label_filter = use_signal(|| Option::<String>::None);
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
     let mut error_msg = use_signal(|| None::<String>);
 
     let user_pubkey = {
@@ -45,8 +46,7 @@ pub fn CodeGlobalIssues() -> Element {
     use_effect(use_reactive(
         (&user_pubkey, &client_init),
         move |(pk_hex, initialized)| {
-            let gen = request_gen.peek().wrapping_add(1);
-            request_gen.set(gen);
+            let gen = request_gen.bump();
             if !initialized || pk_hex.is_empty() {
                 loading.set(false);
                 created_issues.set(Vec::new());
@@ -64,7 +64,7 @@ pub fn CodeGlobalIssues() -> Element {
                 let pk = match PublicKey::from_hex(&pk_hex) {
                     Ok(pk) => pk,
                     Err(e) => {
-                        if *request_gen.peek() != gen {
+                        if request_gen.current() != gen {
                             return;
                         }
                         error_msg.set(Some(format!("Invalid public key: {e}")));
@@ -76,7 +76,7 @@ pub fn CodeGlobalIssues() -> Element {
                     fetch_user_issues(&pk, 100),
                     fetch_issues_assigned_to(&pk, 100)
                 );
-                if *request_gen.peek() != gen {
+                if request_gen.current() != gen {
                     return;
                 }
                 let mut errors = Vec::new();

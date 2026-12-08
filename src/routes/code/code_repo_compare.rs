@@ -8,6 +8,7 @@ use crate::services::git_hosting::{fetch_repository, git_service};
 use crate::stores::nostr_client;
 use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Repository compare page component
 #[component]
 pub fn CodeRepoCompare(naddr: String) -> Element {
@@ -18,17 +19,15 @@ pub fn CodeRepoCompare(naddr: String) -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut has_compared = use_signal(|| false);
     let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
-    let mut request_gen = use_signal(|| 0u32);
-    let mut compare_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
+    let compare_gen = use_stale_guard();
     use_effect(use_reactive(&naddr, move |naddr| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
-        let cg = compare_gen.peek().wrapping_add(1);
-        compare_gen.set(cg);
+        let gen = request_gen.bump();
+        compare_gen.bump();
         repo_result.set(None);
         diff_content.set(String::new());
         has_compared.set(false);
@@ -37,7 +36,7 @@ pub fn CodeRepoCompare(naddr: String) -> Element {
         head_branch.set(String::new());
         spawn(async move {
             let result = fetch_repository(&naddr).await;
-            if *request_gen.peek() == gen {
+            if request_gen.current() == gen {
                 repo_result.set(Some(result));
             }
         });
@@ -66,8 +65,7 @@ pub fn CodeRepoCompare(naddr: String) -> Element {
         loading.set(true);
         error.set(None);
         has_compared.set(true);
-        let gen = compare_gen.peek().wrapping_add(1);
-        compare_gen.set(gen);
+        let gen = compare_gen.bump();
         spawn(async move {
             // Try universal git_service compare first, falls back to GitHub API internally
             if git_service::GitService::is_initialized()
@@ -78,7 +76,7 @@ pub fn CodeRepoCompare(naddr: String) -> Element {
                     .await
                 {
                     Ok(diff) => {
-                        if *compare_gen.peek() != gen {
+                        if compare_gen.current() != gen {
                             return;
                         }
                         diff_content.set(diff);
@@ -86,7 +84,7 @@ pub fn CodeRepoCompare(naddr: String) -> Element {
                         return;
                     }
                     Err(e) => {
-                        if *compare_gen.peek() != gen {
+                        if compare_gen.current() != gen {
                             return;
                         }
                         error.set(Some(e));
@@ -94,13 +92,13 @@ pub fn CodeRepoCompare(naddr: String) -> Element {
                     }
                 }
             } else {
-                if *compare_gen.peek() != gen {
+                if compare_gen.current() != gen {
                     return;
                 }
                 error.set(Some("Failed to initialize git service".to_string()));
                 diff_content.set(String::new());
             }
-            if *compare_gen.peek() != gen {
+            if compare_gen.current() != gen {
                 return;
             }
             loading.set(false);

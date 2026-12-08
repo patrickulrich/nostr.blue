@@ -5,6 +5,7 @@ use crate::stores::cashu;
 use crate::utils::{format::truncate_pubkey, shorten_url};
 use dioxus::hooks::use_reactive;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[component]
 pub fn NutzapSendModal(
     /// Recipient's Nostr pubkey (npub or hex)
@@ -27,7 +28,7 @@ pub fn NutzapSendModal(
     let mut compatible_mint = use_signal(|| Option::<cashu::NutzapMint>::None);
     let mut is_loading_info = use_signal(|| true);
     let mut load_error = use_signal(|| Option::<String>::None);
-    let mut request_version: Signal<u64> = use_signal(|| 0);
+    let request_version = use_stale_guard();
     let recipient_pubkey_for_effect = recipient_pubkey.clone();
     let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
     #[allow(unused_variables)]
@@ -37,8 +38,7 @@ pub fn NutzapSendModal(
     )| {
         let recipient = recipient_pubkey_for_effect.clone();
         // Use peek() to read without creating dependency, then increment
-        let version = request_version.peek().wrapping_add(1);
-        request_version.set(version);
+        let version = request_version.bump();
 
         // Reset synchronously - UI updates immediately
         is_loading_info.set(true);
@@ -56,7 +56,7 @@ pub fn NutzapSendModal(
             match cashu::fetch_nutzap_info(&recipient).await {
                 Ok(info) => {
                     // Stale check: use peek() to avoid subscription in async
-                    if *request_version.peek() != version {
+                    if request_version.current() != version {
                         log::debug!("Stale nutzap fetch discarded (v{} != current)", version);
                         return;
                     }
@@ -69,14 +69,14 @@ pub fn NutzapSendModal(
                     recipient_info.set(Some(info));
                 }
                 Err(e) => {
-                    if *request_version.peek() != version {
+                    if request_version.current() != version {
                         return;
                     }
                     load_error.set(Some(e));
                 }
             }
 
-            if *request_version.peek() == version {
+            if request_version.current() == version {
                 is_loading_info.set(false);
             }
         });

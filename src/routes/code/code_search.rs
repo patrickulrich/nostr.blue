@@ -18,6 +18,7 @@ use crate::utils::nip34::{DisplaySnippet, Issue, IssueStatus, PullRequest, Repos
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use nostr::key::PublicKey;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Parsed search query with structured filters
 #[derive(Clone, Debug, Default)]
@@ -192,7 +193,7 @@ pub fn CodeSearch(q: String) -> Element {
     let parsed = ParsedQuery::parse(&query);
     let parsed_for_filter = parsed.clone();
     let query_for_effect = query.clone();
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
     use_effect(use_reactive(&query_for_effect, move |q| {
         let parsed = ParsedQuery::parse(&q);
         // When the user specified only structured filters (e.g. `is:open label:bug`)
@@ -207,8 +208,7 @@ pub fn CodeSearch(q: String) -> Element {
         if !client_initialized {
             return;
         }
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
+        let gen = request_gen.bump();
         if q.is_empty() {
             repos.set(Some(Ok(vec![])));
             snippets.set(Some(Ok(vec![])));
@@ -266,7 +266,7 @@ pub fn CodeSearch(q: String) -> Element {
                     }
                 }
             );
-            if *request_gen.peek() != gen {
+            if request_gen.current() != gen {
                 return;
             }
             // Apply client-side filters and set results

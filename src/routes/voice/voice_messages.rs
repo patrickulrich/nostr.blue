@@ -4,6 +4,7 @@ use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, Filter, Kind, PublicKey, Timestamp};
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum FeedType {
     Following,
@@ -27,9 +28,9 @@ pub fn VoiceMessages() -> Element {
     let mut show_dropdown = use_signal(|| false);
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut request_generation = use_signal(|| 0u64);
+    let request_generation = use_stale_guard();
     let mut last_loaded_trigger = use_signal(|| (0i32, FeedType::Following));
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     use_effect(move || {
         let refresh = *refresh_trigger.read();
         let current_feed_type = *feed_type.read();
@@ -55,20 +56,17 @@ pub fn VoiceMessages() -> Element {
         // The error branch replaces the list (unmounting the sentinel) while
         // `has_more` stays true. Bump the generation so a retry ("Try Again")
         // re-attaches the observer to the re-mounted sentinel.
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
         oldest_timestamp.set(None);
         has_more.set(true);
-        let next_gen = request_generation.with_mut(|gen| {
-            *gen += 1;
-            *gen
-        });
+        let next_gen = request_generation.bump();
         let captured_gen = next_gen;
         spawn(async move {
             let result = match current_feed_type {
                 FeedType::Following => load_following_voice_messages(None).await,
                 FeedType::Global => load_global_voice_messages(None).await,
             };
-            if *request_generation.read() != captured_gen {
+            if request_generation.current() != captured_gen {
                 log::debug!("Discarding stale voice messages request {}", captured_gen);
                 return;
             }
@@ -97,14 +95,14 @@ pub fn VoiceMessages() -> Element {
             timestamp_opt.map(|t| t.saturating_sub(1))
         };
         let current_feed_type = *feed_type.read();
-        let captured_generation = *request_generation.read();
+        let captured_generation = request_generation.current();
         loading.set(true);
         spawn(async move {
             let result = match current_feed_type {
                 FeedType::Following => load_following_voice_messages(until).await,
                 FeedType::Global => load_global_voice_messages(until).await,
             };
-            if captured_generation != *request_generation.read() {
+            if captured_generation != request_generation.current() {
                 log::info!("Dropping stale load_more response (generation mismatch)");
                 loading.set(false);
                 return;

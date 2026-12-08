@@ -15,6 +15,8 @@ use std::time::Duration;
 #[cfg(feature = "web")]
 use wasm_bindgen::prelude::*;
 use nostr::event::FinalizeEvent;
+#[cfg(feature = "cashu")]
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[cfg(feature = "web")]
 #[wasm_bindgen]
 extern "C" {
@@ -149,7 +151,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
     #[cfg(feature = "cashu")]
     let mut checking_nutzap = use_signal(|| false);
     #[cfg(feature = "cashu")]
-    let mut nutzap_request_version = use_signal(|| 0u32);
+    let nutzap_request_version = use_stale_guard();
     {
         let initial_amount_prop = props.initial_amount;
         use_effect(use_reactive!(|initial_amount_prop| {
@@ -166,14 +168,13 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
     {
         let recipient_pubkey = props.recipient_pubkey.clone();
         use_effect(use_reactive!(|recipient_pubkey| {
-            let current_version = nutzap_request_version.peek().saturating_add(1);
-            nutzap_request_version.set(current_version);
+            let current_version = nutzap_request_version.bump();
             let pubkey_snapshot = recipient_pubkey.clone();
             checking_nutzap.set(true);
             nutzap_mint.set(None);
             spawn(async move {
                 let result = cashu::validate_nutzap_recipient(&pubkey_snapshot).await;
-                if *nutzap_request_version.peek() != current_version {
+                if nutzap_request_version.current() != current_version {
                     log::debug!("Discarding stale nutzap eligibility result");
                     return;
                 }

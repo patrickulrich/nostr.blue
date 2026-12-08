@@ -9,6 +9,7 @@ use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, Filter, Kind, Timestamp};
 use std::collections::HashSet;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[component]
 pub fn VideosLive() -> Element {
@@ -24,8 +25,8 @@ pub fn VideosLive() -> Element {
     let mut error_global = use_signal(|| None::<String>);
     let mut status_filter = use_signal(|| LiveStreamStatusFilter::Live);
     let mut refresh_trigger = use_signal(|| 0);
-    let mut request_id_following = use_signal(|| 0u32);
-    let mut request_id_global = use_signal(|| 0u32);
+    let request_id_following = use_stale_guard();
+    let request_id_global = use_stale_guard();
     let mut last_loaded_following =
         use_signal(|| (0u32, LiveStreamStatusFilter::Live, 0usize));
     let mut last_loaded_global =
@@ -73,8 +74,7 @@ pub fn VideosLive() -> Element {
             return;
         }
         last_loaded_following.set((refresh, current_status, client_epoch));
-        let current_id = *request_id_following.peek() + 1;
-        request_id_following.set(current_id);
+        let current_id = request_id_following.bump();
         if !has_data {
             loading_following.set(true);
         }
@@ -82,7 +82,7 @@ pub fn VideosLive() -> Element {
         oldest_timestamp_following.set(None);
         has_more_following.set(true);
         spawn(async move {
-            if *request_id_following.peek() != current_id {
+            if request_id_following.current() != current_id {
                 log::debug!("Discarding stale following streams request {}", current_id);
                 return;
             }
@@ -141,8 +141,7 @@ pub fn VideosLive() -> Element {
             return;
         }
         last_loaded_global.set((refresh, current_status, client_epoch));
-        let current_id = *request_id_global.peek() + 1;
-        request_id_global.set(current_id);
+        let current_id = request_id_global.bump();
         if !has_data {
             loading_global.set(true);
         }
@@ -150,7 +149,7 @@ pub fn VideosLive() -> Element {
         oldest_timestamp_global.set(None);
         has_more_global.set(true);
         spawn(async move {
-            if *request_id_global.peek() != current_id {
+            if request_id_global.current() != current_id {
                 log::debug!("Discarding stale global streams request {}", current_id);
                 return;
             }

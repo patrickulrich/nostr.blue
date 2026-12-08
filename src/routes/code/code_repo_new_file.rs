@@ -11,6 +11,7 @@ use crate::utils::nip34::{decode_repo_naddr, Repository};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Validate a file path for repository use.
 /// Returns an error message if the path is invalid.
@@ -106,7 +107,7 @@ pub fn CodeRepoNewFile(naddr: String) -> Element {
     let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
 
     // Fetch repository data
-    let mut repo_gen = use_signal(|| 0u32);
+    let repo_gen = use_stale_guard();
     use_effect(use_reactive(&naddr, move |n| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
@@ -116,12 +117,11 @@ pub fn CodeRepoNewFile(naddr: String) -> Element {
         if !auth.is_authenticated {
             return;
         }
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
+        let gen = repo_gen.bump();
         repo_result.set(None);
         spawn(async move {
             let result = fetch_repository(&n).await;
-            if *repo_gen.peek() == gen {
+            if repo_gen.current() == gen {
                 repo_result.set(Some(result));
             }
         });

@@ -8,6 +8,7 @@ use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
 use nostr::nips::nip01::Coordinate;
 use nostr_sdk::prelude::FromBech32;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Modal for adding a recipe to a cookbook
 #[component]
 pub fn AddToCookbookModal(
@@ -35,7 +36,7 @@ pub fn AddToCookbookModal(
     let mut navigation_task: Signal<Option<dioxus::dioxus_core::Task>> = use_signal(|| None);
     let mut pending_pin_cookbook: Signal<Option<(String, String)>> = use_signal(|| None);
     let mut has_loaded = use_signal(|| false);
-    let mut fetch_generation = use_signal(|| 0u64);
+    let fetch_generation = use_stale_guard();
     let client_init = *nostr_client::CLIENT_INITIALIZED.read();
     let has_signer = *HAS_SIGNER.read();
     let loaded = *has_loaded.read();
@@ -43,8 +44,7 @@ pub fn AddToCookbookModal(
         // Handle signer changes FIRST - allows transition from signed-in to signed-out
         if !has_signer {
             // Invalidate any in-flight fetches
-            let next_gen = *fetch_generation.peek() + 1;
-            fetch_generation.set(next_gen);
+            fetch_generation.bump();
             cookbooks_loading.set(false);
             needs_signin.set(true);
             cookbooks.set(Vec::new());
@@ -73,8 +73,7 @@ pub fn AddToCookbookModal(
         }
 
         // Increment generation token to invalidate any in-flight requests
-        let current_generation = *fetch_generation.peek() + 1;
-        fetch_generation.set(current_generation);
+        let current_generation = fetch_generation.bump();
 
         needs_signin.set(false);
         has_loaded.set(true);
@@ -83,7 +82,7 @@ pub fn AddToCookbookModal(
             let result = pin_boards_store::fetch_user_cookbooks().await;
 
             // Check staleness before state updates
-            if *fetch_generation.peek() != current_generation {
+            if fetch_generation.current() != current_generation {
                 return;
             }
 

@@ -41,6 +41,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use types::{login_method_requires_signer, FeedType};
+use crate::hooks::use_stale_guard::StaleGuard;
 
 /// Clamp for live-subscription `since` values (global + follows paths): a
 /// stale cached feed or the EOSE tracker's minimum can be hours old, and an
@@ -331,7 +332,7 @@ fn enqueue_count_anchors(
 
 fn set_loaded_with_probe(
     feed_state: &mut Signal<DataState<Rc<Vec<FeedItem>>>>,
-    feed_reset_generation: Signal<u64>,
+    feed_reset_generation: StaleGuard,
     items: Vec<FeedItem>,
 ) {
     // Progressive first paint: only when transitioning INTO Loaded (refresh
@@ -351,14 +352,14 @@ fn set_loaded_with_probe(
         // writes `Loading` and bumps the generation), the old epoch's tail
         // must not surface as the new feed's content — neither directly nor
         // merged into the new list.
-        let generation_at_write = *feed_reset_generation.read();
+        let generation_at_write = feed_reset_generation.current();
         let generation_signal = feed_reset_generation;
         let mut fs = *feed_state;
         spawn(async move {
             // One task turn between the two writes: the browser gets a
             // paint opportunity between the render turns.
             crate::platform::timer::sleep_ms(0).await;
-            if *generation_signal.read() != generation_at_write {
+            if generation_signal.current() != generation_at_write {
                 log::debug!("Progressive paint tail skipped: feed epoch changed");
                 return;
             }
@@ -454,7 +455,7 @@ struct FeedPhaseCtx {
     feed_type: Signal<FeedType>,
     feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
     pending_posts: Signal<Vec<FeedItem>>,
-    feed_reset_generation: Signal<u64>,
+    feed_reset_generation: StaleGuard,
     oldest_timestamp: Signal<Option<u64>>,
     interaction_counts: Signal<HashMap<String, InteractionCounts>>,
     interactions_loaded: Signal<bool>,
@@ -475,7 +476,7 @@ struct FeedPhaseCtx {
     /// Home scope coalesces them into ONE bounded backfill after the
     /// debounce window.
     pending_count_flush: Signal<Vec<EventId>>,
-    count_flush_nonce: Signal<u64>,
+    count_flush_nonce: StaleGuard,
 }
 
 /// Buffer items into the pending-posts banner ("Show N new posts"),
@@ -625,7 +626,7 @@ fn merge_and_cap_with(
 /// painted (first-ever load renders whatever arrives).
 fn paint_cached_items(
     mut feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
-    feed_reset_generation: Signal<u64>,
+    feed_reset_generation: StaleGuard,
     cached_items: &[FeedItem],
     feed_type_changed: bool,
     pubkey_changed: bool,
@@ -966,9 +967,9 @@ async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx
                             // gate would drop large deltas) instead of
                             // re-running the counts pipeline.
                             let mut flush_queue = ctx.pending_count_flush;
-                            let mut flush_nonce = ctx.count_flush_nonce;
+                            let flush_nonce = ctx.count_flush_nonce;
                             enqueue_count_anchors(&mut flush_queue, delta_ids);
-                            *flush_nonce.write() += 1;
+                            flush_nonce.bump();
                         }
                     }
                     // Coverage resolution is an initial-load concern: the
@@ -1127,9 +1128,9 @@ async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx
                             // gate would drop large deltas) instead of
                             // re-running the counts pipeline.
                             let mut flush_queue = ctx.pending_count_flush;
-                            let mut flush_nonce = ctx.count_flush_nonce;
+                            let flush_nonce = ctx.count_flush_nonce;
                             enqueue_count_anchors(&mut flush_queue, delta_ids);
-                            *flush_nonce.write() += 1;
+                            flush_nonce.bump();
                         }
                     }
                     if !is_stale() {
@@ -1265,9 +1266,9 @@ async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx
                             // gate would drop large deltas) instead of
                             // re-running the counts pipeline.
                             let mut flush_queue = ctx.pending_count_flush;
-                            let mut flush_nonce = ctx.count_flush_nonce;
+                            let flush_nonce = ctx.count_flush_nonce;
                             enqueue_count_anchors(&mut flush_queue, delta_ids);
-                            *flush_nonce.write() += 1;
+                            flush_nonce.bump();
                         }
                     }
                     if !is_stale() {
@@ -1397,9 +1398,9 @@ async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx
                             // gate would drop large deltas) instead of
                             // re-running the counts pipeline.
                             let mut flush_queue = ctx.pending_count_flush;
-                            let mut flush_nonce = ctx.count_flush_nonce;
+                            let flush_nonce = ctx.count_flush_nonce;
                             enqueue_count_anchors(&mut flush_queue, delta_ids);
-                            *flush_nonce.write() += 1;
+                            flush_nonce.bump();
                         }
                     }
                     if !is_stale() {
@@ -1528,9 +1529,9 @@ async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx
                             // gate would drop large deltas) instead of
                             // re-running the counts pipeline.
                             let mut flush_queue = ctx.pending_count_flush;
-                            let mut flush_nonce = ctx.count_flush_nonce;
+                            let flush_nonce = ctx.count_flush_nonce;
                             enqueue_count_anchors(&mut flush_queue, delta_ids);
-                            *flush_nonce.write() += 1;
+                            flush_nonce.bump();
                         }
                     }
                     if !is_stale() {
@@ -1613,7 +1614,7 @@ pub fn Home(list: String) -> Element {
     // DB and the live stream; the flush is enrichment.
     let mut pending_count_flush = use_signal(Vec::<EventId>::new);
     let mut count_flush_failures = use_signal(|| 0u32);
-    let mut count_flush_nonce = use_signal(|| 0u64);
+    let count_flush_nonce = use_stale_guard();
     let mut pagination_loading = use_signal(|| false);
     let interaction_counts = use_signal(HashMap::<String, InteractionCounts>::new);
     let mut interactions_loaded = use_signal(|| false);
@@ -1655,8 +1656,8 @@ pub fn Home(list: String) -> Element {
         use_signal(Vec::<subscription_manager::SpawnedSubscription>::new);
     let mut interaction_stream_handle: Signal<Option<InteractionStreamHandle>> =
         use_signal(|| None);
-    let mut stale = use_stale_guard();
-    let mut realtime_stale = use_stale_guard();
+    let stale = use_stale_guard();
+    let realtime_stale = use_stale_guard();
     // (refresh, feed type, signer available, relays applied, wake,
     // pubkey): the pubkey pins each epoch's identity — merge-paints and
     // the accept-time cache store must never cross accounts. Seeded with
@@ -1673,7 +1674,7 @@ pub fn Home(list: String) -> Element {
             auth_store::get_pubkey().unwrap_or_default(),
         )
     });
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     let mut relay_feed_sub_id: Signal<Option<nostr::message::SubscriptionId>> =
         use_signal(|| None);
     let mut relay_feed_ephemeral_urls = use_signal(Vec::<String>::new);
@@ -1718,7 +1719,7 @@ pub fn Home(list: String) -> Element {
 
     // Mute/block cache management
     let mut last_mute_pubkey: Signal<Option<String>> = use_signal(|| None);
-    let mut last_invalidate_token: Signal<u32> = use_signal(|| 0);
+    let mut last_invalidate_token = use_signal(|| 0);
     use_effect(move || {
         let is_authenticated = auth_store::AUTH_STATE.read().is_authenticated;
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -2023,7 +2024,7 @@ pub fn Home(list: String) -> Element {
             // The loading branch unmounts the sentinel: re-attach the
             // infinite-scroll observer to the node that mounts with the new
             // feed's data.
-            feed_reset_generation += 1;
+            feed_reset_generation.bump();
         }
         oldest_timestamp.set(None);
         backward_cursor.write().reset();
@@ -2517,7 +2518,7 @@ pub fn Home(list: String) -> Element {
                 "Contacts version changed ({}); re-keying realtime subscriptions",
                 contacts_version
             );
-            let mut rt_rekey_stale = realtime_stale;
+            let rt_rekey_stale = realtime_stale;
             let _ = rt_rekey_stale.bump();
             {
                 let guards: Vec<_> = realtime_guards.write().drain(..).collect();
@@ -3520,7 +3521,7 @@ pub fn Home(list: String) -> Element {
                     let count_ids: Vec<EventId> =
                         unique_items.iter().map(|item| item.event().id).collect();
                     enqueue_count_anchors(&mut pending_count_flush, count_ids);
-                    *count_flush_nonce.write() += 1;
+                    count_flush_nonce.bump();
                     if unique_items.len() < PROGRESSIVE_MIN_BATCH {
                         set_loaded_with_probe(&mut feed_state, feed_reset_generation,updated);
                         return;
@@ -3551,14 +3552,14 @@ pub fn Home(list: String) -> Element {
                     // Epoch captured before the head write: a feed switch /
                     // reset during the paint aborts the remaining chunks
                     // (same guard as the progressive-paint tail).
-                    let generation_at_write = *feed_reset_generation.read();
+                    let generation_at_write = feed_reset_generation.current();
                     let generation_signal = feed_reset_generation;
                     // Signals are Copy: hand the chunk task its own handle.
                     let mut fs = feed_state;
                     spawn(async move {
                         while !remaining.is_empty() {
                             crate::platform::timer::sleep_ms(0).await;
-                            if *generation_signal.read() != generation_at_write {
+                            if generation_signal.current() != generation_at_write {
                                 log::debug!("Chunked paint aborted: feed epoch changed");
                                 return;
                             }
@@ -3847,17 +3848,17 @@ pub fn Home(list: String) -> Element {
     // trailing debounce that keeps deferring while pages keep arriving
     // and flushes once scrolling pauses. Same pattern as the profile
     // queue drain in `routes/mod.rs`.
-    let flush_nonce = *count_flush_nonce.read();
+    let flush_nonce = count_flush_nonce.track();
     use_effect(use_reactive(
         &flush_nonce,
         move |nonce: u64| {
-            let mut nonce_signal = count_flush_nonce;
+            let nonce_signal = count_flush_nonce;
             let mut counts_signal = interaction_counts;
             let mut pending = pending_count_flush;
             let mut failures_signal = count_flush_failures;
             spawn(async move {
                 crate::platform::timer::sleep_ms(COUNT_FLUSH_DEBOUNCE_MS).await;
-                if *nonce_signal.read() != nonce {
+                if nonce_signal.current() != nonce {
                     // Superseded: a newer enqueue's spawn owns the flush.
                     return;
                 }
@@ -3937,12 +3938,12 @@ pub fn Home(list: String) -> Element {
                         crate::platform::timer::sleep_ms(backoff).await;
                         // A newer enqueue's spawn may own the flush now —
                         // only re-arm if this round is still current.
-                        if *nonce_signal.read() == nonce {
-                            *nonce_signal.write() += 1;
+                        if nonce_signal.current() == nonce {
+                            nonce_signal.bump();
                         }
                         return;
                     }
-                    *nonce_signal.write() += 1;
+                    nonce_signal.bump();
                 }
             });
         },
@@ -4010,7 +4011,7 @@ pub fn Home(list: String) -> Element {
                 }
             }
         }
-        *count_flush_nonce.write() += 1;
+        count_flush_nonce.bump();
         spawn(async move {
             scroll_restore::set_scroll_y(0.0).await;
         });
@@ -4026,14 +4027,14 @@ pub fn Home(list: String) -> Element {
             let feed_type_at_accept = feed_type.read().clone();
             let pubkey_at_accept = auth_store::get_pubkey().unwrap_or_default();
             let cache_key = cache_key_for_feed(&feed_type_at_accept, &pubkey_at_accept);
-            let generation_at_accept = *feed_reset_generation.read();
+            let generation_at_accept = feed_reset_generation.current();
             let store_fs = feed_state;
             let store_pending = pending_posts;
             let generation_signal = feed_reset_generation;
             let feed_type_signal = feed_type;
             spawn(async move {
                 crate::platform::timer::sleep_ms(1500).await;
-                if *generation_signal.read() != generation_at_accept
+                if generation_signal.current() != generation_at_accept
                     || *feed_type_signal.read() != feed_type_at_accept
                     || auth_store::get_pubkey().unwrap_or_default() != pubkey_at_accept
                 {
@@ -4082,13 +4083,13 @@ pub fn Home(list: String) -> Element {
         // Epoch captured before the first write: a feed switch / refresh
         // during the paint aborts the remaining chunks (same guard as the
         // pagination chunked paint).
-        let generation_at_write = *feed_reset_generation.read();
+        let generation_at_write = feed_reset_generation.current();
         let generation_signal = feed_reset_generation;
         let mut fs = feed_state;
         spawn(async move {
             while !remaining.is_empty() {
                 crate::platform::timer::sleep_ms(0).await;
-                if *generation_signal.read() != generation_at_write {
+                if generation_signal.current() != generation_at_write {
                     log::debug!("Accept-paint aborted: feed epoch changed");
                     return;
                 }

@@ -6,17 +6,21 @@ use crate::stores::nostr_client::CLIENT_INITIALIZED;
 use crate::utils::route_for_kind::content_label_for_kind;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[component]
 pub fn AddressViewer(address: String) -> Element {
     let mut state: Signal<AddressState> = use_signal(|| AddressState::Loading);
-    let retry_nonce: Signal<u32> = use_signal(|| 0u32);
+    let retry_nonce = use_stale_guard();
 
+    // Read tracked: a retry bumps the guard, which re-renders this component
+    // and so re-runs the effect below with the new stamp.
+    let retry = retry_nonce.track();
     use_effect(use_reactive(
         (
             &address,
             &*CLIENT_INITIALIZED.read(),
-            &*retry_nonce.read(),
+            &retry,
         ),
         move |(addr, client_initialized, _retry)| {
             if !client_initialized {
@@ -78,8 +82,8 @@ pub fn AddressViewer(address: String) -> Element {
             }
         },
         AddressState::Error(msg) => {
-            let mut retry_nonce_sig = retry_nonce;
-            let attempt = *retry_nonce.read();
+            let retry_nonce_sig = retry_nonce;
+            let attempt = retry_nonce.current();
             rsx! {
                 div { class: "min-h-screen flex items-center justify-center p-4",
                     div { class: "text-center max-w-md",
@@ -98,7 +102,7 @@ pub fn AddressViewer(address: String) -> Element {
                             button {
                                 class: "inline-flex items-center gap-2 px-6 py-3 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition",
                                 onclick: move |_| {
-                                    retry_nonce_sig += 1;
+                                    retry_nonce_sig.bump();
                                 },
                                 "aria-label": "Retry",
                                 title: "Retry resolving from relays",
@@ -278,11 +282,10 @@ pub fn AddressViewer(address: String) -> Element {
 #[component]
 fn LongFormResolver(naddr: String) -> Element {
     let mut resolved: Signal<Option<AddressState>> = use_signal(|| None);
-    let mut generation: Signal<u32> = use_signal(|| 0u32);
+    let generation = use_stale_guard();
 
     use_effect(use_reactive!(|naddr| {
-        let gen = generation.peek().wrapping_add(1);
-        generation.set(gen);
+        let gen = generation.bump();
         let naddr_str = naddr.clone();
         spawn(async move {
             let state = match crate::utils::nip19::parse_naddr(&naddr_str) {
@@ -314,7 +317,7 @@ fn LongFormResolver(naddr: String) -> Element {
                 }
                 Err(_) => AddressState::Article { naddr: naddr_str.clone() },
             };
-            if *generation.peek() == gen {
+            if generation.current() == gen {
                 resolved.set(Some(state));
             }
         });

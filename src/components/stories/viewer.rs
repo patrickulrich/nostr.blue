@@ -16,6 +16,7 @@ use crate::stores::stories_store::{receipts, seen, StoryGroup, STORIES_TICK};
 use crate::stores::ui::settings_store;
 use crate::utils::format::format_relative_time_or;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 const PHOTO_DURATION_MS: f64 = 5000.0;
 const TICK_MS: u32 = 50;
@@ -49,7 +50,7 @@ pub fn StoryViewer(
     let mut paused = use_signal(|| false);
     let mut hold_ms = use_signal(|| 0u64);
     // Invalidates in-flight photo timers when the story changes.
-    let mut generation = use_signal(|| 0u64);
+    let generation = use_stale_guard();
     // Re-runs the story effect to replay the very first story.
     let mut run = use_signal(|| 0u64);
     // Whether the current story's media may show and play: false only for
@@ -135,8 +136,7 @@ pub fn StoryViewer(
     use_effect(use_reactive(
         (&g_dep, &s_dep, &run_dep, &revealed_dep),
         move |(g, s, _run, _may_play): (usize, usize, u64, bool)| {
-            let this_generation = *generation.read() + 1;
-            generation.set(this_generation);
+            let this_generation = generation.bump();
             progress.set(0.0);
             // Read the current value, not the render-time dependency: the
             // reset effect above may have just changed it.
@@ -158,7 +158,7 @@ pub fn StoryViewer(
                     let mut elapsed = 0.0f64;
                     loop {
                         crate::platform::timer::sleep_ms(TICK_MS).await;
-                        if *generation.read() != this_generation {
+                        if generation.current() != this_generation {
                             break;
                         }
                         if *paused.read() {

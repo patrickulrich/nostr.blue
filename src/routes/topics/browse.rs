@@ -12,7 +12,7 @@ pub fn TopicsBrowse() -> Element {
     let mut search_query = use_signal(String::new);
     let mut loading = use_signal(|| true);
     let mut loading_new = use_signal(|| false);
-    let mut stale = use_stale_guard();
+    let stale = use_stale_guard();
 
     use_effect(move || {
         let client_initialized = *CLIENT_INITIALIZED.read();

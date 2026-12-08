@@ -9,6 +9,7 @@ use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
 use std::collections::HashSet;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// New issue page component
 #[component]
 pub fn CodeIssueNew(naddr: String) -> Element {
@@ -24,7 +25,7 @@ pub fn CodeIssueNew(naddr: String) -> Element {
     let nav = use_navigator();
     let naddr_for_effect = naddr.clone();
     let naddr_for_labels = naddr.clone();
-    let mut repo_gen = use_signal(|| 0u32);
+    let repo_gen = use_stale_guard();
     use_effect(move || {
         let n = naddr_for_effect.clone();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -34,18 +35,17 @@ pub fn CodeIssueNew(naddr: String) -> Element {
         if !auth_store::AUTH_STATE.read().is_authenticated {
             return;
         }
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
+        let gen = repo_gen.bump();
         repo_result.set(None);
         spawn(async move {
             let result = fetch_repository(&n).await;
-            if *repo_gen.peek() == gen {
+            if repo_gen.current() == gen {
                 repo_result.set(Some(result));
             }
         });
     });
     // Fetch existing labels from repo issues for suggestions
-    let mut labels_gen = use_signal(|| 0u32);
+    let labels_gen = use_stale_guard();
     use_effect(move || {
         let n = naddr_for_labels.clone();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -55,12 +55,11 @@ pub fn CodeIssueNew(naddr: String) -> Element {
         if !auth_store::AUTH_STATE.read().is_authenticated {
             return;
         }
-        let gen = labels_gen.peek().wrapping_add(1);
-        labels_gen.set(gen);
+        let gen = labels_gen.bump();
         existing_labels.set(vec![]);
         spawn(async move {
             if let Ok(issues) = fetch_repo_issues(&n).await {
-                if *labels_gen.peek() != gen {
+                if labels_gen.current() != gen {
                     return;
                 }
                 let mut labels: Vec<String> =

@@ -13,6 +13,7 @@ use dioxus_core::use_drop;
 use wasm_bindgen::prelude::*;
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[component]
 pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Element {
@@ -128,7 +129,7 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
         });
     }
 
-    let mut gen = use_signal(|| 0u32);
+    let gen = use_stale_guard();
     use_effect(use_reactive(
         (&naddr, &git_ref, &path),
         move |(naddr, git_ref, path)| {
@@ -136,15 +137,14 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
             if !client_initialized {
                 return;
             }
-            let current_gen = gen.peek().wrapping_add(1);
-            gen.set(current_gen);
+            let current_gen = gen.bump();
             spawn(async move {
                 loading.set(true);
                 error.set(None);
                 let repo = match fetch_repository(&naddr).await {
                     Ok(r) => r,
                     Err(e) => {
-                        if *gen.peek() != current_gen {
+                        if gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Repository not found: {}", e)));
@@ -152,13 +152,13 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                         return;
                     }
                 };
-                if *gen.peek() != current_gen {
+                if gen.current() != current_gen {
                     return;
                 }
                 repo_signal.set(Some(repo.clone()));
                 if !git_service::GitService::is_initialized() {
                     if let Err(e) = git_service::GitService::init().await {
-                        if *gen.peek() != current_gen {
+                        if gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Failed to initialize git: {}", e)));
@@ -166,28 +166,28 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                         return;
                     }
                 }
-                if *gen.peek() != current_gen {
+                if gen.current() != current_gen {
                     return;
                 }
                 match git_service().list_files(&repo, &path, Some(&git_ref)).await {
                     Ok(entries) => {
-                        if *gen.peek() != current_gen {
+                        if gen.current() != current_gen {
                             return;
                         }
                         files.set(entries);
                     }
                     Err(e) => {
-                        if *gen.peek() != current_gen {
+                        if gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Failed to load files: {}", e)));
                     }
                 }
-                if *gen.peek() != current_gen {
+                if gen.current() != current_gen {
                     return;
                 }
                 if let Ok(branch_list) = git_service().get_branches(&repo).await {
-                    if *gen.peek() != current_gen {
+                    if gen.current() != current_gen {
                         return;
                     }
                     branches.set(branch_list);

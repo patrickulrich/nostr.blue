@@ -10,6 +10,7 @@ use crate::stores::{nostr_client, publication_store};
 use crate::utils::pagination::{is_likely_future, safe_cursor_from_timestamps};
 use dioxus::prelude::*;
 use std::collections::HashSet;
+use crate::hooks::use_stale_guard::use_stale_guard;
 const PAGE_SIZE: usize = 24;
 /// View mode for the publications list
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -32,14 +33,14 @@ pub fn PublicationsHome() -> Element {
     let mut pagination_loading = use_signal(|| false);
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     // The sentinel renders in view-mode-specific branches gated on
     // `!searching`; toggling the view or search mode unmounts it while
     // `has_more` stays true. Bump the generation to re-attach the observer.
     use_effect(move || {
         let _ = *view_mode.read();
         let _ = *searching.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();

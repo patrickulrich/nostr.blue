@@ -20,7 +20,7 @@ pub fn use_mute_block_cache() -> (MuteBlockCache, MuteBlockCache, MuteBlockCache
     let mut cached_muted_words: Signal<Option<Rc<HashSet<String>>>> = use_signal(|| None);
     let mut last_fetch_error_at: Signal<Option<u64>> = use_signal(|| None);
     let mut last_pubkey: Signal<Option<String>> = use_signal(|| None);
-    let mut last_invalidate_token: Signal<u32> = use_signal(|| 0);
+    let mut last_invalidate_token = use_signal(|| 0u32);
     use_effect(move || {
         let is_authenticated = crate::stores::auth_store::is_authenticated();
         let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();

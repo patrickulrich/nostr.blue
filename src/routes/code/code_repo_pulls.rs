@@ -8,6 +8,7 @@ use crate::services::git_hosting::fetch_repo_prs;
 use crate::stores::nostr_client;
 use crate::utils::nip34::IssueStatus;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Repository pull requests page component
 #[component]
@@ -18,12 +19,11 @@ pub fn CodeRepoPulls(naddr: String) -> Element {
     let mut status_filter = use_signal(|| StatusFilter::Open);
     let mut search_query = use_signal(String::new);
     let mut selected_labels = use_signal(Vec::<String>::new);
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
 
     use_effect(use_reactive(&naddr, move |naddr| {
         error.set(None);
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
+        let gen = request_gen.bump();
         all_prs.set(vec![]);
         selected_labels.set(Vec::new());
         status_filter.set(StatusFilter::Open);
@@ -36,7 +36,7 @@ pub fn CodeRepoPulls(naddr: String) -> Element {
         loading.set(true);
         spawn(async move {
             let result = fetch_repo_prs(&naddr).await;
-            if *request_gen.peek() != gen {
+            if request_gen.current() != gen {
                 return;
             }
             match result {

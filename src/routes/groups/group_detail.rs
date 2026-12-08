@@ -17,6 +17,7 @@ use crate::stores::social::group_store::{
     KIND_GROUP_NOTE, KIND_GROUP_NOTE_REPLY, KIND_ZAP_RECEIPT,
 };
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[component]
 pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
@@ -37,13 +38,13 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
     let invite_code = use_signal(String::new);
     let show_invite_field = use_signal(|| false);
     let mut has_more = use_signal(|| true);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     // The chat sentinel lives in the Chat tab; switching tabs unmounts it while
     // `has_more` stays true. Bump the generation on every tab change so the
     // infinite-scroll observer re-attaches to the sentinel that re-mounts.
     use_effect(move || {
         let _ = *active_tab.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
     let mut pagination_loading = use_signal(|| false);
     let mut oldest_timestamp = use_signal(|| None::<u64>);

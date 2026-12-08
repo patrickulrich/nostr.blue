@@ -1,0 +1,7 @@
+use dioxus::prelude::*;
+
+pub fn Example() -> Element {
+    let mut request_gen = use_signal(|| 0u32);
+    let _ = request_gen;
+    rsx! {}
+}

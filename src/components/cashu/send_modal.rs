@@ -6,6 +6,7 @@ use dioxus_core::use_drop;
 use nostr::key::PublicKey;
 use std::cell::Cell;
 use std::rc::Rc;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[component]
 pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
     let mut amount = use_signal(String::new);
@@ -20,9 +21,9 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
     let mut lock_duration = use_signal(|| 1u64);
     let mut estimated_fee = use_signal(|| Option::<u64>::None);
     let mut is_estimating_fee = use_signal(|| false);
-    let mut fee_request_id = use_signal(|| 0u32);
+    let fee_request_id = use_stale_guard();
     let mut token_claimed = use_signal(|| Option::<bool>::None);
-    let mut watcher_request_id = use_signal(|| 0u32);
+    let watcher_request_id = use_stale_guard();
     let is_mounted = use_hook(|| Rc::new(Cell::new(true)));
     let is_mounted_cleanup = is_mounted.clone();
     use_drop(move || {
@@ -50,8 +51,7 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
             Ok(a) if a > 0 => a,
             _ => {
                 // Invalidate in-flight requests and clear loading state
-                let next_id = fee_request_id.peek().wrapping_add(1);
-                fee_request_id.set(next_id);
+                fee_request_id.bump();
                 is_estimating_fee.set(false);
                 estimated_fee.set(None);
                 return;
@@ -59,25 +59,23 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
         };
         if mint.is_empty() {
             // Invalidate in-flight requests and clear loading state
-            let next_id = fee_request_id.peek().wrapping_add(1);
-            fee_request_id.set(next_id);
+            fee_request_id.bump();
             is_estimating_fee.set(false);
             estimated_fee.set(None);
             return;
         }
-        let current_id = fee_request_id.peek().wrapping_add(1);
-        fee_request_id.set(current_id);
+        let current_id = fee_request_id.bump();
         is_estimating_fee.set(true);
         spawn(async move {
             match cashu::estimate_send_fee(mint, amount_sats).await {
                 Ok(fee) => {
-                    if *fee_request_id.read() == current_id {
+                    if fee_request_id.current() == current_id {
                         estimated_fee.set(Some(fee));
                         is_estimating_fee.set(false);
                     }
                 }
                 Err(e) => {
-                    if *fee_request_id.read() == current_id {
+                    if fee_request_id.current() == current_id {
                         log::debug!("Fee estimation failed: {}", e);
                         estimated_fee.set(None);
                         is_estimating_fee.set(false);
@@ -146,8 +144,7 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                         match cashu::extract_y_values_from_token(&token_string) {
                             Ok(y_values) if !y_values.is_empty() => {
                                 // Invalidate any previous watcher and start new one
-                                let current_watcher_id = watcher_request_id.peek().wrapping_add(1);
-                                watcher_request_id.set(current_watcher_id);
+                                let current_watcher_id = watcher_request_id.bump();
                                 token_claimed.set(Some(false));
                                 cashu::watch_sent_token_claims(
                                     mint_for_watch,
@@ -155,7 +152,7 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                                     move || {
                                         // Only update if this watcher is still the active one
                                         if is_mounted_for_watch.get()
-                                            && *watcher_request_id.read() == current_watcher_id
+                                            && watcher_request_id.current() == current_watcher_id
                                         {
                                             token_claimed.set(Some(true));
                                         }
@@ -165,8 +162,7 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                             _ => {
                                 // No tracking available - don't show status badge
                                 // Also invalidate any pending watchers
-                                let next_id = watcher_request_id.peek().wrapping_add(1);
-                                watcher_request_id.set(next_id);
+                                watcher_request_id.bump();
                                 token_claimed.set(None);
                             }
                         }

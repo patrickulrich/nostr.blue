@@ -29,6 +29,7 @@ use std::time::Duration;
 
 use crate::routes::profile::loader::{load_tab_events_db, load_tab_events, prefetch_author_metadata, build_tab_filter, process_tab_events, load_likes_relays};
 use crate::routes::profile::types::{TabData, default_tab_data_map, dedupe_articles_by_address, get_display_name, get_username, get_avatar_initial, strip_https, get_empty_state_message, get_empty_state_icon, format_timestamp};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Resolved originals for e-tag-only NIP-18 reposts (empty `content`; the
 /// `e` tag is the authoritative reference) on the visited profile — filled
@@ -160,16 +161,16 @@ pub fn ProfileViewer(pubkey: String) -> Element {
     let mut pinned_events = use_signal(Vec::<NostrEvent>::new);
     let mut pinned_loading = use_signal(|| true);
     let mut user_write_relays = use_signal(Vec::<String>::new);
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
     let mut current_pubkey = use_signal(|| pubkey.clone());
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     // The events sentinel unmounts when the pubkey resets (tab_data cleared,
     // current_tab_has_more forced true) and when switching to a not-yet-loaded
     // tab empties the current list. Bump the generation so the observer
     // re-attaches to the sentinel that mounts with the new data.
     use_effect(move || {
         let _ = *active_tab.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     let pubkey_for_button = pubkey.clone();
@@ -187,8 +188,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         .and_then(|user_pk| parsed_pubkey.map(|profile_pk| user_pk == profile_pk))
         .unwrap_or(false);
     use_effect(use_reactive(&pubkey, move |_new_pubkey| {
-        let current_id = request_id.peek().wrapping_add(1);
-        request_id.set(current_id);
+        request_id.bump();
         current_pubkey.set(_new_pubkey.clone());
         profile_data.set(None);
         loading.set(true);
@@ -200,7 +200,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         REPOST_ORIGINALS.write().clear();
         loading_events.set(false);
         current_tab_has_more.set(true);
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
         is_following.set(false);
         follows_you.set(false);
         following_count.set(0);
@@ -256,12 +256,12 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                 return;
             }
             pinned_loading.set(true);
-            let current_id = *request_id.peek();
+            let current_id = request_id.current();
             let rid = request_id;
             spawn(async move {
                 match pinned_notes::fetch_pinned_notes_for_user(&pubkey_str).await {
                     Ok((pin_ids, events)) => {
-                        if *rid.peek() != current_id {
+                        if rid.current() != current_id {
                             return;
                         }
                         let mut sorted_events = Vec::new();
@@ -273,14 +273,14 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         pinned_events.set(sorted_events);
                     }
                     Err(e) => {
-                        if *rid.peek() != current_id {
+                        if rid.current() != current_id {
                             return;
                         }
                         log::warn!("Failed to fetch pinned notes: {}", e);
                         pinned_events.set(Vec::new());
                     }
                 }
-                if *rid.peek() == current_id {
+                if rid.current() == current_id {
                     pinned_loading.set(false);
                 }
             });
@@ -302,10 +302,10 @@ pub fn ProfileViewer(pubkey: String) -> Element {
             if auth_store::is_authenticated() && !has_signer {
                 return;
             }
-            let current_id = *request_id.peek();
+            let current_id = request_id.current();
             let rid = request_id;
             spawn(async move {
-                if *rid.peek() != current_id {
+                if rid.current() != current_id {
                     return;
                 }
                 loading.set(true);
@@ -326,7 +326,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         return;
                     }
                 };
-                if *rid.peek() != current_id {
+                if rid.current() != current_id {
                     return;
                 }
                 let hex_pubkey = public_key.to_hex();
@@ -336,7 +336,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                 // than 24h, race indexers/outbox in the background and
                 // replace only on a strictly-newer result.
                 if let Some(cached) = profiles::get_cached_profile(&hex_pubkey) {
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         return;
                     }
                     log::debug!("Loaded profile metadata from LRU cache");
@@ -368,7 +368,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                             crate::stores::relay::coverage::RelayPurpose::Write,
                         )
                         .await;
-                        if *rid_bg.peek() == cid_bg && !write_relays.is_empty() {
+                        if rid_bg.current() == cid_bg && !write_relays.is_empty() {
                             user_write_relays.set(write_relays);
                         }
                     });
@@ -381,7 +381,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                             match race_profile_metadata(&hex_rv).await {
                                 Ok(Some((metadata, created_at)))
                                     if created_at > displayed_created_at
-                                        && *rid_rv.peek() == cid_rv =>
+                                        && rid_rv.current() == cid_rv =>
                                 {
                                     log::info!(
                                         "Profile {} revalidated: newer kind 0 (created_at {} > {})",
@@ -416,7 +416,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     .kind(Kind::Metadata)
                     .limit(1);
                 if let Ok(db_events) = client.database().query(db_filter).await {
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         return;
                     }
                     // `Events` iterates newest-first.
@@ -451,7 +451,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                         crate::stores::relay::coverage::RelayPurpose::Write,
                                     )
                                     .await;
-                                if *rid_bg.peek() == cid_bg && !write_relays.is_empty() {
+                                if rid_bg.current() == cid_bg && !write_relays.is_empty() {
                                     user_write_relays.set(write_relays);
                                 }
                             });
@@ -469,7 +469,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                     match race_profile_metadata(&hex_rv).await {
                                         Ok(Some((metadata, created_at)))
                                             if created_at > event_created_at
-                                                && *rid_rv.peek() == cid_rv =>
+                                                && rid_rv.current() == cid_rv =>
                                         {
                                             log::info!(
                                                 "Profile {} revalidated: newer kind 0 (created_at {} > {})",
@@ -499,7 +499,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     }
                 }
 
-                if *rid.peek() != current_id {
+                if rid.current() != current_id {
                     return;
                 }
 
@@ -519,7 +519,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                             crate::stores::relay::coverage::RelayPurpose::Write,
                         )
                         .await;
-                        if *rid_bg.peek() == cid_bg && !write_relays.is_empty() {
+                        if rid_bg.current() == cid_bg && !write_relays.is_empty() {
                             uwr.set(write_relays);
                         }
                     });
@@ -533,7 +533,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                 // to the remaining future.
                 let metadata_result = race_profile_metadata(&hex_pubkey).await;
 
-                if *rid.peek() != current_id {
+                if rid.current() != current_id {
                     return;
                 }
                 match metadata_result {
@@ -556,7 +556,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         profile_data.set(Some(nostr::nips::nip01::Metadata::new()));
                     }
                 }
-                if *rid.peek() == current_id {
+                if rid.current() == current_id {
                     loading.set(false);
                 }
             });
@@ -591,15 +591,15 @@ pub fn ProfileViewer(pubkey: String) -> Element {
             loading_events.set(true);
             let pubkey_for_relay = pubkey_str.clone();
             let tab_for_relay = tab.clone();
-            let current_id = *request_id.peek();
+            let current_id = request_id.current();
             let rid = request_id;
             spawn(async move {
-                if *rid.peek() != current_id {
+                if rid.current() != current_id {
                     return;
                 }
                 match load_tab_events_db(&pubkey_str, &tab, None).await {
                     Ok(db_outcome) => {
-                        if *rid.peek() != current_id {
+                        if rid.current() != current_id {
                             return;
                         }
                         // The loader's true page floor — no gap heuristic: a
@@ -642,11 +642,11 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         log::warn!("DB phase failed: {}, will try relays", e);
                     }
                 }
-                if *rid.peek() != current_id {
+                if rid.current() != current_id {
                     return;
                 }
                 spawn(async move {
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         loading_events.set(false);
                         return;
                     }
@@ -658,7 +658,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         "profile_tab_events",
                     )
                     .await;
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         loading_events.set(false);
                         return;
                     }
@@ -697,7 +697,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                 Duration::from_secs(5),
                             )
                             .await;
-                            if *rid.peek() != current_id {
+                            if rid.current() != current_id {
                                 loading_events.set(false);
                                 return;
                             }
@@ -708,7 +708,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     if matches!(tab_for_relay, ProfileTab::Likes) {
                         match load_likes_relays(public_key_for_relay, None).await {
                             Ok(relay_outcome) => {
-                                if *rid.peek() != current_id {
+                                if rid.current() != current_id {
                                     loading_events.set(false);
                                     return;
                                 }
@@ -739,7 +739,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                             }
                             Err(e) => log::warn!("Likes relay phase failed: {}", e),
                         }
-                        if *rid.peek() == current_id {
+                        if rid.current() == current_id {
                             loading_events.set(false);
                         }
                         return;
@@ -747,7 +747,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     if matches!(tab_for_relay, ProfileTab::Zaps(_)) {
                         match load_tab_events(&pubkey_for_relay, &tab_for_relay, None).await {
                             Ok(outcome) => {
-                                if *rid.peek() != current_id {
+                                if rid.current() != current_id {
                                     loading_events.set(false);
                                     return;
                                 }
@@ -792,7 +792,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                             }
                             Err(e) => log::warn!("Zaps relay phase failed: {}", e),
                         }
-                        if *rid.peek() == current_id {
+                        if rid.current() == current_id {
                             loading_events.set(false);
                         }
                         return;
@@ -824,7 +824,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                             let collector = collector.clone();
                             let all_streamed = all_streamed.clone();
                             move |event| {
-                                if *rid_stream.peek() != cid_stream {
+                                if rid_stream.current() != cid_stream {
                                     return;
                                 }
                                 if is_likely_future(event.created_at) {
@@ -836,7 +836,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                     let tfr = tfr_stream.clone();
                                     let mut pc = pc_stream;
                                     move |batch| {
-                                        if *rid_stream.peek() != cid_stream {
+                                        if rid_stream.current() != cid_stream {
                                             return;
                                         }
                                         spawn_profile_repost_hydration(&batch);
@@ -901,7 +901,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         log::warn!("Profile tab stream error for {:?}: {}", tab_for_relay, e);
                     }
 
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         loading_events.set(false);
                         return;
                     }
@@ -989,7 +989,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         });
                     }
 
-                    if *rid.peek() == current_id {
+                    if rid.current() == current_id {
                         loading_events.set(false);
                     }
                 });
@@ -1003,7 +1003,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         }
         let is_authenticated = auth_store::is_authenticated();
         let my_pubkey = auth_store::get_pubkey();
-        let current_id = *request_id.peek();
+        let current_id = request_id.current();
         let rid = request_id;
         let hex_pubkey = match crate::utils::nip19_urls::parse_profile_id(&pubkey_str) {
             Some(pk) => pk.to_hex(),
@@ -1015,14 +1015,14 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         spawn(async move {
             if is_authenticated {
                 if let Ok(following) = nostr_client::is_following(hex_for_following).await {
-                    if *rid.peek() != current_id { return; }
+                    if rid.current() != current_id { return; }
                     is_following.set(following);
                 }
             }
         });
         spawn(async move {
             if let Ok(contacts) = nostr_client::fetch_contacts(hex_pubkey).await {
-                if *rid.peek() != current_id { return; }
+                if rid.current() != current_id { return; }
                 following_count.set(contacts.len());
                 if is_authenticated {
                     if let Some(ref my_pk) = my_pubkey {
@@ -1035,7 +1035,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         });
         spawn(async move {
             if let Ok(stats) = profile_stats::fetch_profile_stats(&hex_for_stats).await {
-                if *rid.peek() != current_id { return; }
+                if rid.current() != current_id { return; }
                 if let Some(count) = stats.followers_pubkey_count {
                     followers_count.set(count as usize);
                 }
@@ -1148,13 +1148,13 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         }
         let pubkey_str = current_pubkey.read().clone();
         let mut post_count_clone = post_count;
-        let current_id = *request_id.peek();
+        let current_id = request_id.current();
         let rid = request_id;
         loading_events.set(true);
         spawn(async move {
             match load_tab_events(&pubkey_str, &tab, until).await {
                 Ok(outcome) => {
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         return;
                     }
                     let mut data_map = tab_data.read().clone();
@@ -1211,7 +1211,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     });
                 }
                 Err(e) => {
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         return;
                     }
                     log::error!("Failed to load more events: {}", e);
@@ -1223,7 +1223,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     tab_data.set(data_map);
                 }
             }
-            if *rid.peek() == current_id {
+            if rid.current() == current_id {
                 loading_events.set(false);
             }
         });

@@ -7,6 +7,7 @@ use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip84::{self, Highlight};
 use dioxus::prelude::*;
 use nostr::key::PublicKey;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum FeedType {
     Following,
@@ -31,9 +32,9 @@ pub fn Highlights() -> Element {
     let mut show_dropdown = use_signal(|| false);
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
     let mut fallback_in_progress = use_signal(|| false);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     use_effect(move || {
         let _ = refresh_trigger.read();
         let current_feed_type = *feed_type.read();
@@ -50,17 +51,16 @@ pub fn Highlights() -> Element {
         // The error/empty branches replace the list (unmounting the sentinel)
         // while `has_more` stays true. Bump the generation so a refresh or
         // feed-type switch re-attaches the observer to the re-mounted sentinel.
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
         oldest_timestamp.set(None);
         has_more.set(true);
-        let current_id = *request_id.peek() + 1;
-        request_id.set(current_id);
+        let current_id = request_id.bump();
         spawn(async move {
             let result = match current_feed_type {
                 FeedType::Following => load_following_highlights(None).await,
                 FeedType::Global => load_global_highlights(None).await.map(|h| (h, false)),
             };
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!("Discarding stale highlights result");
                 return;
             }
@@ -91,8 +91,7 @@ pub fn Highlights() -> Element {
         let until = *oldest_timestamp.read();
         let current_feed_type = *feed_type.read();
         loading.set(true);
-        let current_id = *request_id.peek() + 1;
-        request_id.set(current_id);
+        let current_id = request_id.bump();
         spawn(async move {
             let result = match current_feed_type {
                 FeedType::Following => match load_following_highlights(until).await {
@@ -110,7 +109,7 @@ pub fn Highlights() -> Element {
                 },
                 FeedType::Global => load_global_highlights(until).await,
             };
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!("Discarding stale load_more highlights result");
                 return;
             }

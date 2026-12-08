@@ -18,6 +18,7 @@ use crate::utils::truncate_pubkey;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
 use dioxus_core::Task;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Right-side sliding panel for viewing board details
 /// Opens over the current page, can be closed to return
 #[component]
@@ -33,7 +34,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
     let mut pins = use_signal(Vec::<Pin>::new);
     let mut pins_loading = use_signal(|| true);
     let mut pins_error = use_signal(|| None::<String>);
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
     let retry_trigger = use_signal(|| 0u32);
     let author_metadata = use_author_metadata(author_pubkey.clone());
     let mut show_zap_modal = use_signal(|| false);
@@ -61,8 +62,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
             pins.set(Vec::new());
             pins_loading.set(true);
             pins_error.set(None);
-            let next = request_id.peek().wrapping_add(1);
-            request_id.set(if next == 0 { 1 } else { next });
+            request_id.bump();
         }
     });
     // Hoist AUTH_STATE read to component top - computed once per render
@@ -97,7 +97,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
     let is_collaborative = board.collaborative;
     let owner_pubkey_for_pins = board.pubkey.clone();
     let show_signal = show;
-    let mut request_id_mut = request_id;
+    let request_id_mut = request_id;
     let mut retry_trigger_mut = retry_trigger;
     let mut pins_task_mut = pins_task;
     use_effect(use_reactive!(|(
@@ -117,11 +117,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
         }
         let a_tag = board_a_tag.clone();
         let owner_pk = owner_pubkey_for_pins.clone();
-        let current_request = request_id_mut.with_mut(|request_id| {
-            let next = request_id.wrapping_add(1);
-            *request_id = if next == 0 { 1 } else { next };
-            *request_id
-        });
+        let current_request = request_id_mut.bump();
         pins_loading.set(true);
         pins_error.set(None);
         let task = spawn(async move {
@@ -131,7 +127,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
                 fetch_pins_for_board_filtered(&a_tag, Some(&owner_pk), None).await
             };
             // Use .peek() in async callback - doesn't subscribe (Dioxus pattern)
-            let current = *request_id_mut.peek();
+            let current = request_id_mut.current();
             if current != current_request {
                 return;
             }

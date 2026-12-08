@@ -19,6 +19,7 @@ use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::profiles::{fetch_profiles_batch, get_cached_profile};
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommunityTab {
@@ -41,13 +42,13 @@ pub fn CommunityViewer(naddr: String) -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut active_tab = use_signal(|| CommunityTab::Posts);
     let mut has_more = use_signal(|| true);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     // The posts sentinel lives in the Posts tab arm; switching to Pending/About
     // unmounts it while `has_more` stays true. Bump the generation to
     // re-attach the observer when the Posts tab re-renders.
     use_effect(move || {
         let _ = *active_tab.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
     let mut refresh_trigger = use_signal(|| 0u32);
     let mut interaction_counts = use_signal(HashMap::<String, InteractionCounts>::new);

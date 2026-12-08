@@ -10,6 +10,7 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, Filter, Kind, PublicKey, Timestamp};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum FeedType {
     Following,
@@ -33,10 +34,10 @@ pub fn Articles() -> Element {
     let mut show_dropdown = use_signal(|| false);
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
     let mut last_loaded_trigger = use_signal(|| (0u32, FeedType::Following));
     let mut optimistic_articles = use_signal(Vec::<Event>::new);
-    let mut articles_reset_generation = use_signal(|| 0u64);
+    let articles_reset_generation = use_stale_guard();
     use_effect(move || {
         let refresh = *refresh_trigger.read();
         let current_feed_type = *feed_type.read();
@@ -63,15 +64,14 @@ pub fn Articles() -> Element {
             return;
         }
         last_loaded_trigger.set((refresh, current_feed_type));
-        let current_id = *request_id.peek() + 1;
-        request_id.set(current_id);
+        let current_id = request_id.bump();
         // Intentional reload: reset pagination state. The generation bump
         // re-attaches the infinite-scroll observer (the loading branch may
         // unmount the sentinel — see `use_infinite_scroll_with_generation`).
         // `loading` is released here: an in-flight page from the previous
         // feed is invalidated by `request_id` and must not clear the flag
         // itself (mirrors the kind-1 home feed's stale-token discipline).
-        articles_reset_generation += 1;
+        articles_reset_generation.bump();
         loading.set(false);
         if !has_data {
             loading.set(true);
@@ -80,7 +80,7 @@ pub fn Articles() -> Element {
         oldest_timestamp.set(None);
         has_more.set(true);
         spawn(async move {
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!("Discarding stale articles feed request {}", current_id);
                 return;
             }
@@ -95,7 +95,7 @@ pub fn Articles() -> Element {
             let cached_items = feed_cache::load_cached_feed(&cache_key, 100)
                 .await
                 .unwrap_or_default();
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!("Discarding stale articles request after cache load");
                 return;
             }
@@ -117,7 +117,7 @@ pub fn Articles() -> Element {
                 FeedType::Following => load_following_articles(None).await,
                 FeedType::Global => load_articles(None).await.map(|e| (e, false)),
             };
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!("Discarding stale articles request after network load");
                 return;
             }
@@ -180,7 +180,7 @@ pub fn Articles() -> Element {
         // this page is in flight, the result belongs to the previous feed
         // and must be discarded WITHOUT touching any signal (the reset
         // block owns `loading` and the list).
-        let current_id = *request_id.peek();
+        let current_id = request_id.current();
         loading.set(true);
         spawn(async move {
             let result = match current_feed_type {
@@ -199,7 +199,7 @@ pub fn Articles() -> Element {
                 },
                 FeedType::Global => load_articles(until).await,
             };
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!(
                     "Discarding stale articles page (request {} superseded)",
                     current_id

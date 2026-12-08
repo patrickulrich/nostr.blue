@@ -7,6 +7,7 @@ use crate::services::git_hosting::{fetch_repository, publish_patch_by_naddr};
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Validate a git branch name per git-check-ref-format rules.
 /// Rejects `HEAD`, leading `-`, and other invalid ref characters.
 fn is_valid_git_refname(name: &str) -> bool {
@@ -134,19 +135,18 @@ pub fn CodePullNew(naddr: String) -> Element {
     let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
     let nav = use_navigator();
     let naddr_for_effect = naddr.clone();
-    let mut repo_gen = use_signal(|| 0u32);
+    let repo_gen = use_stale_guard();
     use_effect(move || {
         let n = naddr_for_effect.clone();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
+        let gen = repo_gen.bump();
         repo_result.set(None);
         spawn(async move {
             let result = fetch_repository(&n).await;
-            if *repo_gen.peek() == gen {
+            if repo_gen.current() == gen {
                 repo_result.set(Some(result));
             }
         });

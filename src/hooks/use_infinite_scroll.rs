@@ -5,6 +5,8 @@ use dioxus_core::{use_drop, Task};
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_stale_guard::StaleGuard;
 /// Infinite scroll hook that automatically triggers loading when sentinel element enters viewport
 ///
 /// Returns a unique ID that should be assigned to a sentinel element at the bottom of your scrollable content.
@@ -32,7 +34,7 @@ where
 {
     // A private, never-bumped generation signal: behavior is identical to the
     // pre-generation hook (observer attaches once per has_more cycle).
-    let list_generation = use_signal(|| 0u64);
+    let list_generation = use_stale_guard();
     use_infinite_scroll_with_generation(callback, has_more, loading, list_generation)
 }
 
@@ -58,7 +60,7 @@ pub fn use_infinite_scroll_with_generation<F>(
     callback: F,
     has_more: Signal<bool>,
     loading: Signal<bool>,
-    #[cfg_attr(not(feature = "web"), allow(unused_variables))] list_generation: Signal<u64>,
+    #[cfg_attr(not(feature = "web"), allow(unused_variables))] list_generation: StaleGuard,
 ) -> String
 where
     F: FnMut() + 'static,
@@ -130,7 +132,7 @@ where
             use wasm_bindgen::prelude::*;
             use wasm_bindgen::JsCast;
             let has_more_value = *has_more.read();
-            let generation = *list_generation.read();
+            let generation = list_generation.track();
             let generation_changed = generation != setup_last_generation.get();
             setup_last_generation.set(generation);
             if generation_changed && has_more_value && *observer_setup_done.peek() {
@@ -302,7 +304,7 @@ where
         use_effect(move || {
             let is_loading = *loading.read();
             let has_more_items = *has_more.read();
-            let generation = *list_generation.read();
+            let generation = list_generation.track();
             if generation != settle_last_generation.get() {
                 settle_last_generation.set(generation);
                 auto_load_budget.set(AUTO_LOAD_BUDGET);
@@ -376,13 +378,13 @@ where
     // eval API works in both webviews, so one branch covers both platforms.
     #[cfg(not(feature = "web"))]
     {
-        let mut polling_generation = use_signal(|| 0u64);
+        let polling_generation = use_stale_guard();
         let mut polling_task: Signal<Option<Task>> = use_signal(|| None);
 
         use_effect(move || {
             let has_more_value = *has_more.read();
 
-            polling_generation.with_mut(|generation| *generation = generation.wrapping_add(1));
+            polling_generation.bump();
             if let Some(task) = polling_task.write().take() {
                 task.cancel();
             }
@@ -392,7 +394,7 @@ where
                 return;
             }
 
-            let generation = *polling_generation.peek();
+            let generation = polling_generation.current();
             let id = id_for_effect.clone();
             let mut trigger_clone = trigger;
             let mut last_check_for_polling = last_check;
@@ -405,7 +407,7 @@ where
                 );
 
                 loop {
-                    if *polling_generation_for_task.peek() != generation {
+                    if polling_generation_for_task.current() != generation {
                         log::debug!(
                             "[InfiniteScroll] Stopping stale polling task for sentinel {}",
                             id
@@ -458,7 +460,7 @@ where
         });
 
         use_drop(move || {
-            polling_generation.with_mut(|generation| *generation = generation.wrapping_add(1));
+            polling_generation.bump();
             if let Some(task) = polling_task.write().take() {
                 task.cancel();
             }

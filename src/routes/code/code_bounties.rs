@@ -10,6 +10,7 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use std::collections::HashMap;
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
@@ -111,30 +112,29 @@ pub fn CodeBounties() -> Element {
     let mut search_query = use_signal(String::new);
 
     // Fetch all bounties
-    let mut gen = use_signal(|| 0u32);
+    let gen = use_stale_guard();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let current_gen = gen.peek().wrapping_add(1);
-        gen.set(current_gen);
+        let current_gen = gen.bump();
         error.set(None);
         loading.set(true);
         spawn(async move {
             match fetch_all_bounties().await {
                 Ok(b) => {
-                    if *gen.peek() == current_gen {
+                    if gen.current() == current_gen {
                         bounties.set(b);
                     }
                 }
                 Err(e) => {
-                    if *gen.peek() == current_gen {
+                    if gen.current() == current_gen {
                         error.set(Some(e));
                     }
                 }
             }
-            if *gen.peek() == current_gen {
+            if gen.current() == current_gen {
                 loading.set(false);
             }
         });

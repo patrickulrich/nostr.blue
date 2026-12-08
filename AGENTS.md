@@ -233,6 +233,7 @@ src/
 │   ├── use_reaction.rs   # NIP-25 reactions with optimistic updates
 │   ├── use_relay_subscription.rs  # Generic relay subscription with cleanup
 │   ├── use_nostr_resource.rs  # Generic resource fetcher (loading/error state)
+│   ├── use_stale_guard.rs  # Request stamps for dropping superseded answers
 │   ├── use_global_interaction.rs  # Global interaction count batching
 │   ├── use_mute_block_cache.rs  # Mute/block cache with auto-invalidation
 │   ├── use_unsaved_changes.rs  # Form dirty tracking with beforeunload
@@ -345,7 +346,7 @@ The same is true of the raw web-platform APIs, each of which has one owner in `s
 
 The platform layer's own use of what it wraps carries an inline allow and its reason, as do the panic hooks (`main.rs`, `platform/spawn.rs`: a hook must not depend on the layer that may have panicked), `platform/logging.rs` (one key read before the log facade exists) and the one callback-style timer in `utils/timed_serializer.rs`. Still open: `web_sys::Clipboard::write_text` — seven raw copy sites, which leave with the shared CopyButton.
 
-Rules about *where* code may live, which neither the compiler nor clippy can express, are source-scanning tests in `tests/source_hygiene.rs`. Each runs two ways — against `src/`, where what it flags must equal an explicit allowlist, and against a fixture tree that must fail: a `use_drop` body may not call a scope-bound `spawn`; `src/platform/` may not import upward (`crate::hooks`, `crate::routes`, `crate::components`, `crate::stores`) and takes from `crate::utils` only the lateral leaves the test lists; zap receipts are matched only in `nip57_verify` and the aggregation service; `dangerous_inner_html` only in the reviewed files; object URLs only in `platform::download`; a constructed `document::eval` script only in files that route values through `js_string_literal` or `serde_json`. Run `cargo test --test source_hygiene` when you touch any of these; a new legitimate site is an allowlist edit, made on purpose.
+Rules about *where* code may live, which neither the compiler nor clippy can express, are source-scanning tests in `tests/source_hygiene.rs`. Each runs two ways — against `src/`, where what it flags must equal an explicit allowlist, and against a fixture tree that must fail: a `use_drop` body may not call a scope-bound `spawn`; `src/platform/` may not import upward (`crate::hooks`, `crate::routes`, `crate::components`, `crate::stores`) and takes from `crate::utils` only the lateral leaves the test lists; zap receipts are matched only in `nip57_verify` and the aggregation service; `dangerous_inner_html` only in the reviewed files; object URLs only in `platform::download`; a constructed `document::eval` script only in files that route values through `js_string_literal` or `serde_json`; a stale guard only through `use_stale_guard`. Run `cargo test --test source_hygiene` when you touch any of these; a new legitimate site is an allowlist edit, made on purpose.
 
 Results from facade fetches are already deduplicated (SDK `BTreeSet` semantics + pool-level dedup) and re-validated client-side against the originating filter (`Filter::match_event`) — don't re-dedup at call sites.
 
@@ -392,6 +393,22 @@ Custom hooks in `src/hooks/` wrap reactive state with loading/error handling:
 let resource = use_nostr_resource(|| fetch_my_data(id));
 // resource.state() -> NostrResourceState<T> (Initializing, AuthRequired, Loading, Loaded, Error)
 ```
+
+When an answer can arrive after its question was superseded — a route that refetches when its parameter changes, a modal that loads on open, a debounced search — take a stamp from `use_stale_guard()` and drop the answer if it has gone stale:
+
+```rust
+let stale = use_stale_guard();
+use_effect(use_reactive(&id, move |id| {
+    let stamp = stale.bump();
+    spawn(async move {
+        let data = load(id).await;
+        if stale.is_stale(stamp) { return; }
+        loaded.set(data);
+    });
+}));
+```
+
+`current()` is the untracked read, for a task that compares; `track()` subscribes the reading scope — use it where the read is meant to be a dependency (an effect or resource that should re-run on a bump, or a component body feeding `use_reactive`). Do not declare a counter signal of your own for this (`request_gen`, `fetch_generation`, `load_version`…). The hygiene test `a_stale_guard_is_use_stale_guard` fails on a zero-initialised signal named like a stamp, and lists by name the few counters that legitimately stay signals — each a change trigger or the memory of a value from elsewhere, never a stamp.
 
 ### Publish Queue
 

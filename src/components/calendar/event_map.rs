@@ -10,6 +10,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 static EVENT_MAP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -63,7 +64,7 @@ pub fn EventMap(props: EventMapProps) -> Element {
     let mut processed_event_ids = use_signal(String::new);
     let mut geocode_cancelled = use_signal(|| false);
     let mut unmounted = use_signal(|| false);
-    let mut geocode_gen = use_signal(|| 0u32);
+    let geocode_gen = use_stale_guard();
     use_drop(move || {
         geocode_cancelled.set(true);
         unmounted.set(true);
@@ -198,7 +199,7 @@ pub fn EventMap(props: EventMapProps) -> Element {
                 return;
             }
             if events_for_geocode.is_empty() {
-                geocode_gen.with_mut(|g| *g = g.wrapping_add(1));
+                geocode_gen.bump();
                 processed_event_ids.set(key);
                 geocoded_events.set(Vec::new());
                 geocode_error_message.set(None);
@@ -215,8 +216,8 @@ pub fn EventMap(props: EventMapProps) -> Element {
                 return;
             }
             processed_event_ids.set(key.clone());
-            geocode_gen.with_mut(|g| *g = g.wrapping_add(1));
-            let this_gen = *geocode_gen.peek();
+            geocode_gen.bump();
+            let this_gen = geocode_gen.current();
             loading_geo.set(true);
             geocode_error_message.set(None);
             unresolved_locations.set(Vec::new());
@@ -232,20 +233,20 @@ pub fn EventMap(props: EventMapProps) -> Element {
                 const BATCH_SIZE: usize = 5;
                 const BATCH_DELAY_MS: u32 = 200;
                 for (idx, event) in events_to_process.iter().enumerate() {
-                    if *geocode_gen.read() != this_gen {
+                    if geocode_gen.current() != this_gen {
                         log::debug!("Geocoding generation superseded before processing batch");
                         return;
                     }
                     if *geocode_cancelled.read() {
                         log::debug!("Geocoding cancelled, stopping processing");
-                        if *geocode_gen.read() == this_gen {
+                        if geocode_gen.current() == this_gen {
                             loading_geo.set(false);
                         }
                         return;
                     }
                     if idx > 0 && idx % BATCH_SIZE == 0 {
                         crate::platform::timer::sleep_ms(BATCH_DELAY_MS).await;
-                        if *geocode_gen.read() != this_gen {
+                        if geocode_gen.current() != this_gen {
                             log::debug!("Geocoding generation superseded after batch delay");
                             return;
                         }
@@ -303,12 +304,12 @@ pub fn EventMap(props: EventMapProps) -> Element {
                 }
                 if *geocode_cancelled.read() {
                     log::debug!("Geocoding cancelled, not updating signals");
-                    if *geocode_gen.read() == this_gen {
+                    if geocode_gen.current() == this_gen {
                         loading_geo.set(false);
                     }
                     return;
                 }
-                if *geocode_gen.read() != this_gen {
+                if geocode_gen.current() != this_gen {
                     log::debug!("Geocoding generation stale, discarding results");
                     return;
                 }

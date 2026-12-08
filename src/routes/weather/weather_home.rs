@@ -3,10 +3,11 @@ use dioxus::prelude::*;
 use crate::components::weather::*;
 use crate::stores::weather::location_store;
 use crate::stores::weather::weather_store;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[component]
 pub fn WeatherHome() -> Element {
-    let mut fetch_gen = use_signal(|| 0u32);
+    let fetch_gen = use_stale_guard();
     let mut refetch_trigger = use_signal(|| 0u32);
     let mut show_picker = use_signal(|| false);
     let mut show_settings = use_signal(|| false);
@@ -22,11 +23,10 @@ pub fn WeatherHome() -> Element {
             return;
         }
 
-        let gen = *fetch_gen.peek() + 1;
-        fetch_gen.set(gen);
+        let gen = fetch_gen.bump();
         spawn(async move {
             let result = weather_store::fetch_weather_for_current_location().await;
-            if *fetch_gen.peek() != gen {
+            if fetch_gen.current() != gen {
                 return;
             }
             if let Err(e) = result {

@@ -17,6 +17,7 @@ use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 fn fork_error_message(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
@@ -68,7 +69,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
     let mut star_count = use_signal(|| repo.star_count);
     let mut is_watching = use_signal(|| false);
     let mut star_loading = use_signal(|| false);
-    let mut star_gen = use_signal(|| 0u32);
+    let star_gen = use_stale_guard();
     let mut show_actions_menu = use_signal(|| false);
     let mut repo_pubkey_signal = use_signal(|| repo.pubkey.clone());
     let mut repo_id_signal = use_signal(|| repo.id.clone());
@@ -96,8 +97,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
     });
     use_effect(move || {
         is_starred.set(false);
-        let gen = star_gen.peek().wrapping_add(1);
-        star_gen.set(gen);
+        let gen = star_gen.bump();
         let coord = coordinate.read().clone();
         if let Some(coord) = coord {
             let coord_str = format!(
@@ -112,7 +112,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                 spawn(async move {
                     match check_user_star(&coord).await {
                         Ok(starred) => {
-                            if *star_gen.peek() != gen {
+                            if star_gen.current() != gen {
                                 return;
                             }
                             is_starred.set(starred);
@@ -135,8 +135,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                 return;
             }
             star_loading.set(true);
-            let current_gen = star_gen.peek().wrapping_add(1);
-            star_gen.set(current_gen);
+            let current_gen = star_gen.bump();
             if !*HAS_SIGNER.read() {
                 star_loading.set(false);
                 toast.warning(
@@ -160,7 +159,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                     publish_star(&coord).await.map(|_| ())
                 };
                 // Stale guard: skip state update if a newer star action started
-                if *star_gen.peek() != current_gen {
+                if star_gen.current() != current_gen {
                     star_loading.set(false);
                     return;
                 }

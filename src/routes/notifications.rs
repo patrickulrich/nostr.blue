@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 use futures::join;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[derive(Clone, Debug, PartialEq)]
 #[allow(dead_code)]
 enum NotificationType {
@@ -109,14 +110,14 @@ pub fn Notifications() -> Element {
     let mut active_filter = use_signal(|| NotificationFilter::All);
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut load_generation = use_signal(|| 0u64);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let load_generation = use_stale_guard();
+    let feed_reset_generation = use_stale_guard();
     // Both a pull-to-refresh (clears the list) and switching `active_filter`
     // (can empty the filtered view) unmount the sentinel while `has_more`
     // stays true. Bump the generation so the observer re-attaches.
     use_effect(move || {
         let _ = *active_filter.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
     let mut active_task: Signal<Option<dioxus_core::Task>> = use_signal(|| None);
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
@@ -178,8 +179,8 @@ pub fn Notifications() -> Element {
         }
 
         // Increment generation for stale detection (matches polls/home.rs pattern)
-        load_generation.with_mut(|v| *v = v.wrapping_add(1));
-        let current_gen = *load_generation.peek();
+        load_generation.bump();
+        let current_gen = load_generation.current();
 
         let now = Timestamp::now().as_secs() as i64;
         notif_store::set_checked_at(now);
@@ -201,7 +202,7 @@ pub fn Notifications() -> Element {
             .await;
 
             // Stale check after relay wait
-            if *load_generation.peek() != current_gen {
+            if load_generation.current() != current_gen {
                 log::debug!("Notification load stale after relay wait, aborting");
                 return;
             }
@@ -218,7 +219,7 @@ pub fn Notifications() -> Element {
             let collector = DebouncedCollector::<NotificationType>::new(50);
             let result = stream_notifications(None, |notif| {
                 // Stale check in stream callback
-                if *load_generation.peek() != current_gen {
+                if load_generation.current() != current_gen {
                     return;
                 }
                 let event_id = get_event_id(&notif);
@@ -229,7 +230,7 @@ pub fn Notifications() -> Element {
                         let mut notifications = notifications;
                         move |batch| {
                             // Stale check in flush callback
-                            if *load_generation.peek() != current_gen {
+                            if load_generation.current() != current_gen {
                                 return;
                             }
                             let mut current = notifications.peek().clone();
@@ -250,7 +251,7 @@ pub fn Notifications() -> Element {
             .await;
 
             // Stale check before tail flush
-            if *load_generation.peek() != current_gen {
+            if load_generation.current() != current_gen {
                 return;
             }
 
@@ -267,7 +268,7 @@ pub fn Notifications() -> Element {
 
             match result {
                 Ok(page) => {
-                    if *load_generation.peek() != current_gen {
+                    if load_generation.current() != current_gen {
                         return;
                     }
                     log::debug!(
@@ -297,7 +298,7 @@ pub fn Notifications() -> Element {
                     has_more.set(false);
                 }
             }
-            if *load_generation.peek() == current_gen {
+            if load_generation.current() == current_gen {
                 loading.set(false);
             }
         });
@@ -312,20 +313,20 @@ pub fn Notifications() -> Element {
         if let Some(task) = active_task.write().take() {
             task.cancel();
         }
-        load_generation.with_mut(|v| *v = v.wrapping_add(1));
-        let current_gen = *load_generation.peek();
+        load_generation.bump();
+        let current_gen = load_generation.current();
 
         refreshing.set(true);
         // Clear existing notifications for fresh load
         notifications.set(Vec::new());
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
 
         let task = spawn(async move {
             let mut seen_ids: HashSet<nostr::event::EventId> = HashSet::new();
 
             let collector = DebouncedCollector::<NotificationType>::new(50);
             let result = stream_notifications(None, |notif| {
-                if *load_generation.peek() != current_gen {
+                if load_generation.current() != current_gen {
                     return;
                 }
                 let event_id = get_event_id(&notif);
@@ -333,7 +334,7 @@ pub fn Notifications() -> Element {
                     collector.extend([notif], {
                         let mut notifications = notifications;
                         move |batch| {
-                            if *load_generation.peek() != current_gen {
+                            if load_generation.current() != current_gen {
                                 return;
                             }
                             let mut current = notifications.peek().clone();
@@ -351,7 +352,7 @@ pub fn Notifications() -> Element {
                 }
             })
             .await;
-            if *load_generation.peek() != current_gen {
+            if load_generation.current() != current_gen {
                 return;
             }
             // Flush tail items buffered after the last debounce window.
@@ -367,7 +368,7 @@ pub fn Notifications() -> Element {
 
             match result {
                 Ok(page) => {
-                    if *load_generation.peek() != current_gen {
+                    if load_generation.current() != current_gen {
                         return;
                     }
                     oldest_timestamp.set(page.cursor());
@@ -386,7 +387,7 @@ pub fn Notifications() -> Element {
                     error.set(Some(e));
                 }
             }
-            if *load_generation.peek() == current_gen {
+            if load_generation.current() == current_gen {
                 refreshing.set(false);
             }
         });
@@ -397,8 +398,8 @@ pub fn Notifications() -> Element {
             return;
         }
         // Bump generation to invalidate any concurrent loads
-        load_generation.with_mut(|v| *v = v.wrapping_add(1));
-        let current_gen = *load_generation.peek();
+        load_generation.bump();
+        let current_gen = load_generation.current();
 
         let until = *oldest_timestamp.read();
         loading.set(true);
@@ -412,7 +413,7 @@ pub fn Notifications() -> Element {
 
             let collector = DebouncedCollector::<NotificationType>::new(50);
             let result = stream_notifications(until, |notif| {
-                if *load_generation.peek() != current_gen {
+                if load_generation.current() != current_gen {
                     return;
                 }
                 let event_id = get_event_id(&notif);
@@ -420,7 +421,7 @@ pub fn Notifications() -> Element {
                     collector.extend([notif], {
                         let mut notifications = notifications;
                         move |batch| {
-                            if *load_generation.peek() != current_gen {
+                            if load_generation.current() != current_gen {
                                 return;
                             }
                             let mut current = notifications.peek().clone();
@@ -438,7 +439,7 @@ pub fn Notifications() -> Element {
                 }
             })
             .await;
-            if *load_generation.peek() != current_gen {
+            if load_generation.current() != current_gen {
                 return;
             }
             // Flush tail items buffered after the last debounce window.
@@ -454,7 +455,7 @@ pub fn Notifications() -> Element {
 
             match result {
                 Ok(page) => {
-                    if *load_generation.peek() != current_gen {
+                    if load_generation.current() != current_gen {
                         return;
                     }
                     let new_count = seen_ids.len() - initial_count;
@@ -491,7 +492,7 @@ pub fn Notifications() -> Element {
                     has_more.set(false);
                 }
             }
-            if *load_generation.peek() == current_gen {
+            if load_generation.current() == current_gen {
                 loading.set(false);
             }
         });

@@ -11,6 +11,7 @@ use dioxus::prelude::*;
 use std::collections::HashSet;
 #[cfg(feature = "web")]
 use wasm_bindgen::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[cfg(feature = "web")]
 #[wasm_bindgen(inline_js = r#"
@@ -184,7 +185,7 @@ pub fn CodeRepoArchitecture(naddr: String) -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut file_paths = use_signal(Vec::<String>::new);
     let mut repo_signal = use_signal(|| None::<Repository>);
-    let mut gen = use_signal(|| 0u32);
+    let gen = use_stale_guard();
     let mut open_categories = use_signal(HashSet::<String>::new);
 
     use_effect(use_reactive(&naddr, move |naddr| {
@@ -192,8 +193,7 @@ pub fn CodeRepoArchitecture(naddr: String) -> Element {
         if !client_initialized {
             return;
         }
-        let current_gen = gen.peek().wrapping_add(1);
-        gen.set(current_gen);
+        let current_gen = gen.bump();
         loading.set(true);
         error.set(None);
         repo_signal.set(None);
@@ -202,7 +202,7 @@ pub fn CodeRepoArchitecture(naddr: String) -> Element {
             let repo = match fetch_repository(&naddr).await {
                 Ok(r) => r,
                 Err(e) => {
-                    if *gen.peek() != current_gen {
+                    if gen.current() != current_gen {
                         return;
                     }
                     error.set(Some(format!("Repository not found: {}", e)));
@@ -210,7 +210,7 @@ pub fn CodeRepoArchitecture(naddr: String) -> Element {
                     return;
                 }
             };
-            if *gen.peek() != current_gen {
+            if gen.current() != current_gen {
                 return;
             }
             repo_signal.set(Some(repo.clone()));
@@ -221,7 +221,7 @@ pub fn CodeRepoArchitecture(naddr: String) -> Element {
             } else {
                 if !git_service::GitService::is_initialized() {
                     if let Err(e) = git_service::GitService::init().await {
-                        if *gen.peek() != current_gen {
+                        if gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Failed to initialize git: {}", e)));
@@ -232,7 +232,7 @@ pub fn CodeRepoArchitecture(naddr: String) -> Element {
                 match git_service::git_service().list_all_files(&repo, None).await {
                     Ok(p) => p,
                     Err(e) => {
-                        if *gen.peek() != current_gen {
+                        if gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Failed to list files: {}", e)));
@@ -241,7 +241,7 @@ pub fn CodeRepoArchitecture(naddr: String) -> Element {
                     }
                 }
             };
-            if *gen.peek() != current_gen {
+            if gen.current() != current_gen {
                 return;
             }
             file_paths.set(paths);

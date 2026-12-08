@@ -35,7 +35,7 @@ pub fn TopicFeed(topic: String) -> Element {
     let mut pending_posts = use_signal(Vec::<TopicPost>::new);
     let pending_count = use_memo(move || pending_posts.read().len());
     let mut subscription_ids = use_signal(Vec::<subscription_manager::SpawnedSubscription>::new);
-    let mut stale = use_stale_guard();
+    let stale = use_stale_guard();
     let mut topic_metadata = use_signal(|| None::<TopicMetadata>);
     let mut pinned_ids = use_signal(Vec::<String>::new);
     let pin_refresh = use_signal(|| 0u32);

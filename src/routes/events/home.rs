@@ -12,6 +12,7 @@ use crate::stores::calendar_store;
 use crate::utils::pagination::is_likely_future_secs;
 use dioxus::prelude::*;
 use std::collections::HashSet;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Debounce delay for NIP-50 search (milliseconds)
 const SEARCH_DEBOUNCE_MS: u32 = 300;
 /// View mode for events display
@@ -36,7 +37,7 @@ pub fn Events() -> Element {
     let mut has_more = use_signal(|| true);
     let mut pagination_loading = use_signal(|| false);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     // The sentinel only renders in the Grid view outside search mode with a
     // non-empty filtered list. Toggling any of those unmounts it while
     // `has_more` stays true; bump the generation to re-attach the observer.
@@ -44,7 +45,7 @@ pub fn Events() -> Element {
         let _ = *view_mode.read();
         let _ = *search_mode_active.read();
         let _ = filters.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
     let is_logged_in = auth_store::get_pubkey().is_some();
     let mut resource = use_nostr_resource_public(move || {

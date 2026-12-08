@@ -7,6 +7,7 @@ use crate::stores::citation_store::{load_citations_by_author, CachedCitation, US
 use crate::utils::nkbip03::CitationStyle;
 use dioxus::prelude::*;
 use dioxus_core::Task;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Citation selection result
 #[derive(Clone, Debug)]
 pub struct CitationSelection {
@@ -41,24 +42,21 @@ pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
     let mut selected_citation = use_signal(|| None::<CachedCitation>);
     let mut selected_style = use_signal(|| CitationStyle::End);
     let mut loading = use_signal(|| false);
-    let mut load_version = use_signal(|| 0u64);
+    let load_version = use_stale_guard();
     let mut citations = use_signal(Vec::<CachedCitation>::new);
     let user_pubkey = auth_store::get_pubkey();
     use_effect(use_reactive(
         (&*props.show.read(), &user_pubkey),
         move |(is_shown, pubkey)| {
             if is_shown {
-                let version = load_version.with_mut(|v| {
-                    *v = v.wrapping_add(1);
-                    *v
-                });
+                let version = load_version.bump();
                 if let Some(pk) = pubkey {
                     loading.set(true);
                     let pk_clone = pk.clone();
                     spawn(async move {
                         match load_citations_by_author(&pk_clone, 100).await {
                             Ok(group) => {
-                                if *load_version.peek() == version && *props.show.peek() {
+                                if load_version.current() == version && *props.show.peek() {
                                     let all = group.all();
                                     citations.set(all);
                                     *USER_CITATIONS.write() = group;
@@ -67,7 +65,7 @@ pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
                             }
                             Err(e) => {
                                 crate::utils::log_fetch_error("citations", e);
-                                if *load_version.peek() == version && *props.show.peek() {
+                                if load_version.current() == version && *props.show.peek() {
                                     loading.set(false);
                                 }
                             }
@@ -86,7 +84,7 @@ pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
                 search_query.set(String::new());
                 search_results.set(Vec::new());
             } else {
-                load_version.with_mut(|v| *v = v.wrapping_add(1));
+                load_version.bump();
                 // Cleanup on hide - reset all modal state
                 if let Some(task) = search_task.take() {
                     task.cancel();

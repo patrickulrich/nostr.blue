@@ -19,25 +19,25 @@ use crate::utils::nip34::{Bounty, GitComment, Issue, IssueStatus, Repository};
 use crate::utils::permissions;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Issue detail page component
 #[component]
 pub fn CodeIssueViewer(note_id: String) -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let mut issue_result = use_signal(|| None::<Result<Issue, String>>);
     let mut loading = use_signal(|| true);
-    let mut fetch_gen = use_signal(|| 0u32);
+    let fetch_gen = use_stale_guard();
     use_effect(use_reactive(&note_id, move |note_id| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let gen = fetch_gen.peek().wrapping_add(1);
-        fetch_gen.set(gen);
+        let gen = fetch_gen.bump();
         issue_result.set(None);
         loading.set(true);
         spawn(async move {
             let result = fetch_issue(&note_id).await;
-            if *fetch_gen.peek() != gen {
+            if fetch_gen.current() != gen {
                 return;
             }
             issue_result.set(Some(result));
@@ -126,19 +126,18 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
 
     // Fetch repository for permission checks
     let mut repo = use_signal(|| None::<Repository>);
-    let mut repo_gen = use_signal(|| 0u32);
+    let repo_gen = use_stale_guard();
     let repo_naddr = issue.repository_naddr.clone();
     use_effect(use_reactive(&repo_naddr, move |naddr| {
         repo.set(None); // clear stale data
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
+        let gen = repo_gen.bump();
         if naddr.is_empty() {
             return;
         }
         spawn(async move {
             match fetch_repository(&naddr).await {
                 Ok(r) => {
-                    if *repo_gen.peek() == gen {
+                    if repo_gen.current() == gen {
                         repo.set(Some(r));
                     }
                 }
@@ -151,7 +150,7 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
 
     // Fetch bounties for this issue
     let mut bounties = use_signal(Vec::<Bounty>::new);
-    let mut bounties_gen = use_signal(|| 0u32);
+    let bounties_gen = use_stale_guard();
     let mut bounties_error = use_signal(|| None::<String>);
     let mut bounties_loading = use_signal(|| false);
     let issue_id_for_bounties = issue_id.clone();
@@ -159,19 +158,18 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
         bounties.set(Vec::new()); // clear stale data
         bounties_error.set(None);
         bounties_loading.set(true);
-        let gen = bounties_gen.peek().wrapping_add(1);
-        bounties_gen.set(gen);
+        let gen = bounties_gen.bump();
         spawn(async move {
             match fetch_bounties_for_issue(&id).await {
                 Ok(b) => {
-                    if *bounties_gen.peek() == gen {
+                    if bounties_gen.current() == gen {
                         bounties.set(b);
                         bounties_loading.set(false);
                     }
                 }
                 Err(e) => {
                     log::error!("Failed to fetch bounties: {e}");
-                    if *bounties_gen.peek() == gen {
+                    if bounties_gen.current() == gen {
                         bounties_error.set(Some(format!("Failed to load bounties: {e}")));
                         bounties_loading.set(false);
                     }
@@ -518,9 +516,9 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                                         bounty_error.set(Some(format!("Failed to claim bounty: {}", e)));
                                                                     } else {
                                                                         bounty_error.set(None);
-                                                                        let gen_before = *bounties_gen.peek();
+                                                                        let gen_before = bounties_gen.current();
                                                                         if let Ok(refreshed) = fetch_bounties_for_issue(&i).await {
-                                                                            if *bounties_gen.peek() == gen_before {
+                                                                            if bounties_gen.current() == gen_before {
                                                                                 bounties.set(refreshed);
                                                                             }
                                                                         }
@@ -582,9 +580,9 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                                     match release_bounty(b_id, i_id, &c, amount, repo_coord.as_ref()).await {
                                                                         Ok(_) => {
                                                                             bounty_error.set(None);
-                                                                            let gen_before = *bounties_gen.peek();
+                                                                            let gen_before = bounties_gen.current();
                                                                             if let Ok(refreshed) = fetch_bounties_for_issue(&i).await {
-                                                                                if *bounties_gen.peek() == gen_before {
+                                                                                if bounties_gen.current() == gen_before {
                                                                                     bounties.set(refreshed);
                                                                                 }
                                                                             }

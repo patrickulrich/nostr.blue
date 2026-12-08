@@ -13,6 +13,7 @@ use crate::utils::nkbip03::ResolvedCitation;
 use crate::utils::nkbip08::render_book_wikilinks;
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Citation metadata exposed to parent components
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CitationMetadata {
@@ -55,12 +56,11 @@ pub fn AsciiDocContent(
         use_signal(HashMap::new);
     let mut citations_loading = use_signal(|| false);
     let mut citations_error = use_signal(|| false);
-    let mut fetch_generation = use_signal(|| 0u64);
+    let fetch_generation = use_stale_guard();
     let mut last_notified_metadata: Signal<Option<CitationMetadata>> = use_signal(|| None);
     let content_for_effect = content.clone();
     use_effect(use_reactive!(|(content_for_effect, enable_citations)| {
-        let current_generation = *fetch_generation.peek() + 1;
-        fetch_generation.set(current_generation);
+        let current_generation = fetch_generation.bump();
         if !enable_citations
             || content_for_effect.is_empty()
             || !content_has_citations(&content_for_effect)
@@ -86,7 +86,7 @@ pub fn AsciiDocContent(
         citations_error.set(false);
         spawn(async move {
             let result = fetch_citations_by_identifiers(&unique_identifiers).await;
-            if *fetch_generation.peek() != current_generation {
+            if fetch_generation.current() != current_generation {
                 return;
             }
             match result {

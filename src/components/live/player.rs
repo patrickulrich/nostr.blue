@@ -1,6 +1,9 @@
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
 use wasm_bindgen::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
+#[cfg(feature = "native")]
+use crate::hooks::use_stale_guard::StaleGuard;
 
 #[cfg(feature = "native")]
 fn build_native_setup_script(
@@ -97,7 +100,7 @@ fn parse_native_setup_result(val: serde_json::Value) -> String {
 #[cfg(feature = "native")]
 #[derive(Clone, Copy)]
 struct NativeSetupState {
-    init_gen: Signal<u32>,
+    init_gen: StaleGuard,
     mounted: Signal<bool>,
     error: Signal<Option<String>>,
     loading: Signal<bool>,
@@ -171,18 +174,18 @@ async fn run_native_setup(
     video_id: &str,
     stream_url: &str,
     autoplay: bool,
-    gen: u32,
+    gen: u64,
     init_token: &str,
     mut state: NativeSetupState,
 ) {
-    if !*state.mounted.peek() || *state.init_gen.peek() != gen {
+    if !*state.mounted.peek() || state.init_gen.current() != gen {
         return;
     }
 
     if stream_requires_hls(stream_url) {
         if let Err(e) = ensure_hls_manager().await {
             log::error!("[Live] {}", e);
-            if *state.init_gen.peek() == gen && *state.mounted.peek() {
+            if state.init_gen.current() == gen && *state.mounted.peek() {
                 detach_native_stream(video_id).await;
                 state
                     .error
@@ -193,14 +196,14 @@ async fn run_native_setup(
         }
     }
 
-    if !*state.mounted.peek() || *state.init_gen.peek() != gen {
+    if !*state.mounted.peek() || state.init_gen.current() != gen {
         return;
     }
 
     let setup_script = build_native_setup_script(video_id, stream_url, autoplay, init_token);
     match document::eval(&setup_script).await {
         Ok(val) => {
-            if !*state.mounted.peek() || *state.init_gen.peek() != gen {
+            if !*state.mounted.peek() || state.init_gen.current() != gen {
                 detach_native_stream_if_current(video_id, init_token).await;
                 return;
             }
@@ -223,7 +226,7 @@ async fn run_native_setup(
             state.loading.set(false);
         }
         Err(e) => {
-            if !*state.mounted.peek() || *state.init_gen.peek() != gen {
+            if !*state.mounted.peek() || state.init_gen.current() != gen {
                 detach_native_stream_if_current(video_id, init_token).await;
                 return;
             }
@@ -487,7 +490,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
     let mut playback_blocked = use_signal(|| false);
     #[allow(unused_mut, unused_variables)]
     let mut cleanup_guard = use_signal(|| None::<CleanupGuard>);
-    let mut init_gen = use_signal(|| 0u32);
+    let init_gen = use_stale_guard();
     let video_id_str = video_id.clone();
     let stream_url_for_effect = stream_url.clone();
     let video_id_for_rsx = video_id.clone();
@@ -497,10 +500,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
             let video_id = video_id_str.clone();
             let _stream_url = stream_url_prop.clone();
             let url_valid = validate_stream_url(&_stream_url);
-            let gen = init_gen.with_mut(|g| {
-                *g = g.wrapping_add(1);
-                *g
-            });
+            let gen = init_gen.bump();
             error.set(None);
             loading.set(url_valid);
             playback_blocked.set(false);
@@ -516,7 +516,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                         if !*mounted.peek() {
                             return;
                         }
-                        if *init_gen.peek() != gen {
+                        if init_gen.current() != gen {
                             return;
                         }
                         match init_video_js_player(
@@ -528,7 +528,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                         .await
                         {
                             Ok(_) => {
-                                if *init_gen.peek() == gen {
+                                if init_gen.current() == gen {
                                     loading.set(false);
                                     error.set(None);
                                     cleanup_guard.set(Some(CleanupGuard {
@@ -539,7 +539,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                                 }
                             }
                             Err(e) => {
-                                if *init_gen.peek() == gen {
+                                if init_gen.current() == gen {
                                     let error_msg = format!("Failed to load stream: {:?}", e);
                                     log::error!("{}", error_msg);
                                     error.set(Some(error_msg));
@@ -580,7 +580,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                     let video_id_clone = video_id.clone();
                     let task_gen = gen;
                     spawn(async move {
-                        if *init_gen.peek() != task_gen {
+                        if init_gen.current() != task_gen {
                             return;
                         }
                         detach_native_stream(&video_id_clone).await;
@@ -607,10 +607,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
         if *loading.peek() {
             return;
         } // Guard: already loading
-        let gen = init_gen.with_mut(|g| {
-            *g = g.wrapping_add(1);
-            *g
-        });
+        let gen = init_gen.bump();
         error.set(None);
         playback_blocked.set(false);
         loading.set(true);
@@ -624,12 +621,12 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
             spawn(async move {
                 crate::platform::timer::sleep_ms(100).await;
                 let init_token = format!("{}-{}", video_id, gen);
-                if *init_gen.peek() != gen {
+                if init_gen.current() != gen {
                     return;
                 }
                 match init_video_js_player(&video_id, &stream_url, autoplay, &init_token).await {
                     Ok(_) => {
-                        if *init_gen.peek() == gen {
+                        if init_gen.current() == gen {
                             loading.set(false);
                             error.set(None);
                             cleanup_guard.set(Some(CleanupGuard {
@@ -640,7 +637,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                         }
                     }
                     Err(e) => {
-                        if *init_gen.peek() == gen {
+                        if init_gen.current() == gen {
                             let error_msg = format!("Failed to load stream: {:?}", e);
                             log::error!("{}", error_msg);
                             error.set(Some(error_msg));

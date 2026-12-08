@@ -10,6 +10,8 @@ use crate::utils::radio::{
 };
 use dioxus::prelude::*;
 use nostr::types::time::Timestamp;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_stale_guard::StaleGuard;
 /// Common radio genres for filtering
 const GENRES: &[&str] = &[
     "all",
@@ -137,7 +139,7 @@ fn apply_station_page(
 /// Parameters for one asynchronous /radio list load.
 struct RadioFetchTask {
     /// Generation guard (invalidates on effect re-run).
-    gen: u32,
+    gen: u64,
     /// Stale-while-revalidate refresh behind an already-painted cached
     /// page: no skeletons, and failures keep the cached paint.
     background: bool,
@@ -156,7 +158,7 @@ async fn run_radio_fetch(
     mut error: Signal<Option<String>>,
     mut oldest_timestamp: Signal<Option<u64>>,
     mut has_more: Signal<bool>,
-    fetch_gen: Signal<u32>,
+    fetch_gen: StaleGuard,
 ) {
     let RadioFetchTask {
         gen,
@@ -182,7 +184,7 @@ async fn run_radio_fetch(
             crate::utils::radio::fetch_radio_stations_from_db(genre_filter.as_deref(), PAGE_SIZE)
                 .await
         {
-            if *fetch_gen.peek() == gen {
+            if fetch_gen.current() == gen {
                 apply_station_page(
                     db_stations,
                     false,
@@ -224,7 +226,7 @@ async fn run_radio_fetch(
         fetch_radio_stations(genre_filter.as_deref(), PAGE_SIZE, None).await
     };
 
-    if *fetch_gen.peek() != gen {
+    if fetch_gen.current() != gen {
         return;
     }
     match result {
@@ -277,7 +279,7 @@ pub fn RadioHome() -> Element {
     let mut search_input = use_signal(String::new);
     let mut is_searching = use_signal(|| false);
     let mut refetch_trigger = use_signal(|| 0u32);
-    let mut fetch_gen = use_signal(|| 0u32);
+    let fetch_gen = use_stale_guard();
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut loading_more = use_signal(|| false);
@@ -286,7 +288,7 @@ pub fn RadioHome() -> Element {
     // already makes retries race-safe) — retire only after this many
     // consecutive failures, reset by any success or a new list session.
     let mut load_more_failures = use_signal(|| 0u32);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     let is_logged_in = auth_store::get_pubkey().is_some();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -304,8 +306,7 @@ pub fn RadioHome() -> Element {
         if nostr_client::NOSTR_CLIENT.read().is_none() {
             return;
         }
-        let gen = *fetch_gen.peek() + 1;
-        fetch_gen.set(gen);
+        let gen = fetch_gen.bump();
         let in_search_mode = !query.is_empty();
         let in_favorites_mode = !in_search_mode && genre.as_str() == FAVORITES_GENRE;
         // Reactive signer read: a parked favorites load (below) resumes when
@@ -315,7 +316,7 @@ pub fn RadioHome() -> Element {
         let favorites_signer_ready = in_favorites_mode && *nostr_client::HAS_SIGNER.read();
         // The skeleton branch unmounts the sentinel: re-attach the observer to
         // the node that mounts with the fresh results.
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
         error.set(None);
         loading_more.set(false);
         load_more_failures.set(0);
@@ -428,7 +429,7 @@ pub fn RadioHome() -> Element {
             Some(ts) => ts,
             None => return,
         };
-        let gen = *fetch_gen.peek();
+        let gen = fetch_gen.current();
         let genre = selected_genre.read().clone();
         let query = search_query.read().clone();
         loading_more.set(true);
@@ -449,7 +450,7 @@ pub fn RadioHome() -> Element {
                 )
                 .await
             };
-            if *fetch_gen.peek() != gen {
+            if fetch_gen.current() != gen {
                 return;
             }
             match result {

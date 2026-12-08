@@ -10,6 +10,7 @@ use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Starred repositories page component
 #[component]
@@ -20,7 +21,7 @@ pub fn CodeStars() -> Element {
     let mut search_query = use_signal(String::new);
     let mut star_load_error = use_signal(|| None::<String>);
     let mut refresh_counter = use_signal(|| 0u32);
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
 
     use_effect(move || {
         let _counter = *refresh_counter.read();
@@ -33,22 +34,21 @@ pub fn CodeStars() -> Element {
             loading.set(false);
             return;
         }
-        let current_id = request_id.peek().wrapping_add(1);
-        request_id.set(current_id);
+        let current_id = request_id.bump();
         spawn(async move {
             loading.set(true);
             star_load_error.set(None);
             // Load stars from relays into STARRED_REPOS
             if let Err(e) = load_user_stars().await {
                 log::warn!("Failed to load user stars: {}", e);
-                if *request_id.peek() != current_id {
+                if request_id.current() != current_id {
                     return;
                 }
                 star_load_error.set(Some(format!("Failed to load stars: {}", e)));
                 loading.set(false);
                 return;
             }
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 return;
             }
             // Hydrate CODE_REPOS_CACHE for starred repos
@@ -71,14 +71,14 @@ pub fn CodeStars() -> Element {
                         .authors(authors);
                     match fetch_events_aggregated(filter, Duration::from_secs(15)).await {
                         Ok(events) => {
-                            if *request_id.peek() != current_id {
+                            if request_id.current() != current_id {
                                 return;
                             }
                             code_store::cache_repo_events(&events);
                         }
                         Err(e) => {
                             log::error!("Failed to fetch starred repo events: {}", e);
-                            if *request_id.peek() != current_id {
+                            if request_id.current() != current_id {
                                 return;
                             }
                             star_load_error
@@ -89,7 +89,7 @@ pub fn CodeStars() -> Element {
                     }
                 }
             }
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 return;
             }
             // Get Repository objects from cache

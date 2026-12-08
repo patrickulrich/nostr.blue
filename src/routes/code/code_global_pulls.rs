@@ -9,6 +9,7 @@ use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip34::{IssueStatus, PullRequest};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::PublicKey;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[derive(Clone, Copy, PartialEq)]
 enum FilterTab {
@@ -35,7 +36,7 @@ pub fn CodeGlobalPulls() -> Element {
     let mut search_query = use_signal(String::new);
     let mut label_filter = use_signal(|| Option::<String>::None);
     let mut fetch_error = use_signal(|| None::<String>);
-    let mut fetch_gen = use_signal(|| 0u32);
+    let fetch_gen = use_stale_guard();
 
     let auth = auth_store::AUTH_STATE.read();
     let user_pubkey = auth.pubkey.clone().unwrap_or_default();
@@ -46,8 +47,7 @@ pub fn CodeGlobalPulls() -> Element {
             if !client_initialized || pk_hex.is_empty() {
                 return;
             }
-            let gen = fetch_gen.peek().wrapping_add(1);
-            fetch_gen.set(gen);
+            let gen = fetch_gen.bump();
             created_prs.set(Vec::new());
             assigned_prs.set(Vec::new());
             loading.set(true);
@@ -57,7 +57,7 @@ pub fn CodeGlobalPulls() -> Element {
                 if let Ok(pk) = PublicKey::from_hex(&captured_pk) {
                     let (created_res, assigned_res) =
                         futures::join!(fetch_user_prs(&pk, 100), fetch_prs_assigned_to(&pk, 100));
-                    if *fetch_gen.peek() != gen {
+                    if fetch_gen.current() != gen {
                         return;
                     }
                     let mut errors = Vec::new();
@@ -79,12 +79,12 @@ pub fn CodeGlobalPulls() -> Element {
                         fetch_error.set(Some(errors.join("; ")));
                     }
                 } else {
-                    if *fetch_gen.peek() != gen {
+                    if fetch_gen.current() != gen {
                         return;
                     }
                     fetch_error.set(Some("Invalid public key".to_string()));
                 }
-                if *fetch_gen.peek() != gen {
+                if fetch_gen.current() != gen {
                     return;
                 }
                 loading.set(false);

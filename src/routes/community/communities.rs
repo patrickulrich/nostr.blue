@@ -32,20 +32,20 @@ pub fn Communities() -> Element {
     let mut user_data_loading = use_signal(|| true);
     let mut search_query = use_signal(String::new);
     let mut search_results = use_signal(|| None::<Vec<Community>>);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     // Entering/leaving search mode (search_results Some/None) unmounts the
     // sentinel while `has_more` stays true; bump the generation to re-attach
     // the observer.
     use_effect(move || {
         let _ = search_results.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
     let mut search_loading = use_signal(|| false);
-    let mut search_version = use_signal(|| 0u64);
+    let search_version = use_stale_guard();
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut pagination_loading = use_signal(|| false);
-    let mut stale_global = use_stale_guard();
+    let stale_global = use_stale_guard();
 
     let user_resource = use_nostr_resource(move || {
         let pubkey = auth_store::get_pubkey();
@@ -149,26 +149,23 @@ pub fn Communities() -> Element {
             search_loading.set(false);
             return;
         }
-        let version = search_version.with_mut(|v| {
-            *v += 1;
-            *v
-        });
+        let version = search_version.bump();
         search_loading.set(true);
         spawn(async move {
             crate::platform::timer::sleep_ms(300).await;
-            if *search_version.peek() != version {
+            if search_version.current() != version {
                 return;
             }
             match community_store::search_communities(&query, 50).await {
                 Ok(results) => {
-                    if *search_version.peek() == version {
+                    if search_version.current() == version {
                         search_results.set(Some(results));
                         search_loading.set(false);
                     }
                 }
                 Err(e) => {
                     log::error!("Search failed: {}", e);
-                    if *search_version.peek() == version {
+                    if search_version.current() == version {
                         search_loading.set(false);
                     }
                 }

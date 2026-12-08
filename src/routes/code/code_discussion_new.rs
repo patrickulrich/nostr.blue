@@ -9,6 +9,7 @@ use crate::services::git_hosting::fetch_repository;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// New discussion page component
 #[component]
 pub fn CodeDiscussionNew(naddr: String) -> Element {
@@ -20,7 +21,7 @@ pub fn CodeDiscussionNew(naddr: String) -> Element {
     let mut error_message = use_signal(|| None::<String>);
     let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
     let mut loading = use_signal(|| true);
-    let mut fetch_gen = use_signal(|| 0u32);
+    let fetch_gen = use_stale_guard();
     let nav = use_navigator();
     let naddr_for_effect = naddr.clone();
     use_effect(move || {
@@ -34,13 +35,12 @@ pub fn CodeDiscussionNew(naddr: String) -> Element {
             loading.set(false);
             return;
         }
-        let gen = fetch_gen.peek().wrapping_add(1);
-        fetch_gen.set(gen);
+        let gen = fetch_gen.bump();
         repo_result.set(None);
         spawn(async move {
             loading.set(true);
             let result = fetch_repository(&n).await;
-            if *fetch_gen.peek() != gen {
+            if fetch_gen.current() != gen {
                 return;
             }
             repo_result.set(Some(result));

@@ -6,6 +6,8 @@ use nostr_sdk::prelude::{Event, Filter, Kind, Timestamp};
 use std::time::Duration;
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_stale_guard::StaleGuard;
 #[component]
 pub fn VideosLiveTag(tag: String) -> Element {
     let mut stream_events = use_signal(Vec::<Event>::new);
@@ -14,7 +16,7 @@ pub fn VideosLiveTag(tag: String) -> Element {
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut error = use_signal(|| None::<String>);
-    let mut fetch_gen = use_signal(|| 0u32);
+    let fetch_gen = use_stale_guard();
     use_effect(use_reactive(
         (&tag, &*refresh_trigger.read()),
         move |(current_tag, _)| {
@@ -26,15 +28,12 @@ pub fn VideosLiveTag(tag: String) -> Element {
             error.set(None);
             oldest_timestamp.set(None);
             has_more.set(true);
-            let gen = fetch_gen.with_mut(|g| {
-                *g = g.wrapping_add(1);
-                *g
-            });
+            let gen = fetch_gen.bump();
             spawn(async move {
                 match load_streams_by_tag(&current_tag, None).await {
                     Ok((events, _hit_limit)) => {
                         // Verify generation before updating state
-                        if *fetch_gen.read() != gen {
+                        if fetch_gen.current() != gen {
                             log::debug!("Stale fetch detected, discarding results");
                             return;
                         }
@@ -50,7 +49,7 @@ pub fn VideosLiveTag(tag: String) -> Element {
                     }
                     Err(e) => {
                         // Verify generation before updating state
-                        if *fetch_gen.read() != gen {
+                        if fetch_gen.current() != gen {
                             log::debug!("Stale fetch detected, discarding results");
                             return;
                         }
@@ -105,16 +104,13 @@ pub fn VideosLiveTag(tag: String) -> Element {
                     let until = *oldest_timestamp.read();
                     let current_tag = tag_for_callback.clone();
                     loading.set(true);
-                    let this_gen = fetch_gen.with_mut(|g| {
-                        *g = g.wrapping_add(1);
-                        *g
-                    });
+                    let this_gen = fetch_gen.bump();
                     spawn(async move {
                         trigger_load_more_for_tag(
                             current_tag,
                             until,
                             this_gen,
-                            &fetch_gen,
+                            fetch_gen,
                             &mut loading,
                             &mut has_more,
                             &mut error,
@@ -213,8 +209,8 @@ pub fn VideosLiveTag(tag: String) -> Element {
 async fn trigger_load_more_for_tag(
     tag: String,
     until: Option<u64>,
-    expected_gen: u32,
-    fetch_gen: &Signal<u32>,
+    expected_gen: u64,
+    fetch_gen: StaleGuard,
     loading: &mut Signal<bool>,
     has_more: &mut Signal<bool>,
     error: &mut Signal<Option<String>>,
@@ -223,7 +219,7 @@ async fn trigger_load_more_for_tag(
 ) {
     match load_streams_by_tag(&tag, until).await {
         Ok((new_events, _hit_limit)) => {
-            if *fetch_gen.read() != expected_gen {
+            if fetch_gen.current() != expected_gen {
                 log::debug!("Stale fetch detected, discarding results");
                 return;
             }
@@ -252,7 +248,7 @@ async fn trigger_load_more_for_tag(
             loading.set(false);
         }
         Err(e) => {
-            if *fetch_gen.read() != expected_gen {
+            if fetch_gen.current() != expected_gen {
                 log::debug!("Stale fetch detected, discarding results");
                 return;
             }
@@ -269,7 +265,7 @@ async fn trigger_load_more_for_tag(
 fn trigger_load_more_for_platform(
     tag: String,
     until: Option<u64>,
-    fetch_gen: &Signal<u32>,
+    fetch_gen: StaleGuard,
     loading: &Signal<bool>,
     has_more: &Signal<bool>,
     error: &Signal<Option<String>>,
@@ -284,18 +280,15 @@ fn trigger_load_more_for_platform(
     let mut error_sig = *error;
     let mut oldest_timestamp_sig = *oldest_timestamp;
     let mut stream_events_sig = *stream_events;
-    let mut fetch_gen_sig = *fetch_gen;
+    let fetch_gen_sig = fetch_gen;
     loading_sig.set(true);
-    let this_gen = fetch_gen_sig.with_mut(|g| {
-        *g = g.wrapping_add(1);
-        *g
-    });
+    let this_gen = fetch_gen_sig.bump();
     spawn(async move {
         trigger_load_more_for_tag(
             tag,
             until,
             this_gen,
-            &fetch_gen_sig,
+            fetch_gen_sig,
             &mut loading_sig,
             &mut has_more_sig,
             &mut error_sig,

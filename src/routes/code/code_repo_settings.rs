@@ -14,13 +14,14 @@ use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Tag};
 use nostr_sdk::prelude::{PublicKey, RelayUrl};
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Repository settings page component
 #[component]
 pub fn CodeRepoSettings(naddr: String) -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let nav = use_navigator();
     let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
-    let mut repo_gen = use_signal(|| 0u32);
+    let repo_gen = use_stale_guard();
     let mut form_initialized = use_signal(|| false);
     let mut repo_name = use_signal(String::new);
     let mut repo_description = use_signal(String::new);
@@ -48,8 +49,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
         if !client_initialized {
             return;
         }
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
+        let gen = repo_gen.bump();
         repo_result.set(None);
         form_initialized.set(false);
         repo_name.set(String::new());
@@ -74,7 +74,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
         new_topic.set(String::new());
         spawn(async move {
             let result = fetch_repository(&n).await;
-            if *repo_gen.peek() == gen {
+            if repo_gen.current() == gen {
                 repo_result.set(Some(result));
             }
         });

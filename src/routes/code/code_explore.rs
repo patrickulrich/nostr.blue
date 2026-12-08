@@ -7,6 +7,7 @@ use crate::services::git_hosting::{fetch_recent_repositories, fetch_recent_snipp
 use crate::stores::nostr_client;
 use crate::utils::nip34::{DisplaySnippet, Repository};
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Code explore page component
 #[component]
 pub fn CodeExplore() -> Element {
@@ -84,14 +85,13 @@ fn FilterChip(props: FilterChipProps) -> Element {
 fn AllContent() -> Element {
     let mut repos = use_signal(|| None::<Result<Vec<Repository>, String>>);
     let mut snippets = use_signal(|| None::<Result<Vec<DisplaySnippet>, String>>);
-    let mut gen = use_signal(|| 0u32);
+    let gen = use_stale_guard();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let current_gen = gen.peek().wrapping_add(1);
-        gen.set(current_gen);
+        let current_gen = gen.bump();
         repos.set(None);
         snippets.set(None);
         spawn(async move {
@@ -99,7 +99,7 @@ fn AllContent() -> Element {
                 fetch_recent_repositories(10, None),
                 fetch_recent_snippets(10)
             );
-            if *gen.peek() != current_gen {
+            if gen.current() != current_gen {
                 return;
             }
             repos.set(Some(repos_res));
@@ -177,18 +177,17 @@ fn AllContent() -> Element {
 #[component]
 fn RepositoriesContent() -> Element {
     let mut repos = use_signal(|| None::<Result<Vec<Repository>, String>>);
-    let mut gen = use_signal(|| 0u32);
+    let gen = use_stale_guard();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let current_gen = gen.peek().wrapping_add(1);
-        gen.set(current_gen);
+        let current_gen = gen.bump();
         repos.set(None);
         spawn(async move {
             let result = fetch_recent_repositories(50, None).await;
-            if *gen.peek() != current_gen {
+            if gen.current() != current_gen {
                 return;
             }
             repos.set(Some(result));
@@ -272,18 +271,17 @@ fn RepositoriesContent() -> Element {
 #[component]
 fn SnippetsContent() -> Element {
     let mut snippets = use_signal(|| None::<Result<Vec<DisplaySnippet>, String>>);
-    let mut gen = use_signal(|| 0u32);
+    let gen = use_stale_guard();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let current_gen = gen.peek().wrapping_add(1);
-        gen.set(current_gen);
+        let current_gen = gen.bump();
         snippets.set(None);
         spawn(async move {
             let result = fetch_recent_snippets(50).await;
-            if *gen.peek() != current_gen {
+            if gen.current() != current_gen {
                 return;
             }
             snippets.set(Some(result));

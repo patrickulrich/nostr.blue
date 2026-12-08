@@ -13,6 +13,7 @@ use dioxus::web::WebEventExt;
 use wasm_bindgen::JsCast;
 #[cfg(feature = "web")]
 use web_sys;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 pub use expanded_seek_bar::ExpandedSeekBar;
 pub use player_bar::PlayerBar;
@@ -102,14 +103,14 @@ pub fn PersistentMusicPlayer() -> Element {
     #[allow(unused_mut)]
     let mut is_seeking = use_signal(|| false);
     #[allow(unused_mut, unused_variables)]
-    let mut seek_gen = use_signal(|| 0u32);
+    let seek_gen = use_stale_guard();
     let _show_share_modal = use_signal(|| false);
     #[cfg(not(feature = "mobile_platform"))]
     #[allow(unused_mut)]
     let mut native_source_bound = use_signal(|| false);
     #[cfg(not(feature = "mobile_platform"))]
     #[allow(unused_mut)]
-    let mut native_bind_token = use_signal(|| 0u32);
+    let native_bind_token = use_stale_guard();
     #[cfg(not(feature = "mobile_platform"))]
     let mut last_synced_time = use_signal(|| 0.0f64);
     let audio_id: &'static str = "global-music-player-audio";
@@ -213,10 +214,7 @@ pub fn PersistentMusicPlayer() -> Element {
             (&current_track_for_bind, &is_playing_for_bind),
             move |(current_track, is_playing)| {
             native_source_bound.set(false);
-            let bind_token = native_bind_token.with_mut(|token| {
-                *token = token.wrapping_add(1);
-                *token
-            });
+            let bind_token = native_bind_token.bump();
 
             let Some(track) = current_track.as_ref() else {
                 spawn(async move {
@@ -250,7 +248,7 @@ pub fn PersistentMusicPlayer() -> Element {
             spawn(async move {
                 if is_hls {
                     if let Err(e) = ensure_audio_hls_manager().await {
-                        if *native_bind_token.read() == bind_token {
+                        if native_bind_token.current() == bind_token {
                             native_source_bound.set(false);
                             if !music_player::try_next_stream() {
                                 music_player::set_playback_error(Some(format!(
@@ -366,7 +364,7 @@ pub fn PersistentMusicPlayer() -> Element {
                 match document::eval(&script).await {
                     Ok(val) => {
                         let result = parse_audio_bind_result(val);
-                        if *native_bind_token.read() == bind_token {
+                        if native_bind_token.current() == bind_token {
                             if result == format!("bound:{}", media_url) {
                                 native_source_bound.set(true);
                                 music_player::set_playback_error(None);
@@ -386,7 +384,7 @@ pub fn PersistentMusicPlayer() -> Element {
                         }
                     }
                     Err(e) => {
-                        if *native_bind_token.read() == bind_token {
+                        if native_bind_token.current() == bind_token {
                             native_source_bound.set(false);
                             if !music_player::try_next_stream() {
                                 let error_msg =
@@ -442,10 +440,7 @@ pub fn PersistentMusicPlayer() -> Element {
         let last_time = last_synced_time();
         if (current_time - last_time).abs() > 0.5 {
             last_synced_time.set(current_time);
-            let gen = seek_gen.with_mut(|g| {
-                *g = g.wrapping_add(1);
-                *g
-            });
+            let gen = seek_gen.bump();
             is_seeking.set(true);
             spawn(async move {
                 {
@@ -467,7 +462,7 @@ pub fn PersistentMusicPlayer() -> Element {
                     let _ = document::eval(&script).await;
                 }
                 crate::platform::timer::sleep_ms(500).await;
-                if *seek_gen.peek() == gen {
+                if seek_gen.current() == gen {
                     is_seeking.set(false);
                 }
             });

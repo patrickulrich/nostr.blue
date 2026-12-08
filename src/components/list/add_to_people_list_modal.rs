@@ -11,6 +11,7 @@ use crate::utils::list_encryption::add_person_to_list;
 use crate::utils::list_kinds::NAMED_PEOPLE;
 use dioxus::prelude::*;
 use std::sync::atomic::{AtomicU32, Ordering};
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Global counter for generating unique modal IDs
 static MODAL_ID_COUNTER: AtomicU32 = AtomicU32::new(0);
 #[derive(Clone, PartialEq)]
@@ -52,20 +53,17 @@ pub fn AddToPeopleListModal(props: AddToPeopleListModalProps) -> Element {
     let person_pubkey = props.person_pubkey.clone();
     let person_pubkey_for_effect = props.person_pubkey.clone();
     let mut person_metadata = use_signal(move || profiles::get_profile(&person_pubkey));
-    let mut profile_fetch_version = use_signal(|| 0u32);
+    let profile_fetch_version = use_stale_guard();
     use_effect(use_reactive((&person_pubkey_for_effect,), move |(pk,)| {
         let _ = profiles::PROFILE_CACHE.read();
         person_metadata.set(profiles::get_profile(&pk));
     }));
     use_effect(use_reactive((&person_pubkey_for_effect,), move |(pk,)| {
-        let version = profile_fetch_version.with_mut(|v| {
-            *v = v.wrapping_add(1);
-            *v
-        });
+        let version = profile_fetch_version.bump();
         person_metadata.set(profiles::get_profile(&pk));
         spawn(async move {
             if profiles::fetch_profile(pk.clone()).await.is_ok()
-                && *profile_fetch_version.peek() == version
+                && profile_fetch_version.current() == version
             {
                 person_metadata.set(profiles::get_profile(&pk));
             }

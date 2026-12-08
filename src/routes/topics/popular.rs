@@ -19,7 +19,7 @@ pub fn TopicsPopular() -> Element {
     let mut loading = use_signal(|| true);
     let mut loading_new = use_signal(|| false);
     let mut time_range = use_signal(TimeRange::default);
-    let mut stale = use_stale_guard();
+    let stale = use_stale_guard();
 
     use_effect(use_reactive!(|(time_range,)| {
         let client_initialized = *CLIENT_INITIALIZED.read();

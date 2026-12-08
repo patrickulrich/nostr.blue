@@ -14,6 +14,7 @@ use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr::nips::nip19::{FromBech32, ToBech32};
 use nostr_sdk::prelude::*;
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 const NOTE_AI_CONTENT_CHAR_LIMIT: usize = 2_000;
 
@@ -121,7 +122,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let event_broadcast = event.clone();
     let event_edit = event.clone();
     let event_id_delete = event_id.clone();
-    let mut follow_state_gen = use_signal(|| 0u32);
+    let follow_state_gen = use_stale_guard();
     let is_own_note = auth_store::get_pubkey()
         .and_then(|pubkey| PublicKey::parse(&pubkey).ok())
         .map(|pubkey| pubkey == event.pubkey)
@@ -129,10 +130,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     use_effect(use_reactive(
         (&author_pubkey_follow_check, &*HAS_SIGNER.read()),
         move |(pubkey, signer)| {
-            let gen = follow_state_gen.with_mut(|g| {
-                *g = g.wrapping_add(1);
-                *g
-            });
+            let gen = follow_state_gen.bump();
             if !signer {
                 is_following.set(false);
                 is_loading_follow_state.set(false);
@@ -142,14 +140,14 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
             spawn(async move {
                 match nostr_client::is_following(pubkey).await {
                     Ok(following) => {
-                        if *follow_state_gen.peek() == gen {
+                        if follow_state_gen.current() == gen {
                             is_following.set(following);
                             is_loading_follow_state.set(false);
                         }
                     }
                     Err(e) => {
                         log::warn!("Failed to check follow status: {}", e);
-                        if *follow_state_gen.peek() == gen {
+                        if follow_state_gen.current() == gen {
                             is_loading_follow_state.set(false);
                         }
                     }

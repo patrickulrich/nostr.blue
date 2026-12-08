@@ -11,6 +11,7 @@ use crate::stores::{auth_store, nostr_client};
 use crate::utils::format::truncate_pubkey;
 use crate::utils::format_relative_time_or;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Code notifications page component
 #[component]
 pub fn CodeNotifications() -> Element {
@@ -18,7 +19,7 @@ pub fn CodeNotifications() -> Element {
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut filter = use_signal(|| None::<CodeNotificationType>);
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
@@ -30,27 +31,26 @@ pub fn CodeNotifications() -> Element {
         if pubkey.is_empty() {
             return;
         }
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
+        let gen = request_gen.bump();
         notifications.set(Vec::new());
         error.set(None);
         loading.set(true);
         spawn(async move {
             match fetch_code_notifications(50).await {
                 Ok(notifs) => {
-                    if *request_gen.peek() != gen {
+                    if request_gen.current() != gen {
                         return;
                     }
                     notifications.set(notifs);
                 }
                 Err(e) => {
-                    if *request_gen.peek() != gen {
+                    if request_gen.current() != gen {
                         return;
                     }
                     error.set(Some(e));
                 }
             }
-            if *request_gen.peek() == gen {
+            if request_gen.current() == gen {
                 loading.set(false);
             }
         });

@@ -5,6 +5,8 @@ use crate::services::routstr::{
 use crate::stores::ai_provider_store::{self, AiProviderState, PROVIDER_STATE_SAVE_EVENT};
 use dioxus::prelude::*;
 use qrcode::{render::svg, QrCode};
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_stale_guard::StaleGuard;
 
 #[component]
 pub fn RoutstrSettingsPanel(
@@ -31,7 +33,7 @@ pub fn RoutstrSettingsPanel(
     let mut refund_loading = use_signal(|| false);
     let mut refund_error = use_signal(|| None::<String>);
     let mut last_loaded_key = use_signal(|| None::<String>);
-    let mut request_generation = use_signal(|| 0u32);
+    let request_generation = use_stale_guard();
     let mut pending_save_snapshot = use_signal(|| None::<AiProviderState>);
     let mut pending_save_min_event_id = use_signal(|| 0u64);
 
@@ -49,8 +51,7 @@ pub fn RoutstrSettingsPanel(
         last_loaded_key.set(key.clone());
         balance.set(None);
         balance_error.set(None);
-        let generation = request_generation.peek().wrapping_add(1);
-        request_generation.set(generation);
+        let generation = request_generation.bump();
 
         let Some(key) = key else {
             return;
@@ -524,7 +525,7 @@ fn load_routstr_balance(
     mut balance_loading: Signal<bool>,
     mut balance_error: Signal<Option<String>>,
     api_key: String,
-    request_generation: Option<(Signal<u32>, u32)>,
+    request_generation: Option<(StaleGuard, u64)>,
 ) {
     balance_loading.set(true);
     balance_error.set(None);
@@ -532,7 +533,7 @@ fn load_routstr_balance(
         let current = || {
             request_generation
                 .as_ref()
-                .is_none_or(|(signal, generation)| *signal.peek() == *generation)
+                .is_none_or(|(signal, generation)| signal.current() == *generation)
         };
         match routstr::get_balance(&api_key).await {
             Ok(result) => {

@@ -2,6 +2,7 @@ use crate::services::pages;
 use crate::stores::nostr_client;
 use crate::utils::nips::nip5a::{SiteManifest, DEFAULT_GATEWAY};
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[component]
 pub fn CodePages() -> Element {
@@ -9,28 +10,27 @@ pub fn CodePages() -> Element {
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut search = use_signal(String::new);
-    let mut gen = use_signal(|| 0u32);
+    let gen = use_stale_guard();
 
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let current_gen = gen.peek().wrapping_add(1);
-        gen.set(current_gen);
+        let current_gen = gen.bump();
         spawn(async move {
             loading.set(true);
             error.set(None);
             match pages::fetch_recent_pages(100).await {
                 Ok(m) => {
-                    if *gen.peek() != current_gen {
+                    if gen.current() != current_gen {
                         return;
                     }
                     manifests.set(m);
                     loading.set(false);
                 }
                 Err(e) => {
-                    if *gen.peek() != current_gen {
+                    if gen.current() != current_gen {
                         return;
                     }
                     error.set(Some(e));

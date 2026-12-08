@@ -7,6 +7,7 @@ use crate::stores::auth_store;
 use crate::utils::format_time_ago;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Maximum allowed length for an SSH public key string
 const MAX_KEY_LEN: usize = 4096;
@@ -26,7 +27,7 @@ pub fn SshKeyManager() -> Element {
     let mut adding = use_signal(|| false);
     let mut deleting_id = use_signal(|| None::<String>);
     let mut confirm_delete = use_signal(|| None::<String>);
-    let mut fetch_gen = use_signal(|| 0u32);
+    let fetch_gen = use_stale_guard();
 
     // Fetch keys on mount and when auth changes
     use_effect(move || {
@@ -41,13 +42,12 @@ pub fn SshKeyManager() -> Element {
             confirm_delete.set(None);
             deleting_id.set(None);
             adding.set(false);
-            let current_gen = fetch_gen.peek().wrapping_add(1);
-            fetch_gen.set(current_gen);
+            let current_gen = fetch_gen.bump();
             spawn(async move {
                 match PublicKey::from_hex(&pubkey_hex) {
                     Ok(pk) => match ssh_keys::fetch_ssh_keys(&pk).await {
                         Ok(k) => {
-                            if *fetch_gen.peek() != current_gen {
+                            if fetch_gen.current() != current_gen {
                                 return;
                             }
                             if auth_store::get_pubkey() != Some(pubkey_hex.clone()) {
@@ -57,7 +57,7 @@ pub fn SshKeyManager() -> Element {
                             loading.set(false);
                         }
                         Err(e) => {
-                            if *fetch_gen.peek() != current_gen {
+                            if fetch_gen.current() != current_gen {
                                 return;
                             }
                             if auth_store::get_pubkey() != Some(pubkey_hex.clone()) {
@@ -68,7 +68,7 @@ pub fn SshKeyManager() -> Element {
                         }
                     },
                     Err(e) => {
-                        if *fetch_gen.peek() != current_gen {
+                        if fetch_gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Invalid public key: {}", e)));
@@ -129,15 +129,12 @@ pub fn SshKeyManager() -> Element {
         adding.set(true);
         error.set(None);
         let captured_pubkey = auth_store::get_pubkey();
-        let current_gen = fetch_gen.with_mut(|gen| {
-            *gen = gen.wrapping_add(1);
-            *gen
-        });
+        let current_gen = fetch_gen.bump();
         spawn(async move {
             match ssh_keys::publish_ssh_key(title.trim(), &trimmed).await {
                 Ok(_) => {
                     if auth_store::get_pubkey() != captured_pubkey
-                        || *fetch_gen.peek() != current_gen
+                        || fetch_gen.current() != current_gen
                     {
                         adding.set(false);
                         return;
@@ -148,7 +145,7 @@ pub fn SshKeyManager() -> Element {
                             match ssh_keys::fetch_ssh_keys(&pk).await {
                                 Ok(k) => {
                                     if auth_store::get_pubkey() != captured_pubkey
-                                        || *fetch_gen.peek() != current_gen
+                                        || fetch_gen.current() != current_gen
                                     {
                                         adding.set(false);
                                         return;
@@ -165,7 +162,7 @@ pub fn SshKeyManager() -> Element {
                 }
                 Err(e) => {
                     if auth_store::get_pubkey() != captured_pubkey
-                        || *fetch_gen.peek() != current_gen
+                        || fetch_gen.current() != current_gen
                     {
                         adding.set(false);
                         return;
@@ -173,7 +170,7 @@ pub fn SshKeyManager() -> Element {
                     error.set(Some(e));
                 }
             }
-            if *fetch_gen.peek() == current_gen {
+            if fetch_gen.current() == current_gen {
                 adding.set(false);
             }
         });
@@ -186,16 +183,13 @@ pub fn SshKeyManager() -> Element {
         deleting_id.set(Some(eid_hex.clone()));
         error.set(None);
         let captured_pubkey = auth_store::get_pubkey();
-        let current_gen = fetch_gen.with_mut(|gen| {
-            *gen = gen.wrapping_add(1);
-            *gen
-        });
+        let current_gen = fetch_gen.bump();
         spawn(async move {
             match EventId::from_hex(&eid_hex) {
                 Ok(eid) => match ssh_keys::delete_ssh_key(eid).await {
                     Ok(()) => {
                         if auth_store::get_pubkey() != captured_pubkey
-                            || *fetch_gen.peek() != current_gen
+                            || fetch_gen.current() != current_gen
                         {
                             deleting_id.set(None);
                             return;
@@ -205,7 +199,7 @@ pub fn SshKeyManager() -> Element {
                     }
                     Err(e) => {
                         if auth_store::get_pubkey() != captured_pubkey
-                            || *fetch_gen.peek() != current_gen
+                            || fetch_gen.current() != current_gen
                         {
                             deleting_id.set(None);
                             return;
@@ -214,12 +208,12 @@ pub fn SshKeyManager() -> Element {
                     }
                 },
                 Err(e) => {
-                    if *fetch_gen.peek() == current_gen {
+                    if fetch_gen.current() == current_gen {
                         error.set(Some(format!("Invalid event ID: {}", e)));
                     }
                 }
             }
-            if *fetch_gen.peek() == current_gen {
+            if fetch_gen.current() == current_gen {
                 deleting_id.set(None);
             }
         });

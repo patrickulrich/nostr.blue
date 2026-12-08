@@ -13,6 +13,7 @@ use crate::stores::nostr_client;
 use crate::utils::nip34::Repository;
 use crate::utils::{format_commit_date, format_time_ago};
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Split a commit message into its first-line title and optional body.
 pub(super) fn split_commit_message(message: &str) -> (&str, Option<&str>) {
@@ -39,10 +40,9 @@ enum CommitData {
 pub fn CodeRepoCommits(naddr: String) -> Element {
     let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
     let mut commits_result = use_signal(|| None::<Result<CommitData, String>>);
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
     use_effect(use_reactive(&naddr, move |n| {
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
+        let gen = request_gen.bump();
         commits_result.set(None);
         repo_result.set(None);
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -51,7 +51,7 @@ pub fn CodeRepoCommits(naddr: String) -> Element {
         }
         spawn(async move {
             let result = fetch_repository(&n).await;
-            if *request_gen.peek() != gen {
+            if request_gen.current() != gen {
                 return;
             }
             if let Ok(ref repo) = result {
@@ -61,7 +61,7 @@ pub fn CodeRepoCommits(naddr: String) -> Element {
                 {
                     match git_service().get_log(repo, None, 50).await {
                         Ok(entries) if !entries.is_empty() => {
-                            if *request_gen.peek() != gen {
+                            if request_gen.current() != gen {
                                 return;
                             }
                             commits_result.set(Some(Ok(CommitData::Git(entries))));
@@ -84,13 +84,13 @@ pub fn CodeRepoCommits(naddr: String) -> Element {
                 // Fall back to GitHub API for GitHub-hosted repos
                 let mut last_github_err: Option<String> = None;
                 for url in repo.clone.iter().chain(repo.web.iter()) {
-                    if *request_gen.peek() != gen {
+                    if request_gen.current() != gen {
                         return;
                     }
                     if let Some((owner, repo_name)) = parse_github_url(url) {
                         match fetch_commits(&owner, &repo_name, 30).await {
                             Ok(commits) => {
-                                if *request_gen.peek() != gen {
+                                if request_gen.current() != gen {
                                     return;
                                 }
                                 commits_result.set(Some(Ok(CommitData::GitHub(commits))));
@@ -110,7 +110,7 @@ pub fn CodeRepoCommits(naddr: String) -> Element {
                         }
                     }
                 }
-                if *request_gen.peek() != gen {
+                if request_gen.current() != gen {
                     return;
                 }
                 let msg = if let Some(err) = last_github_err {
@@ -120,12 +120,12 @@ pub fn CodeRepoCommits(naddr: String) -> Element {
                 };
                 commits_result.set(Some(Err(msg)));
             } else if let Err(ref e) = result {
-                if *request_gen.peek() != gen {
+                if request_gen.current() != gen {
                     return;
                 }
                 commits_result.set(Some(Err(format!("Failed to load repository: {}", e))));
             }
-            if *request_gen.peek() != gen {
+            if request_gen.current() != gen {
                 return;
             }
             repo_result.set(Some(result));

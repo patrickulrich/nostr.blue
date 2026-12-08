@@ -9,6 +9,7 @@ use crate::stores::citation_store::{
 use crate::utils::is_valid_http_url;
 use crate::utils::nkbip03::Citation;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Tab for citation type selection
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum CitationEditorTab {
@@ -63,8 +64,8 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
     let mut prompt_url = use_signal(String::new);
     let mut saving = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
-    let mut session_token = use_signal(|| 0u64);
-    let mut save_request_id = use_signal(|| 0u64);
+    let session_token = use_stale_guard();
+    let save_request_id = use_stale_guard();
     let is_editing = props.citation_to_edit.is_some();
     use_effect(use_reactive(
         (&*props.show.read(), &props.citation_to_edit),
@@ -128,14 +129,12 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
     ));
     use_effect(use_reactive(&*props.show.read(), move |is_shown| {
         if is_shown {
-            let new_token = *session_token.peek() + 1;
-            session_token.set(new_token);
+            session_token.bump();
         }
     }));
     use_effect(use_reactive(&props.citation_to_edit, move |_citation| {
         // Increment session_token when citation_to_edit changes to prevent stale saves
-        let new_token = *session_token.peek() + 1;
-        session_token.set(new_token);
+        session_token.bump();
     }));
     let close_modal = move |_| {
         props.show.set(false);
@@ -178,16 +177,13 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
         let prompt_url_val = prompt_url.read().trim().to_string();
         let on_save = props.on_save;
         let mut show = props.show;
-        let save_request = save_request_id.with_mut(|request_id| {
-            *request_id = request_id.wrapping_add(1);
-            *request_id
-        });
+        let save_request = save_request_id.bump();
         // Compute fresh from current props
         let existing_d_tag = props
             .citation_to_edit
             .as_ref()
             .and_then(|c| c.event.tags.identifier().map(|s| s.to_string()));
-        let my_token = *session_token.read();
+        let my_token = session_token.current();
         let captured_pubkey = auth_store::get_pubkey();
         spawn(async move {
             let result = match current_tab {
@@ -280,8 +276,8 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                     .await
                 }
             };
-            if *session_token.read() != my_token {
-                if *save_request_id.peek() == save_request {
+            if session_token.current() != my_token {
+                if save_request_id.current() == save_request {
                     saving.set(false);
                 }
                 return;
@@ -306,7 +302,7 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                     error.set(Some(e));
                 }
             }
-            if *save_request_id.peek() == save_request {
+            if save_request_id.current() == save_request {
                 saving.set(false);
             }
         });

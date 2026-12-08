@@ -27,6 +27,7 @@ use crate::utils::nip34::{
 use crate::utils::permissions;
 use dioxus::prelude::*;
 use std::collections::HashMap;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Richer approval status returned by the approval resource
 #[derive(Clone, PartialEq, Default)]
@@ -57,7 +58,7 @@ pub fn CodePullViewer(note_id: String) -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let mut pr_result = use_signal(|| None::<Result<PullRequest, String>>);
     let mut refresh_trigger = use_signal(|| 0u32);
-    let mut pr_gen = use_signal(|| 0u32);
+    let pr_gen = use_stale_guard();
     use_effect(use_reactive(
         (&note_id, &refresh_trigger),
         move |(note_id, _trigger)| {
@@ -65,12 +66,11 @@ pub fn CodePullViewer(note_id: String) -> Element {
             if !client_initialized {
                 return;
             }
-            let gen = pr_gen.peek().wrapping_add(1);
-            pr_gen.set(gen);
+            let gen = pr_gen.bump();
             pr_result.set(None);
             spawn(async move {
                 let result = fetch_pull_request(&note_id).await;
-                if *pr_gen.peek() == gen {
+                if pr_gen.current() == gen {
                     pr_result.set(Some(result));
                 }
             });
@@ -163,18 +163,17 @@ fn PRContent(
 
     // Fetch repository for permission checks
     let mut repo = use_signal(|| None::<Repository>);
-    let mut repo_gen = use_signal(|| 0u32);
+    let repo_gen = use_stale_guard();
     let repo_naddr = pr.repository_naddr.clone();
     use_effect(use_reactive(&repo_naddr, move |naddr| {
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
+        let gen = repo_gen.bump();
         repo.set(None);
         if naddr.is_empty() {
             return;
         }
         spawn(async move {
             if let Ok(r) = fetch_repository(&naddr).await {
-                if *repo_gen.peek() == gen {
+                if repo_gen.current() == gen {
                     repo.set(Some(r));
                 }
             }
@@ -196,11 +195,11 @@ fn PRContent(
 
     // Fetch reviews to check approval count
     // Generation counter bumped when a new review is submitted, causing use_resource to refetch
-    let mut reviews_gen = use_signal(|| 0u32);
+    let reviews_gen = use_stale_guard();
     let pr_id_for_reviews = pr_id.clone();
     let pr_pubkey_for_reviews = pr_pubkey.clone();
     let approval_status = use_resource(move || {
-        let _ = reviews_gen.read();
+        let _ = reviews_gen.track();
         let id = pr_id_for_reviews.clone();
         let pr_author = pr_pubkey_for_reviews.clone();
         let maintainer_set: Vec<String> = repo
@@ -285,31 +284,30 @@ fn PRContent(
     let mut update_error = use_signal(|| None::<String>);
 
     let pr_id_for_comments = pr_id.clone();
-    let mut comments_gen = use_signal(|| 0u32);
+    let comments_gen = use_stale_guard();
     let comments = use_resource(move || {
         let id = pr_id_for_comments.clone();
-        let _gen = *comments_gen.read(); // auto-dependency: reading this triggers refetch on increment
+        let _gen = comments_gen.track(); // auto-dependency: reading this triggers refetch on increment
         async move { fetch_pr_comments_by_id(&id).await }
     });
 
     // Fetch line-level comments for the Files Changed tab
     let mut line_comments: Signal<Vec<LineComment>> = use_signal(Vec::new);
     let mut line_comment_error = use_signal(|| None::<String>);
-    let mut line_comments_gen = use_signal(|| 0u32);
+    let line_comments_gen = use_stale_guard();
     use_effect(use_reactive(&pr_id, move |id| {
-        let gen = line_comments_gen.peek().wrapping_add(1);
-        line_comments_gen.set(gen);
+        let gen = line_comments_gen.bump();
         line_comments.set(Vec::new());
         line_comment_error.set(None);
         spawn(async move {
             match fetch_line_comments_by_id(&id).await {
                 Ok(lcs) => {
-                    if *line_comments_gen.peek() == gen {
+                    if line_comments_gen.current() == gen {
                         line_comments.set(lcs);
                     }
                 }
                 Err(e) => {
-                    if *line_comments_gen.peek() == gen {
+                    if line_comments_gen.current() == gen {
                         line_comment_error.set(Some(e));
                     }
                 }
@@ -367,7 +365,7 @@ fn PRContent(
                 match publish_pr_comment_by_id(&id, &author, &content).await {
                     Ok(_) => {
                         new_comment.set(String::new());
-                        comments_gen.with_mut(|v| *v = v.wrapping_add(1));
+                        comments_gen.bump();
                     }
                     Err(e) => {
                         comment_error.set(Some(e));
@@ -893,7 +891,7 @@ fn PRContent(
                                 user_pubkey: user_pubkey.clone(),
                                 is_authenticated: is_authenticated,
                                 on_review_submitted: move |_| {
-                                    reviews_gen.with_mut(|v| *v = v.wrapping_add(1));
+                                    reviews_gen.bump();
                                 },
                             }
 
@@ -977,20 +975,19 @@ fn PRContent(
                                     let id = pr_id_for_handler.clone();
                                     let author = pr_author_for_handler.clone();
                                     line_comment_error.set(None);
-                                    let gen = line_comments_gen.peek().wrapping_add(1);
-                                    line_comments_gen.set(gen);
+                                    let gen = line_comments_gen.bump();
                                     spawn(async move {
                                         match publish_line_comment_by_id(&id, &author, &text, &file, line_num).await {
                                             Ok(_) => {
                                                 // Refresh line comments after publishing
                                                 match fetch_line_comments_by_id(&id).await {
                                                     Ok(lcs) => {
-                                                        if *line_comments_gen.peek() == gen {
+                                                        if line_comments_gen.current() == gen {
                                                             line_comments.set(lcs);
                                                         }
                                                     }
                                                     Err(e) => {
-                                                        if *line_comments_gen.peek() == gen {
+                                                        if line_comments_gen.current() == gen {
                                                             log::warn!("Comment published but failed to refresh: {}", e);
                                                             line_comment_error.set(Some(format!("Comment published but failed to refresh: {}", e)));
                                                         }
@@ -998,7 +995,7 @@ fn PRContent(
                                                 }
                                             }
                                             Err(e) => {
-                                                if *line_comments_gen.peek() == gen {
+                                                if line_comments_gen.current() == gen {
                                                     line_comment_error.set(Some(format!("Failed to publish line comment: {}", e)));
                                                 }
                                             }
@@ -1144,15 +1141,14 @@ fn ConflictDetectionBanner(
     let mut conflicts = use_signal(Vec::<ConflictInfo>::new);
     let mut checking = use_signal(|| false);
     let mut show_details = use_signal(|| false);
-    let mut detect_gen = use_signal(|| 0u32);
+    let detect_gen = use_stale_guard();
 
     // Run conflict detection when repo is available
     let repo_key = repo.as_ref().map(|r| r.name.clone()).unwrap_or_default();
     use_effect(use_reactive(
         (&diff_content, &parent_commit, &repo_key, &repo),
         move |(diff, parent, _repo_key, repo)| {
-            let gen = detect_gen.peek().wrapping_add(1);
-            detect_gen.set(gen);
+            let gen = detect_gen.bump();
             conflicts.set(Vec::new());
             checking.set(false);
             if diff.is_empty() {
@@ -1163,7 +1159,7 @@ fn ConflictDetectionBanner(
                 checking.set(true);
                 spawn(async move {
                     let results = detect_conflicts(&r, &diff, &parent).await;
-                    if *detect_gen.peek() != gen {
+                    if detect_gen.current() != gen {
                         return;
                     }
                     conflicts.set(results);

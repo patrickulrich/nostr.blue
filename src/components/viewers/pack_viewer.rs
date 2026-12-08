@@ -16,6 +16,7 @@ use crate::stores::{auth_store, nostr_client, packs_store, profiles};
 use crate::utils::time::format_relative_time;
 use crate::utils::validation::is_valid_http_url;
 use crate::utils::{process_events_to_feed_items, truncate_pubkey, FeedItem};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[derive(Clone, Copy, PartialEq)]
 enum DetailTab {
@@ -38,8 +39,8 @@ pub fn PackViewer(naddr: String) -> Element {
     let mut active_tab = use_signal(|| DetailTab::People);
     let mut posts: Signal<Vec<FeedItem>> = use_signal(Vec::new);
     let mut posts_loading = use_signal(|| false);
-    let mut posts_request_id = use_signal(|| 0u32);
-    let mut pack_request_id = use_signal(|| 0u32);
+    let posts_request_id = use_stale_guard();
+    let pack_request_id = use_stale_guard();
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
 
     let navigator = use_navigator();
@@ -54,15 +55,14 @@ pub fn PackViewer(naddr: String) -> Element {
             if !client_initialized {
                 return;
             }
-            let current_id = pack_request_id.peek().wrapping_add(1);
-            pack_request_id.set(current_id);
+            let current_id = pack_request_id.bump();
             spawn(async move {
                 loading.set(true);
                 error.set(None);
 
                 match packs_store::fetch_pack_by_naddr(&addr).await {
                     Ok(Some(p)) => {
-                        if *pack_request_id.peek() != current_id {
+                        if pack_request_id.current() != current_id {
                             log::debug!("Discarding stale pack request");
                             return;
                         }
@@ -72,27 +72,27 @@ pub fn PackViewer(naddr: String) -> Element {
                         let mut to_prefetch = vec![p.author_pubkey.clone()];
                         to_prefetch.extend(member_pubkeys);
                         profiles::prefetch_profiles(to_prefetch).await;
-                        if *pack_request_id.peek() != current_id {
+                        if pack_request_id.current() != current_id {
                             log::debug!("Discarding stale pack request after prefetch");
                             return;
                         }
                         pack.set(Some(p));
                     }
                     Ok(None) => {
-                        if *pack_request_id.peek() != current_id {
+                        if pack_request_id.current() != current_id {
                             return;
                         }
                         error.set(Some("Pack not found".to_string()));
                     }
                     Err(e) => {
-                        if *pack_request_id.peek() != current_id {
+                        if pack_request_id.current() != current_id {
                             return;
                         }
                         log::error!("Failed to fetch pack: {}", e);
                         error.set(Some(e));
                     }
                 }
-                if *pack_request_id.peek() == current_id {
+                if pack_request_id.current() == current_id {
                     loading.set(false);
                 }
             });
@@ -107,13 +107,12 @@ pub fn PackViewer(naddr: String) -> Element {
             return;
         }
         if let Some(p) = pack_data_for_posts {
-            let current_id = posts_request_id.peek().wrapping_add(1);
-            posts_request_id.set(current_id);
+            let current_id = posts_request_id.bump();
             posts_loading.set(true);
             spawn(async move {
                 match packs_store::fetch_pack_member_posts(&p, 50, None).await {
                     Ok(events) => {
-                        if *posts_request_id.peek() != current_id {
+                        if posts_request_id.current() != current_id {
                             log::debug!("Discarding stale posts request");
                             posts.set(Vec::new());
                             posts_loading.set(false);
@@ -128,7 +127,7 @@ pub fn PackViewer(naddr: String) -> Element {
                             .collect();
                         profiles::prefetch_profiles(author_pks).await;
 
-                        if *posts_request_id.peek() != current_id {
+                        if posts_request_id.current() != current_id {
                             log::debug!("Discarding stale posts after prefetch");
                             return;
                         }
@@ -139,7 +138,7 @@ pub fn PackViewer(naddr: String) -> Element {
                         posts.set(Vec::new());
                     }
                 }
-                if *posts_request_id.peek() == current_id {
+                if posts_request_id.current() == current_id {
                     posts_loading.set(false);
                 }
             });

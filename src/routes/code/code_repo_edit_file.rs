@@ -11,6 +11,7 @@ use crate::utils::nip34::{decode_repo_naddr, Repository};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Build a unified diff for editing an existing file.
 fn build_edit_file_diff(
@@ -81,7 +82,7 @@ pub fn CodeRepoEditFile(naddr: String, git_ref: String, path: Vec<String>) -> El
     let mut file_loading = use_signal(|| true);
 
     // Fetch repository and file content
-    let mut gen = use_signal(|| 0u32);
+    let gen = use_stale_guard();
     {
         let naddr = naddr.clone();
         let git_ref = git_ref.clone();
@@ -93,8 +94,7 @@ pub fn CodeRepoEditFile(naddr: String, git_ref: String, path: Vec<String>) -> El
                 if !client_initialized {
                     return;
                 }
-                let current_gen = gen.peek().wrapping_add(1);
-                gen.set(current_gen);
+                let current_gen = gen.bump();
                 success.set(false);
                 file_content.set(String::new());
                 original_content.set(String::new());
@@ -106,7 +106,7 @@ pub fn CodeRepoEditFile(naddr: String, git_ref: String, path: Vec<String>) -> El
                     loading.set(true);
                     file_loading.set(true);
                     let result = fetch_repository(&naddr_val).await;
-                    if *gen.peek() != current_gen {
+                    if gen.current() != current_gen {
                         return;
                     }
                     match result {
@@ -115,7 +115,7 @@ pub fn CodeRepoEditFile(naddr: String, git_ref: String, path: Vec<String>) -> El
                             loading.set(false);
                             if !git_service::GitService::is_initialized() {
                                 if let Err(e) = git_service::GitService::init().await {
-                                    if *gen.peek() != current_gen {
+                                    if gen.current() != current_gen {
                                         return;
                                     }
                                     error_message
@@ -124,7 +124,7 @@ pub fn CodeRepoEditFile(naddr: String, git_ref: String, path: Vec<String>) -> El
                                     return;
                                 }
                             }
-                            if *gen.peek() != current_gen {
+                            if gen.current() != current_gen {
                                 return;
                             }
                             match git_service()
@@ -132,14 +132,14 @@ pub fn CodeRepoEditFile(naddr: String, git_ref: String, path: Vec<String>) -> El
                                 .await
                             {
                                 Ok(content) => {
-                                    if *gen.peek() != current_gen {
+                                    if gen.current() != current_gen {
                                         return;
                                     }
                                     original_content.set(content.clone());
                                     file_content.set(content);
                                 }
                                 Err(e) => {
-                                    if *gen.peek() != current_gen {
+                                    if gen.current() != current_gen {
                                         return;
                                     }
                                     error_message.set(Some(format!("Failed to load file: {}", e)));
@@ -149,7 +149,7 @@ pub fn CodeRepoEditFile(naddr: String, git_ref: String, path: Vec<String>) -> El
                             file_loading.set(false);
                         }
                         Err(e) => {
-                            if *gen.peek() != current_gen {
+                            if gen.current() != current_gen {
                                 return;
                             }
                             error_message.set(Some(format!("Failed to load repository: {}", e)));

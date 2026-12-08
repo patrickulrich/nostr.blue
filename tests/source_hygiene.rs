@@ -1,6 +1,13 @@
 //! Source-level guardrails: rules about *where* certain code may live, which
 //! neither the compiler nor clippy can express.
 //!
+//! Seven rules: a `use_drop` body may not start a task bound to the scope
+//! being dropped; the platform layer imports nothing upward; zap receipts are
+//! matched only by the verifier; `dangerous_inner_html` only in reviewed
+//! files; object URLs only in the platform layer; a constructed
+//! `document::eval` script only where values go through an escaper; and a
+//! stale guard only through `use_stale_guard`.
+//!
 //! Every rule is a pure function over a scan root, so each runs two ways:
 //! against the real `src/` tree, where what it flags must equal an explicit
 //! allowlist, and against `tests/fixtures/source_hygiene/`, a small tree that
@@ -636,6 +643,100 @@ fn eval_scripts_without_escaper(root: &Path) -> Vec<Violation> {
     found
 }
 
+// ─── rule 7: a stale guard is use_stale_guard ───────────────────────────
+
+/// The one module that names a signal like a stamp and is right to: it is
+/// the guard itself.
+const STALE_GUARD_OWNER: &str = "hooks/use_stale_guard.rs";
+
+/// The counters that stay signals, each with why it is not a stamp.
+const KEPT_COUNTERS: &[(&str, &str, &str)] = &[
+    (
+        "components/profile_editor_modal.rs",
+        "payto_row_seq",
+        "generates row keys, and jumps to the row count",
+    ),
+    (
+        "components/book_picker_modal.rs",
+        "publications_version",
+        "is bumped when the publications load, and read as an effect dependency: a change trigger, not a stamp",
+    ),
+    (
+        "hooks/use_mute_block_cache.rs",
+        "last_invalidate_token",
+        "remembers the last MUTE_BLOCK_INVALIDATE value it saw",
+    ),
+    (
+        "routes/home/mod.rs",
+        "last_invalidate_token",
+        "remembers the last MUTE_BLOCK_INVALIDATE value it saw",
+    ),
+    (
+        "routes/mod.rs",
+        "android_back_nonce",
+        "is the back-button nonce the platform publishes",
+    ),
+    (
+        "routes/mod.rs",
+        "last_handled_android_back_nonce",
+        "remembers the last back-button nonce it handled",
+    ),
+];
+
+/// Whether a binding's name says it is a stamp.
+fn names_a_stamp(name: &str) -> bool {
+    ["gen", "generation", "version", "token", "nonce", "request_id"]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
+/// The name a `let NAME = use_signal(|| 0…)` line binds, when it is a
+/// zero-initialised signal.
+fn zero_initialised_signal(code: &str) -> Option<&str> {
+    let rest = code.strip_prefix("let ")?;
+    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+    let (binding, initialiser) = rest.split_once('=')?;
+    let name = binding.split(':').next()?.trim();
+    let starts_at_zero = initialiser
+        .trim()
+        .strip_prefix("use_signal(|| 0")
+        .is_some_and(|after| after.starts_with([')', 'u']));
+    (starts_at_zero && !name.is_empty()).then_some(name)
+}
+
+/// A hand-rolled stale guard: a zero-initialised signal whose name says it
+/// is a stamp. The guard is `use_stale_guard()` (`bump` before the work,
+/// `is_stale` when the answer comes back); the named exceptions are in
+/// [`KEPT_COUNTERS`], and each entry is checked to still be there.
+fn hand_rolled_stale_guards(root: &Path) -> Vec<Violation> {
+    let mut found = Vec::new();
+    for (path, text) in source(root) {
+        if path == STALE_GUARD_OWNER {
+            continue;
+        }
+        for (i, line) in text.lines().enumerate() {
+            let code = without_comment(line).trim_start();
+            let Some(name) = zero_initialised_signal(code) else {
+                continue;
+            };
+            if !names_a_stamp(name) {
+                continue;
+            }
+            let kept = KEPT_COUNTERS
+                .iter()
+                .any(|(file, kept_name, _)| *file == path && *kept_name == name);
+            if !kept {
+                found.push(Violation::new(
+                    &path,
+                    i + 1,
+                    "a zero-initialised signal named like a stamp is a hand-rolled stale guard: use use_stale_guard()",
+                ));
+            }
+        }
+    }
+    found
+}
+
 // ─── the real tree ──────────────────────────────────────────────────────
 
 fn src_root() -> PathBuf {
@@ -711,6 +812,28 @@ fn object_urls_are_owned_by_the_platform_layer() {
 }
 
 #[test]
+fn a_stale_guard_is_use_stale_guard() {
+    assert_eq!(
+        shown(&hand_rolled_stale_guards(&src_root())),
+        BTreeSet::new(),
+        "take stamps from use_stale_guard, not from a counter of your own"
+    );
+    // Every kept counter is still there, under the name it was kept under:
+    // a removed one makes its entry stale, a renamed one is a new guard.
+    for (file, name, _) in KEPT_COUNTERS {
+        let text = std::fs::read_to_string(src_root().join(file)).unwrap();
+        let declared = text
+            .lines()
+            .filter_map(|line| zero_initialised_signal(without_comment(line).trim_start()))
+            .any(|declared| declared == *name);
+        assert!(
+            declared,
+            "stale kept-counter entry: `{file}` no longer declares a signal `{name}`"
+        );
+    }
+}
+
+#[test]
 fn a_constructed_eval_script_routes_values_through_an_escaper() {
     let violations = eval_scripts_without_escaper(&src_root());
     let files: BTreeSet<&str> = violations.iter().map(|v| v.path.as_str()).collect();
@@ -770,6 +893,15 @@ fn every_rule_fails_on_its_fixture() {
 
     let evals = shown(&eval_scripts_without_escaper(&root));
     flagged("eval", &evals, "component.rs:8");
+
+    let guards = shown(&hand_rolled_stale_guards(&root));
+    flagged("stale guard", &guards, "other/stale_guard.rs:4");
+    let paths: BTreeSet<&str> = guards.iter().map(|v| v.split(':').next().unwrap_or("")).collect();
+    assert_eq!(
+        paths,
+        BTreeSet::from(["other/stale_guard.rs"]),
+        "only the hand-rolled guard is flagged: {guards:?}"
+    );
 
     // …and commented-out code is none of the rules' business.
     for set in [&drops, &html, &evals] {

@@ -16,25 +16,25 @@ use crate::utils::format_relative_time_or;
 use crate::utils::nip34::{Discussion, GitComment, Repository};
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Discussion detail page component
 #[component]
 pub fn CodeDiscussionViewer(note_id: String) -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let mut discussion_result = use_signal(|| None::<Result<Discussion, String>>);
     let mut loading = use_signal(|| true);
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
     use_effect(use_reactive(&note_id, move |note_id| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
+        let gen = request_gen.bump();
         discussion_result.set(None);
         spawn(async move {
             loading.set(true);
             let result = fetch_discussion(&note_id).await;
-            if *request_gen.peek() != gen {
+            if request_gen.current() != gen {
                 return;
             }
             discussion_result.set(Some(result));
@@ -110,17 +110,16 @@ fn DiscussionContent(discussion: Discussion, is_authenticated: bool) -> Element 
         .unwrap_or_else(|| discussion.pubkey_display());
     // Fetch repository for role badges
     let mut repo_data = use_signal(|| None::<Repository>);
-    let mut repo_gen = use_signal(|| 0u32);
+    let repo_gen = use_stale_guard();
     use_effect(use_reactive(&repo_naddr, move |naddr| {
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
+        let gen = repo_gen.bump();
         repo_data.set(None);
         if naddr.is_empty() {
             return;
         }
         spawn(async move {
             if let Ok(repo) = fetch_repository(&naddr).await {
-                if *repo_gen.peek() != gen {
+                if repo_gen.current() != gen {
                     return;
                 }
                 repo_data.set(Some(repo));

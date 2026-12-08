@@ -8,6 +8,7 @@ use dioxus::prelude::*;
 use nostr::types::time::Timestamp;
 use std::collections::HashSet;
 use std::sync::Arc;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 const PAGE_SIZE: usize = 100;
 
@@ -46,7 +47,7 @@ pub fn MusicTracks() -> Element {
     let mut oldest_ts = use_signal(|| None::<u64>);
     let mut req_id = use_signal(|| 0u32);
     let mut selected_genre = use_signal(|| String::from("all"));
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
 
     // Page-1 load (all sources). Re-runs on genre change.
     use_effect(move || {
@@ -54,7 +55,7 @@ pub fn MusicTracks() -> Element {
         tracks.set(Vec::new());
         // Unmounts the sentinel (skeleton renders): re-attach the
         // infinite-scroll observer to the node that mounts with fresh tracks.
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
         oldest_ts.set(None);
         has_more.set(true);
         loading.set(true);

@@ -13,6 +13,7 @@ use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr::key::PublicKey;
 use std::collections::HashSet;
 use url::Url;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 const PAGE_SIZE: usize = 20;
 const PROJECT_PIN_LIMIT: usize = 6;
@@ -147,7 +148,7 @@ pub fn ZapGoalsHome() -> Element {
     let mut error_message = use_signal(|| None::<String>);
     let mut selected_goal = use_signal(|| None::<ZapGoalProgress>);
     let mut open_goal_request = use_signal(|| 0u32);
-    let mut request_generation = use_signal(|| 0u32);
+    let request_generation = use_stale_guard();
 
     use_effect(move || {
         let _ = refresh_trigger.read();
@@ -156,8 +157,7 @@ pub fn ZapGoalsHome() -> Element {
         if !initialized {
             return;
         }
-        let generation = request_generation.peek().wrapping_add(1);
-        request_generation.set(generation);
+        let generation = request_generation.bump();
         loading.set(true);
         pagination_loading.set(false);
         goals.set(Vec::new());
@@ -169,12 +169,12 @@ pub fn ZapGoalsHome() -> Element {
             let project_goals = fetch_project_goals(PROJECT_PIN_LIMIT)
                 .await
                 .unwrap_or_default();
-            if *request_generation.peek() != generation {
+            if request_generation.current() != generation {
                 return;
             }
             match fetch_feed_page(current_feed_type, None).await {
                 Ok((feed_goals, message)) => {
-                    if *request_generation.peek() != generation {
+                    if request_generation.current() != generation {
                         return;
                     }
                     empty_message.set(message);
@@ -187,7 +187,7 @@ pub fn ZapGoalsHome() -> Element {
 
                     match enrich_progress(combined).await {
                         Ok(mut progress) => {
-                            if *request_generation.peek() != generation {
+                            if request_generation.current() != generation {
                                 return;
                             }
                             sort_progress(&mut progress);
@@ -195,7 +195,7 @@ pub fn ZapGoalsHome() -> Element {
                             has_more.set(has_more_results);
                         }
                         Err(error) => {
-                            if *request_generation.peek() != generation {
+                            if request_generation.current() != generation {
                                 return;
                             }
                             error_message.set(Some(error));
@@ -203,13 +203,13 @@ pub fn ZapGoalsHome() -> Element {
                     }
                 }
                 Err(error) => {
-                    if *request_generation.peek() != generation {
+                    if request_generation.current() != generation {
                         return;
                     }
                     error_message.set(Some(error));
                 }
             }
-            if *request_generation.peek() == generation {
+            if request_generation.current() == generation {
                 loading.set(false);
             }
         });
@@ -221,21 +221,20 @@ pub fn ZapGoalsHome() -> Element {
         }
         let current_feed_type = *feed_type.read();
         let until = *oldest_timestamp.read();
-        let generation = request_generation.peek().wrapping_add(1);
-        request_generation.set(generation);
+        let generation = request_generation.bump();
         pagination_loading.set(true);
         error_message.set(None);
         spawn(async move {
             match fetch_feed_page(current_feed_type, until).await {
                 Ok((next_goals, _)) => {
-                    if *request_generation.peek() != generation {
+                    if request_generation.current() != generation {
                         return;
                     }
                     oldest_timestamp.set(next_goals.iter().map(|goal| goal.created_at).min());
                     has_more.set(next_goals.len() >= PAGE_SIZE);
                     match enrich_progress(next_goals).await {
                         Ok(progress) => {
-                            if *request_generation.peek() != generation {
+                            if request_generation.current() != generation {
                                 return;
                             }
                             error_message.set(None);
@@ -243,7 +242,7 @@ pub fn ZapGoalsHome() -> Element {
                             goals.set(merge_progress(&existing, progress));
                         }
                         Err(error) => {
-                            if *request_generation.peek() != generation {
+                            if request_generation.current() != generation {
                                 return;
                             }
                             error_message.set(Some(error));
@@ -251,13 +250,13 @@ pub fn ZapGoalsHome() -> Element {
                     }
                 }
                 Err(error) => {
-                    if *request_generation.peek() != generation {
+                    if request_generation.current() != generation {
                         return;
                     }
                     error_message.set(Some(error));
                 }
             }
-            if *request_generation.peek() == generation {
+            if request_generation.current() == generation {
                 pagination_loading.set(false);
             }
         });
@@ -506,7 +505,7 @@ pub fn ZapGoalsNew() -> Element {
     let mut closed_at = use_signal(String::new);
     let mut relays_text = use_signal(String::new);
     let mut relays_prefilled = use_signal(|| false);
-    let mut relays_prefill_generation = use_signal(|| 0u32);
+    let relays_prefill_generation = use_stale_guard();
     let mut publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
 
@@ -515,8 +514,7 @@ pub fn ZapGoalsNew() -> Element {
         if !initialized || *relays_prefilled.read() {
             return;
         }
-        let generation = relays_prefill_generation.peek().wrapping_add(1);
-        relays_prefill_generation.set(generation);
+        let generation = relays_prefill_generation.bump();
         spawn(async move {
             let relay_lines = if let Some(client) = get_client() {
                 client
@@ -530,7 +528,7 @@ pub fn ZapGoalsNew() -> Element {
             } else {
                 String::new()
             };
-            if *relays_prefill_generation.peek() != generation
+            if relays_prefill_generation.current() != generation
                 || *relays_prefilled.peek()
                 || !relays_text.peek().is_empty()
                 || relay_lines.is_empty()

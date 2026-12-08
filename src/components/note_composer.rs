@@ -5,6 +5,7 @@ use crate::stores::{auth_store, feed_cache, nostr_client::publish_note_tracked};
 use crate::utils::repost::FeedItem;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::consume_toast;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[derive(Clone, PartialEq)]
 pub enum NoteMode {
@@ -18,7 +19,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
     let toast = consume_toast();
     let mut is_focused = use_signal(|| false);
     let mut publish_feedback = use_signal(|| Option::<(bool, String)>::None);
-    let mut feedback_version = use_signal(|| 0u32);
+    let feedback_version = use_stale_guard();
     let mut show_discard = use_signal(|| false);
     let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
 
@@ -86,27 +87,27 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                 show_media_uploader.set(false);
                                 is_publishing.set(false);
                             } else {
-                                feedback_version.set(feedback_version() + 1);
-                                let current_version = feedback_version();
+                                feedback_version.bump();
+                                let current_version = feedback_version.current();
                                 publish_feedback.set(Some((
                                     false,
                                     "Failed to publish".to_string(),
                                 )));
                                 is_publishing.set(false);
                                 crate::platform::timer::sleep_ms(3000).await;
-                                if feedback_version() == current_version {
+                                if feedback_version.current() == current_version {
                                     publish_feedback.set(None);
                                 }
                             }
                         }
                         Err(e) => {
                             log::error!("Failed to publish note: {}", e);
-                            feedback_version.set(feedback_version() + 1);
-                            let current_version = feedback_version();
+                            feedback_version.bump();
+                            let current_version = feedback_version.current();
                             publish_feedback.set(Some((false, format!("Error: {}", e))));
                             is_publishing.set(false);
                             crate::platform::timer::sleep_ms(5000).await;
-                            if feedback_version() == current_version {
+                            if feedback_version.current() == current_version {
                                 publish_feedback.set(None);
                             }
                         }

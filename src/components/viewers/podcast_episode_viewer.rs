@@ -21,6 +21,7 @@ use crate::utils::podcast::{self, PodcastMetadata};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Filter, FromBech32, Kind, PublicKey};
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 enum RssEpisodeDetailState {
     Initializing,
@@ -40,21 +41,18 @@ pub fn PodcastEpisodeViewer(props: PodcastNostrEpisodeDetailProps) -> Element {
     let naddr = props.naddr.clone();
     let mut episode_data = use_signal(|| None::<Result<(DisplayEpisode, PodcastMetadata), String>>);
     let mut loading = use_signal(|| true);
-    let mut load_generation = use_signal(|| 0u32);
+    let load_generation = use_stale_guard();
     use_effect(move || {
         let naddr = naddr.clone();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let generation = load_generation.with_mut(|current| {
-            *current = current.wrapping_add(1);
-            *current
-        });
+        let generation = load_generation.bump();
         loading.set(true);
         spawn(async move {
             let result = fetch_nostr_episode(&naddr).await;
-            if *load_generation.read() != generation {
+            if load_generation.current() != generation {
                 return;
             }
             episode_data.set(Some(result));

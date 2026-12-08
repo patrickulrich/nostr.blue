@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 
 use crate::services::weather::rainviewer::{self, RainviewerMaps};
 use std::sync::atomic::{AtomicU64, Ordering};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 static RADAR_MAP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -30,7 +31,7 @@ pub fn WeatherRadar(props: WeatherRadarProps) -> Element {
     let mut loading_maps = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
     let mut unmounted = use_signal(|| false);
-    let mut anim_gen = use_signal(|| 0u32);
+    let anim_gen = use_stale_guard();
 
     let lat = props.lat;
     let lon = props.lon;
@@ -187,14 +188,13 @@ pub fn WeatherRadar(props: WeatherRadarProps) -> Element {
         if frames.is_empty() {
             return;
         }
-        let this_gen = *anim_gen.peek() + 1;
-        anim_gen.set(this_gen);
+        let this_gen = anim_gen.bump();
         let id = container_id.read().clone();
         let host = radar_maps.read().as_ref().map(|m| m.host.clone()).unwrap_or_default();
         spawn(async move {
             loop {
                 crate::platform::timer::sleep_ms(600).await;
-                if *unmounted.read() || !*playing.read() || *anim_gen.read() != this_gen {
+                if *unmounted.read() || !*playing.read() || anim_gen.current() != this_gen {
                     break;
                 }
                 let next = (*current_frame.read() + 1) % frames.len();

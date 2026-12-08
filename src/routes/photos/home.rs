@@ -6,6 +6,7 @@ use crate::utils::FeedItem;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, Filter, Kind, PublicKey, Timestamp};
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum FeedType {
     Following,
@@ -29,9 +30,9 @@ pub fn Photos() -> Element {
     let mut show_dropdown = use_signal(|| false);
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
     let mut last_loaded_trigger = use_signal(|| (0u32, FeedType::Following));
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     let mut pagination_error = use_signal(|| false);
     use_effect(move || {
         let refresh = *refresh_trigger.read();
@@ -59,21 +60,20 @@ pub fn Photos() -> Element {
             return;
         }
         last_loaded_trigger.set((refresh, current_feed_type));
-        let current_id = *request_id.peek() + 1;
-        request_id.set(current_id);
+        let current_id = request_id.bump();
         loading.set(true);
         if feed_type_changed {
             events.set(Vec::new());
             // Unmounts the sentinel: re-attach the infinite-scroll observer to
             // the node that mounts once the new feed's data arrives.
-            feed_reset_generation += 1;
+            feed_reset_generation.bump();
         }
         error.set(None);
         pagination_error.set(false);
         oldest_timestamp.set(None);
         has_more.set(true);
         spawn(async move {
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!("Discarding stale photos feed request {}", current_id);
                 return;
             }
@@ -85,7 +85,7 @@ pub fn Photos() -> Element {
             let cached_items = feed_cache::load_cached_feed(&cache_key, 100)
                 .await
                 .unwrap_or_default();
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!("Discarding stale photos request after cache load");
                 return;
             }
@@ -101,7 +101,7 @@ pub fn Photos() -> Element {
                 }
                 events.set(cached_events);
             }
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!("Discarding stale photos request before network");
                 return;
             }
@@ -109,7 +109,7 @@ pub fn Photos() -> Element {
                 FeedType::Following => load_following_photos(None).await,
                 FeedType::Global => load_global_photos(None).await,
             };
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!("Discarding stale photos request after network");
                 return;
             }

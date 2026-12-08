@@ -8,6 +8,7 @@ use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 #[cfg(feature = "web")]
 use web_sys::HtmlInputElement;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[derive(Props, Clone, PartialEq)]
 pub struct GifUploadModalProps {
     /// Signal to control modal visibility
@@ -35,7 +36,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut success = use_signal(|| false);
     let mut current_upload_id = use_signal(|| None::<uuid::Uuid>);
-    let mut upload_session_token = use_signal(|| 0u64);
+    let upload_session_token = use_stale_guard();
     let progress = use_memo(move || match *upload_server.read() {
         UploadServer::NostrBuild => *nip96_store::NIP96_UPLOAD_PROGRESS.read(),
         UploadServer::Blossom => *blossom_store::UPLOAD_PROGRESS.read(),
@@ -45,7 +46,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
         if *uploading.peek() {
             return;
         }
-        upload_session_token.with_mut(|token| *token = token.wrapping_add(1));
+        upload_session_token.bump();
         uploading.set(false);
         current_upload_id.set(None);
         show.set(false);
@@ -58,14 +59,11 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
     };
     let handle_file_select = move |_evt: Event<FormData>| {
         let input_id = input_id.read().clone();
-        let session_token = upload_session_token.with_mut(|token| {
-            *token = token.wrapping_add(1);
-            *token
-        });
+        let session_token = upload_session_token.bump();
         spawn(async move {
             match read_file_as_bytes(&input_id).await {
                 Ok((filename, data, mime_type)) => {
-                    if *upload_session_token.read() != session_token {
+                    if upload_session_token.current() != session_token {
                         return;
                     }
                     error.set(None);
@@ -91,7 +89,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                     selected_file.set(Some((filename, data, mime_type, preview_url)));
                 }
                 Err(e) => {
-                    if *upload_session_token.read() != session_token {
+                    if upload_session_token.current() != session_token {
                         return;
                     }
                     error.set(None);
@@ -122,7 +120,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
             }
             let (_filename, data, mime_type, _preview_url) = file_data.unwrap();
             let file_size = data.len();
-            let session_token = *upload_session_token.read();
+            let session_token = upload_session_token.current();
             uploading.set(true);
             error.set(None);
             spawn(async move {
@@ -182,7 +180,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                 };
                 match upload_result {
                     Ok(uploaded) => {
-                        if *upload_session_token.read() != session_token {
+                        if upload_session_token.current() != session_token {
                             return;
                         }
                         log::info!("File uploaded successfully: {}", uploaded.url);
@@ -197,7 +195,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                         .await
                         {
                             Ok(event_id) => {
-                                if *upload_session_token.read() != session_token {
+                                if upload_session_token.current() != session_token {
                                     return;
                                 }
                                 log::info!("GIF event published: {}", event_id);
@@ -224,7 +222,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                                 current_upload_id.set(Some(upload_id));
                                 spawn(async move {
                                     crate::platform::timer::sleep_ms(2000).await;
-                                    if *upload_session_token.read() != session_token {
+                                    if upload_session_token.current() != session_token {
                                         return;
                                     }
                                     if current_upload_id.peek().as_ref() != Some(&upload_id) {
@@ -240,7 +238,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                                 });
                             }
                             Err(e) => {
-                                if *upload_session_token.read() != session_token {
+                                if upload_session_token.current() != session_token {
                                     return;
                                 }
                                 log::error!("Failed to publish GIF event: {}", e);
@@ -253,7 +251,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
                         }
                     }
                     Err(e) => {
-                        if *upload_session_token.read() != session_token {
+                        if upload_session_token.current() != session_token {
                             return;
                         }
                         log::error!("Upload failed: {}", e);
@@ -265,7 +263,7 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
         }
     };
     let handle_clear = move |_| {
-        upload_session_token.with_mut(|token| *token = token.wrapping_add(1));
+        upload_session_token.bump();
         uploading.set(false);
         current_upload_id.set(None);
         success.set(false);
