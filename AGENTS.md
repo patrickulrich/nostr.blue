@@ -206,7 +206,10 @@ src/
 │   ├── nests_audio/      # Nests audio engine
 │   │   ├── mod.rs        # JS interop (web/mobile)
 │   │   ├── native.rs     # Desktop native audio (moq-lite + cpal + opus)
-│   │   └── android.rs    # Android foreground notification (JNI)
+│   │   ├── android.rs    # Android foreground notification (JNI)
+│   │   ├── room.rs       # Join/leave a room, presence, speakers (async service)
+│   │   ├── admin.rs      # NIP-53 admin commands, kind 4312
+│   │   └── reconnect.rs  # Reconnect with resumed-MoQ session state
 │   ├── git_hosting/      # Full git hosting service (17 files)
 │   ├── search/           # Content/profile search, trending, query parser (7 files)
 │   ├── weather/          # OpenMeteo, NWS alerts, RainViewer radar
@@ -230,8 +233,6 @@ src/
 │   ├── use_reaction.rs   # NIP-25 reactions with optimistic updates
 │   ├── use_relay_subscription.rs  # Generic relay subscription with cleanup
 │   ├── use_nostr_resource.rs  # Generic resource fetcher (loading/error state)
-│   ├── use_nest_audio.rs # Nest audio orchestration
-│   ├── use_community.rs  # NIP-72 community actions
 │   ├── use_global_interaction.rs  # Global interaction count batching
 │   ├── use_mute_block_cache.rs  # Mute/block cache with auto-invalidation
 │   ├── use_unsaved_changes.rs  # Form dirty tracking with beforeunload
@@ -261,8 +262,9 @@ src/
 │   ├── timer.rs          # Platform-specific timers
 │   ├── spawn.rs          # Async task spawning
 │   ├── http.rs           # HTTP client (web: gloo, native: reqwest)
-│   ├── future.rs         # Future utilities
-│   ├── timestamp.rs      # Platform timestamp helpers
+│   ├── future.rs         # Future utilities (with_timeout_ms)
+│   ├── timestamp.rs      # The clock (now_secs / now_millis)
+│   ├── media_session.rs  # Media Session API (metadata, playback state, position)
 │   ├── android_media.rs  # Android media (mobile_platform feature)
 │   ├── android_signer.rs # NIP-55 Android signer (mobile_platform feature)
 │   └── mobile.rs         # Mobile-specific utilities (mobile_platform feature)
@@ -410,6 +412,8 @@ Every in-memory signal/static that belongs to the signed-in account is reset in 
 ### Platform Abstraction
 
 `src/platform/` provides platform-specific implementations behind a unified API. Each module uses `#[cfg(feature = "...")]` to select the appropriate backend (web JS interop vs native Rust library).
+
+Two rules the platform layer carries that are easy to get wrong. **The clock is `platform::timestamp`** (`now_secs` / `now_millis`) and the sleep is `platform::timer` (`sleep` / `sleep_ms`): define no other `now_*` helper and reach for no other clock (`std::time`, `chrono::Utc::now`, the SDK's `Timestamp::now`) — `no_std_clock_outside_the_sanctioned_sites` (in `platform/timestamp.rs`) rejects a std clock outside its short sanctioned list, and the reason is the same everywhere: a clock picked by `cfg(feature = "web")` panics in one of the two places (the browser, or `cargo test` on a native host). Gate on `target_arch = "wasm32"` when the difference is the *target*, not the feature. **A scope-bound `spawn` dies with its component**: in a `use_drop` body or from a task that must outlive its caller, use `spawn_forever_catch_unwind` (the source-hygiene test rejects the former). The platform layer imports nothing upward (`hooks`, `routes`, `components`, `stores`) and takes from `utils` only what the hygiene test lists.
 
 ### Signer & Relay Readiness Gating
 

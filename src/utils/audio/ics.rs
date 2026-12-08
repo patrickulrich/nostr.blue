@@ -3,18 +3,6 @@
 //! Provides functionality to import and export calendar events
 //! in the standard iCalendar format (RFC 5545).
 
-#[cfg(all(feature = "web", feature = "desktop"))]
-compile_error!("Cannot enable both 'web' and 'desktop' features");
-
-#[cfg(all(feature = "web", feature = "mobile_platform"))]
-compile_error!("Cannot enable both 'web' and 'mobile' features");
-
-#[cfg(all(feature = "desktop", feature = "mobile_platform"))]
-compile_error!("Cannot enable both 'desktop' and 'mobile' features");
-
-#[cfg(not(any(feature = "web", feature = "desktop", feature = "mobile_platform")))]
-compile_error!("Must enable exactly one of 'web', 'desktop', or 'mobile' feature");
-
 use crate::utils::nip52::{CalendarEvent, CalendarEventType, EventTime};
 /// Generate ICS content for a single calendar event
 pub fn export_event_to_ics(event: &CalendarEvent) -> String {

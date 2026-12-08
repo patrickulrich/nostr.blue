@@ -7,10 +7,7 @@
 //! liquidity pool across multiple platforms (Mostro, lnp2pBot, RoboSats, Peach).
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
-/// Get current Unix timestamp in seconds (WASM-compatible)
-fn now_secs() -> u64 {
-    crate::platform::timestamp::now_secs()
-}
+use crate::platform::timestamp::now_secs;
 /// P2P order event kind (addressable)
 /// Note: Kind::PeerToPeerOrder is also available in nostr-sdk
 pub const KIND_P2P_ORDER: u16 = 38383;

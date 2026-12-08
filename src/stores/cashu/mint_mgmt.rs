@@ -15,7 +15,8 @@ use super::types::{
     InFlightSendRequest, MintInfoDisplay, MintRecommendation, OperationType, ProofData, TokenData,
     WalletTokensStoreStoreExt,
 };
-use super::utils::{mint_matches, normalize_mint_url, now_secs};
+use crate::platform::timestamp::now_secs;
+use super::utils::{mint_matches, normalize_mint_url};
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::format::safe_slice;
 use dioxus::prelude::*;

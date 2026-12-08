@@ -6,11 +6,9 @@ use crate::utils::format::safe_slice;
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use std::rc::Rc;
+use crate::platform::timestamp::now_secs;
 /// Cooldown period after fetch error before retrying (prevents immediate retry loops)
 const FETCH_ERROR_COOLDOWN_SECS: u64 = 30;
-fn now_secs() -> u64 {
-    chrono::Utc::now().timestamp().try_into().unwrap_or(0)
-}
 /// Cache signal type for muted posts / blocked users
 pub type MuteBlockCache = Signal<Option<Rc<HashSet<String>>>>;
 /// Returns (cached_muted_posts, cached_blocked_users, cached_muted_words) signals

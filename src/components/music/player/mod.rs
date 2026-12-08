@@ -141,7 +141,7 @@ pub fn PersistentMusicPlayer() -> Element {
             move |(track, _is_playing)| {
                 if track.is_some() {
                     spawn(async move {
-                        crate::utils::media_session::setup_action_handlers(audio_id).await;
+                        crate::platform::media_session::setup_action_handlers(audio_id).await;
                     });
                 }
             },
@@ -185,7 +185,7 @@ pub fn PersistentMusicPlayer() -> Element {
                 let is_playing = *store.is_playing().peek();
                 if should_publish_position(is_playing, was_playing, pos, dur, published) {
                     crate::platform::mpris::update_position(pos);
-                    crate::utils::media_session::set_position_state(dur, pos, 1.0).await;
+                    crate::platform::media_session::set_position_state(dur, pos, 1.0).await;
                     published = (pos, dur);
                 }
                 was_playing = is_playing;
@@ -656,7 +656,7 @@ pub fn PersistentMusicPlayer() -> Element {
                                     let dur = audio.duration();
                                     if !dur.is_nan() && dur > 0.0 {
                                         spawn(async move {
-                                            crate::utils::media_session::set_position_state(dur, current_time, 1.0).await;
+                                            crate::platform::media_session::set_position_state(dur, current_time, 1.0).await;
                                         });
                                     }
                                 }
@@ -673,7 +673,7 @@ pub fn PersistentMusicPlayer() -> Element {
                                 music_player::set_duration(duration);
                                 let pos = audio.current_time();
                                 spawn(async move {
-                                    crate::utils::media_session::set_position_state(duration, pos, 1.0).await;
+                                    crate::platform::media_session::set_position_state(duration, pos, 1.0).await;
                                 });
                             }
                         }
@@ -712,7 +712,7 @@ pub fn PersistentMusicPlayer() -> Element {
                                     let dur = audio.duration();
                                     if !dur.is_nan() && dur > 0.0 {
                                         spawn(async move {
-                                            crate::utils::media_session::set_position_state(dur, current_time, 1.0).await;
+                                            crate::platform::media_session::set_position_state(dur, current_time, 1.0).await;
                                         });
                                     }
                                 }
@@ -729,7 +729,7 @@ pub fn PersistentMusicPlayer() -> Element {
                                 music_player::set_duration(duration);
                                 let pos = audio.current_time();
                                 spawn(async move {
-                                    crate::utils::media_session::set_position_state(duration, pos, 1.0).await;
+                                    crate::platform::media_session::set_position_state(duration, pos, 1.0).await;
                                 });
                             }
                         }

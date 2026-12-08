@@ -64,7 +64,7 @@ pub fn StoriesRail() -> Element {
     let seen_list = seen::SEEN_STORIES.read().clone();
     let is_seen = |id: &str| seen_list.iter().any(|s| s == id);
 
-    let now = stories_store::now_secs();
+    let now = crate::platform::timestamp::now_secs();
     let groups: Vec<StoryGroup> = stories_store::STORIES
         .read()
         .iter()

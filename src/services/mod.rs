@@ -19,18 +19,6 @@ pub use payments::mempool;
 pub mod ppq;
 pub mod routstr;
 
-#[cfg(all(feature = "web", feature = "desktop"))]
-compile_error!("Cannot enable both 'web' and 'desktop' features");
-
-#[cfg(all(feature = "web", feature = "mobile_platform"))]
-compile_error!("Cannot enable both 'web' and 'mobile' features");
-
-#[cfg(all(feature = "desktop", feature = "mobile_platform"))]
-compile_error!("Cannot enable both 'desktop' and 'mobile' features");
-
-#[cfg(not(any(feature = "web", feature = "desktop", feature = "mobile_platform")))]
-compile_error!("Must enable exactly one of 'web', 'desktop', or 'mobile' feature");
-
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 pub mod cloud_backup;
 pub mod nests_audio;

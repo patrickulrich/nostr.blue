@@ -10,13 +10,10 @@ use super::model::{DownloadStatus, ShowCacheEntry};
 use crate::stores::audio::music_player::MusicTrack;
 use crate::stores::audio::podcast_subscription::{PodcastSubscription, PODCAST_SUBS};
 use dioxus::prelude::*;
+use crate::platform::timestamp::now_secs;
 
 const SYNC_INTERVAL_SECS: u64 = 15 * 60;
 const EPISODES_PER_SHOW: usize = 200;
-
-fn now_secs() -> u64 {
-    chrono::Utc::now().timestamp().max(0) as u64
-}
 
 /// Hook installed in the app shell: periodically syncs the podcast library.
 pub fn use_downloads_service() {

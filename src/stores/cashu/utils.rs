@@ -28,10 +28,6 @@ pub fn normalize_mint_url(url: &str) -> String {
 pub fn mint_matches(stored_mint: &str, normalized_mint: &str) -> bool {
     normalize_mint_url(stored_mint) == normalized_mint
 }
-/// Get current timestamp in seconds
-pub fn now_secs() -> u64 {
-    crate::platform::timestamp::now_secs()
-}
 /// Get current timestamp using chrono (for non-WASM contexts)
 pub fn chrono_now_secs() -> u64 {
     chrono::Utc::now().timestamp() as u64

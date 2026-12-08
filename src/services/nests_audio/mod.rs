@@ -8,7 +8,9 @@ mod native;
 #[cfg(all(target_os = "android", feature = "mobile_platform"))]
 pub mod android;
 
+pub mod admin;
 pub mod reconnect;
+pub mod room;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConnectionState {

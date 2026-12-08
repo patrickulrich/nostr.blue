@@ -812,14 +812,14 @@ pub fn play_track(
         publish_music_status(&track).await;
     });
     spawn(async move {
-        crate::utils::media_session::update_metadata(
+        crate::platform::media_session::update_metadata(
             &ms_track.title,
             &ms_track.artist,
             ms_track.album.as_deref().unwrap_or(""),
             ms_track.album_art_url.as_deref(),
         )
         .await;
-        crate::utils::media_session::set_playback_state(true).await;
+        crate::platform::media_session::set_playback_state(true).await;
     });
     // Continue-listening: auto-resume podcasts from their saved position.
     // Music always starts fresh. The short delay lets the new media source
@@ -916,7 +916,7 @@ pub fn toggle_play() {
             clear_music_status().await;
         });
         spawn(async move {
-            crate::utils::media_session::set_playback_state(false).await;
+            crate::platform::media_session::set_playback_state(false).await;
         });
         crate::platform::mpris::update_now_playing("", "", "", 0.0, 0.0, false, None);
     } else if let Some(track) = state.current_track.clone() {
@@ -930,7 +930,7 @@ pub fn toggle_play() {
             publish_music_status(&track).await;
         });
         spawn(async move {
-            crate::utils::media_session::set_playback_state(true).await;
+            crate::platform::media_session::set_playback_state(true).await;
         });
     }
     mark_queue_dirty();
@@ -1070,14 +1070,14 @@ pub fn next_track() {
             publish_music_status(&t).await;
         });
         spawn(async move {
-            crate::utils::media_session::update_metadata(
+            crate::platform::media_session::update_metadata(
                 &track.title,
                 &track.artist,
                 track.album.as_deref().unwrap_or(""),
                 track.album_art_url.as_deref(),
             )
             .await;
-            crate::utils::media_session::set_playback_state(true).await;
+            crate::platform::media_session::set_playback_state(true).await;
         });
     }
     mark_queue_dirty();
@@ -1153,14 +1153,14 @@ pub fn previous_track() {
             publish_music_status(&t).await;
         });
         spawn(async move {
-            crate::utils::media_session::update_metadata(
+            crate::platform::media_session::update_metadata(
                 &track.title,
                 &track.artist,
                 track.album.as_deref().unwrap_or(""),
                 track.album_art_url.as_deref(),
             )
             .await;
-            crate::utils::media_session::set_playback_state(true).await;
+            crate::platform::media_session::set_playback_state(true).await;
         });
     }
     mark_queue_dirty();

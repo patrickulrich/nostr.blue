@@ -12,12 +12,13 @@ use dioxus::prelude::*;
 use nostr_blossom::bud03;
 use nostr_blossom::bud10::BlossomUri;
 use nostr_blossom::client::BlossomPaymentRequest;
-use nostr_sdk::prelude::{Filter, Kind, PublicKey, Timestamp};
+use nostr_sdk::prelude::{Filter, Kind, PublicKey};
 use nostr::types::Url;
 
 use crate::platform::http::http_client;
 use crate::stores::media::blossom_store::{get_servers, KIND_USER_BLOSSOM_SERVERS};
 use crate::stores::nostr_client;
+use crate::platform::timestamp::now_secs;
 
 /// How long a failed resolution stays memoized before re-probing.
 const MISS_TTL_SECS: u64 = 30;
@@ -97,10 +98,6 @@ pub fn record_hit(sha256_hex: &str, url: &str) {
 pub fn record_miss(sha256_hex: &str) {
     let now = now_secs();
     BLOSSOM_MISS_CACHE.write().insert(sha256_hex.to_string(), now);
-}
-
-fn now_secs() -> u64 {
-    Timestamp::now().as_secs()
 }
 
 fn parse_server_url(s: &str) -> Option<Url> {

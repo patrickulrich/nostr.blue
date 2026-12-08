@@ -6,12 +6,6 @@ use stores::{
 };
 use stores::mostro;
 
-#[cfg(all(feature = "web", feature = "native"))]
-compile_error!("Cannot enable both 'web' and 'native' features simultaneously");
-
-#[cfg(not(any(feature = "web", feature = "native")))]
-compile_error!("Must enable either 'web' or 'native' feature");
-
 mod components;
 mod context;
 mod error;

@@ -61,7 +61,6 @@ mod tests {
         "src/stores/nostr_client/fetching.rs",
         "src/stores/audio/radio_cache.rs",
         "src/stores/mostro/chat.rs",
-        "src/stores/ui/ai_chat_store.rs",
     ];
 
     /// A std clock spelled in code — the type, a method on it, or a `use`

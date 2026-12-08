@@ -66,20 +66,8 @@ pub enum Nip55State {
     Error(String),
 }
 
+/// Whether a feed must wait for a signer under `login_method`: there is one
+/// to wait for only when the method has a signer at all.
 pub fn login_method_requires_signer(login_method: Option<&auth_store::LoginMethod>) -> bool {
-    matches!(
-        login_method,
-        Some(auth_store::LoginMethod::BrowserExtension)
-            | Some(auth_store::LoginMethod::PrivateKey)
-            | Some(auth_store::LoginMethod::RemoteSigner)
-    ) || {
-        #[cfg(feature = "mobile_platform")]
-        {
-            matches!(login_method, Some(auth_store::LoginMethod::AndroidSigner))
-        }
-        #[cfg(not(feature = "mobile_platform"))]
-        {
-            false
-        }
-    }
+    login_method.is_some_and(auth_store::LoginMethod::requires_signer)
 }

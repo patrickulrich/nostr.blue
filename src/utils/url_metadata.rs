@@ -104,10 +104,7 @@ fn metadata_target_url(url: &str) -> Result<String, String> {
 pub async fn fetch_url_metadata(url: String) -> Result<UrlMetadata, String> {
     let full_url = metadata_target_url(&url)?;
     log::info!("Fetching metadata for URL: {}", full_url);
-    #[cfg(feature = "web")]
-    let html = fetch_html_wasm(&full_url).await?;
-    #[cfg(not(feature = "web"))]
-    let html = fetch_html_native(&full_url).await?;
+    let html = fetch_html(&full_url).await?;
     let metadata = parse_html_metadata(&html, full_url);
     log::info!(
         "Extracted metadata: title={:?}, description={:?}, image={:?}",
@@ -125,21 +122,9 @@ pub async fn fetch_url_metadata(url: String) -> Result<UrlMetadata, String> {
     Ok(metadata)
 }
 
-/// Fetch HTML content (WASM)
-#[cfg(feature = "web")]
-async fn fetch_html_wasm(url: &str) -> Result<String, String> {
-    let response = crate::platform::http::http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch URL: {}", e))?;
-    read_html_bounded(response).await
-}
-
-/// Fetch HTML content using reqwest (native)
-#[cfg(not(feature = "web"))]
-async fn fetch_html_native(url: &str) -> Result<String, String> {
+/// Fetch HTML content. One body for both platforms: the platform HTTP
+/// client answers with the same `reqwest::Response` API on wasm and native.
+async fn fetch_html(url: &str) -> Result<String, String> {
     let response = crate::platform::http::http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
         .get(url)

@@ -135,7 +135,7 @@ pub fn push(n: MostroNotification) {
 /// Mark a single notification as read by id. No-op if not found.
 #[allow(dead_code)]
 pub fn mark_read(id: &str) {
-    let now = now_secs();
+    let now = crate::platform::timestamp::now_secs() as i64;
     let mut list = NOTIFICATIONS.write();
     let mut changed = false;
     if let Some(n) = list.iter_mut().find(|n| n.id == id) {
@@ -155,7 +155,7 @@ pub fn mark_read(id: &str) {
 /// Mark all notifications as read.
 #[allow(dead_code)]
 pub fn mark_all_read() {
-    let now = now_secs();
+    let now = crate::platform::timestamp::now_secs() as i64;
     let mut list = NOTIFICATIONS.write();
     let any_unread = list.iter().any(|n| n.read_at.is_none());
     if !any_unread {
@@ -209,7 +209,7 @@ pub fn unread_count() -> usize {
 /// hasn't opened the app in a week doesn't silently lose unread state for
 /// long-lived items).
 fn enforce_cap(list: &mut Vec<MostroNotification>) {
-    enforce_cap_at(list, now_secs());
+    enforce_cap_at(list, crate::platform::timestamp::now_secs() as i64);
 }
 
 /// Same as `enforce_cap` but with a caller-supplied `now`. Used in tests
@@ -320,7 +320,7 @@ fn merge_lists_pure(
     mut local: Vec<MostroNotification>,
     remote: Vec<MostroNotification>,
 ) -> Vec<MostroNotification> {
-    let now = now_secs();
+    let now = crate::platform::timestamp::now_secs() as i64;
     for remote_n in remote {
         match local.iter_mut().find(|l| l.id == remote_n.id) {
             Some(l) => {
@@ -429,10 +429,6 @@ pub async fn publish() -> Result<(), String> {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────
-
-fn now_secs() -> i64 {
-    crate::platform::timestamp::now_secs() as i64
-}
 
 #[cfg(test)]
 mod tests {

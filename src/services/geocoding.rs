@@ -7,6 +7,7 @@ use crate::platform::storage;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::HashMap;
+use crate::platform::timestamp::now_secs;
 
 /// Photon API endpoint
 const PHOTON_API_URL: &str = "https://photon.komoot.io/api";
@@ -104,11 +105,6 @@ fn save_cache(cache: &GeoCache) {
     if let Err(e) = storage::set(CACHE_KEY, cache) {
         log::warn!("Failed to save geocode cache: {}", e);
     }
-}
-/// Get current Unix timestamp
-#[allow(dead_code)]
-fn now_secs() -> u64 {
-    crate::platform::timestamp::now_secs()
 }
 /// Check if a cached result is still valid
 fn is_valid_cache(cached: &CachedGeoResult) -> bool {

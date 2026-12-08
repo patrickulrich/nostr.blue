@@ -7,7 +7,7 @@ use super::signals::{PENDING_MELT_QUOTES, PENDING_MINT_QUOTES};
 use super::types::{
     MeltQuoteInfo, MintQuoteInfo, PendingMeltQuotesStoreStoreExt, PendingMintQuotesStoreStoreExt,
 };
-use super::utils::now_secs;
+use crate::platform::timestamp::now_secs;
 use dioxus::prelude::*;
 /// Quote validity status
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

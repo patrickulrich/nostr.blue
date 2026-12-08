@@ -89,7 +89,7 @@ fn migrate_legacy_messages(messages: Vec<PersistedChatMessage>) -> PersistedChat
         return PersistedChatState::default();
     }
 
-    let timestamp = fallback_now_millis();
+    let timestamp = crate::platform::timestamp::now_millis();
     let conversation = PersistedConversation {
         id: format!("conversation-{timestamp}"),
         title: "New Chat".to_string(),
@@ -101,22 +101,6 @@ fn migrate_legacy_messages(messages: Vec<PersistedChatMessage>) -> PersistedChat
     PersistedChatState {
         active_conversation_id: Some(conversation.id.clone()),
         conversations: vec![conversation],
-    }
-}
-
-#[allow(clippy::disallowed_methods, reason = "the platform clock split: this branch is cfg'd out of wasm32, which reads the JS clock")]
-fn fallback_now_millis() -> u64 {
-    #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-    {
-        crate::platform::timestamp::now_millis()
-    }
-
-    #[cfg(not(all(target_arch = "wasm32", feature = "web", not(feature = "native"))))]
-    {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(0)
     }
 }
 

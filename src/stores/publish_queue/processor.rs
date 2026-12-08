@@ -114,9 +114,9 @@ async fn send_routed(
         }
         sender.ok_timeout(send_timeout).await
     };
-    match with_timeout(send_timeout, inner).await {
-        Some(result) => result.map_err(|e| e.to_string()),
-        None => Err(format!("Send timed out after {}s", SEND_TIMEOUT_SECS)),
+    match crate::platform::future::with_timeout_ms(inner, (SEND_TIMEOUT_SECS * 1000) as u32).await {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("Send timed out after {}s", SEND_TIMEOUT_SECS)),
     }
 }
 
@@ -208,28 +208,6 @@ impl Drop for ProcessingGuard {
     }
 }
 
-async fn with_timeout<F: std::future::Future>(
-    dur: std::time::Duration,
-    f: F,
-) -> Option<F::Output> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        tokio::time::timeout(dur, f).await.ok()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        use futures::future::{select, Either};
-        use futures::pin_mut;
-        let timeout = crate::platform::timer::sleep_ms(dur.as_millis() as u32);
-        pin_mut!(f);
-        pin_mut!(timeout);
-        match select(f, timeout).await {
-            Either::Left((result, _)) => Some(result),
-            Either::Right(_) => None,
-        }
-    }
-}
-
 pub fn start_publish_queue_processor() {
     use std::sync::atomic::Ordering;
     if PROCESSOR_RUNNING
@@ -266,14 +244,14 @@ pub async fn process_once_guarded() -> Result<(), String> {
         }
     };
     log::debug!("process_once_guarded: acquired lock, calling process_once");
-    match with_timeout(
-        std::time::Duration::from_secs(PROCESSING_TIMEOUT_SECS),
+    match crate::platform::future::with_timeout_ms(
         process_once(),
+        (PROCESSING_TIMEOUT_SECS * 1000) as u32,
     )
     .await
     {
-        Some(result) => result,
-        None => {
+        Ok(result) => result,
+        Err(_) => {
             log::error!(
                 "[PQ] process_once timed out after {}s",
                 PROCESSING_TIMEOUT_SECS
@@ -475,19 +453,15 @@ async fn recover_stuck_publishing() {
     }
 }
 
+/// One task on every platform, and one that outlives the scope that
+/// queued the event and reports a panic instead of losing it.
 fn spawn_gossip_task(event_obj: nostr::event::Event, queue_id: String) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        spawn(async move {
+    crate::platform::spawn::spawn_forever_catch_unwind(
+        "publish queue gossip propagation",
+        async move {
             propagate_via_gossip(&event_obj, &queue_id).await;
-        });
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        dioxus_core::spawn_forever(async move {
-            propagate_via_gossip(&event_obj, &queue_id).await;
-        });
-    }
+        },
+    );
 }
 
 async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
@@ -513,14 +487,14 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
     // Bounded: an unresponsive relay must not pin this task forever. The
     // pass re-sends to the WRITE relays as well (the SDK's gossip routing
     // includes them); that duplicate is idempotent.
-    let bounded = with_timeout(
-        std::time::Duration::from_secs(GOSSIP_PROPAGATION_TIMEOUT_SECS),
+    let propagated = crate::platform::future::with_timeout_ms(
         async { client.send_event(event_obj).await },
+        (GOSSIP_PROPAGATION_TIMEOUT_SECS * 1000) as u32,
     )
     .await;
-    let output = match bounded {
-        Some(Ok(output)) => output,
-        Some(Err(e)) => {
+    let output = match propagated {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => {
             log::warn!(
                 "[PQ] Gossip propagation failed for {}: {}",
                 event_obj.id.to_hex(),
@@ -532,7 +506,7 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
             schedule_auto_remove(queue_id, 30);
             return;
         }
-        None => {
+        Err(_) => {
             log::warn!(
                 "[PQ] Gossip propagation timed out after {}s for {}",
                 GOSSIP_PROPAGATION_TIMEOUT_SECS,

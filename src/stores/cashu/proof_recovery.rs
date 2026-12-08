@@ -12,7 +12,7 @@ use super::types::{
     ProofData, ProofState, WalletTokensStoreStoreExt, IN_FLIGHT_MELT_TIMEOUT_SECS,
     PENDING_SPENT_TIMEOUT_SECS, RESERVED_PROOF_TIMEOUT_SECS,
 };
-use super::utils::now_secs;
+use crate::platform::timestamp::now_secs;
 use dioxus::prelude::{ReadableExt, WritableExt};
 use std::collections::HashMap;
 /// Default timeout for Reserved proofs before checking mint state

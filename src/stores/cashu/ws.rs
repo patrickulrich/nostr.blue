@@ -14,12 +14,6 @@
 //! `cashu/mod.rs` re-exports `mint_supports_websocket`, which has no caller.
 #![allow(dead_code)]
 
-#[cfg(all(feature = "web", feature = "native"))]
-compile_error!("Cannot enable both 'web' and 'native' features simultaneously");
-
-#[cfg(not(any(feature = "web", feature = "native")))]
-compile_error!("Must enable either 'web' or 'native' feature");
-
 use crate::platform::http::http_client;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};

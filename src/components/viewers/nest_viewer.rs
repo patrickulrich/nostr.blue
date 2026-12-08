@@ -358,12 +358,12 @@ pub fn NestViewer(naddr: String) -> Element {
                                 }
                             }
                             if was_open && now_closed && joined {
-                                crate::hooks::use_nest_audio::publish_presence_goodbye(
+                                crate::services::nests_audio::room::publish_presence_goodbye(
                                     &coord_for_close,
                                 );
                                 let pid = pid_for_close.clone();
                                 spawn(async move {
-                                    let _ = crate::hooks::use_nest_audio::leave_room(&pid).await;
+                                    let _ = crate::services::nests_audio::room::leave_room(&pid).await;
                                     #[cfg(feature = "mobile_platform")]
                                     {
                                         let _ = pip::set_nest_active(false);
@@ -436,10 +436,10 @@ pub fn NestViewer(naddr: String) -> Element {
                         drop(space);
                         drop(seen);
                         log::warn!("Honoring admin command: {:?}", nostr_sdk_admin_action);
-                        crate::hooks::use_nest_audio::publish_presence_goodbye(&coord_for_kick);
+                        crate::services::nests_audio::room::publish_presence_goodbye(&coord_for_kick);
                         let pid = pid_for_kick.clone();
                         spawn(async move {
-                            let _ = crate::hooks::use_nest_audio::leave_room(&pid).await;
+                            let _ = crate::services::nests_audio::room::leave_room(&pid).await;
                             nest_room_store::set_joined(false);
                             nest_room_store::set_publishing(false);
                             nest_room_store::set_hand_raised(false);
@@ -499,11 +499,11 @@ pub fn NestViewer(naddr: String) -> Element {
             }
             spawn(async move {
                 for pk in &to_subscribe {
-                    let _ = crate::hooks::use_nest_audio::subscribe_to_participant(&pid, pk).await;
+                    let _ = crate::services::nests_audio::room::subscribe_to_participant(&pid, pk).await;
                 }
                 for pk in &to_unsubscribe {
                     let _ =
-                        crate::hooks::use_nest_audio::unsubscribe_from_participant(&pid, pk).await;
+                        crate::services::nests_audio::room::unsubscribe_from_participant(&pid, pk).await;
                 }
                 for pk in to_subscribe {
                     nest_room_store::mark_subscribed(pk);
@@ -531,7 +531,7 @@ pub fn NestViewer(naddr: String) -> Element {
                     let hand = s.hand_raised;
                     let onstage = s.onstage;
                     drop(s);
-                    let _ = crate::hooks::use_nest_audio::publish_presence(
+                    let _ = crate::services::nests_audio::room::publish_presence(
                         &coord, muted, publishing, hand, onstage,
                     )
                     .await;
@@ -662,7 +662,7 @@ pub fn NestViewer(naddr: String) -> Element {
                     let publishing = NEST_ROOM.read().is_publishing;
                     if publishing {
                         let level =
-                            crate::hooks::use_nest_audio::get_mic_level(&pid_for_level).await;
+                            crate::services::nests_audio::room::get_mic_level(&pid_for_level).await;
                         nest_room_store::set_mic_level(level);
                         if level >= SPEAKING_THRESHOLD {
                             speaking_until_secs = now_secs + HYSTERESIS_SECS;
@@ -680,7 +680,7 @@ pub fn NestViewer(naddr: String) -> Element {
 
                     // --- Remote participant levels (Phase 3.7) ---
                     // Batch-poll all levels in one call (one JS eval per tick).
-                    let levels = crate::hooks::use_nest_audio::get_all_participant_levels(
+                    let levels = crate::services::nests_audio::room::get_all_participant_levels(
                         &pid_for_level,
                     )
                     .await;
@@ -863,7 +863,7 @@ pub fn NestViewer(naddr: String) -> Element {
                     if !joined {
                         continue;
                     }
-                    let announced = crate::hooks::use_nest_audio::poll_announced_participants(
+                    let announced = crate::services::nests_audio::room::poll_announced_participants(
                         &pid_for_announce,
                     )
                     .await;
@@ -890,7 +890,7 @@ pub fn NestViewer(naddr: String) -> Element {
         use_drop(move || {
             // Final presence so other clients drop us immediately (detached
             // spawn — scope-bound tasks are cancelled during unmount).
-            crate::hooks::use_nest_audio::publish_presence_goodbye(&coord_for_unmount);
+            crate::services::nests_audio::room::publish_presence_goodbye(&coord_for_unmount);
             // Remove the room-scoped GOSSIP relays we added for this view so
             // foreign rooms don't accumulate pool members.
             let added = NEST_ROOM.read().pool_added_relays.clone();
@@ -914,7 +914,7 @@ pub fn NestViewer(naddr: String) -> Element {
             }
             let pid = pid;
             crate::platform::spawn::spawn_forever_catch_unwind("nest_leave_room", async move {
-                let _ = crate::hooks::use_nest_audio::leave_room(&pid).await;
+                let _ = crate::services::nests_audio::room::leave_room(&pid).await;
             });
         });
     }
@@ -932,9 +932,9 @@ pub fn NestViewer(naddr: String) -> Element {
                 let pid = pip_pid.clone();
                 spawn(async move {
                     let result = if new_muted {
-                        crate::hooks::use_nest_audio::mute(&pid).await
+                        crate::services::nests_audio::room::mute(&pid).await
                     } else {
-                        crate::hooks::use_nest_audio::unmute(&pid).await
+                        crate::services::nests_audio::room::unmute(&pid).await
                     };
                     if result.is_err() {
                         nest_room_store::set_muted(!new_muted);
@@ -968,7 +968,7 @@ pub fn NestViewer(naddr: String) -> Element {
             spawn(async move {
                 nest_room_store::set_audio_error(None);
                 let namespace = format!("nests/{}", coordinate);
-                match crate::hooks::use_nest_audio::join_room_with_retry(
+                match crate::services::nests_audio::room::join_room_with_retry(
                     &pid,
                     &auth_url,
                     &relay_url,
@@ -996,7 +996,7 @@ pub fn NestViewer(naddr: String) -> Element {
                             }
                         }
                         let _ =
-                            crate::hooks::use_nest_audio::publish_presence(
+                            crate::services::nests_audio::room::publish_presence(
                                 &coordinate, true, false, false, false,
                             )
                             .await;
@@ -1020,9 +1020,9 @@ pub fn NestViewer(naddr: String) -> Element {
             let currently_muted = NEST_ROOM.read().is_muted;
             spawn(async move {
                 let result = if currently_muted {
-                    crate::hooks::use_nest_audio::unmute(&pid).await
+                    crate::services::nests_audio::room::unmute(&pid).await
                 } else {
-                    crate::hooks::use_nest_audio::mute(&pid).await
+                    crate::services::nests_audio::room::mute(&pid).await
                 };
                 if result.is_ok() {
                     nest_room_store::set_muted(!currently_muted);
@@ -1060,7 +1060,7 @@ pub fn NestViewer(naddr: String) -> Element {
                         // Auth-listener-fallback: re-join as listener (publish=false)
                         // so the user keeps hearing audio even if their publish
                         // JWT mint failed.
-                        let _ = crate::hooks::use_nest_audio::join_room_with_retry(
+                        let _ = crate::services::nests_audio::room::join_room_with_retry(
                             &promotion.pid, &promotion.auth_url, &promotion.relay_url,
                             &promotion.namespace, &promotion.my_pk,
                             /*publish=*/ false, 3,
@@ -1092,7 +1092,7 @@ pub fn NestViewer(naddr: String) -> Element {
                 // (not publishing, not on stage, hand down), so the host's
                 // queue and stage drop the user now rather than at the next
                 // 60 s heartbeat.
-                let _ = crate::hooks::use_nest_audio::publish_presence(
+                let _ = crate::services::nests_audio::room::publish_presence(
                     &promotion.coordinate, muted, false, false, false,
                 )
                 .await;
@@ -1112,7 +1112,7 @@ pub fn NestViewer(naddr: String) -> Element {
                 let muted = s.is_muted;
                 let publishing = s.is_publishing;
                 drop(s);
-                let _ = crate::hooks::use_nest_audio::publish_presence(
+                let _ = crate::services::nests_audio::room::publish_presence(
                     &coord, muted, publishing, new_hand, false,
                 )
                 .await;
@@ -1133,7 +1133,7 @@ pub fn NestViewer(naddr: String) -> Element {
             let coord = coord.clone();
             spawn(async move {
                 // Final presence before the room-close republish lands.
-                crate::hooks::use_nest_audio::publish_presence_goodbye(&coord);
+                crate::services::nests_audio::room::publish_presence_goodbye(&coord);
                 let tags = rebuild_meeting_space_tags(&ms, RoomStatus::Closed);
                 let builder = nostr::event::EventBuilder::new(nostr::event::Kind::Custom(30312), "")
                     .tags(tags);
@@ -1149,7 +1149,7 @@ pub fn NestViewer(naddr: String) -> Element {
                             std::collections::HashMap::new(),
                         )
                     });
-                let _ = crate::hooks::use_nest_audio::leave_room(&pid).await;
+                let _ = crate::services::nests_audio::room::leave_room(&pid).await;
                 #[cfg(feature = "mobile_platform")]
                 {
                     let _ = pip::set_nest_active(false);
@@ -1172,8 +1172,8 @@ pub fn NestViewer(naddr: String) -> Element {
             let pid = pid.clone();
             let coord = coord.clone();
             spawn(async move {
-                crate::hooks::use_nest_audio::publish_presence_goodbye(&coord);
-                let _ = crate::hooks::use_nest_audio::leave_room(&pid).await;
+                crate::services::nests_audio::room::publish_presence_goodbye(&coord);
+                let _ = crate::services::nests_audio::room::leave_room(&pid).await;
                 #[cfg(feature = "mobile_platform")]
                 {
                     let _ = pip::set_nest_active(false);
@@ -1276,9 +1276,9 @@ pub fn NestViewer(naddr: String) -> Element {
             let coord = coord.clone();
             spawn(async move {
                 if NEST_ROOM.read().is_joined {
-                    crate::hooks::use_nest_audio::publish_presence_goodbye(&coord);
+                    crate::services::nests_audio::room::publish_presence_goodbye(&coord);
                 }
-                let _ = crate::hooks::use_nest_audio::leave_room(&pid).await;
+                let _ = crate::services::nests_audio::room::leave_room(&pid).await;
                 #[cfg(feature = "mobile_platform")]
                 {
                     let _ = pip::set_nest_active(false);
@@ -1662,7 +1662,7 @@ pub fn NestViewer(naddr: String) -> Element {
                         on_kick: move |pubkey: String| {
                             let coord = coord_for_kick.clone();
                             spawn(async move {
-                                let _ = crate::hooks::use_nest_admin::publish_admin_command(
+                                let _ = crate::services::nests_audio::admin::publish_admin_command(
                                     &coord, &pubkey, "kick",
                                 ).await;
                             });
@@ -1703,15 +1703,15 @@ impl SpeakerPromotion {
     /// 4. Publish a kind 10312 presence with `publishing=1, onstage=1,
     ///    muted=1`.
     async fn promote(&self) -> Result<(), String> {
-        let _ = crate::hooks::use_nest_audio::leave_room(&self.pid).await;
-        crate::hooks::use_nest_audio::join_room_with_retry(
+        let _ = crate::services::nests_audio::room::leave_room(&self.pid).await;
+        crate::services::nests_audio::room::join_room_with_retry(
             &self.pid, &self.auth_url, &self.relay_url, &self.namespace, &self.my_pk,
             /*publish=*/ true, 3,
         )
         .await?;
-        crate::hooks::use_nest_audio::mute(&self.pid).await?;
-        crate::hooks::use_nest_audio::start_publishing(&self.pid).await?;
-        let _ = crate::hooks::use_nest_audio::publish_presence(
+        crate::services::nests_audio::room::mute(&self.pid).await?;
+        crate::services::nests_audio::room::start_publishing(&self.pid).await?;
+        let _ = crate::services::nests_audio::room::publish_presence(
             &self.coordinate,
             /*muted=*/ true,
             /*publishing=*/ true,
@@ -1739,7 +1739,7 @@ async fn recycle_session(pid: &str) -> Result<(), String> {
         (s.is_joined, s.is_publishing, s.is_muted)
     };
     if result.is_ok() && joined && publishing && !muted {
-        if let Err(e) = crate::hooks::use_nest_audio::unmute(pid).await {
+        if let Err(e) = crate::services::nests_audio::room::unmute(pid).await {
             log::warn!("Restoring unmuted state after recycle failed: {e}");
             // Keep the UI honest: the engine is muted now.
             nest_room_store::set_muted(true);

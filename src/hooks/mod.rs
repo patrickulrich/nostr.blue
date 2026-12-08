@@ -1,6 +1,4 @@
 pub mod use_author_metadata;
-#[allow(dead_code)]
-mod use_community;
 pub mod use_composer_editor;
 pub mod use_fetch_event_by_id;
 pub mod use_global_interaction;
@@ -9,14 +7,11 @@ pub mod use_lists;
 pub mod use_long_press;
 pub mod payto_targets;
 pub mod use_mute_block_cache;
-pub mod use_profile;
 pub mod use_profile_typeahead;
 pub mod use_reaction;
 #[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod use_relay_subscription;
 pub mod use_unsaved_changes;
-pub mod use_nest_admin;
-pub mod use_nest_audio;
 pub mod use_viewport_engagement;
 pub mod use_nostr_resource;
 pub mod use_stale_guard;

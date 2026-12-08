@@ -6,12 +6,6 @@
 //! Uses CDK's native PaymentRequest types for NUT-18 compliance.
 #![allow(dead_code)]
 
-#[cfg(all(feature = "web", feature = "native"))]
-compile_error!("Cannot enable both 'web' and 'native' features simultaneously");
-
-#[cfg(not(any(feature = "web", feature = "native")))]
-compile_error!("Must enable either 'web' or 'native' feature");
-
 use cdk::mint_url::MintUrl;
 use cdk::nuts::{
     CurrencyUnit, PaymentRequest, PaymentRequestPayload as CdkPaymentRequestPayload, Transport,

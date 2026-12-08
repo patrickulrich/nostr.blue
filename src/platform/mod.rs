@@ -19,6 +19,7 @@ pub mod editor_dom;
 pub mod future;
 pub(crate) mod http;
 pub mod lightning;
+pub mod media_session;
 pub mod payto;
 pub mod spawn;
 pub mod storage;

@@ -4,12 +4,6 @@
 //! This module provides centralized relay management using Nostr-native relay lists.
 //! It implements the Outbox model for intelligent relay routing.
 
-#[cfg(all(feature = "web", feature = "native"))]
-compile_error!("Cannot enable both 'web' and 'native' features simultaneously");
-
-#[cfg(not(any(feature = "web", feature = "native")))]
-compile_error!("Must enable either 'web' or 'native' feature");
-
 #[cfg(feature = "web")]
 use crate::platform::storage;
 use crate::stores::nostr_client;

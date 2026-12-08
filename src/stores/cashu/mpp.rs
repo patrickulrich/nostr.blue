@@ -340,7 +340,7 @@ pub async fn execute_mpp_melt(
                                 mint: mint_url.clone(),
                                 unit: "sat".to_string(),
                                 proofs: proof_data,
-                                created_at: super::proofs::now_secs(),
+                                created_at: crate::platform::timestamp::now_secs(),
                             });
                         }
                         Err(e) => {
@@ -368,7 +368,7 @@ pub async fn execute_mpp_melt(
                                 mint: mint_url.clone(),
                                 unit: "sat".to_string(),
                                 proofs: proof_data,
-                                created_at: super::proofs::now_secs(),
+                                created_at: crate::platform::timestamp::now_secs(),
                             });
                             publish_failures += 1;
                         }

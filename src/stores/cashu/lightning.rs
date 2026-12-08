@@ -450,7 +450,7 @@ pub async fn melt_tokens(
         proofs_used: all_proofs.iter().map(cdk_proof_to_proof_data).collect(),
         amount: quote_info.amount,
         fee_reserve: quote_info.fee_reserve,
-        created_at: super::utils::now_secs(),
+        created_at: crate::platform::timestamp::now_secs(),
     };
     if let Err(e) = persist_single_in_flight_request(&in_flight).await {
         *MELT_PROGRESS.write() = Some(MeltProgress::Failed {

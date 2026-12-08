@@ -8,11 +8,7 @@ use super::types::*;
 use super::utils::mint_matches;
 use dioxus::prelude::*;
 use std::sync::atomic::Ordering;
-/// Cross-platform timestamp helper (aligned with nostr SDK pattern)
-/// Returns current time in seconds since Unix epoch
-pub fn now_secs() -> u64 {
-    crate::platform::timestamp::now_secs()
-}
+use crate::platform::timestamp::now_secs;
 /// Register proofs in the event map (called when adding new token events)
 pub fn register_proofs_in_event_map(event_id: &str, proofs: &[ProofData]) {
     let mut map = PROOF_EVENT_MAP.write();

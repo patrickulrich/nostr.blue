@@ -17,18 +17,6 @@
 //! same "wasm-only" errors on native the old IndexedDB stub did (desktop
 //! rebuilds that state from NIP-60 events).
 
-#[cfg(all(feature = "web", feature = "desktop"))]
-compile_error!("Cannot enable both 'web' and 'desktop' features");
-
-#[cfg(all(feature = "web", feature = "mobile_platform"))]
-compile_error!("Cannot enable both 'web' and 'mobile' features");
-
-#[cfg(all(feature = "desktop", feature = "mobile_platform"))]
-compile_error!("Cannot enable both 'desktop' and 'mobile' features");
-
-#[cfg(not(any(feature = "web", feature = "desktop", feature = "mobile_platform")))]
-compile_error!("Must enable exactly one of 'web', 'desktop', or 'mobile' feature");
-
 use cdk_common::database::{self as cdk_database, WalletDatabase};
 
 /// Shared Cashu localstore handle (see the module docs).

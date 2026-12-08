@@ -28,6 +28,21 @@ pub enum LoginMethod {
     #[cfg(feature = "mobile_platform")]
     AndroidSigner,
 }
+
+impl LoginMethod {
+    /// Whether this login method signs through a signer that has to be
+    /// asked and can refuse — an extension prompt, a remote signer, the
+    /// Android app — or with a key held in memory. Read-only login has no
+    /// signer to wait for.
+    pub fn requires_signer(&self) -> bool {
+        match self {
+            Self::BrowserExtension | Self::PrivateKey | Self::RemoteSigner => true,
+            #[cfg(feature = "mobile_platform")]
+            Self::AndroidSigner => true,
+            _ => false,
+        }
+    }
+}
 /// Global authentication state
 pub static AUTH_STATE: GlobalSignal<AuthState> = Signal::global(AuthState::default);
 

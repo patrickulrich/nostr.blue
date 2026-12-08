@@ -99,11 +99,6 @@ pub fn is_community_pinned(a_tag: &str) -> bool {
         .contains(&a_tag.to_string())
 }
 
-/// Get all pinned community a_tags
-pub fn get_pinned_communities() -> Vec<String> {
-    PINNED_COMMUNITIES.read().data().read().clone()
-}
-
 /// Get pinned communities as a HashSet for efficient lookup
 pub fn get_pinned_communities_set() -> HashSet<String> {
     PINNED_COMMUNITIES

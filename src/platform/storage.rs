@@ -1,12 +1,6 @@
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-#[cfg(all(feature = "web", feature = "native"))]
-compile_error!("Cannot enable both 'web' and 'native' features simultaneously");
-
-#[cfg(not(any(feature = "web", feature = "native")))]
-compile_error!("Must enable either 'web' or 'native' feature");
-
 #[cfg(feature = "native")]
 static STORAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

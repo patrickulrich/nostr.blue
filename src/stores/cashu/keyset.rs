@@ -163,7 +163,7 @@ pub fn count_proofs_by_status(mint_url: &str) -> (usize, usize, u64, u64) {
 pub async fn refresh_keysets(mint_url: &str) -> Result<KeysetRefreshResult, String> {
     use super::cache::CachedKeyset;
     use super::internal::get_or_create_wallet;
-    use super::utils::now_secs;
+    use crate::platform::timestamp::now_secs;
     log::info!("Refreshing keysets for mint: {}", mint_url);
     let old_keysets = get_cached_keysets(mint_url);
     let old_keyset_ids: Vec<String> = old_keysets.iter().map(|k| k.id.clone()).collect();

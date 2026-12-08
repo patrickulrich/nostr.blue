@@ -13,7 +13,8 @@ use super::types::{
     ExtendedCashuProof, ExtendedTokenEvent, InFlightSendRequest, ProofData, TokenData,
     WalletTokensStoreStoreExt,
 };
-use super::utils::{mint_matches, normalize_mint_url, now_secs};
+use crate::platform::timestamp::now_secs;
+use super::utils::{mint_matches, normalize_mint_url};
 use crate::stores::{auth_store, cashu_cdk_bridge, nostr_client};
 use dioxus::prelude::*;
 use nostr::prelude::{EventId, Kind, PublicKey};

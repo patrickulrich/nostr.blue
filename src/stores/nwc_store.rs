@@ -4,12 +4,6 @@ use nwc::prelude::*;
 use std::str::FromStr;
 use std::sync::Arc;
 
-#[cfg(all(feature = "web", feature = "native"))]
-compile_error!("Cannot enable both 'web' and 'native' features simultaneously");
-
-#[cfg(not(any(feature = "web", feature = "native")))]
-compile_error!("Must enable either 'web' or 'native' feature");
-
 const STORAGE_KEY_NWC_URI: &str = "nwc_uri";
 /// Connection status for NWC
 #[derive(Clone, Debug, PartialEq)]

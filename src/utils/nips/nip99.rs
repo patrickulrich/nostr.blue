@@ -12,11 +12,6 @@
 //! decentralized marketplace implementation on Nostr.
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
-/// Get current Unix timestamp in seconds
-/// Uses js_sys for WASM environments, std::time for native builds
-pub fn now_secs() -> u64 {
-    crate::platform::timestamp::now_secs()
-}
 /// Extract product display name from NIP-99 coordinate (30402:pubkey:d-tag)
 ///
 /// Parses the d-tag from a coordinate string and converts dashes to spaces

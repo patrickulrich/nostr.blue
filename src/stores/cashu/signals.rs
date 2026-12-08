@@ -389,7 +389,7 @@ pub async fn load_pending_secrets() {
 /// This prevents stale entries from accumulating indefinitely.
 pub async fn cleanup_expired_pending_secrets() {
     const ONE_HOUR_SECS: u64 = 60 * 60;
-    let now = super::utils::now_secs();
+    let now = crate::platform::timestamp::now_secs();
     let (before_count, removed_count) = {
         let mut secrets = PENDING_BY_MINT_SECRETS.write();
         let before = secrets.len();

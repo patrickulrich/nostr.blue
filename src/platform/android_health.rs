@@ -14,7 +14,6 @@ use crate::platform::android_jni::{
     with_attached_env,
 };
 
-
 /// How far back the composer carousel looks for workouts to offer.
 pub const LOOKBACK_DAYS: u64 = 7;
 
@@ -136,7 +135,3 @@ pub fn read_health_workouts(since_epoch_seconds: u64) -> Vec<DetectedWorkout> {
     crate::utils::workout_merger::merge_close_workouts_default(workouts)
 }
 
-/// Current time in seconds since the epoch (platform timestamp helper).
-pub fn now_secs() -> u64 {
-    crate::platform::timestamp::now_secs()
-}

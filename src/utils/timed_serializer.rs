@@ -17,7 +17,7 @@
 //! // Use debounced saving:
 //! bookmarks.request_save(); // Called 10x per second = 1 write after 1s delay
 //! ```
-#[cfg(feature = "web")]
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
 use gloo_timers::callback::Timeout;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -25,9 +25,9 @@ use std::rc::Rc;
 /// A debouncer that delays execution until a quiet period
 #[allow(dead_code)]
 pub struct Debouncer {
-    #[cfg(feature = "web")]
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     timeout: Rc<RefCell<Option<Timeout>>>,
-    #[cfg(feature = "native")]
+    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
     generation: Rc<std::cell::Cell<u32>>,
     delay_ms: u32,
 }
@@ -36,16 +36,16 @@ impl Debouncer {
     /// Create a new debouncer with specified delay in milliseconds
     pub fn new(delay_ms: u32) -> Self {
         Self {
-            #[cfg(feature = "web")]
+            #[cfg(all(feature = "web", target_arch = "wasm32"))]
             timeout: Rc::new(RefCell::new(None)),
-            #[cfg(feature = "native")]
+            #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
             generation: Rc::new(std::cell::Cell::new(0)),
             delay_ms,
         }
     }
     /// Schedule a callback to run after the delay period
     /// If called again before the delay expires, the previous call is cancelled
-    #[cfg(feature = "web")]
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     pub fn debounce<F>(&self, callback: F)
     where
         F: FnOnce() + 'static,
@@ -62,7 +62,7 @@ impl Debouncer {
     /// Schedule a callback to run after the delay period (native: Dioxus spawn + sleep).
     /// Requires an active Dioxus runtime; calling this outside a UI/runtime context can panic.
     /// If called again before the delay expires, the previous call is cancelled.
-    #[cfg(feature = "native")]
+    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
     pub fn debounce<F>(&self, callback: F)
     where
         F: FnOnce() + 'static,
@@ -80,22 +80,16 @@ impl Debouncer {
     }
 
     /// Cancel any pending debounced call
-    #[cfg(feature = "web")]
-    pub fn cancel(&self) {
-        self.invalidate();
-    }
-    /// Cancel any pending debounced call
-    #[cfg(feature = "native")]
     pub fn cancel(&self) {
         self.invalidate();
     }
     /// Invalidate any pending debounced call without executing it.
-    #[cfg(feature = "web")]
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     pub fn invalidate(&self) {
         *self.timeout.borrow_mut() = None;
     }
     /// Invalidate any pending debounced call without executing it.
-    #[cfg(feature = "native")]
+    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
     pub fn invalidate(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
     }
@@ -103,9 +97,9 @@ impl Debouncer {
 impl Clone for Debouncer {
     fn clone(&self) -> Self {
         Self {
-            #[cfg(feature = "web")]
+            #[cfg(all(feature = "web", target_arch = "wasm32"))]
             timeout: Rc::clone(&self.timeout),
-            #[cfg(feature = "native")]
+            #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
             generation: Rc::clone(&self.generation),
             delay_ms: self.delay_ms,
         }
@@ -215,6 +209,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dioxus::prelude::*;
     #[test]
     fn test_debouncer_creation() {
         let debouncer = Debouncer::new(1000);
@@ -230,29 +225,58 @@ mod tests {
         let serializer = TimedSerializer::<String>::with_delay(500);
         assert_eq!(serializer.debouncer.delay_ms, 500);
     }
-    #[cfg(feature = "web")]
-    #[ignore = "requires wasm test runtime"]
+    /// Run `body` inside a Dioxus runtime: scheduling starts a task there.
+    fn in_runtime(body: impl FnOnce()) {
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, body);
+    }
+
+    /// `save` holds the latest data back until the delay has passed. (These
+    /// two used to be ignored as "requires wasm test runtime": on a native
+    /// test host with the web feature, the web timer was compiled in and
+    /// could not run.)
     #[test]
-    fn test_pending_data_storage() {
-        use std::sync::{Arc, Mutex};
-        let serializer = TimedSerializer::<String>::new();
-        let called = Arc::new(Mutex::new(false));
-        let called_clone = Arc::clone(&called);
-        serializer.save("test".to_string(), move |_data| {
-            *called_clone.lock().unwrap() = true;
+    fn save_holds_the_latest_data_until_the_delay_passes() {
+        in_runtime(|| {
+            let serializer = TimedSerializer::<String>::new();
+            serializer.save("first".to_string(), |_| {});
+            serializer.save("second".to_string(), |_| {});
+            assert_eq!(*serializer.pending_data.borrow(), Some("second".to_string()));
         });
-        assert!(serializer.pending_data.borrow().is_some());
     }
-    #[cfg(feature = "web")]
-    #[ignore = "requires wasm test runtime"]
+
     #[test]
-    fn test_cancel() {
-        let serializer = TimedSerializer::<String>::new();
-        serializer.save("test".to_string(), |_| {});
-        serializer.cancel();
-        assert!(serializer.pending_data.borrow().is_none());
+    fn cancel_drops_the_pending_save() {
+        in_runtime(|| {
+            let serializer = TimedSerializer::<String>::new();
+            serializer.save("test".to_string(), |_| {});
+            serializer.cancel();
+            assert!(serializer.pending_data.borrow().is_none());
+        });
     }
-    #[cfg(feature = "native")]
+
+    /// `flush` runs the save at once, with the latest data, and leaves
+    /// nothing pending: the delayed save is invalidated, not run later.
+    #[test]
+    fn flush_saves_the_latest_data_now() {
+        in_runtime(|| {
+            let serializer = TimedSerializer::<String>::new();
+            let delayed_ran = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            serializer.save("first".to_string(), |_| {});
+            serializer.save("second".to_string(), {
+                let delayed_ran = delayed_ran.clone();
+                move |_| delayed_ran.set(delayed_ran.get() + 1)
+            });
+            let saved = std::cell::RefCell::new(Vec::new());
+            serializer.flush(|data| saved.borrow_mut().push(data));
+            assert_eq!(*saved.borrow(), vec!["second".to_string()]);
+            assert!(serializer.pending_data.borrow().is_none());
+            assert_eq!(delayed_ran.get(), 0);
+        });
+    }
+    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
     #[test]
     fn test_native_cancel_uses_generation() {
         let debouncer = Debouncer::new(100);
@@ -261,7 +285,7 @@ mod tests {
         let after_cancel_gen = debouncer.generation.get();
         assert_ne!(initial_gen, after_cancel_gen);
     }
-    #[cfg(feature = "native")]
+    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
     #[test]
     fn test_native_invalidate_uses_generation() {
         let debouncer = Debouncer::new(100);

@@ -9,6 +9,7 @@ use crate::services::content_search::ContentSearchResult;
 use crate::services::profile_search::ProfileSearchResult;
 use dioxus::prelude::*;
 use std::collections::HashMap;
+use crate::platform::timestamp::now_secs;
 
 /// Cache TTL in seconds.
 const TTL_SECS: u64 = 120;
@@ -27,10 +28,6 @@ pub static SEARCH_RESULTS_CACHE: GlobalSignal<HashMap<String, CachedTabResults>>
 
 fn cache_key(query: &str, tab: &str) -> String {
     format!("{}\u{1}{}", query.to_lowercase(), tab)
-}
-
-fn now_secs() -> u64 {
-    crate::platform::timestamp::now_secs()
 }
 
 /// Fetch fresh cached results for (query, tab), if any.

@@ -20,7 +20,7 @@ use super::proofs::{
 use super::signals::try_acquire_mint_lock;
 use super::signals::MAX_SYNC_INPUT_SIZE;
 use super::types::{InFlightMeltRequest, *};
-use super::utils::now_secs;
+use crate::platform::timestamp::now_secs;
 use crate::utils::format::safe_slice;
 use cdk::nuts::State;
 use dioxus::prelude::*;

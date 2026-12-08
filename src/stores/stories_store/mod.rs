@@ -19,6 +19,7 @@ use dioxus::prelude::*;
 use nostr::event::Event;
 use once_cell::sync::Lazy;
 use regex::Regex;
+use crate::platform::timestamp::now_secs;
 
 /// One media file of a story (from its `imeta` tag, or a bare `url` tag, or
 /// the first media URL in the content — in that order).
@@ -243,10 +244,6 @@ pub fn reset() {
 }
 /// Bumped once a minute so time-dependent UI (expiry) re-renders by itself.
 pub static STORIES_TICK: GlobalSignal<u64> = Signal::global(|| 0);
-
-pub fn now_secs() -> u64 {
-    chrono::Utc::now().timestamp().max(0) as u64
-}
 
 /// Groups stories by creator: per author oldest-first, authors ordered by
 /// their newest story. Duplicate event ids keep their first occurrence.

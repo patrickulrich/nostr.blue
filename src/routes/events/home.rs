@@ -132,15 +132,7 @@ pub fn Events() -> Element {
         search_debounce_id.set(current_id);
         searching.set(true);
         spawn(async move {
-            #[cfg(feature = "web")]
-            {
-                crate::platform::timer::sleep_ms(SEARCH_DEBOUNCE_MS).await;
-            }
-            #[cfg(not(feature = "web"))]
-            {
-                use std::time::Duration;
-                tokio::time::sleep(Duration::from_millis(SEARCH_DEBOUNCE_MS as u64)).await;
-            }
+            crate::platform::timer::sleep_ms(SEARCH_DEBOUNCE_MS).await;
             if *search_debounce_id.peek() != current_id {
                 return;
             }

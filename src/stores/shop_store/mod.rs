@@ -17,7 +17,7 @@ use crate::stores::shop_database::ShopDatabase;
 use crate::stores::nostr_client;
 use crate::utils::format::truncate_pubkey;
 use crate::utils::nip99::{
-    now_secs, parse_collection, parse_product, parse_review, parse_shipping, CartItem, OrderItem,
+    parse_collection, parse_product, parse_review, parse_shipping, CartItem, OrderItem,
     OrderMessageType, OrderStatus, Product, ProductCollection, ProductFormat, ProductReview,
     ProductType, ProductVisibility, ShippingOption, ShippingService, ShippingStatus, ShopOrder,
     KIND_COLLECTION,
@@ -554,7 +554,7 @@ fn build_product_tags(data: &ProductFormData, d_tag: &str) -> Vec<Tag> {
         Tag::custom("published_at",
             vec![data
                 .published_at
-                .unwrap_or_else(crate::utils::nip99::now_secs)
+                .unwrap_or_else(crate::platform::timestamp::now_secs)
                 .to_string()],
         ),
     ];
@@ -1231,6 +1231,7 @@ pub async fn mark_product_sold(product: Product) -> Result<()> {
 }
 
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use crate::platform::timestamp::now_secs;
 static HANDLER_RECS_PUBLISHED: AtomicBool = AtomicBool::new(false);
 const MARKETPLACE_HANDLER_DTAG: &str = "nostr-blue-marketplace";
 const MARKETPLACE_WEB_BASE: &str = "https://nostr.blue";
