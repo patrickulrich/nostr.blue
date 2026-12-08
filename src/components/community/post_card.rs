@@ -16,6 +16,9 @@ use crate::utils::format::{format_relative_time_or, format_sats_human};
 use crate::utils::validation::is_valid_http_url;
 use crate::utils::nip36;
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Maximum depth for visual indentation
 const MAX_VISUAL_DEPTH: usize = 4;
 /// Post card for community feeds with approval status, moderation, reactions, and zaps
@@ -32,6 +35,7 @@ pub fn CommunityPostCard(
     #[props(default)]
     on_moderation_complete: Option<EventHandler<()>>,
 ) -> Element {
+    let open = use_signal(|| true);
     let mut approving = use_signal(|| false);
     let mut removing = use_signal(|| false);
     let mut show_remove_dialog = use_signal(|| false);
@@ -376,57 +380,41 @@ pub fn CommunityPostCard(
                 }
             }
             if *show_remove_dialog.read() {
-                div {
-                    class: "fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4",
-                    onclick: move |_| show_remove_dialog.set(false),
-                    div {
-                        class: "bg-background rounded-lg p-6 max-w-md w-full shadow-xl",
-                        role: "dialog",
-                        "aria-modal": "true",
-                        tabindex: "-1",
-                        onclick: move |e| e.stop_propagation(),
-                        onmounted: move |_evt| {
-                            #[cfg(feature = "web")]
-                            {
-                                if let Some(el) = _evt.data().downcast::<web_sys::HtmlElement>() {
-                                    let _ = el.focus();
-                                }
-                            }
-                        },
-                        onkeydown: move |evt: KeyboardEvent| {
-                            if evt.key() == Key::Escape {
-                                show_remove_dialog.set(false);
-                            }
-                        },
-                        h3 { class: "text-lg font-bold mb-4", "Remove Post" }
-                        p { class: "text-sm text-muted-foreground mb-4",
-                            "Are you sure you want to remove this post? Optionally provide a reason."
+                Modal {
+                    open: open,
+                    size: ModalSize::Md,
+                    class: "bg-background p-6".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
+                        show_remove_dialog.set(false);
+                    })),
+                    DialogTitle { class: "text-lg font-bold mb-4", "Remove Post" }
+                    p { class: "text-sm text-muted-foreground mb-4",
+                        "Are you sure you want to remove this post? Optionally provide a reason."
+                    }
+                    textarea {
+                        class: "w-full p-3 border border-border rounded-lg mb-4 bg-background",
+                        placeholder: "Reason (optional)...",
+                        rows: 3,
+                        value: "{remove_reason}",
+                        oninput: move |evt| remove_reason.set(evt.value()),
+                    }
+                    div { class: "flex gap-2 justify-end",
+                        button {
+                            class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition",
+                            onclick: move |_| show_remove_dialog.set(false),
+                            "Cancel"
                         }
-                        textarea {
-                            class: "w-full p-3 border border-border rounded-lg mb-4 bg-background",
-                            placeholder: "Reason (optional)...",
-                            rows: 3,
-                            value: "{remove_reason}",
-                            oninput: move |evt| remove_reason.set(evt.value()),
-                        }
-                        div { class: "flex gap-2 justify-end",
-                            button {
-                                class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition",
-                                onclick: move |_| show_remove_dialog.set(false),
-                                "Cancel"
-                            }
-                            button {
-                                class: "px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg transition disabled:opacity-50",
-                                disabled: *removing.read(),
-                                onclick: handle_remove,
-                                if *removing.read() {
-                                    span { class: "flex items-center gap-2",
-                                        span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
-                                        "Removing..."
-                                    }
-                                } else {
-                                    "Remove Post"
+                        button {
+                            class: "px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg transition disabled:opacity-50",
+                            disabled: *removing.read(),
+                            onclick: handle_remove,
+                            if *removing.read() {
+                                span { class: "flex items-center gap-2",
+                                    span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
+                                    "Removing..."
                                 }
+                            } else {
+                                "Remove Post"
                             }
                         }
                     }

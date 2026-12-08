@@ -386,6 +386,49 @@ All in `src/components/icons.rs`:
 SearchIcon { class: "w-5 h-5".to_string() }
 ```
 
+### Overlays (`Modal`, `Sheet`)
+
+A blocking dialog is one of two components, both on the dialog primitive and on one stack (`src/components/overlay.rs`): `Modal` (a centred panel; `anchor: ModalAnchor::Top` for a tall panel that scrolls) and `Sheet` (a panel that slides in from an edge). Do not hand-roll a `fixed inset-0` backdrop with its own panel. The ones still in the tree are menus' click-catchers, full-screen viewers and slide-overs — not dialogs.
+
+```rust
+#[component]
+pub fn CloneHelpModal(
+    clone_urls: Vec<String>,
+    naddr: String,
+    on_close: EventHandler<()>,
+) -> Element {
+    let open = use_signal(|| true);
+    rsx! {
+        Modal {
+            open,
+            size: ModalSize::Md,
+            on_close: Some(EventHandler::new(move |_| on_close.call(()))),
+            div { class: "flex justify-between",
+                DialogTitle { "Clone Repository" }
+                button { onclick: move |_| on_close.call(()), "×" }
+            }
+            // … the rest of the panel
+        }
+    }
+}
+
+// The caller mounts it under its own condition and takes it away in `on_close`.
+if *show_clone_help.read() {
+    CloneHelpModal {
+        clone_urls,
+        naddr,
+        on_close: move |_| show_clone_help.set(false),
+    }
+}
+```
+
+- A modal does not close itself. Escape, the backdrop and the close button of a `title` header are *requests*, and they go to `on_close` like any close button; the caller decides there and closes the modal itself — by unmounting it, or by setting `open` to `false` for a modal it keeps in the tree. So a guard lives in `on_close` (`if !*is_sending.read() { show.set(false) }`): while it refuses, the dialog stays. A modal taken out of the tree on close needs only a signal that starts `true` for `open`.
+- Every dialog has a name: a `DialogTitle` in its content (what its first heading becomes), or `title:` (which also draws a header with a close button), or `label:` when it has neither.
+- `dismissible: false` for a dialog that must be answered: its backdrop and Escape ask for nothing.
+- The panel's width is `size:`; everything else goes through `class:`. The Modal supplies the backdrop, the border, the radius, `bg-card` and the panel's maximum height.
+- Stacking is automatic and not styled: each overlay sits one layer above the last, a close request is for the top one, and focus returns to the element that had it when the overlay was shown. Do not give a `Modal` or a `Sheet` a `z-*` class.
+- `Sheet` is the other kind, for a panel that belongs at an edge. It takes `open` as a bool and `on_open_change`, and a request arrives as `on_open_change(false)`: set `open` to `false` there — in the caller's own signal for a sheet kept in the tree, or in a local signal that starts `true` for a sheet the caller takes out of the tree, which then tells its caller from the same handler. `SheetContent { side: SheetSide::Bottom, … }` holds the panel, and `SheetTitle` / `SheetDescription` name and describe it.
+
 ### Hooks
 
 Custom hooks in `src/hooks/` wrap reactive state with loading/error handling:
@@ -633,8 +676,8 @@ class: "p-2 hover:bg-accent rounded-lg transition"
 // Card
 class: "bg-card border border-border rounded-lg p-4"
 
-// Modal backdrop
-class: "fixed inset-0 z-40 bg-black/50 backdrop-blur-sm"
+// A blocking dialog: a Modal (or a Sheet) — never a hand-rolled backdrop
+Modal { open, on_close, DialogTitle { "Delete list?" }, /* … */ }
 ```
 
 ### Custom CSS Files

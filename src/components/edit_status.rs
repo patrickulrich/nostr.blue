@@ -1,7 +1,8 @@
-use crate::components::dialog::{DialogContent, DialogDescription, DialogRoot, DialogTitle};
+use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use crate::stores::edit_cache;
 use crate::utils::format_relative_time_or;
 use dioxus::prelude::*;
+use crate::components::modal::ModalSize;
 
 #[component]
 pub fn EditStatus(edit_info: edit_cache::EditInfo, event_id: String) -> Element {
@@ -19,27 +20,26 @@ pub fn EditStatus(edit_info: edit_cache::EditInfo, event_id: String) -> Element 
             },
             "Edited {edited_ago}"
         }
-        DialogRoot {
-            open: *show_history.read(),
-            on_open_change: move |v: bool| show_history.set(v),
-            is_modal: true,
-            DialogContent {
-                class: "max-w-lg max-h-[80vh] overflow-y-auto",
-                DialogTitle {
-                    class: "text-lg font-bold mb-4",
-                    "Edit History"
-                }
-                DialogDescription {
-                    class: "text-muted-foreground text-sm mb-4",
-                    "Changes made to this post over time"
-                }
-                {render_history(&event_id_for_history)}
-                div { class: "mt-4 flex justify-end",
-                    button {
-                        class: "px-4 py-2 text-sm font-medium hover:bg-accent rounded-lg transition",
-                        onclick: move |_| show_history.set(false),
-                        "Close"
-                    }
+        Modal {
+            open: show_history,
+            // Kept in the tree while closed, so it answers a request itself.
+            on_close: move |_| show_history.set(false),
+            size: ModalSize::Lg,
+            class: "p-6".to_string(),
+            DialogTitle {
+                class: "text-lg font-bold mb-4",
+                "Edit History"
+            }
+            DialogDescription {
+                class: "text-muted-foreground text-sm mb-4",
+                "Changes made to this post over time"
+            }
+            {render_history(&event_id_for_history)}
+            div { class: "mt-4 flex justify-end",
+                button {
+                    class: "px-4 py-2 text-sm font-medium hover:bg-accent rounded-lg transition",
+                    onclick: move |_| show_history.set(false),
+                    "Close"
                 }
             }
         }

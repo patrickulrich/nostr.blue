@@ -20,6 +20,9 @@ use nostr_sdk::prelude::ToBech32;
 use wasm_bindgen::JsCast;
 #[cfg(feature = "web")]
 use web_sys::HtmlInputElement;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Maximum ICS file size (1MB)
 #[cfg(feature = "web")]
 const MAX_ICS_FILE_SIZE: u64 = 1_048_576;
@@ -34,6 +37,7 @@ pub enum EventType {
 }
 #[component]
 pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
+    let open = use_signal(|| true);
     let navigator = navigator();
     let mut title = use_signal(String::new);
     let mut summary = use_signal(String::new);
@@ -675,37 +679,37 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                         }
                     }
                     if *show_ics_selector.read() && !ics_events.read().is_empty() {
-                        div {
-                            class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm",
-                            onclick: move |_| show_ics_selector.set(false),
-                            div {
-                                class: "bg-background rounded-lg shadow-xl max-w-lg w-full mx-4 max-h-[80vh] overflow-hidden",
-                                onclick: move |evt| evt.stop_propagation(),
-                                div { class: "p-4 border-b border-border flex items-center justify-between",
-                                    h3 { class: "font-bold text-lg", "Select Event to Import" }
-                                    button {
-                                        class: "p-1 hover:bg-muted rounded",
-                                        onclick: move |_| show_ics_selector.set(false),
-                                        "✕"
-                                    }
+                        Modal {
+                            open: open,
+                            size: ModalSize::Lg,
+                            class: "bg-background mx-4 max-h-[80vh] overflow-hidden".to_string(),
+                            on_close: Some(EventHandler::new(move |_| {
+                                show_ics_selector.set(false);
+                            })),
+                            div { class: "p-4 border-b border-border flex items-center justify-between",
+                                DialogTitle { class: "font-bold text-lg", "Select Event to Import" }
+                                button {
+                                    class: "p-1 hover:bg-muted rounded",
+                                    onclick: move |_| show_ics_selector.set(false),
+                                    "✕"
                                 }
-                                div { class: "p-4 overflow-y-auto max-h-[60vh]",
-                                    for (idx , evt) in ics_events.read().iter().enumerate() {
-                                        {
-                                            let evt_clone = evt.clone();
-                                            let key_str = format!("{}-{}", idx, evt.title);
-                                            rsx! {
-                                                button {
-                                                    key: "{key_str}",
-                                                    class: "w-full p-3 mb-2 text-left bg-muted/50 hover:bg-muted rounded-lg transition",
-                                                    onclick: move |_| apply_ics_event(&evt_clone),
-                                                    div { class: "font-medium", "{evt.title}" }
-                                                    if let Some(ref start) = evt.start {
-                                                        div { class: "text-sm text-muted-foreground", {format_ics_datetime(start)} }
-                                                    }
-                                                    if !evt.location.is_empty() {
-                                                        div { class: "text-sm text-muted-foreground", "📍 {evt.location}" }
-                                                    }
+                            }
+                            div { class: "p-4 overflow-y-auto max-h-[60vh]",
+                                for (idx , evt) in ics_events.read().iter().enumerate() {
+                                    {
+                                        let evt_clone = evt.clone();
+                                        let key_str = format!("{}-{}", idx, evt.title);
+                                        rsx! {
+                                            button {
+                                                key: "{key_str}",
+                                                class: "w-full p-3 mb-2 text-left bg-muted/50 hover:bg-muted rounded-lg transition",
+                                                onclick: move |_| apply_ics_event(&evt_clone),
+                                                div { class: "font-medium", "{evt.title}" }
+                                                if let Some(ref start) = evt.start {
+                                                    div { class: "text-sm text-muted-foreground", {format_ics_datetime(start)} }
+                                                }
+                                                if !evt.location.is_empty() {
+                                                    div { class: "text-sm text-muted-foreground", "📍 {evt.location}" }
                                                 }
                                             }
                                         }

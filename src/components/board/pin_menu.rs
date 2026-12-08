@@ -2,7 +2,7 @@
 //! 3-dot menu for pin cards with actions like delete, copy link, pin to board, etc.
 use super::item_selector::PinToBoardModal;
 use crate::components::icons::MoreHorizontalIcon;
-use crate::components::ReportModal;
+use crate::components::{ConfirmModal, ReportModal};
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::pin_boards_store::{delete_pin, Pin, PinReference};
 use crate::utils::clipboard::copy_to_clipboard;
@@ -297,80 +297,49 @@ pub fn PinMenu(props: PinMenuProps) -> Element {
                 }
             }
             if *show_delete_confirm.read() {
-                div {
-                    class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
-                        show_delete_confirm.set(false);
-                    },
-                    div {
-                        class: "bg-background border border-border rounded-lg p-6 max-w-sm mx-4 w-full",
-                        onclick: move |e: MouseEvent| e.stop_propagation(),
-                        h3 { class: "text-lg font-bold mb-2", "Delete Pin?" }
-                        p { class: "text-muted-foreground text-sm mb-4",
-                            "This will remove the pin from this board. This action cannot be undone."
-                        }
-                        div { class: "flex gap-2 justify-end",
-                            button {
-                                class: "px-4 py-2 text-sm text-muted-foreground hover:text-foreground",
-                                disabled: *is_deleting.read(),
-                                onclick: move |e: MouseEvent| {
-                                    e.stop_propagation();
+                ConfirmModal {
+                    title: "Delete Pin?".to_string(),
+                    message: "This will remove the pin from this board. This action cannot be \
+                        undone."
+                        .to_string(),
+                    confirm_text: Some("Delete".to_string()),
+                    cancel_text: Some("Cancel".to_string()),
+                    busy: *is_deleting.read(),
+                    on_cancel: move |_| show_delete_confirm.set(false),
+                    on_confirm: EventHandler::new(move |_| {
+                        is_deleting.set(true);
+                        let event_id = pin_for_delete.event_id.clone();
+                        spawn(async move {
+                            match delete_pin(&event_id).await {
+                                Ok(_) => {
+                                    toast
+                                        .success(
+                                            "Deleted".to_string(),
+                                            ToastOptions::new()
+                                                .description("Pin removed")
+                                                .duration(Duration::from_secs(2))
+                                                .permanent(false),
+                                        );
                                     show_delete_confirm.set(false);
-                                },
-                                "Cancel"
-                            }
-                            button {
-                                class: "px-4 py-2 text-sm bg-red-500 hover:bg-red-600 text-white rounded-lg disabled:opacity-50",
-                                disabled: *is_deleting.read(),
-                                onclick: {
-                                    let pin = pin_for_delete.clone();
-                                    let toast_api = toast;
-                                    move |e: MouseEvent| {
-                                        e.stop_propagation();
-                                        is_deleting.set(true);
-                                        let event_id = pin.event_id.clone();
-                                        spawn(async move {
-                                            match delete_pin(&event_id).await {
-                                                Ok(_) => {
-                                                    toast_api
-                                                        .success(
-                                                            "Deleted".to_string(),
-                                                            ToastOptions::new()
-                                                                .description("Pin removed")
-                                                                .duration(Duration::from_secs(2))
-                                                                .permanent(false),
-                                                        );
-                                                    show_delete_confirm.set(false);
-                                                    if let Some(handler) = on_delete {
-                                                        handler.call(event_id);
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    log::error!("Failed to delete pin: {}", e);
-                                                    toast_api
-                                                        .error(
-                                                            "Error".to_string(),
-                                                            ToastOptions::new()
-                                                                .description("Failed to delete pin")
-                                                                .duration(Duration::from_secs(2))
-                                                                .permanent(false),
-                                                        );
-                                                    is_deleting.set(false);
-                                                }
-                                            }
-                                        });
+                                    if let Some(handler) = on_delete {
+                                        handler.call(event_id);
                                     }
-                                },
-                                if *is_deleting.read() {
-                                    span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin mr-1" }
-                                    "Deleting..."
-                                } else {
-                                    "Delete"
+                                }
+                                Err(e) => {
+                                    log::error!("Failed to delete pin: {}", e);
+                                    toast
+                                        .error(
+                                            "Error".to_string(),
+                                            ToastOptions::new()
+                                                .description("Failed to delete pin")
+                                                .duration(Duration::from_secs(2))
+                                                .permanent(false),
+                                        );
+                                    is_deleting.set(false);
                                 }
                             }
-                        }
-                    }
+                        });
+                    }),
                 }
             }
         }

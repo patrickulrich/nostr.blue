@@ -17,9 +17,13 @@ use dioxus_core::use_drop;
 use wasm_bindgen::prelude::*;
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 
 #[component]
 pub fn CodeKeyboardShortcuts() -> Element {
+    let open = use_signal(|| true);
     #[allow(unused_variables, unused_mut)]
     let mut pending_g = use_signal(|| false);
     let mut show_help = use_signal(|| false);
@@ -191,32 +195,27 @@ pub fn CodeKeyboardShortcuts() -> Element {
     // Render help modal if visible
     rsx! {
         if *show_help.read() {
-            div {
-                class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm",
-                onclick: move |_| show_help.set(false),
+            Modal {
+                open: open,
+                size: ModalSize::Lg,
+                class: "fixed top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 bg-background p-6 mx-4".to_string(),
+                on_close: Some(EventHandler::new(move |_| {
+                    show_help.set(false);
+                })),
+                DialogTitle { class: "text-lg font-bold mb-4", "Keyboard Shortcuts" }
 
-                div {
-                    class: "fixed top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 bg-background border border-border rounded-lg p-6 max-w-lg w-full mx-4 shadow-xl z-50",
-                    role: "dialog",
-                    aria_modal: "true",
-                    aria_labelledby: "keyboard-shortcuts-title",
-                    onclick: move |e| e.stop_propagation(),
+                div { class: "space-y-3",
+                    ShortcutRow { keys: "g then i", description: "Go to Global Issues" }
+                    ShortcutRow { keys: "g then p", description: "Go to Global Pull Requests" }
+                    ShortcutRow { keys: "g then r", description: "Go to Repositories" }
+                    ShortcutRow { keys: "g then s", description: "Go to Snippets" }
+                    ShortcutRow { keys: "g then h", description: "Go to Code Home" }
+                    ShortcutRow { keys: "?", description: "Show this help" }
+                    ShortcutRow { keys: "Esc", description: "Close this help" }
+                }
 
-                    h2 { id: "keyboard-shortcuts-title", class: "text-lg font-bold mb-4", "Keyboard Shortcuts" }
-
-                    div { class: "space-y-3",
-                        ShortcutRow { keys: "g then i", description: "Go to Global Issues" }
-                        ShortcutRow { keys: "g then p", description: "Go to Global Pull Requests" }
-                        ShortcutRow { keys: "g then r", description: "Go to Repositories" }
-                        ShortcutRow { keys: "g then s", description: "Go to Snippets" }
-                        ShortcutRow { keys: "g then h", description: "Go to Code Home" }
-                        ShortcutRow { keys: "?", description: "Show this help" }
-                        ShortcutRow { keys: "Esc", description: "Close this help" }
-                    }
-
-                    div { class: "mt-6 pt-4 border-t border-border text-sm text-muted-foreground text-center",
-                        "Press Esc or click outside to close"
-                    }
+                div { class: "mt-6 pt-4 border-t border-border text-sm text-muted-foreground text-center",
+                    "Press Esc or click outside to close"
                 }
             }
         }

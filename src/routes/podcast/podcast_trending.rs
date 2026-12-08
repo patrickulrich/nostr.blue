@@ -1,8 +1,6 @@
 use crate::components::icons;
 use crate::hooks::{use_nostr_resource, NostrResourceState};
-use crate::routes::podcast::podcast_shared_states::{
-    PodcastApiAuthRequiredState, PodcastApiInitializingState,
-};
+use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::podcast_index;
 use crate::stores::podcast_subscription;
@@ -39,10 +37,10 @@ pub fn PodcastTrending() -> Element {
             }
             match &*podcasts_state.read() {
                 NostrResourceState::Initializing => rsx! {
-                    PodcastApiInitializingState { item_label: "trending podcasts" }
+                    PodcastIndexInitializingState { item_label: "trending podcasts" }
                 },
                 NostrResourceState::AuthRequired => rsx! {
-                    PodcastApiAuthRequiredState { item_label: "trending podcasts" }
+                    {podcast_index_auth_required("trending podcasts", Route::PodcastHome {}, "Back To Podcasts")}
                 },
                 NostrResourceState::Loading => rsx! {
                     div { class: "p-4 space-y-4",

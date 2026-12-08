@@ -7,8 +7,8 @@
 //! (browsing) is available. With acceptance, the user can also take and
 //! create Mostro orders.
 use crate::components::{
-    ClientInitializing, MostroTermsModal, P2PDepthChart, P2PDepthChartSkeleton, P2POrderCard,
-    P2POrderCardSkeleton, P2POrderFilters,
+    ClientInitializing, P2PDepthChart, P2PDepthChartSkeleton, P2POrderCard,
+    P2POrderCardSkeleton, P2POrderFilters, Terms, TermsAcceptanceModal,
 };
 use crate::routes::Route;
 use crate::services::{btc_price, payments::yadio};
@@ -512,7 +512,7 @@ pub fn MostroHome() -> Element {
                 } else if auth_store::is_authenticated()
                     && *mostro_terms::P2P_TERMS_ACCEPTED.read() == Some(false)
                 {
-                    MostroTermsModal { on_accept: move |_| {} }
+                    TermsAcceptanceModal { terms: Terms::MostroTrading, on_accept: move |_| {} }
                 } else if *loading.read() {
                     for _ in 0..5 {
                         P2POrderCardSkeleton {}

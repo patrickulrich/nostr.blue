@@ -578,7 +578,10 @@ pub fn MostroCreateOrder() -> Element {
                     }
                 }
             } else if terms_accepted == Some(false) {
-                crate::components::MostroTermsModal { on_accept: move |_| {} }
+                crate::components::TermsAcceptanceModal {
+                    terms: crate::components::Terms::MostroTrading,
+                    on_accept: move |_| {},
+                }
             } else {
                 div { class: "space-y-4",
                     div { class: "flex items-center gap-3",

@@ -28,6 +28,8 @@ use crate::utils::permissions;
 use dioxus::prelude::*;
 use std::collections::HashMap;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
 
 /// Richer approval status returned by the approval resource
 #[derive(Clone, PartialEq, Default)]
@@ -149,6 +151,7 @@ fn PRContent(
     user_pubkey: String,
     on_pr_updated: EventHandler,
 ) -> Element {
+    let open = use_signal(|| true);
     let pr_id = pr.event_id.clone();
     let pr_pubkey = pr.pubkey.clone();
     let mut display_status = use_signal(|| pr.status);
@@ -716,30 +719,26 @@ fn PRContent(
 
             // Merge confirmation modal
             if *show_merge_confirm.read() {
-                div {
-                    class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center",
-                    role: "dialog",
-                    aria_modal: "true",
-                    aria_labelledby: "merge-confirm-title",
-                    onclick: move |_| show_merge_confirm.set(false),
-                    div {
-                        class: "bg-background border border-border rounded-xl p-6 max-w-md mx-4 shadow-lg",
-                        onclick: move |e| e.stop_propagation(),
-                        h3 { id: "merge-confirm-title", class: "text-lg font-semibold mb-2", "Merge Pull Request" }
-                        p { class: "text-sm text-muted-foreground mb-4",
-                            "This will mark the pull request as merged (Applied). This action publishes a status event to Nostr relays."
+                Modal {
+                    open: open,
+                    class: "bg-background rounded-xl p-6 max-w-md mx-4 shadow-lg".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
+                        show_merge_confirm.set(false);
+                    })),
+                    DialogTitle { class: "text-lg font-semibold mb-2", "Merge Pull Request" }
+                    p { class: "text-sm text-muted-foreground mb-4",
+                        "This will mark the pull request as merged (Applied). This action publishes a status event to Nostr relays."
+                    }
+                    div { class: "flex justify-end gap-3",
+                        button {
+                            class: "px-4 py-2 text-sm text-muted-foreground hover:text-foreground transition",
+                            onclick: move |_| show_merge_confirm.set(false),
+                            "Cancel"
                         }
-                        div { class: "flex justify-end gap-3",
-                            button {
-                                class: "px-4 py-2 text-sm text-muted-foreground hover:text-foreground transition",
-                                onclick: move |_| show_merge_confirm.set(false),
-                                "Cancel"
-                            }
-                            button {
-                                class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                                onclick: handle_merge,
-                                "Confirm Merge"
-                            }
+                        button {
+                            class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                            onclick: handle_merge,
+                            "Confirm Merge"
                         }
                     }
                 }

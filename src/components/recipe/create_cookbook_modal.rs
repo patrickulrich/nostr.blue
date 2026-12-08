@@ -5,9 +5,13 @@ use crate::routes::Route;
 use crate::stores::pin_boards_store::{self, PinboardInput};
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Modal for creating a new cookbook
 #[component]
 pub fn CreateCookbookModal(on_close: EventHandler<()>) -> Element {
+    let open = use_signal(|| true);
     let navigator = use_navigator();
     let mut title = use_signal(String::new);
     let mut description = use_signal(String::new);
@@ -72,133 +76,131 @@ pub fn CreateCookbookModal(on_close: EventHandler<()>) -> Element {
         });
     };
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-            onclick: move |_| {
+        Modal {
+            open: open,
+            size: ModalSize::Lg,
+            class: "rounded-xl max-h-[90vh] overflow-y-auto".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
                 if !*is_submitting.read() {
-                    on_close.call(());
+                on_close.call(());
                 }
-            },
-            div {
-                class: "bg-card rounded-xl shadow-xl max-w-lg w-full max-h-[90vh] overflow-y-auto",
-                onclick: move |evt| evt.stop_propagation(),
-                div { class: "sticky top-0 bg-card border-b border-border px-4 py-3 flex items-center justify-between",
-                    h2 { class: "text-lg font-bold flex items-center gap-2",
-                        span { class: "text-xl", "📚" }
-                        "Create Cookbook"
+            })),
+            div { class: "sticky top-0 bg-card border-b border-border px-4 py-3 flex items-center justify-between",
+                DialogTitle { class: "text-lg font-bold flex items-center gap-2",
+                    span { class: "text-xl", "📚" }
+                    "Create Cookbook"
+                }
+                button {
+                    r#type: "button",
+                    class: "p-1.5 rounded-full hover:bg-muted transition disabled:opacity-50",
+                    disabled: *is_submitting.read(),
+                    onclick: move |_| {
+                        if !*is_submitting.read() {
+                            on_close.call(());
+                        }
+                    },
+                    svg {
+                        class: "w-5 h-5",
+                        fill: "none",
+                        stroke: "currentColor",
+                        view_box: "0 0 24 24",
+                        path {
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            stroke_width: "2",
+                            d: "M6 18L18 6M6 6l12 12",
+                        }
                     }
-                    button {
-                        r#type: "button",
-                        class: "p-1.5 rounded-full hover:bg-muted transition disabled:opacity-50",
-                        disabled: *is_submitting.read(),
-                        onclick: move |_| {
-                            if !*is_submitting.read() {
-                                on_close.call(());
+                }
+            }
+            form { onsubmit: handle_submit, class: "p-4 space-y-4",
+                if let Some(err) = error.read().as_ref() {
+                    div { class: "p-3 bg-red-100 dark:bg-red-900/20 text-red-600 dark:text-red-400 rounded-lg text-sm",
+                        "{err}"
+                    }
+                }
+                div {
+                    label { class: "block text-sm font-medium mb-1.5",
+                        "Cookbook Name "
+                        span { class: "text-red-500", "*" }
+                    }
+                    input {
+                        class: "w-full px-3 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
+                        r#type: "text",
+                        placeholder: "My Recipe Collection",
+                        value: "{title}",
+                        oninput: move |evt| title.set(evt.value()),
+                        required: true,
+                    }
+                }
+                div {
+                    label { class: "block text-sm font-medium mb-1.5", "Description" }
+                    textarea {
+                        class: "w-full px-3 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary resize-none text-sm",
+                        rows: "2",
+                        placeholder: "What recipes will this cookbook contain?",
+                        value: "{description}",
+                        oninput: move |evt| description.set(evt.value()),
+                    }
+                }
+                div {
+                    label { class: "block text-sm font-medium mb-1.5", "Cover Image" }
+                    if let Some(ref url) = *image_url.read() {
+                        div { class: "relative w-full h-32 rounded-lg overflow-hidden mb-2",
+                            img {
+                                src: "{url}",
+                                alt: "Cover image",
+                                class: "w-full h-full object-cover",
+                            }
+                            button {
+                                r#type: "button",
+                                class: "absolute top-2 right-2 p-1 rounded-full bg-red-500 text-white hover:bg-red-600 text-xs",
+                                onclick: move |_| image_url.set(None),
+                                "✕"
+                            }
+                        }
+                    }
+                    MediaUploader {
+                        accept: "image/*".to_string(),
+                        on_upload: move |url: String| {
+                            let trimmed = url.trim();
+                            if is_valid_http_url(trimmed) {
+                                image_url.set(Some(trimmed.to_string()));
+                                error.set(None);
+                            } else {
+                                error.set(Some("Invalid image URL - must be http or https".to_string()));
                             }
                         },
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M6 18L18 6M6 6l12 12",
-                            }
-                        }
+                        button_label: "Upload cover image".to_string(),
+                        input_id: "create-cookbook-modal-cover-image".to_string(),
                     }
                 }
-                form { onsubmit: handle_submit, class: "p-4 space-y-4",
-                    if let Some(err) = error.read().as_ref() {
-                        div { class: "p-3 bg-red-100 dark:bg-red-900/20 text-red-600 dark:text-red-400 rounded-lg text-sm",
-                            "{err}"
+                div {
+                    label { class: "block text-sm font-medium mb-1.5", "Additional Tags" }
+                    div { class: "flex items-center gap-2 mb-1.5",
+                        span { class: "px-2 py-0.5 bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-300 rounded text-xs font-medium",
+                            "#cookbook"
                         }
+                        span { class: "text-xs text-muted-foreground", "(always included)" }
                     }
-                    div {
-                        label { class: "block text-sm font-medium mb-1.5",
-                            "Cookbook Name "
-                            span { class: "text-red-500", "*" }
-                        }
-                        input {
-                            class: "w-full px-3 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
-                            r#type: "text",
-                            placeholder: "My Recipe Collection",
-                            value: "{title}",
-                            oninput: move |evt| title.set(evt.value()),
-                            required: true,
-                        }
+                    input {
+                        class: "w-full px-3 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
+                        r#type: "text",
+                        placeholder: "italian, desserts, quick-meals (comma separated)",
+                        value: "{additional_tags}",
+                        oninput: move |evt| additional_tags.set(evt.value()),
                     }
-                    div {
-                        label { class: "block text-sm font-medium mb-1.5", "Description" }
-                        textarea {
-                            class: "w-full px-3 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary resize-none text-sm",
-                            rows: "2",
-                            placeholder: "What recipes will this cookbook contain?",
-                            value: "{description}",
-                            oninput: move |evt| description.set(evt.value()),
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-1.5", "Cover Image" }
-                        if let Some(ref url) = *image_url.read() {
-                            div { class: "relative w-full h-32 rounded-lg overflow-hidden mb-2",
-                                img {
-                                    src: "{url}",
-                                    alt: "Cover image",
-                                    class: "w-full h-full object-cover",
-                                }
-                                button {
-                                    r#type: "button",
-                                    class: "absolute top-2 right-2 p-1 rounded-full bg-red-500 text-white hover:bg-red-600 text-xs",
-                                    onclick: move |_| image_url.set(None),
-                                    "✕"
-                                }
-                            }
-                        }
-                        MediaUploader {
-                            accept: "image/*".to_string(),
-                            on_upload: move |url: String| {
-                                let trimmed = url.trim();
-                                if is_valid_http_url(trimmed) {
-                                    image_url.set(Some(trimmed.to_string()));
-                                    error.set(None);
-                                } else {
-                                    error.set(Some("Invalid image URL - must be http or https".to_string()));
-                                }
-                            },
-                            button_label: "Upload cover image".to_string(),
-                            input_id: "create-cookbook-modal-cover-image".to_string(),
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-1.5", "Additional Tags" }
-                        div { class: "flex items-center gap-2 mb-1.5",
-                            span { class: "px-2 py-0.5 bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-300 rounded text-xs font-medium",
-                                "#cookbook"
-                            }
-                            span { class: "text-xs text-muted-foreground", "(always included)" }
-                        }
-                        input {
-                            class: "w-full px-3 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
-                            r#type: "text",
-                            placeholder: "italian, desserts, quick-meals (comma separated)",
-                            value: "{additional_tags}",
-                            oninput: move |evt| additional_tags.set(evt.value()),
-                        }
-                    }
-                    div { class: "pt-2",
-                        button {
-                            r#type: "submit",
-                            class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
-                            disabled: *is_submitting.read(),
-                            if *is_submitting.read() {
-                                span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin mr-2" }
-                                "Creating..."
-                            } else {
-                                "Create Cookbook"
-                            }
+                }
+                div { class: "pt-2",
+                    button {
+                        r#type: "submit",
+                        class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
+                        disabled: *is_submitting.read(),
+                        if *is_submitting.read() {
+                            span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin mr-2" }
+                            "Creating..."
+                        } else {
+                            "Create Cookbook"
                         }
                     }
                 }

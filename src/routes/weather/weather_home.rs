@@ -4,6 +4,7 @@ use crate::components::weather::*;
 use crate::stores::weather::location_store;
 use crate::stores::weather::weather_store;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::sheet::{Sheet, SheetContent, SheetSide, SheetTitle};
 
 #[component]
 pub fn WeatherHome() -> Element {
@@ -126,7 +127,7 @@ pub fn WeatherHome() -> Element {
             }
 
             if *show_settings.read() {
-                { settings_modal(show_settings) }
+                WeatherSettingsSheet { open: show_settings }
             }
         }
     }
@@ -168,35 +169,10 @@ fn weather_content(
             }
         }
 
-        if let Some(expanded_idx) = *expanded_alert.read() {
-            if let Some(alert) = data.alerts.get(expanded_idx) {
-                div { class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-end lg:items-center justify-center",
-                    div { class: "bg-background rounded-t-2xl lg:rounded-2xl max-w-lg w-full max-h-[80vh] overflow-auto p-6",
-                        div { class: "flex items-center justify-between mb-4",
-                            h3 { class: "font-semibold text-lg {alert.severity.text_class()}", "{alert.event}" }
-                            button {
-                                class: "p-2 hover:bg-accent rounded-lg",
-                                onclick: move |_| expanded_alert.set(None),
-                                "\u{2715}"
-                            }
-                        }
-                        if let Some(headline) = &alert.headline {
-                            p { class: "font-medium mb-2", "{headline}" }
-                        }
-                        if let Some(desc) = &alert.description {
-                            div { class: "text-sm text-muted-foreground mb-3 whitespace-pre-wrap max-h-60 overflow-auto", "{desc}" }
-                        }
-                        if let Some(instr) = &alert.instruction {
-                            div { class: "bg-accent rounded-lg p-3 mb-3",
-                                p { class: "text-xs font-semibold mb-1", "Instructions" }
-                                p { class: "text-sm", "{instr}" }
-                            }
-                        }
-                        if let Some(sender) = &alert.sender_name {
-                            p { class: "text-xs text-muted-foreground", "Source: {sender}" }
-                        }
-                    }
-                }
+        if let Some(alert) = expanded_alert.read().and_then(|idx| data.alerts.get(idx)) {
+            ExpandedAlert {
+                alert: alert.clone(),
+                on_close: move |_| expanded_alert.set(None),
             }
         }
 
@@ -253,7 +229,8 @@ fn loading_skeleton() -> Element {
     }
 }
 
-fn settings_modal(mut show_settings: Signal<bool>) -> Element {
+#[component]
+fn WeatherSettingsSheet(open: Signal<bool>) -> Element {
     use crate::stores::weather::weather_settings::*;
     use crate::services::weather::units::*;
 
@@ -262,13 +239,18 @@ fn settings_modal(mut show_settings: Signal<bool>) -> Element {
     let mut pressure_unit = use_signal(|| WEATHER_SETTINGS.read().pressure_unit);
 
     rsx! {
-        div { class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm",
-            div { class: "absolute bottom-0 left-0 right-0 bg-background rounded-t-2xl p-6 max-w-lg mx-auto",
+        Sheet {
+            open: open(),
+            on_open_change: move |next: bool| open.set(next),
+            SheetContent {
+                side: SheetSide::Bottom,
+                class: "p-6 max-w-lg mx-auto".to_string(),
+                div { class: "flex flex-col",
                 div { class: "flex items-center justify-between mb-6",
-                    h3 { class: "text-lg font-semibold", "Weather Settings" }
+                    SheetTitle { class: "text-lg font-semibold", "Weather Settings" }
                     button {
                         class: "p-2 hover:bg-accent rounded-lg",
-                        onclick: move |_| show_settings.set(false),
+                        onclick: move |_| open.set(false),
                         "\u{2715}"
                     }
                 }
@@ -327,6 +309,7 @@ fn settings_modal(mut show_settings: Signal<bool>) -> Element {
                             }
                         }
                     }
+                }
                 }
             }
         }

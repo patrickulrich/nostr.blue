@@ -19,6 +19,9 @@ use nostr_sdk::prelude::{Event, EventId, PublicKey};
 
 use std::time::Duration;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::Modal;
+use crate::components::modal::DialogTitle;
+use crate::components::modal::ModalSize;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum FeedType {
     Following,
@@ -875,6 +878,7 @@ fn VideoInfo(
     is_muted: bool,
     on_mute_toggle: EventHandler<()>,
 ) -> Element {
+    let open = use_signal(|| true);
     let author_pubkey = event.pubkey.to_string();
     let author_pubkey_for_fetch = author_pubkey.clone();
     let event_id = event.id.to_string();
@@ -1188,62 +1192,62 @@ fn VideoInfo(
                 }
             }
             if *show_comments_modal.read() {
-                div {
-                    class: "fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4",
-                    onclick: move |_| show_comments_modal.set(false),
-                    div {
-                        class: "bg-card border border-border rounded-lg shadow-xl max-w-2xl w-full max-h-[80vh] overflow-y-auto",
-                        onclick: move |e| e.stop_propagation(),
-                        div { class: "sticky top-0 bg-card border-b border-border px-6 py-4 flex items-center justify-between z-10",
-                            h3 { class: "text-lg font-semibold text-white", "Comments" }
-                            button {
-                                class: "text-muted-foreground hover:text-foreground transition text-white",
-                                onclick: move |_| show_comments_modal.set(false),
-                                "✕"
-                            }
+                Modal {
+                    open: open,
+                    size: ModalSize::Xl,
+                    class: "max-h-[80vh] overflow-y-auto".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
+                        show_comments_modal.set(false);
+                    })),
+                    div { class: "sticky top-0 bg-card border-b border-border px-6 py-4 flex items-center justify-between z-10",
+                        DialogTitle { class: "text-lg font-semibold text-white", "Comments" }
+                        button {
+                            class: "text-muted-foreground hover:text-foreground transition text-white",
+                            onclick: move |_| show_comments_modal.set(false),
+                            "✕"
                         }
-                        div { class: "p-6",
-                            if *loading_comments.read() {
-                                div { class: "flex items-center justify-center py-10",
-                                    div { class: "text-center",
-                                        div { class: "animate-spin text-4xl mb-2", "⚡" }
-                                        p { class: "text-muted-foreground", "Loading comments..." }
+                    }
+                    div { class: "p-6",
+                        if *loading_comments.read() {
+                            div { class: "flex items-center justify-center py-10",
+                                div { class: "text-center",
+                                    div { class: "animate-spin text-4xl mb-2", "⚡" }
+                                    p { class: "text-muted-foreground", "Loading comments..." }
+                                }
+                            }
+                        } else {{
+                            let comment_vec = comments.read().clone();
+                            let thread_tree = build_thread_tree(comment_vec, &event_id_parsed);
+                            if thread_tree.is_empty() {
+                                rsx! {
+                                    div { class: "flex flex-col items-center justify-center py-10 px-4 text-center text-muted-foreground",
+                                        p { "No comments yet" }
+                                        p { class: "text-sm", "Be the first to comment!" }
                                     }
                                 }
-                            } else {{
-                                let comment_vec = comments.read().clone();
-                                let thread_tree = build_thread_tree(comment_vec, &event_id_parsed);
-                                if thread_tree.is_empty() {
-                                    rsx! {
-                                        div { class: "flex flex-col items-center justify-center py-10 px-4 text-center text-muted-foreground",
-                                            p { "No comments yet" }
-                                            p { class: "text-sm", "Be the first to comment!" }
+                            } else {
+                                rsx! {
+                                    div { class: "divide-y divide-border",
+                                        for node in thread_tree {
+                                            ThreadedComment { key: "{node.event.id}", node: node.clone(), depth: 0, cached_muted_posts: cached_muted_posts.read().clone(), cached_blocked_users: cached_blocked_users.read().clone(), cached_muted_words: cached_muted_words.read().clone() }
                                         }
                                     }
-                                } else {
-                                    rsx! {
-                                        div { class: "divide-y divide-border",
-                                            for node in thread_tree {
-                                                ThreadedComment { key: "{node.event.id}", node: node.clone(), depth: 0, cached_muted_posts: cached_muted_posts.read().clone(), cached_blocked_users: cached_blocked_users.read().clone(), cached_muted_words: cached_muted_words.read().clone() }
-                                            }
-                                        }
-                                    }
                                 }
-                            }}
-                        }
-                        div { class: "sticky bottom-0 bg-card border-t border-border px-6 py-4 flex items-center justify-end gap-3 z-10",
-                            button {
-                                class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition flex items-center gap-2",
-                                onclick: move |_| {
-                                    show_comments_modal.set(false);
-                                    show_comment_composer.set(true);
-                                },
-                                MessageCircleIcon {
-                                    class: "w-4 h-4".to_string(),
-                                    filled: false,
-                                }
-                                span { "Add Comment" }
                             }
+                        }}
+                    }
+                    div { class: "sticky bottom-0 bg-card border-t border-border px-6 py-4 flex items-center justify-end gap-3 z-10",
+                        button {
+                            class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition flex items-center gap-2",
+                            onclick: move |_| {
+                                show_comments_modal.set(false);
+                                show_comment_composer.set(true);
+                            },
+                            MessageCircleIcon {
+                                class: "w-4 h-4".to_string(),
+                                filled: false,
+                            }
+                            span { "Add Comment" }
                         }
                     }
                 }

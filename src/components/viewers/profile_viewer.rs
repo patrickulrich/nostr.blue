@@ -1,4 +1,4 @@
-use crate::components::dialog::{DialogDescription, DialogRoot, DialogTitle};
+use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use chrono::Utc;
 use crate::components::icons::{CopyIcon, InfoIcon, Link2Icon, ListIcon, MailIcon, Repeat2Icon};
 use crate::components::rich_content::mentions::{MentionRenderer, TextLinkMention};
@@ -30,6 +30,7 @@ use std::time::Duration;
 use crate::routes::profile::loader::{load_tab_events_db, load_tab_events, prefetch_author_metadata, build_tab_filter, process_tab_events, load_likes_relays};
 use crate::routes::profile::types::{TabData, default_tab_data_map, dedupe_articles_by_address, get_display_name, get_username, get_avatar_initial, strip_https, get_empty_state_message, get_empty_state_icon, format_timestamp};
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::modal::ModalSize;
 
 /// Resolved originals for e-tag-only NIP-18 reposts (empty `content`; the
 /// `e` tag is the authoritative reference) on the visited profile — filled
@@ -1909,87 +1910,81 @@ pub fn ProfileViewer(pubkey: String) -> Element {
             initial_tab: *followers_modal_tab.read(),
             open: show_followers_modal,
         }
-        DialogRoot { open: *show_dm_dialog.read(),
-            div {
-                class: "fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4",
-                onclick: move |_| {
-                    if !*dm_sending.read() {
+        Modal {
+            open: show_dm_dialog,
+            dismissible: !*dm_sending.read(),
+            on_close: Some(EventHandler::new(move |_| {
+                dm_message.set(String::new());
+                dm_error.set(None);
+            })),
+            size: ModalSize::Md,
+            class: "p-6".to_string(),
+            DialogTitle { class: "text-xl font-semibold mb-2",
+                if let Some(metadata) = profile_data.read().as_ref() {
+                    "Send message to {metadata.name.as_deref().unwrap_or(\"user\")}"
+                } else {
+                    "Send message"
+                }
+            }
+            DialogDescription { class: "text-sm text-muted-foreground mb-4",
+                "This message will be encrypted and sent privately."
+            }
+            textarea {
+                class: "w-full p-3 border border-border rounded-lg bg-background text-foreground resize-none focus:outline-hidden focus:ring-2 focus:ring-blue-500",
+                rows: "4",
+                placeholder: "Type your message...",
+                value: "{dm_message.read()}",
+                oninput: move |e| dm_message.set(e.value()),
+                disabled: *dm_sending.read(),
+            }
+            if let Some(err) = dm_error.read().as_ref() {
+                div { class: "mt-2 text-sm text-red-500", "{err}" }
+            }
+            div { class: "flex justify-end gap-2 mt-4",
+                button {
+                    class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition",
+                    onclick: move |_| {
                         show_dm_dialog.set(false);
                         dm_message.set(String::new());
                         dm_error.set(None);
-                    }
-                },
-                div {
-                    class: "bg-card border border-border rounded-lg shadow-xl p-6 max-w-md w-full",
-                    onclick: move |e| e.stop_propagation(),
-                    DialogTitle { class: "text-xl font-semibold mb-2",
-                        if let Some(metadata) = profile_data.read().as_ref() {
-                            "Send message to {metadata.name.as_deref().unwrap_or(\"user\")}"
-                        } else {
-                            "Send message"
-                        }
-                    }
-                    DialogDescription { class: "text-sm text-muted-foreground mb-4",
-                        "This message will be encrypted and sent privately."
-                    }
-                    textarea {
-                        class: "w-full p-3 border border-border rounded-lg bg-background text-foreground resize-none focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                        rows: "4",
-                        placeholder: "Type your message...",
-                        value: "{dm_message.read()}",
-                        oninput: move |e| dm_message.set(e.value()),
-                        disabled: *dm_sending.read(),
-                    }
-                    if let Some(err) = dm_error.read().as_ref() {
-                        div { class: "mt-2 text-sm text-red-500", "{err}" }
-                    }
-                    div { class: "flex justify-end gap-2 mt-4",
-                        button {
-                            class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition",
-                            onclick: move |_| {
-                                show_dm_dialog.set(false);
-                                dm_message.set(String::new());
-                                dm_error.set(None);
-                            },
-                            disabled: *dm_sending.read(),
-                            "Cancel"
-                        }
-                        button {
-                            class: "px-4 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600 transition disabled:opacity-50",
-                            disabled: dm_message.read().trim().is_empty() || *dm_sending.read(),
-                            onclick: move |_| {
-                                let message = dm_message.read().clone();
-                                let recipient = pubkey_for_dm.clone();
-                                dm_sending.set(true);
-                                dm_error.set(None);
-                                spawn(async move {
-                                    let hex_pubkey = match crate::utils::nip19_urls::parse_profile_id(&recipient) {
-                                        Some(pk) => pk.to_hex(),
-                                        None => {
-                                            dm_error.set(Some("Invalid public key".to_string()));
-                                            dm_sending.set(false);
-                                            return;
-                                        }
-                                    };
-                                    match dms::send_dm(hex_pubkey, message).await {
-                                        Ok(_) => {
-                                            show_dm_dialog.set(false);
-                                            dm_message.set(String::new());
-                                            dm_error.set(None);
-                                        }
-                                        Err(e) => {
-                                            dm_error.set(Some(format!("Failed to send message: {}", e)));
-                                        }
-                                    }
+                    },
+                    disabled: *dm_sending.read(),
+                    "Cancel"
+                }
+                button {
+                    class: "px-4 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600 transition disabled:opacity-50",
+                    disabled: dm_message.read().trim().is_empty() || *dm_sending.read(),
+                    onclick: move |_| {
+                        let message = dm_message.read().clone();
+                        let recipient = pubkey_for_dm.clone();
+                        dm_sending.set(true);
+                        dm_error.set(None);
+                        spawn(async move {
+                            let hex_pubkey = match crate::utils::nip19_urls::parse_profile_id(&recipient) {
+                                Some(pk) => pk.to_hex(),
+                                None => {
+                                    dm_error.set(Some("Invalid public key".to_string()));
                                     dm_sending.set(false);
-                                });
-                            },
-                            if *dm_sending.read() {
-                                "Sending..."
-                            } else {
-                                "Send"
+                                    return;
+                                }
+                            };
+                            match dms::send_dm(hex_pubkey, message).await {
+                                Ok(_) => {
+                                    show_dm_dialog.set(false);
+                                    dm_message.set(String::new());
+                                    dm_error.set(None);
+                                }
+                                Err(e) => {
+                                    dm_error.set(Some(format!("Failed to send message: {}", e)));
+                                }
                             }
-                        }
+                            dm_sending.set(false);
+                        });
+                    },
+                    if *dm_sending.read() {
+                        "Sending..."
+                    } else {
+                        "Send"
                     }
                 }
             }
@@ -2048,109 +2043,105 @@ fn ProfileInfoDialog(
     };
 
     rsx! {
-        DialogRoot { open: *open.read(),
-            div {
-                class: "fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4",
-                onclick: move |_| open.set(false),
-                div {
-                    class: "bg-card border border-border rounded-lg shadow-xl p-6 max-w-md w-full",
-                    onclick: move |e| e.stop_propagation(),
-                    DialogTitle { class: "text-xl font-semibold mb-2", "Profile Information" }
-                    DialogDescription { class: "text-sm text-muted-foreground mb-4",
-                        "Scan the QR code or copy the public key, profile link, or lightning address"
-                    }
-                    div { class: "space-y-4",
-                        div { class: "flex justify-center",
-                            if let Some(ref svg_str) = qr_svg {
-                                div {
-                                    class: "p-4 bg-black rounded-lg",
-                                    dangerous_inner_html: "{svg_str}",
-                                }
-                            } else {
-                                div { class: "w-[200px] h-[200px] bg-muted rounded-lg flex items-center justify-center",
-                                    p { class: "text-sm text-muted-foreground", "QR generation failed" }
-                                }
-                            }
-                        }
+        Modal {
+            open,
+            // Kept in the tree while closed, so it answers a request itself.
+            on_close: Some(EventHandler::new(move |_| open.set(false))),
+            class: "w-full max-w-md p-6",
+            DialogTitle { class: "text-xl font-semibold mb-2", "Profile Information" }
+            DialogDescription { class: "text-sm text-muted-foreground mb-4",
+                "Scan the QR code or copy the public key, profile link, or lightning address"
+            }
+            div { class: "space-y-4",
+                div { class: "flex justify-center",
+                    if let Some(ref svg_str) = qr_svg {
                         div {
-                            label { class: "block text-sm font-medium mb-1", "Public Key (npub)" }
+                            class: "p-4 bg-black rounded-lg",
+                            dangerous_inner_html: "{svg_str}",
+                        }
+                    } else {
+                        div { class: "w-[200px] h-[200px] bg-muted rounded-lg flex items-center justify-center",
+                            p { class: "text-sm text-muted-foreground", "QR generation failed" }
+                        }
+                    }
+                }
+                div {
+                    label { class: "block text-sm font-medium mb-1", "Public Key (npub)" }
+                    div { class: "flex items-center gap-2",
+                        div { class: "flex-1 p-2 bg-muted rounded border border-border text-sm font-mono break-all",
+                            "{npub}"
+                        }
+                        button {
+                            class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
+                            title: "Copy npub",
+                            aria_label: "Copy npub to clipboard",
+                            r#type: "button",
+                            onclick: move |_| copy_with_toast(toast, npub.clone(), "npub"),
+                            CopyIcon { class: "w-4 h-4" }
+                        }
+                        button {
+                            class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
+                            title: "Copy profile link",
+                            aria_label: "Copy profile link to clipboard",
+                            r#type: "button",
+                            onclick: move |_| copy_with_toast(toast, profile_link.clone(), "profile link"),
+                            Link2Icon { class: "w-4 h-4" }
+                        }
+                    }
+                }
+                if let Some(metadata) = profile_data.read().as_ref() {
+                    if let Some(lud16) = &metadata.lud16 {
+                        div {
+                            label { class: "block text-sm font-medium mb-1", "Lightning Address" }
                             div { class: "flex items-center gap-2",
-                                div { class: "flex-1 p-2 bg-muted rounded border border-border text-sm font-mono break-all",
-                                    "{npub}"
+                                div { class: "flex-1 p-2 bg-muted rounded border border-border text-sm break-all",
+                                    "{lud16}"
                                 }
                                 button {
                                     class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
-                                    title: "Copy npub",
-                                    aria_label: "Copy npub to clipboard",
+                                    title: "Copy lightning address",
+                                    aria_label: "Copy lightning address to clipboard",
                                     r#type: "button",
-                                    onclick: move |_| copy_with_toast(toast, npub.clone(), "npub"),
+                                    onclick: {
+                                        let lud16 = lud16.clone();
+                                        move |_| copy_with_toast(toast, lud16.clone(), "lightning address")
+                                    },
                                     CopyIcon { class: "w-4 h-4" }
                                 }
-                                button {
-                                    class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
-                                    title: "Copy profile link",
-                                    aria_label: "Copy profile link to clipboard",
-                                    r#type: "button",
-                                    onclick: move |_| copy_with_toast(toast, profile_link.clone(), "profile link"),
-                                    Link2Icon { class: "w-4 h-4" }
-                                }
                             }
                         }
-                        if let Some(metadata) = profile_data.read().as_ref() {
-                            if let Some(lud16) = &metadata.lud16 {
-                                div {
-                                    label { class: "block text-sm font-medium mb-1", "Lightning Address" }
-                                    div { class: "flex items-center gap-2",
-                                        div { class: "flex-1 p-2 bg-muted rounded border border-border text-sm break-all",
-                                            "{lud16}"
-                                        }
-                                        button {
-                                            class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
-                                            title: "Copy lightning address",
-                                            aria_label: "Copy lightning address to clipboard",
-                                            r#type: "button",
-                                            onclick: {
-                                                let lud16 = lud16.clone();
-                                                move |_| copy_with_toast(toast, lud16.clone(), "lightning address")
-                                            },
-                                            CopyIcon { class: "w-4 h-4" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        {
-                            let payto_now = payto_targets.read().clone();
-                            if payto_now.is_empty() {
-                                rsx! {}
-                            } else {
-                                rsx! {
-                                    div {
-                                        label { class: "block text-sm font-medium mb-1", "Payment Addresses" }
-                                        div { class: "space-y-2",
-                                            for target in payto_now.iter() {
-                                                {
-                                                    let target = target.clone();
-                                                    rsx! {
-                                                        div { class: "flex items-center gap-2",
-                                                            div { class: "flex-1 p-2 bg-muted rounded border border-border text-sm break-all",
-                                                                span { class: "text-muted-foreground mr-1",
-                                                                    "{crate::utils::nips::nipa3::label_for(&target)}:"
-                                                                }
-                                                                "{target.address}"
-                                                            }
-                                                            button {
-                                                                class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
-                                                                title: "Copy payment address",
-                                                                aria_label: "Copy payment address to clipboard",
-                                                                r#type: "button",
-                                                                onclick: {
-                                                                    let target = target.clone();
-                                                                    move |_| copy_with_toast(toast, target.address.clone(), "payment address")
-                                                                },
-                                                                CopyIcon { class: "w-4 h-4" }
-                                                            }
+                    }
+                }
+                {
+                    let payto_now = payto_targets.read().clone();
+                    if payto_now.is_empty() {
+                        rsx! {}
+                    } else {
+                        rsx! {
+                            div {
+                                label { class: "block text-sm font-medium mb-1", "Payment Addresses" }
+                                div { class: "space-y-2",
+                                    for target in payto_now.iter() {
+                                        {
+                                            let target = target.clone();
+                                            rsx! {
+                                                div { class: "flex items-center gap-2",
+                                                    div { class: "flex-1 p-2 bg-muted rounded border border-border text-sm break-all",
+                                                        span { class: "text-muted-foreground mr-1",
+                                                            "{crate::utils::nips::nipa3::label_for(&target)}:"
                                                         }
+                                                        "{target.address}"
+                                                    }
+                                                    button {
+                                                        class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
+                                                        title: "Copy payment address",
+                                                        aria_label: "Copy payment address to clipboard",
+                                                        r#type: "button",
+                                                        onclick: {
+                                                            let target = target.clone();
+                                                            move |_| copy_with_toast(toast, target.address.clone(), "payment address")
+                                                        },
+                                                        CopyIcon { class: "w-4 h-4" }
                                                     }
                                                 }
                                             }
@@ -2159,20 +2150,20 @@ fn ProfileInfoDialog(
                                 }
                             }
                         }
-                        {
-                            #[cfg(feature = "cashu")]
-                            { render_cashu_p2pk_section(is_own_profile) }
-                            #[cfg(not(feature = "cashu"))]
-                            { rsx! {} }
-                        }
                     }
-                    div { class: "flex justify-end mt-6",
-                        button {
-                            class: "px-4 py-2 bg-accent rounded-lg hover:bg-accent/80 transition",
-                            onclick: move |_| open.set(false),
-                            "Close"
-                        }
-                    }
+                }
+                {
+                    #[cfg(feature = "cashu")]
+                    { render_cashu_p2pk_section(is_own_profile) }
+                    #[cfg(not(feature = "cashu"))]
+                    { rsx! {} }
+                }
+            }
+            div { class: "flex justify-end mt-6",
+                button {
+                    class: "px-4 py-2 bg-accent rounded-lg hover:bg-accent/80 transition",
+                    onclick: move |_| open.set(false),
+                    "Close"
                 }
             }
         }

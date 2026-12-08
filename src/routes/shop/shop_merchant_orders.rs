@@ -9,9 +9,13 @@ use crate::utils::nip99::{
     extract_product_name_from_coordinate, OrderStatus, ShippingStatus, ShopOrder,
 };
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Merchant orders page
 #[component]
 pub fn ShopMerchantOrders() -> Element {
+    let open = use_signal(|| true);
     let mut orders = use_signal(Vec::<ShopOrder>::new);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
@@ -230,117 +234,177 @@ pub fn ShopMerchantOrders() -> Element {
                 }
             }
             if let Some(order) = selected_order.read().as_ref() {
-                div {
-                    class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-                    onclick: move |_| selected_order.set(None),
-                    div {
-                        class: "bg-background rounded-lg max-w-lg w-full max-h-[90vh] overflow-y-auto",
-                        onclick: move |e| e.stop_propagation(),
-                        div { class: "sticky top-0 bg-background border-b border-border p-4 flex items-center justify-between",
-                            h2 { class: "text-lg font-semibold", "Order Details" }
-                            button {
-                                class: "p-2 hover:bg-accent rounded-full transition",
-                                onclick: move |_| selected_order.set(None),
-                                crate::components::icons::XIcon { class: "w-5 h-5" }
+                Modal {
+                    open: open,
+                    size: ModalSize::Lg,
+                    class: "bg-background max-h-[90vh] overflow-y-auto".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
+                        selected_order.set(None);
+                    })),
+                    div { class: "sticky top-0 bg-background border-b border-border p-4 flex items-center justify-between",
+                        DialogTitle { class: "text-lg font-semibold", "Order Details" }
+                        button {
+                            class: "p-2 hover:bg-accent rounded-full transition",
+                            onclick: move |_| selected_order.set(None),
+                            crate::components::icons::XIcon { class: "w-5 h-5" }
+                        }
+                    }
+                    div { class: "p-4 space-y-4",
+                        div { class: "space-y-2",
+                            div { class: "flex items-center justify-between",
+                                span { class: "text-sm text-muted-foreground", "Order ID" }
+                                span { class: "font-mono text-sm", "{order.order_id}" }
+                            }
+                            div { class: "flex items-center justify-between",
+                                span { class: "text-sm text-muted-foreground", "Status" }
+                                OrderStatusBadge { status: order.status }
+                            }
+                            div { class: "flex items-center justify-between",
+                                span { class: "text-sm text-muted-foreground", "Total" }
+                                span { class: "text-amber-500 font-medium",
+                                    "⚡{order.amount_sats} sats"
+                                }
                             }
                         }
-                        div { class: "p-4 space-y-4",
+                        div { class: "border-t border-border pt-4",
+                            h3 { class: "font-medium mb-2", "Items" }
                             div { class: "space-y-2",
-                                div { class: "flex items-center justify-between",
-                                    span { class: "text-sm text-muted-foreground", "Order ID" }
-                                    span { class: "font-mono text-sm", "{order.order_id}" }
-                                }
-                                div { class: "flex items-center justify-between",
-                                    span { class: "text-sm text-muted-foreground", "Status" }
-                                    OrderStatusBadge { status: order.status }
-                                }
-                                div { class: "flex items-center justify-between",
-                                    span { class: "text-sm text-muted-foreground", "Total" }
-                                    span { class: "text-amber-500 font-medium",
-                                        "⚡{order.amount_sats} sats"
-                                    }
-                                }
-                            }
-                            div { class: "border-t border-border pt-4",
-                                h3 { class: "font-medium mb-2", "Items" }
-                                div { class: "space-y-2",
-                                    for item in order.items.iter() {
-                                        {
-                                            let product_name = extract_product_name_from_coordinate(
-                                                &item.product_coordinate,
-                                            );
-                                            rsx! {
-                                                div { class: "flex items-center justify-between text-sm",
-                                                    span { "{product_name} x{item.quantity}" }
-                                                }
+                                for item in order.items.iter() {
+                                    {
+                                        let product_name = extract_product_name_from_coordinate(
+                                            &item.product_coordinate,
+                                        );
+                                        rsx! {
+                                            div { class: "flex items-center justify-between text-sm",
+                                                span { "{product_name} x{item.quantity}" }
                                             }
                                         }
                                     }
                                 }
                             }
+                        }
+                        div { class: "border-t border-border pt-4",
+                            h3 { class: "font-medium mb-2", "Buyer" }
+                            p { class: "text-sm font-mono text-muted-foreground",
+                                "{order.buyer_pubkey}"
+                            }
+                        }
+                        if let Some(addr) = &order.shipping_address {
                             div { class: "border-t border-border pt-4",
-                                h3 { class: "font-medium mb-2", "Buyer" }
-                                p { class: "text-sm font-mono text-muted-foreground",
-                                    "{order.buyer_pubkey}"
-                                }
+                                h3 { class: "font-medium mb-2", "Shipping Address" }
+                                p { class: "text-sm whitespace-pre-wrap", "{addr}" }
                             }
-                            if let Some(addr) = &order.shipping_address {
-                                div { class: "border-t border-border pt-4",
-                                    h3 { class: "font-medium mb-2", "Shipping Address" }
-                                    p { class: "text-sm whitespace-pre-wrap", "{addr}" }
-                                }
-                            }
-                            div { class: "border-t border-border pt-4 space-y-4",
-                                h3 { class: "font-medium", "Update Status" }
-                                div { class: "flex flex-wrap gap-2",
-                                    if order.status == OrderStatus::Pending {
-                                        button {
-                                            class: "px-4 py-2 bg-green-500 hover:bg-green-600 text-white rounded-lg text-sm font-medium transition disabled:opacity-50",
-                                            disabled: *updating.read(),
-                                            onclick: {
-                                                let order_id = order.order_id.clone();
-                                                move |_| {
-                                                    updating.set(true);
-                                                    let oid = order_id.clone();
-                                                    spawn(async move {
-                                                        if let Err(e) = update_order_status(
-                                                                &oid,
-                                                                OrderStatus::Confirmed,
-                                                                None,
-                                                                None,
-                                                                None,
-                                                            )
-                                                            .await
-                                                        {
-                                                            log::error!("Failed to update order: {}", e);
-                                                        }
-                                                        if let Ok(o) = fetch_seller_orders().await {
-                                                            orders.set(o);
-                                                        }
-                                                        updating.set(false);
-                                                        selected_order.set(None);
-                                                    });
-                                                }
-                                            },
-                                            "Confirm Order"
-                                        }
+                        }
+                        div { class: "border-t border-border pt-4 space-y-4",
+                            h3 { class: "font-medium", "Update Status" }
+                            div { class: "flex flex-wrap gap-2",
+                                if order.status == OrderStatus::Pending {
+                                    button {
+                                        class: "px-4 py-2 bg-green-500 hover:bg-green-600 text-white rounded-lg text-sm font-medium transition disabled:opacity-50",
+                                        disabled: *updating.read(),
+                                        onclick: {
+                                            let order_id = order.order_id.clone();
+                                            move |_| {
+                                                updating.set(true);
+                                                let oid = order_id.clone();
+                                                spawn(async move {
+                                                    if let Err(e) = update_order_status(
+                                                            &oid,
+                                                            OrderStatus::Confirmed,
+                                                            None,
+                                                            None,
+                                                            None,
+                                                        )
+                                                        .await
+                                                    {
+                                                        log::error!("Failed to update order: {}", e);
+                                                    }
+                                                    if let Ok(o) = fetch_seller_orders().await {
+                                                        orders.set(o);
+                                                    }
+                                                    updating.set(false);
+                                                    selected_order.set(None);
+                                                });
+                                            }
+                                        },
+                                        "Confirm Order"
                                     }
-                                    if order.status == OrderStatus::Confirmed {
+                                }
+                                if order.status == OrderStatus::Confirmed {
+                                    button {
+                                        class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg text-sm font-medium transition disabled:opacity-50",
+                                        disabled: *updating.read(),
+                                        onclick: {
+                                            let order_id = order.order_id.clone();
+                                            move |_| {
+                                                updating.set(true);
+                                                let oid = order_id.clone();
+                                                spawn(async move {
+                                                    if let Err(e) = update_order_status(
+                                                            &oid,
+                                                            OrderStatus::Processing,
+                                                            None,
+                                                            None,
+                                                            None,
+                                                        )
+                                                        .await
+                                                    {
+                                                        log::error!("Failed to update order: {}", e);
+                                                    }
+                                                    if let Ok(o) = fetch_seller_orders().await {
+                                                        orders.set(o);
+                                                    }
+                                                    updating.set(false);
+                                                    selected_order.set(None);
+                                                });
+                                            }
+                                        },
+                                        "Start Processing"
+                                    }
+                                }
+                                if order.status == OrderStatus::Processing {
+                                    div { class: "w-full space-y-3",
+                                        div { class: "grid grid-cols-2 gap-2",
+                                            input {
+                                                r#type: "text",
+                                                class: "px-3 py-2 bg-muted rounded-lg text-sm",
+                                                placeholder: "Tracking number",
+                                                value: "{tracking_number}",
+                                                oninput: move |e| tracking_number.set(e.value()),
+                                            }
+                                            input {
+                                                r#type: "text",
+                                                class: "px-3 py-2 bg-muted rounded-lg text-sm",
+                                                placeholder: "Carrier (USPS, FedEx...)",
+                                                value: "{carrier}",
+                                                oninput: move |e| carrier.set(e.value()),
+                                            }
+                                        }
                                         button {
-                                            class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg text-sm font-medium transition disabled:opacity-50",
+                                            class: "w-full py-2 bg-purple-500 hover:bg-purple-600 text-white rounded-lg text-sm font-medium transition disabled:opacity-50",
                                             disabled: *updating.read(),
                                             onclick: {
                                                 let order_id = order.order_id.clone();
                                                 move |_| {
                                                     updating.set(true);
                                                     let oid = order_id.clone();
+                                                    let track = if tracking_number.read().is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(tracking_number.read().clone())
+                                                    };
+                                                    let carr = if carrier.read().is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(carrier.read().clone())
+                                                    };
                                                     spawn(async move {
                                                         if let Err(e) = update_order_status(
                                                                 &oid,
                                                                 OrderStatus::Processing,
-                                                                None,
-                                                                None,
-                                                                None,
+                                                                Some(ShippingStatus::Shipped),
+                                                                track,
+                                                                carr,
                                                             )
                                                             .await
                                                         {
@@ -354,52 +418,32 @@ pub fn ShopMerchantOrders() -> Element {
                                                     });
                                                 }
                                             },
-                                            "Start Processing"
+                                            "Mark as Shipped"
                                         }
                                     }
-                                    if order.status == OrderStatus::Processing {
-                                        div { class: "w-full space-y-3",
-                                            div { class: "grid grid-cols-2 gap-2",
-                                                input {
-                                                    r#type: "text",
-                                                    class: "px-3 py-2 bg-muted rounded-lg text-sm",
-                                                    placeholder: "Tracking number",
-                                                    value: "{tracking_number}",
-                                                    oninput: move |e| tracking_number.set(e.value()),
-                                                }
-                                                input {
-                                                    r#type: "text",
-                                                    class: "px-3 py-2 bg-muted rounded-lg text-sm",
-                                                    placeholder: "Carrier (USPS, FedEx...)",
-                                                    value: "{carrier}",
-                                                    oninput: move |e| carrier.set(e.value()),
-                                                }
-                                            }
+                                }
+                                {
+                                    let has_shipping = order.shipping_address.is_some();
+                                    let is_shipped = order.shipping_status == Some(ShippingStatus::Shipped);
+                                    let can_complete = order.status == OrderStatus::Processing
+                                        && (!has_shipping || is_shipped);
+                                    rsx! {
+                                        if can_complete {
                                             button {
-                                                class: "w-full py-2 bg-purple-500 hover:bg-purple-600 text-white rounded-lg text-sm font-medium transition disabled:opacity-50",
+                                                class: "px-4 py-2 bg-green-500 hover:bg-green-600 text-white rounded-lg text-sm font-medium transition disabled:opacity-50",
                                                 disabled: *updating.read(),
                                                 onclick: {
                                                     let order_id = order.order_id.clone();
                                                     move |_| {
                                                         updating.set(true);
                                                         let oid = order_id.clone();
-                                                        let track = if tracking_number.read().is_empty() {
-                                                            None
-                                                        } else {
-                                                            Some(tracking_number.read().clone())
-                                                        };
-                                                        let carr = if carrier.read().is_empty() {
-                                                            None
-                                                        } else {
-                                                            Some(carrier.read().clone())
-                                                        };
                                                         spawn(async move {
                                                             if let Err(e) = update_order_status(
                                                                     &oid,
-                                                                    OrderStatus::Processing,
-                                                                    Some(ShippingStatus::Shipped),
-                                                                    track,
-                                                                    carr,
+                                                                    OrderStatus::Completed,
+                                                                    Some(ShippingStatus::Delivered),
+                                                                    None,
+                                                                    None,
                                                                 )
                                                                 .await
                                                             {
@@ -413,50 +457,10 @@ pub fn ShopMerchantOrders() -> Element {
                                                         });
                                                     }
                                                 },
-                                                "Mark as Shipped"
-                                            }
-                                        }
-                                    }
-                                    {
-                                        let has_shipping = order.shipping_address.is_some();
-                                        let is_shipped = order.shipping_status == Some(ShippingStatus::Shipped);
-                                        let can_complete = order.status == OrderStatus::Processing
-                                            && (!has_shipping || is_shipped);
-                                        rsx! {
-                                            if can_complete {
-                                                button {
-                                                    class: "px-4 py-2 bg-green-500 hover:bg-green-600 text-white rounded-lg text-sm font-medium transition disabled:opacity-50",
-                                                    disabled: *updating.read(),
-                                                    onclick: {
-                                                        let order_id = order.order_id.clone();
-                                                        move |_| {
-                                                            updating.set(true);
-                                                            let oid = order_id.clone();
-                                                            spawn(async move {
-                                                                if let Err(e) = update_order_status(
-                                                                        &oid,
-                                                                        OrderStatus::Completed,
-                                                                        Some(ShippingStatus::Delivered),
-                                                                        None,
-                                                                        None,
-                                                                    )
-                                                                    .await
-                                                                {
-                                                                    log::error!("Failed to update order: {}", e);
-                                                                }
-                                                                if let Ok(o) = fetch_seller_orders().await {
-                                                                    orders.set(o);
-                                                                }
-                                                                updating.set(false);
-                                                                selected_order.set(None);
-                                                            });
-                                                        }
-                                                    },
-                                                    if has_shipping {
-                                                        "Mark Delivered"
-                                                    } else {
-                                                        "Complete Order"
-                                                    }
+                                                if has_shipping {
+                                                    "Mark Delivered"
+                                                } else {
+                                                    "Complete Order"
                                                 }
                                             }
                                         }

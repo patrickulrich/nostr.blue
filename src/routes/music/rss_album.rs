@@ -1,8 +1,6 @@
 use crate::components::icons::*;
 use crate::components::{ContentShareModal, ContentType, UnifiedTrackCard, UnifiedTrackCardSkeleton};
-use crate::routes::podcast::podcast_shared_states::{
-    PodcastApiAuthRequiredState, PodcastApiInitializingState,
-};
+use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::podcast_index::{self, Episode, PodcastFeed};
 use crate::stores::music_player::{self, MusicTrack};
@@ -59,10 +57,10 @@ pub fn MusicRssAlbum(feed_id: u64) -> Element {
             }
             match &*album_data.read() {
                 Some(RssAlbumState::Initializing) => rsx! {
-                    PodcastApiInitializingState { item_label: "album" }
+                    PodcastIndexInitializingState { item_label: "album" }
                 },
                 Some(RssAlbumState::AuthRequired) => rsx! {
-                    PodcastApiAuthRequiredState { item_label: "album" }
+                    {podcast_index_auth_required("album", Route::MusicHome {}, "Back to Music")}
                 },
                 Some(RssAlbumState::Error(e)) => rsx! {
                     div { class: "bg-muted/30 rounded-lg border border-border p-8 text-center",

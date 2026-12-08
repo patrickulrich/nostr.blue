@@ -6,9 +6,13 @@ use crate::utils::nip99::{
     extract_product_name_from_coordinate, OrderStatus, ShippingStatus, ShopOrder,
 };
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Buyer orders page
 #[component]
 pub fn ShopOrders() -> Element {
+    let open = use_signal(|| true);
     let mut orders = use_signal(Vec::<ShopOrder>::new);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
@@ -213,220 +217,220 @@ pub fn ShopOrders() -> Element {
                 }
             }
             if let Some(order) = selected_order.read().as_ref() {
-                div {
-                    class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-                    onclick: move |_| selected_order.set(None),
-                    div {
-                        class: "bg-background rounded-lg max-w-lg w-full max-h-[90vh] overflow-y-auto",
-                        onclick: move |e| e.stop_propagation(),
-                        div { class: "sticky top-0 bg-background border-b border-border p-4 flex items-center justify-between",
-                            h2 { class: "text-lg font-semibold", "Order Details" }
-                            button {
-                                class: "p-2 hover:bg-accent rounded-full transition",
-                                onclick: move |_| selected_order.set(None),
-                                crate::components::icons::XIcon { class: "w-5 h-5" }
+                Modal {
+                    open: open,
+                    size: ModalSize::Lg,
+                    class: "bg-background max-h-[90vh] overflow-y-auto".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
+                        selected_order.set(None);
+                    })),
+                    div { class: "sticky top-0 bg-background border-b border-border p-4 flex items-center justify-between",
+                        DialogTitle { class: "text-lg font-semibold", "Order Details" }
+                        button {
+                            class: "p-2 hover:bg-accent rounded-full transition",
+                            onclick: move |_| selected_order.set(None),
+                            crate::components::icons::XIcon { class: "w-5 h-5" }
+                        }
+                    }
+                    div { class: "p-4 space-y-4",
+                        div { class: "space-y-2",
+                            div { class: "flex items-center justify-between",
+                                span { class: "text-sm text-muted-foreground", "Order ID" }
+                                span { class: "font-mono text-sm", "{order.order_id}" }
+                            }
+                            div { class: "flex items-center justify-between",
+                                span { class: "text-sm text-muted-foreground", "Date" }
+                                span { class: "text-sm",
+                                    {
+                                        let secs = order.created_at as i64;
+                                        chrono::DateTime::from_timestamp(secs, 0)
+                                            .map(|d| d.format("%b %d, %Y at %H:%M").to_string())
+                                            .unwrap_or_else(|| "Unknown".to_string())
+                                    }
+                                }
+                            }
+                            div { class: "flex items-center justify-between",
+                                span { class: "text-sm text-muted-foreground", "Status" }
+                                OrderStatusBadge { status: order.status }
+                            }
+                            div { class: "flex items-center justify-between",
+                                span { class: "text-sm text-muted-foreground", "Total" }
+                                span { class: "text-amber-500 font-medium",
+                                    "⚡{order.amount_sats} sats"
+                                }
                             }
                         }
-                        div { class: "p-4 space-y-4",
-                            div { class: "space-y-2",
-                                div { class: "flex items-center justify-between",
-                                    span { class: "text-sm text-muted-foreground", "Order ID" }
-                                    span { class: "font-mono text-sm", "{order.order_id}" }
+                        div { class: "border-t border-border pt-4",
+                            h3 { class: "font-medium mb-3", "Items" }
+                            div { class: "space-y-3",
+                                for item in order.items.iter() {
+                                    {
+                                        let product_name = extract_product_name_from_coordinate(
+                                            &item.product_coordinate,
+                                        );
+                                        rsx! {
+                                            div { class: "flex items-center gap-3",
+                                                div { class: "w-12 h-12 bg-muted rounded-lg flex items-center justify-center text-lg",
+                                                    "📦"
+                                                }
+                                                div { class: "flex-1",
+                                                    p { class: "font-medium text-sm", "{product_name}" }
+                                                    p { class: "text-xs text-muted-foreground", "Qty: {item.quantity}" }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-                                div { class: "flex items-center justify-between",
-                                    span { class: "text-sm text-muted-foreground", "Date" }
-                                    span { class: "text-sm",
+                            }
+                        }
+                        if order.shipping_status.is_some() || order.tracking_number.is_some() {
+                            div { class: "border-t border-border pt-4",
+                                h3 { class: "font-medium mb-3", "Shipping" }
+                                div { class: "space-y-2",
+                                    if let Some(ref status) = order.shipping_status {
+                                        div { class: "flex items-center justify-between",
+                                            span { class: "text-sm text-muted-foreground",
+                                                "Status"
+                                            }
+                                            span { class: "text-sm",
+                                                match status {
+                                                    ShippingStatus::Processing => "Processing",
+                                                    ShippingStatus::Shipped => "Shipped",
+                                                    ShippingStatus::Delivered => "Delivered",
+                                                    ShippingStatus::Exception => "Exception",
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref tracking) = order.tracking_number {
+                                        div { class: "flex items-center justify-between",
+                                            span { class: "text-sm text-muted-foreground",
+                                                "Tracking"
+                                            }
+                                            span { class: "text-sm font-mono", "{tracking}" }
+                                        }
+                                    }
+                                    if let Some(ref carrier) = order.carrier {
+                                        div { class: "flex items-center justify-between",
+                                            span { class: "text-sm text-muted-foreground",
+                                                "Carrier"
+                                            }
+                                            span { class: "text-sm", "{carrier}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if order.download_url.is_some() || order.license_key.is_some() {
+                            div { class: "border-t border-border pt-4",
+                                h3 { class: "font-medium mb-3 flex items-center gap-2",
+                                    span { class: "text-lg", "📦" }
+                                    "Digital Delivery"
+                                }
+                                div { class: "space-y-3",
+                                    if let Some(ref url) = order.download_url {
+                                        div { class: "bg-muted/50 rounded-lg p-3",
+                                            p { class: "text-xs text-muted-foreground mb-1",
+                                                "Download Link"
+                                            }
+                                            if let Some(href) = crate::utils::validation::safe_external_href(url) {
+                                                a {
+                                                    href: "{href}",
+                                                    target: "_blank",
+                                                    rel: "noopener noreferrer",
+                                                    class: "text-blue-500 hover:underline text-sm break-all",
+                                                    "{url}"
+                                                }
+                                            } else {
+                                                span { class: "text-blue-500 text-sm break-all", "{url}" }
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref key) = order.license_key {
+                                        div { class: "bg-muted/50 rounded-lg p-3",
+                                            p { class: "text-xs text-muted-foreground mb-1",
+                                                "License Key"
+                                            }
+                                            div { class: "flex items-center gap-2",
+                                                code { class: "text-sm font-mono bg-background px-2 py-1 rounded border border-border flex-1 break-all",
+                                                    "{key}"
+                                                }
+                                                button {
+                                                    class: "p-2 hover:bg-accent rounded transition shrink-0",
+                                                    title: "Copy license key",
+                                                    onclick: {
+                                                        let key_clone = key.clone();
+                                                        move |_| {
+                                                            let key_to_copy = key_clone.clone();
+                                                            spawn(async move {
+                                                                let _ = crate::utils::clipboard::copy_to_clipboard(&key_to_copy).await;
+                                                            });
+                                                        }
+                                                    },
+                                                    crate::components::icons::CopyIcon { class: "w-4 h-4" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "border-t border-border pt-4",
+                            h3 { class: "font-medium mb-2", "Seller" }
+                            p { class: "text-sm font-mono text-muted-foreground",
+                                "{order.merchant_pubkey}"
+                            }
+                        }
+                        if let Some(paid_at) = order.paid_at {
+                            div { class: "border-t border-border pt-4",
+                                h3 { class: "font-medium mb-2", "Payment" }
+                                div { class: "flex items-center gap-2",
+                                    span { class: "text-green-500", "✓" }
+                                    span { class: "text-sm text-muted-foreground",
+                                        "Paid on "
                                         {
-                                            let secs = order.created_at as i64;
-                                            chrono::DateTime::from_timestamp(secs, 0)
+                                            chrono::DateTime::from_timestamp(paid_at as i64, 0)
                                                 .map(|d| d.format("%b %d, %Y at %H:%M").to_string())
                                                 .unwrap_or_else(|| "Unknown".to_string())
                                         }
                                     }
                                 }
-                                div { class: "flex items-center justify-between",
-                                    span { class: "text-sm text-muted-foreground", "Status" }
-                                    OrderStatusBadge { status: order.status }
-                                }
-                                div { class: "flex items-center justify-between",
-                                    span { class: "text-sm text-muted-foreground", "Total" }
-                                    span { class: "text-amber-500 font-medium",
-                                        "⚡{order.amount_sats} sats"
-                                    }
-                                }
                             }
+                        }
+                        if order.status == OrderStatus::Completed {
                             div { class: "border-t border-border pt-4",
-                                h3 { class: "font-medium mb-3", "Items" }
-                                div { class: "space-y-3",
+                                h3 { class: "font-medium mb-3 flex items-center gap-2",
+                                    span { class: "text-lg", "⭐" }
+                                    "Leave a Review"
+                                }
+                                p { class: "text-sm text-muted-foreground mb-4",
+                                    "Share your experience with these products"
+                                }
+                                div { class: "space-y-4",
                                     for item in order.items.iter() {
                                         {
-                                            let product_name = extract_product_name_from_coordinate(
-                                                &item.product_coordinate,
-                                            );
+                                            let coord = item.product_coordinate.clone();
+                                            let parts: Vec<&str> = coord.splitn(3, ':').collect();
+                                            let product_name = if parts.len() >= 3 {
+                                                parts[2].to_string()
+                                            } else {
+                                                coord.clone()
+                                            };
                                             rsx! {
-                                                div { class: "flex items-center gap-3",
-                                                    div { class: "w-12 h-12 bg-muted rounded-lg flex items-center justify-center text-lg",
-                                                        "📦"
-                                                    }
-                                                    div { class: "flex-1",
-                                                        p { class: "font-medium text-sm", "{product_name}" }
-                                                        p { class: "text-xs text-muted-foreground", "Qty: {item.quantity}" }
-                                                    }
+                                                div { class: "border border-border rounded-lg p-4",
+                                                    p { class: "font-medium text-sm mb-3", "{product_name}" }
+                                                    ReviewForm { product_coordinate: coord.clone() }
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
-                            if order.shipping_status.is_some() || order.tracking_number.is_some() {
-                                div { class: "border-t border-border pt-4",
-                                    h3 { class: "font-medium mb-3", "Shipping" }
-                                    div { class: "space-y-2",
-                                        if let Some(ref status) = order.shipping_status {
-                                            div { class: "flex items-center justify-between",
-                                                span { class: "text-sm text-muted-foreground",
-                                                    "Status"
-                                                }
-                                                span { class: "text-sm",
-                                                    match status {
-                                                        ShippingStatus::Processing => "Processing",
-                                                        ShippingStatus::Shipped => "Shipped",
-                                                        ShippingStatus::Delivered => "Delivered",
-                                                        ShippingStatus::Exception => "Exception",
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if let Some(ref tracking) = order.tracking_number {
-                                            div { class: "flex items-center justify-between",
-                                                span { class: "text-sm text-muted-foreground",
-                                                    "Tracking"
-                                                }
-                                                span { class: "text-sm font-mono", "{tracking}" }
-                                            }
-                                        }
-                                        if let Some(ref carrier) = order.carrier {
-                                            div { class: "flex items-center justify-between",
-                                                span { class: "text-sm text-muted-foreground",
-                                                    "Carrier"
-                                                }
-                                                span { class: "text-sm", "{carrier}" }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if order.download_url.is_some() || order.license_key.is_some() {
-                                div { class: "border-t border-border pt-4",
-                                    h3 { class: "font-medium mb-3 flex items-center gap-2",
-                                        span { class: "text-lg", "📦" }
-                                        "Digital Delivery"
-                                    }
-                                    div { class: "space-y-3",
-                                        if let Some(ref url) = order.download_url {
-                                            div { class: "bg-muted/50 rounded-lg p-3",
-                                                p { class: "text-xs text-muted-foreground mb-1",
-                                                    "Download Link"
-                                                }
-                                                if let Some(href) = crate::utils::validation::safe_external_href(url) {
-                                                    a {
-                                                        href: "{href}",
-                                                        target: "_blank",
-                                                        rel: "noopener noreferrer",
-                                                        class: "text-blue-500 hover:underline text-sm break-all",
-                                                        "{url}"
-                                                    }
-                                                } else {
-                                                    span { class: "text-blue-500 text-sm break-all", "{url}" }
-                                                }
-                                            }
-                                        }
-                                        if let Some(ref key) = order.license_key {
-                                            div { class: "bg-muted/50 rounded-lg p-3",
-                                                p { class: "text-xs text-muted-foreground mb-1",
-                                                    "License Key"
-                                                }
-                                                div { class: "flex items-center gap-2",
-                                                    code { class: "text-sm font-mono bg-background px-2 py-1 rounded border border-border flex-1 break-all",
-                                                        "{key}"
-                                                    }
-                                                    button {
-                                                        class: "p-2 hover:bg-accent rounded transition shrink-0",
-                                                        title: "Copy license key",
-                                                        onclick: {
-                                                            let key_clone = key.clone();
-                                                            move |_| {
-                                                                let key_to_copy = key_clone.clone();
-                                                                spawn(async move {
-                                                                    let _ = crate::utils::clipboard::copy_to_clipboard(&key_to_copy).await;
-                                                                });
-                                                            }
-                                                        },
-                                                        crate::components::icons::CopyIcon { class: "w-4 h-4" }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            div { class: "border-t border-border pt-4",
-                                h3 { class: "font-medium mb-2", "Seller" }
-                                p { class: "text-sm font-mono text-muted-foreground",
-                                    "{order.merchant_pubkey}"
-                                }
-                            }
-                            if let Some(paid_at) = order.paid_at {
-                                div { class: "border-t border-border pt-4",
-                                    h3 { class: "font-medium mb-2", "Payment" }
-                                    div { class: "flex items-center gap-2",
-                                        span { class: "text-green-500", "✓" }
-                                        span { class: "text-sm text-muted-foreground",
-                                            "Paid on "
-                                            {
-                                                chrono::DateTime::from_timestamp(paid_at as i64, 0)
-                                                    .map(|d| d.format("%b %d, %Y at %H:%M").to_string())
-                                                    .unwrap_or_else(|| "Unknown".to_string())
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if order.status == OrderStatus::Completed {
-                                div { class: "border-t border-border pt-4",
-                                    h3 { class: "font-medium mb-3 flex items-center gap-2",
-                                        span { class: "text-lg", "⭐" }
-                                        "Leave a Review"
-                                    }
-                                    p { class: "text-sm text-muted-foreground mb-4",
-                                        "Share your experience with these products"
-                                    }
-                                    div { class: "space-y-4",
-                                        for item in order.items.iter() {
-                                            {
-                                                let coord = item.product_coordinate.clone();
-                                                let parts: Vec<&str> = coord.splitn(3, ':').collect();
-                                                let product_name = if parts.len() >= 3 {
-                                                    parts[2].to_string()
-                                                } else {
-                                                    coord.clone()
-                                                };
-                                                rsx! {
-                                                    div { class: "border border-border rounded-lg p-4",
-                                                        p { class: "font-medium text-sm mb-3", "{product_name}" }
-                                                        ReviewForm { product_coordinate: coord.clone() }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                div { class: "border-t border-border pt-4 mt-4",
-                                    Link {
-                                        to: Route::ShopHome {},
-                                        class: "block w-full text-center py-3 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition",
-                                        "Order Again"
-                                    }
+                            div { class: "border-t border-border pt-4 mt-4",
+                                Link {
+                                    to: Route::ShopHome {},
+                                    class: "block w-full text-center py-3 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition",
+                                    "Order Again"
                                 }
                             }
                         }

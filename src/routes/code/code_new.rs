@@ -11,6 +11,7 @@ use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::{Coordinate, Kind, PublicKey};
 use nostr::types::url::RelayUrl;
 use std::time::Duration;
+use crate::components::ApiAuthRequiredState;
 
 /// New repository page component
 #[component]
@@ -55,7 +56,11 @@ pub fn CodeNew() -> Element {
 
     if !auth.is_authenticated {
         return rsx! {
-            NotAuthenticatedState {}
+ApiAuthRequiredState {
+                description: Some("Connect with your Nostr identity to create repositories.".to_string()),
+                back_to: Some(Route::CodeHome {}),
+                back_label: "Back to Code".to_string(),
+            }
         };
     }
 
@@ -563,37 +568,3 @@ fn DynamicListField(props: DynamicListFieldProps) -> Element {
     }
 }
 
-#[component]
-fn NotAuthenticatedState() -> Element {
-    rsx! {
-        div { class: "min-h-screen flex items-center justify-center p-4",
-            div { class: "text-center max-w-md",
-                div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                    svg {
-                        class: "w-10 h-10 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                        circle { cx: "12", cy: "7", r: "4" }
-                    }
-                }
-                h2 { class: "font-semibold text-xl mb-2", "Sign In Required" }
-                p { class: "text-muted-foreground mb-6",
-                    "Connect with your Nostr identity to create repositories."
-                }
-                Link {
-                    to: Route::CodeHome {},
-                    class: "text-primary hover:underline",
-                    "Back to Code"
-                }
-            }
-        }
-    }
-}

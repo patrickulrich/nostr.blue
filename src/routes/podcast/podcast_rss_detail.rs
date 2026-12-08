@@ -9,9 +9,7 @@ use crate::components::{
     icons, ContentShareModal, ContentType, DisplayEpisode, PodcastEpisodeList,
 };
 use crate::hooks::use_infinite_scroll;
-use crate::routes::podcast::podcast_shared_states::{
-    PodcastApiAuthRequiredState, PodcastApiInitializingState,
-};
+use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::podcast_index::{self, PodcastFeed};
 use crate::stores::{auth_store, nostr_client, podcast_subscription};
@@ -75,17 +73,15 @@ pub fn PodcastRssFeedDetail(props: PodcastRssFeedDetailProps) -> Element {
             }
             match &*podcast_data.read() {
                 Some(RssPodcastDetailState::Initializing) => rsx! {
-                    PodcastApiInitializingState {
+                    PodcastIndexInitializingState {
                         item_label: "podcast",
-                    }
+}
                 },
                 Some(RssPodcastDetailState::Loaded(feed, id)) => rsx! {
                     RssPodcastDetailContent { feed: (**feed).clone(), podcast_id: *id }
                 },
                 Some(RssPodcastDetailState::AuthRequired) => rsx! {
-                    PodcastApiAuthRequiredState {
-                        item_label: "podcast",
-                    }
+                    {podcast_index_auth_required("podcast", Route::PodcastHome {}, "Back To Podcasts")}
                 },
                 Some(RssPodcastDetailState::Error(e)) => rsx! {
                     div { class: "p-4 text-center",

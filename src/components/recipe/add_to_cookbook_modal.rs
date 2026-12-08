@@ -9,6 +9,9 @@ use dioxus::prelude::*;
 use nostr::nips::nip01::Coordinate;
 use nostr_sdk::prelude::FromBech32;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Modal for adding a recipe to a cookbook
 #[component]
 pub fn AddToCookbookModal(
@@ -19,6 +22,7 @@ pub fn AddToCookbookModal(
     recipe_title: Option<String>,
     on_close: EventHandler<()>,
 ) -> Element {
+    let open = use_signal(|| true);
     #[allow(unused_variables)]
     let navigator = use_navigator();
     let mut create_new = use_signal(|| false);
@@ -297,361 +301,359 @@ pub fn AddToCookbookModal(
         });
     };
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-            onclick: move |_| {
+        Modal {
+            open: open,
+            size: ModalSize::Md,
+            class: "rounded-xl max-h-[85vh] overflow-y-auto".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
                 if !*is_submitting.read() {
-                    if let Some(task) = navigation_task.write().take() {
-                        task.cancel();
-                    }
-                    on_close.call(());
+                if let Some(task) = navigation_task.write().take() {
+                task.cancel();
                 }
-            },
-            div {
-                class: "bg-card rounded-xl shadow-xl max-w-md w-full max-h-[85vh] overflow-y-auto",
-                onclick: move |evt| evt.stop_propagation(),
-                div { class: "sticky top-0 bg-card border-b border-border px-4 py-3 flex items-center justify-between",
-                    h2 { class: "text-lg font-bold flex items-center gap-2",
-                        span { class: "text-xl", "📚" }
-                        "Add to Cookbook"
-                    }
-                    button {
-                        r#type: "button",
-                        class: if *is_submitting.read() { "p-1.5 rounded-full opacity-50 cursor-not-allowed" } else { "p-1.5 rounded-full hover:bg-muted transition" },
-                        disabled: *is_submitting.read(),
-                        onclick: move |_| {
-                            if !*is_submitting.read() {
-                                if let Some(task) = navigation_task.write().take() {
-                                    task.cancel();
-                                }
-                                on_close.call(());
+                on_close.call(());
+                }
+            })),
+            div { class: "sticky top-0 bg-card border-b border-border px-4 py-3 flex items-center justify-between",
+                DialogTitle { class: "text-lg font-bold flex items-center gap-2",
+                    span { class: "text-xl", "📚" }
+                    "Add to Cookbook"
+                }
+                button {
+                    r#type: "button",
+                    class: if *is_submitting.read() { "p-1.5 rounded-full opacity-50 cursor-not-allowed" } else { "p-1.5 rounded-full hover:bg-muted transition" },
+                    disabled: *is_submitting.read(),
+                    onclick: move |_| {
+                        if !*is_submitting.read() {
+                            if let Some(task) = navigation_task.write().take() {
+                                task.cancel();
                             }
-                        },
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M6 18L18 6M6 6l12 12",
-                            }
+                            on_close.call(());
+                        }
+                    },
+                    svg {
+                        class: "w-5 h-5",
+                        fill: "none",
+                        stroke: "currentColor",
+                        view_box: "0 0 24 24",
+                        path {
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            stroke_width: "2",
+                            d: "M6 18L18 6M6 6l12 12",
                         }
                     }
                 }
-                div { class: "p-4",
-                    if *success.read() {
-                        div { class: "flex flex-col items-center justify-center py-8 text-center",
-                            span { class: "text-5xl mb-3", "✅" }
-                            h3 { class: "text-lg font-semibold mb-1", "Recipe Added!" }
-                            p { class: "text-sm text-muted-foreground",
-                                "The recipe has been added to your cookbook."
-                            }
+            }
+            div { class: "p-4",
+                if *success.read() {
+                    div { class: "flex flex-col items-center justify-center py-8 text-center",
+                        span { class: "text-5xl mb-3", "✅" }
+                        h3 { class: "text-lg font-semibold mb-1", "Recipe Added!" }
+                        p { class: "text-sm text-muted-foreground",
+                            "The recipe has been added to your cookbook."
                         }
-                    } else if pending_pin_cookbook.read().is_some() {
-                        div { class: "space-y-4",
-                            {
-                                let has_valid_a_tag = pending_pin_cookbook
-                                    .read()
-                                    .as_ref()
-                                    .map(|(_, a_tag)| !a_tag.is_empty())
-                                    .unwrap_or(false);
-                                rsx! {
-                                    div { class: "p-4 bg-amber-100 dark:bg-amber-900/20 rounded-lg",
-                                        div { class: "flex items-start gap-3",
-                                            span { class: "text-2xl", "📚" }
-                                            div {
-                                                p { class: "font-medium text-amber-800 dark:text-amber-200",
-                                                    "Cookbook created successfully!"
-                                                }
-                                                p { class: "text-sm text-amber-700 dark:text-amber-300 mt-1",
-                                                    if has_valid_a_tag {
-                                                        "However, adding the recipe failed. Click below to retry."
-                                                    } else {
-                                                        "However, adding the recipe failed. Visit your cookbook to add it manually."
-                                                    }
+                    }
+                } else if pending_pin_cookbook.read().is_some() {
+                    div { class: "space-y-4",
+                        {
+                            let has_valid_a_tag = pending_pin_cookbook
+                                .read()
+                                .as_ref()
+                                .map(|(_, a_tag)| !a_tag.is_empty())
+                                .unwrap_or(false);
+                            rsx! {
+                                div { class: "p-4 bg-amber-100 dark:bg-amber-900/20 rounded-lg",
+                                    div { class: "flex items-start gap-3",
+                                        span { class: "text-2xl", "📚" }
+                                        div {
+                                            p { class: "font-medium text-amber-800 dark:text-amber-200",
+                                                "Cookbook created successfully!"
+                                            }
+                                            p { class: "text-sm text-amber-700 dark:text-amber-300 mt-1",
+                                                if has_valid_a_tag {
+                                                    "However, adding the recipe failed. Click below to retry."
+                                                } else {
+                                                    "However, adding the recipe failed. Visit your cookbook to add it manually."
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
-                            if let Some(ref err) = *error.read() {
-                                div { class: "p-3 bg-red-100 dark:bg-red-900/20 text-red-600 dark:text-red-400 rounded-lg text-sm",
-                                    "{err}"
+                        }
+                        if let Some(ref err) = *error.read() {
+                            div { class: "p-3 bg-red-100 dark:bg-red-900/20 text-red-600 dark:text-red-400 rounded-lg text-sm",
+                                "{err}"
+                            }
+                        }
+                        if let Some(ref title) = recipe_title {
+                            div { class: "p-3 bg-muted/50 rounded-lg",
+                                p { class: "text-sm text-muted-foreground", "Recipe to add:" }
+                                p { class: "font-medium truncate", "{title}" }
+                            }
+                        }
+                        if pending_pin_cookbook
+                            .read()
+                            .as_ref()
+                            .map(|(_, a_tag)| !a_tag.is_empty())
+                            .unwrap_or(false)
+                        {
+                            button {
+                                r#type: "button",
+                                class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
+                                disabled: *is_submitting.read(),
+                                onclick: handle_retry_pin,
+                                if *is_submitting.read() {
+                                    span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin mr-2" }
+                                    "Adding Recipe..."
+                                } else {
+                                    "Retry Adding Recipe"
                                 }
                             }
-                            if let Some(ref title) = recipe_title {
-                                div { class: "p-3 bg-muted/50 rounded-lg",
-                                    p { class: "text-sm text-muted-foreground", "Recipe to add:" }
-                                    p { class: "font-medium truncate", "{title}" }
-                                }
+                        } else {
+                            p { class: "text-sm text-muted-foreground text-center",
+                                "You can add the recipe manually from your cookbook."
                             }
-                            if pending_pin_cookbook
-                                .read()
-                                .as_ref()
-                                .map(|(_, a_tag)| !a_tag.is_empty())
-                                .unwrap_or(false)
+                        }
+                        if let Some((ref naddr, _)) = *pending_pin_cookbook.read() {
                             {
+                                let naddr_for_link = naddr.clone();
+                                rsx! {
+                                    div { class: "text-center",
+                                        Link {
+                                            to: Route::PinBoardDetail {
+                                                naddr: naddr_for_link,
+                                            },
+                                            class: "text-sm text-muted-foreground hover:text-primary transition",
+                                            onclick: move |_| on_close.call(()),
+                                            "Skip and view cookbook →"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(ref title) = recipe_title {
+                        div { class: "mb-4 p-3 bg-muted/50 rounded-lg",
+                            p { class: "text-sm text-muted-foreground", "Adding recipe:" }
+                            p { class: "font-medium truncate", "{title}" }
+                        }
+                    }
+                    if let Some(ref err) = *error.read() {
+                        div { class: "mb-4 p-3 bg-red-100 dark:bg-red-900/20 text-red-600 dark:text-red-400 rounded-lg text-sm",
+                            "{err}"
+                        }
+                    }
+                    div { class: "flex gap-2 border-b border-border pb-2 mb-4",
+                        button {
+                            r#type: "button",
+                            class: if !*create_new.read() { "px-3 py-1 text-sm font-medium border-b-2 border-primary" } else { "px-3 py-1 text-sm font-medium text-muted-foreground hover:text-foreground" },
+                            onclick: move |_| create_new.set(false),
+                            "Existing Cookbook"
+                        }
+                        button {
+                            r#type: "button",
+                            class: if *create_new.read() { "px-3 py-1 text-sm font-medium border-b-2 border-primary" } else if *needs_signin.read() { "px-3 py-1 text-sm font-medium text-muted-foreground opacity-50 cursor-not-allowed" } else { "px-3 py-1 text-sm font-medium text-muted-foreground hover:text-foreground" },
+                            disabled: *needs_signin.read(),
+                            onclick: move |_| {
+                                if !*needs_signin.read() {
+                                    create_new.set(true);
+                                }
+                            },
+                            "Create New"
+                        }
+                    }
+                    if !*create_new.read() {
+                        div { class: "space-y-4",
+                            if *cookbooks_loading.read() {
+                                div { class: "text-sm text-muted-foreground italic py-4 text-center",
+                                    "Loading your cookbooks..."
+                                }
+                            } else if *needs_signin.read() {
+                                div { class: "text-center py-6",
+                                    span { class: "text-4xl mb-2 block", "🔑" }
+                                    p { class: "text-sm text-muted-foreground mb-3",
+                                        "Sign in to view and manage your cookbooks."
+                                    }
+                                    p { class: "text-xs text-muted-foreground",
+                                        "Sign in to create new cookbooks."
+                                    }
+                                }
+                            } else if let Some(ref err) = *fetch_error.read() {
+                                div { class: "text-center py-6",
+                                    span { class: "text-4xl mb-2 block", "⚠️" }
+                                    p { class: "text-sm text-red-600 dark:text-red-400 mb-3",
+                                        "{err}"
+                                    }
+                                    div { class: "flex gap-3 justify-center",
+                                        button {
+                                            r#type: "button",
+                                            class: "text-sm text-primary hover:underline",
+                                            onclick: move |_| {
+                                                fetch_error.set(None);
+                                                has_loaded.set(false);
+                                            },
+                                            "Retry"
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "text-sm text-muted-foreground hover:underline",
+                                            onclick: move |_| create_new.set(true),
+                                            "Create new cookbook instead"
+                                        }
+                                    }
+                                }
+                            } else if cookbooks.read().is_empty() {
+                                div { class: "text-center py-6",
+                                    span { class: "text-4xl mb-2 block", "📚" }
+                                    p { class: "text-sm text-muted-foreground mb-3",
+                                        "You don't have any cookbooks yet."
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "text-sm text-primary hover:underline",
+                                        onclick: move |_| create_new.set(true),
+                                        "Create your first cookbook →"
+                                    }
+                                }
+                            } else {
+                                div { class: "space-y-2 max-h-60 overflow-y-auto",
+                                    for cookbook in cookbooks.read().iter() {
+                                        {
+                                            let cb = cookbook.clone();
+                                            let cb_for_check = cookbook.clone();
+                                            let is_selected = selected_cookbook
+                                                .read()
+                                                .as_ref()
+                                                .map(|s| s.naddr == cb_for_check.naddr)
+                                                .unwrap_or(false);
+                                            rsx! {
+                                                button {
+                                                    key: "{cb.naddr}",
+                                                    r#type: "button",
+                                                    class: if is_selected { "w-full p-3 border-2 border-primary rounded-lg flex items-center gap-3 text-left bg-primary/5" } else { "w-full p-3 border border-border rounded-lg flex items-center gap-3 text-left hover:bg-muted/50 transition" },
+                                                    onclick: move |_| selected_cookbook.set(Some(cb.clone())),
+                                                    div { class: "w-12 h-12 rounded-lg overflow-hidden bg-gradient-to-br from-orange-500/60 to-amber-600/60 shrink-0",
+                                                        if let Some(ref img) = cb_for_check.image.as_ref().filter(|u| is_valid_http_url(u)) {
+                                                            img {
+                                                                src: "{img}",
+                                                                alt: "{cb_for_check.title}",
+                                                                class: "w-full h-full object-cover",
+                                                            }
+                                                        } else {
+                                                            div { class: "w-full h-full flex items-center justify-center text-xl", "📚" }
+                                                        }
+                                                    }
+                                                    div { class: "flex-1 min-w-0",
+                                                        p { class: "font-medium truncate", "{cb_for_check.title}" }
+                                                        if let Some(ref desc) = cb_for_check.description {
+                                                            p { class: "text-xs text-muted-foreground truncate", "{desc}" }
+                                                        }
+                                                    }
+                                                    if is_selected {
+                                                        svg {
+                                                            class: "w-5 h-5 text-primary shrink-0",
+                                                            fill: "none",
+                                                            stroke: "currentColor",
+                                                            view_box: "0 0 24 24",
+                                                            path {
+                                                                stroke_linecap: "round",
+                                                                stroke_linejoin: "round",
+                                                                stroke_width: "2",
+                                                                d: "M5 13l4 4L19 7",
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                div { class: "pt-4",
+                                    button {
+                                        r#type: "button",
+                                        class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
+                                        disabled: *is_submitting.read() || selected_cookbook.read().is_none(),
+                                        onclick: handle_add_to_existing,
+                                        if *is_submitting.read() {
+                                            span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin mr-2" }
+                                            "Adding..."
+                                        } else {
+                                            "Add to Cookbook"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if *create_new.read() {
+                        div { class: "space-y-4",
+                            div {
+                                label { class: "block text-sm font-medium mb-1.5",
+                                    "Cookbook Name "
+                                    span { class: "text-red-500", "*" }
+                                }
+                                input {
+                                    class: "w-full px-3 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
+                                    r#type: "text",
+                                    placeholder: "My Recipe Collection",
+                                    value: "{new_title}",
+                                    oninput: move |evt| new_title.set(evt.value()),
+                                }
+                            }
+                            div {
+                                label { class: "block text-sm font-medium mb-1.5",
+                                    "Description"
+                                }
+                                textarea {
+                                    class: "w-full px-3 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary resize-none text-sm",
+                                    rows: "2",
+                                    placeholder: "What recipes will this cookbook contain?",
+                                    value: "{new_description}",
+                                    oninput: move |evt| new_description.set(evt.value()),
+                                }
+                            }
+                            div {
+                                label { class: "block text-sm font-medium mb-1.5",
+                                    "Cover Image"
+                                }
+                                if let Some(ref url) = *new_image_url.read() {
+                                    div { class: "relative w-full h-24 rounded-lg overflow-hidden mb-2",
+                                        img {
+                                            src: "{url}",
+                                            alt: "Cover image",
+                                            class: "w-full h-full object-cover",
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "absolute top-2 right-2 p-1 rounded-full bg-red-500 text-white hover:bg-red-600 text-xs",
+                                            onclick: move |_| new_image_url.set(None),
+                                            "✕"
+                                        }
+                                    }
+                                }
+                                MediaUploader {
+                                    accept: "image/*".to_string(),
+                                    on_upload: move |url: String| {
+                                        if is_valid_http_url(&url) {
+                                            new_image_url.set(Some(url));
+                                        }
+                                    },
+                                    button_label: "Upload cover".to_string(),
+                                }
+                            }
+                            div { class: "pt-2",
                                 button {
                                     r#type: "button",
                                     class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
                                     disabled: *is_submitting.read(),
-                                    onclick: handle_retry_pin,
+                                    onclick: handle_create_and_add,
                                     if *is_submitting.read() {
                                         span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin mr-2" }
-                                        "Adding Recipe..."
+                                        "Creating..."
                                     } else {
-                                        "Retry Adding Recipe"
-                                    }
-                                }
-                            } else {
-                                p { class: "text-sm text-muted-foreground text-center",
-                                    "You can add the recipe manually from your cookbook."
-                                }
-                            }
-                            if let Some((ref naddr, _)) = *pending_pin_cookbook.read() {
-                                {
-                                    let naddr_for_link = naddr.clone();
-                                    rsx! {
-                                        div { class: "text-center",
-                                            Link {
-                                                to: Route::PinBoardDetail {
-                                                    naddr: naddr_for_link,
-                                                },
-                                                class: "text-sm text-muted-foreground hover:text-primary transition",
-                                                onclick: move |_| on_close.call(()),
-                                                "Skip and view cookbook →"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        if let Some(ref title) = recipe_title {
-                            div { class: "mb-4 p-3 bg-muted/50 rounded-lg",
-                                p { class: "text-sm text-muted-foreground", "Adding recipe:" }
-                                p { class: "font-medium truncate", "{title}" }
-                            }
-                        }
-                        if let Some(ref err) = *error.read() {
-                            div { class: "mb-4 p-3 bg-red-100 dark:bg-red-900/20 text-red-600 dark:text-red-400 rounded-lg text-sm",
-                                "{err}"
-                            }
-                        }
-                        div { class: "flex gap-2 border-b border-border pb-2 mb-4",
-                            button {
-                                r#type: "button",
-                                class: if !*create_new.read() { "px-3 py-1 text-sm font-medium border-b-2 border-primary" } else { "px-3 py-1 text-sm font-medium text-muted-foreground hover:text-foreground" },
-                                onclick: move |_| create_new.set(false),
-                                "Existing Cookbook"
-                            }
-                            button {
-                                r#type: "button",
-                                class: if *create_new.read() { "px-3 py-1 text-sm font-medium border-b-2 border-primary" } else if *needs_signin.read() { "px-3 py-1 text-sm font-medium text-muted-foreground opacity-50 cursor-not-allowed" } else { "px-3 py-1 text-sm font-medium text-muted-foreground hover:text-foreground" },
-                                disabled: *needs_signin.read(),
-                                onclick: move |_| {
-                                    if !*needs_signin.read() {
-                                        create_new.set(true);
-                                    }
-                                },
-                                "Create New"
-                            }
-                        }
-                        if !*create_new.read() {
-                            div { class: "space-y-4",
-                                if *cookbooks_loading.read() {
-                                    div { class: "text-sm text-muted-foreground italic py-4 text-center",
-                                        "Loading your cookbooks..."
-                                    }
-                                } else if *needs_signin.read() {
-                                    div { class: "text-center py-6",
-                                        span { class: "text-4xl mb-2 block", "🔑" }
-                                        p { class: "text-sm text-muted-foreground mb-3",
-                                            "Sign in to view and manage your cookbooks."
-                                        }
-                                        p { class: "text-xs text-muted-foreground",
-                                            "Sign in to create new cookbooks."
-                                        }
-                                    }
-                                } else if let Some(ref err) = *fetch_error.read() {
-                                    div { class: "text-center py-6",
-                                        span { class: "text-4xl mb-2 block", "⚠️" }
-                                        p { class: "text-sm text-red-600 dark:text-red-400 mb-3",
-                                            "{err}"
-                                        }
-                                        div { class: "flex gap-3 justify-center",
-                                            button {
-                                                r#type: "button",
-                                                class: "text-sm text-primary hover:underline",
-                                                onclick: move |_| {
-                                                    fetch_error.set(None);
-                                                    has_loaded.set(false);
-                                                },
-                                                "Retry"
-                                            }
-                                            button {
-                                                r#type: "button",
-                                                class: "text-sm text-muted-foreground hover:underline",
-                                                onclick: move |_| create_new.set(true),
-                                                "Create new cookbook instead"
-                                            }
-                                        }
-                                    }
-                                } else if cookbooks.read().is_empty() {
-                                    div { class: "text-center py-6",
-                                        span { class: "text-4xl mb-2 block", "📚" }
-                                        p { class: "text-sm text-muted-foreground mb-3",
-                                            "You don't have any cookbooks yet."
-                                        }
-                                        button {
-                                            r#type: "button",
-                                            class: "text-sm text-primary hover:underline",
-                                            onclick: move |_| create_new.set(true),
-                                            "Create your first cookbook →"
-                                        }
-                                    }
-                                } else {
-                                    div { class: "space-y-2 max-h-60 overflow-y-auto",
-                                        for cookbook in cookbooks.read().iter() {
-                                            {
-                                                let cb = cookbook.clone();
-                                                let cb_for_check = cookbook.clone();
-                                                let is_selected = selected_cookbook
-                                                    .read()
-                                                    .as_ref()
-                                                    .map(|s| s.naddr == cb_for_check.naddr)
-                                                    .unwrap_or(false);
-                                                rsx! {
-                                                    button {
-                                                        key: "{cb.naddr}",
-                                                        r#type: "button",
-                                                        class: if is_selected { "w-full p-3 border-2 border-primary rounded-lg flex items-center gap-3 text-left bg-primary/5" } else { "w-full p-3 border border-border rounded-lg flex items-center gap-3 text-left hover:bg-muted/50 transition" },
-                                                        onclick: move |_| selected_cookbook.set(Some(cb.clone())),
-                                                        div { class: "w-12 h-12 rounded-lg overflow-hidden bg-gradient-to-br from-orange-500/60 to-amber-600/60 shrink-0",
-                                                            if let Some(ref img) = cb_for_check.image.as_ref().filter(|u| is_valid_http_url(u)) {
-                                                                img {
-                                                                    src: "{img}",
-                                                                    alt: "{cb_for_check.title}",
-                                                                    class: "w-full h-full object-cover",
-                                                                }
-                                                            } else {
-                                                                div { class: "w-full h-full flex items-center justify-center text-xl", "📚" }
-                                                            }
-                                                        }
-                                                        div { class: "flex-1 min-w-0",
-                                                            p { class: "font-medium truncate", "{cb_for_check.title}" }
-                                                            if let Some(ref desc) = cb_for_check.description {
-                                                                p { class: "text-xs text-muted-foreground truncate", "{desc}" }
-                                                            }
-                                                        }
-                                                        if is_selected {
-                                                            svg {
-                                                                class: "w-5 h-5 text-primary shrink-0",
-                                                                fill: "none",
-                                                                stroke: "currentColor",
-                                                                view_box: "0 0 24 24",
-                                                                path {
-                                                                    stroke_linecap: "round",
-                                                                    stroke_linejoin: "round",
-                                                                    stroke_width: "2",
-                                                                    d: "M5 13l4 4L19 7",
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    div { class: "pt-4",
-                                        button {
-                                            r#type: "button",
-                                            class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
-                                            disabled: *is_submitting.read() || selected_cookbook.read().is_none(),
-                                            onclick: handle_add_to_existing,
-                                            if *is_submitting.read() {
-                                                span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin mr-2" }
-                                                "Adding..."
-                                            } else {
-                                                "Add to Cookbook"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if *create_new.read() {
-                            div { class: "space-y-4",
-                                div {
-                                    label { class: "block text-sm font-medium mb-1.5",
-                                        "Cookbook Name "
-                                        span { class: "text-red-500", "*" }
-                                    }
-                                    input {
-                                        class: "w-full px-3 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
-                                        r#type: "text",
-                                        placeholder: "My Recipe Collection",
-                                        value: "{new_title}",
-                                        oninput: move |evt| new_title.set(evt.value()),
-                                    }
-                                }
-                                div {
-                                    label { class: "block text-sm font-medium mb-1.5",
-                                        "Description"
-                                    }
-                                    textarea {
-                                        class: "w-full px-3 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary resize-none text-sm",
-                                        rows: "2",
-                                        placeholder: "What recipes will this cookbook contain?",
-                                        value: "{new_description}",
-                                        oninput: move |evt| new_description.set(evt.value()),
-                                    }
-                                }
-                                div {
-                                    label { class: "block text-sm font-medium mb-1.5",
-                                        "Cover Image"
-                                    }
-                                    if let Some(ref url) = *new_image_url.read() {
-                                        div { class: "relative w-full h-24 rounded-lg overflow-hidden mb-2",
-                                            img {
-                                                src: "{url}",
-                                                alt: "Cover image",
-                                                class: "w-full h-full object-cover",
-                                            }
-                                            button {
-                                                r#type: "button",
-                                                class: "absolute top-2 right-2 p-1 rounded-full bg-red-500 text-white hover:bg-red-600 text-xs",
-                                                onclick: move |_| new_image_url.set(None),
-                                                "✕"
-                                            }
-                                        }
-                                    }
-                                    MediaUploader {
-                                        accept: "image/*".to_string(),
-                                        on_upload: move |url: String| {
-                                            if is_valid_http_url(&url) {
-                                                new_image_url.set(Some(url));
-                                            }
-                                        },
-                                        button_label: "Upload cover".to_string(),
-                                    }
-                                }
-                                div { class: "pt-2",
-                                    button {
-                                        r#type: "button",
-                                        class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed",
-                                        disabled: *is_submitting.read(),
-                                        onclick: handle_create_and_add,
-                                        if *is_submitting.read() {
-                                            span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin mr-2" }
-                                            "Creating..."
-                                        } else {
-                                            "Create & Add Recipe"
-                                        }
+                                        "Create & Add Recipe"
                                     }
                                 }
                             }

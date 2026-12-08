@@ -10,6 +10,9 @@ use crate::stores::chess::jester::{
     JesterContent, JESTER_CONTENT_KIND_MOVE, JESTER_CONTENT_KIND_START,
 };
 use crate::stores::chess::types::ViewerRole;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 
 const POLL_INTERVAL_SECS: u64 = 15;
 
@@ -76,6 +79,7 @@ fn apply_game_delta(
 
 #[component]
 pub fn ChessGameDetail(game_id: String) -> Element {
+    let open = use_signal(|| true);
     let game_state: Signal<GameState> = use_signal(GameState::new_game);
     let viewer_role = use_signal(|| ViewerRole::Spectator);
     let is_loading = use_signal(|| true);
@@ -711,83 +715,85 @@ pub fn ChessGameDetail(game_id: String) -> Element {
 
                 // Resign confirmation
                 if *show_resign_confirm.read() {
-                    div { class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm",
-                        div { class: "bg-card border border-border rounded-xl p-6 mx-4 max-w-sm w-full space-y-4",
-                            h3 { class: "text-lg font-semibold text-foreground", "Confirm Resign" }
-                            p { class: "text-sm text-muted-foreground",
-                                "Are you sure you want to resign? This cannot be undone."
+                    Modal {
+                        open: open,
+                        size: ModalSize::Sm,
+                        class: "rounded-xl p-6 mx-4 space-y-4".to_string(),
+                        dismissible: false,
+                        DialogTitle { class: "text-lg font-semibold text-foreground", "Confirm Resign" }
+                        p { class: "text-sm text-muted-foreground",
+                            "Are you sure you want to resign? This cannot be undone."
+                        }
+                        div { class: "flex gap-3",
+                            button {
+                                class: "flex-1 px-4 py-2 border border-border rounded-xl text-sm hover:bg-accent/5 transition",
+                                onclick: move |_| {
+                                    show_resign_confirm.set(false);
+                                },
+                                "Cancel"
                             }
-                            div { class: "flex gap-3",
-                                button {
-                                    class: "flex-1 px-4 py-2 border border-border rounded-xl text-sm hover:bg-accent/5 transition",
-                                    onclick: move |_| {
+                            button {
+                                class: "flex-1 px-4 py-2 bg-red-500 text-white rounded-xl text-sm hover:bg-red-600 transition",
+                                onclick: {
+                                    let mut show_resign_confirm = show_resign_confirm;
+                                    let mut game_title = game_title;
+                                    let mut publish_error = publish_error;
+                                    move |_| {
                                         show_resign_confirm.set(false);
-                                    },
-                                    "Cancel"
-                                }
-                                button {
-                                    class: "flex-1 px-4 py-2 bg-red-500 text-white rounded-xl text-sm hover:bg-red-600 transition",
-                                    onclick: {
-                                        let mut show_resign_confirm = show_resign_confirm;
-                                        let mut game_title = game_title;
-                                        let mut publish_error = publish_error;
-                                        move |_| {
-                                            show_resign_confirm.set(false);
-                                            let start = *start_event_id.read();
-                                            let head = *head_event_id.read();
-                                            let opponent = *opponent_pubkey.read();
-                                            let role = *viewer_role.read();
+                                        let start = *start_event_id.read();
+                                        let head = *head_event_id.read();
+                                        let opponent = *opponent_pubkey.read();
+                                        let role = *viewer_role.read();
 
-                                            let (Some(start_eid), Some(head_eid), Some(opp_pk)) = (start, head, opponent) else {
-                                                publish_error.set(Some("Cannot resign: missing game context".to_string()));
-                                                return;
-                                            };
+                                        let (Some(start_eid), Some(head_eid), Some(opp_pk)) = (start, head, opponent) else {
+                                            publish_error.set(Some("Cannot resign: missing game context".to_string()));
+                                            return;
+                                        };
 
-                                            let result = match role {
-                                                ViewerRole::WhitePlayer => "0-1",
-                                                ViewerRole::BlackPlayer => "1-0",
-                                                ViewerRole::Spectator => return,
-                                            };
+                                        let result = match role {
+                                            ViewerRole::WhitePlayer => "0-1",
+                                            ViewerRole::BlackPlayer => "1-0",
+                                            ViewerRole::Spectator => return,
+                                        };
 
-                                            let gs = game_state.read();
-                                            let fen = gs.fen();
-                                            let history = gs.san_list().to_vec();
-                                            let last_san = history.last().cloned().unwrap_or_default();
-                                            drop(gs);
+                                        let gs = game_state.read();
+                                        let fen = gs.fen();
+                                        let history = gs.san_list().to_vec();
+                                        let last_san = history.last().cloned().unwrap_or_default();
+                                        drop(gs);
 
-                                            let end_content = JesterContent::new_end(
-                                                &fen,
-                                                &last_san,
-                                                &history,
-                                                result,
-                                                "resignation",
-                                            );
+                                        let end_content = JesterContent::new_end(
+                                            &fen,
+                                            &last_san,
+                                            &history,
+                                            result,
+                                            "resignation",
+                                        );
 
-                                            spawn(async move {
-                                                match crate::stores::chess::publish::publish_game_end(
-                                                    &start_eid,
-                                                    &head_eid,
-                                                    &opp_pk,
-                                                    end_content,
-                                                )
-                                                .await
-                                                {
-                                                    Ok(_) => {
-                                                        let mut title = game_title.read().clone();
-                                                        if !title.contains("Game Over") {
-                                                            title = format!("{} — Game Over: {}", title, result);
-                                                            game_title.set(title);
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        publish_error.set(Some(format!("Failed to resign: {}", e)));
+                                        spawn(async move {
+                                            match crate::stores::chess::publish::publish_game_end(
+                                                &start_eid,
+                                                &head_eid,
+                                                &opp_pk,
+                                                end_content,
+                                            )
+                                            .await
+                                            {
+                                                Ok(_) => {
+                                                    let mut title = game_title.read().clone();
+                                                    if !title.contains("Game Over") {
+                                                        title = format!("{} — Game Over: {}", title, result);
+                                                        game_title.set(title);
                                                     }
                                                 }
-                                            });
-                                        }
-                                    },
-                                    "Resign"
-                                }
+                                                Err(e) => {
+                                                    publish_error.set(Some(format!("Failed to resign: {}", e)));
+                                                }
+                                            }
+                                        });
+                                    }
+                                },
+                                "Resign"
                             }
                         }
                     }

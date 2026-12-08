@@ -6,115 +6,119 @@ use dioxus::prelude::*;
 use nostr::nips::nip19::ToBech32;
 
 use super::types::Nip55State;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 
 #[component]
 pub fn HelpModal(on_close: EventHandler<()>) -> Element {
+    let open = use_signal(|| true);
     rsx! {
-        div {
-            class: "fixed inset-0 z-40 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-card rounded-lg shadow-xl max-w-2xl w-full max-h-[90vh] overflow-y-auto",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "sticky top-0 bg-card border-b border-border px-6 py-4 flex items-center justify-between",
-                    h3 { class: "text-xl font-bold text-foreground",
-                        "About Nostr Sign-In Methods"
+        Modal {
+            open: open,
+            size: ModalSize::Xl,
+            class: "max-h-[90vh] overflow-y-auto".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            div { class: "sticky top-0 bg-card border-b border-border px-6 py-4 flex items-center justify-between",
+                DialogTitle { class: "text-xl font-bold text-foreground",
+                    "About Nostr Sign-In Methods"
+                }
+                button {
+                    class: "text-muted-foreground hover:text-foreground text-2xl",
+                    onclick: move |_| on_close.call(()),
+                    "×"
+                }
+            }
+            div { class: "px-6 py-4 space-y-6",
+                div {
+                    h4 { class: "font-semibold text-foreground mb-2",
+                        "What is Nostr?"
                     }
-                    button {
-                        class: "text-muted-foreground hover:text-foreground text-2xl",
-                        onclick: move |_| on_close.call(()),
-                        "×"
+                    p { class: "text-sm text-muted-foreground",
+                        "Nostr is a decentralized social protocol where you own your identity and data. Instead of relying on a company, your identity is based on cryptographic keys that only you control."
                     }
                 }
-                div { class: "px-6 py-4 space-y-6",
-                    div {
-                        h4 { class: "font-semibold text-foreground mb-2",
-                            "What is Nostr?"
-                        }
-                        p { class: "text-sm text-muted-foreground",
-                            "Nostr is a decentralized social protocol where you own your identity and data. Instead of relying on a company, your identity is based on cryptographic keys that only you control."
+                div {
+                    h4 { class: "font-semibold text-foreground mb-2 flex items-center gap-2",
+                        "🔌 Browser Extension (NIP-07)"
+                        span { class: "px-2 py-0.5 text-xs bg-primary text-primary-foreground rounded-full",
+                            "RECOMMENDED"
                         }
                     }
-                    div {
-                        h4 { class: "font-semibold text-foreground mb-2 flex items-center gap-2",
-                            "🔌 Browser Extension (NIP-07)"
-                            span { class: "px-2 py-0.5 text-xs bg-primary text-primary-foreground rounded-full",
-                                "RECOMMENDED"
-                            }
-                        }
-                        p { class: "text-sm text-muted-foreground mb-2",
-                            "Browser extensions like Alby, nos2x, and Flamingo store your keys securely and sign events on your behalf. Your private key never leaves the extension."
-                        }
-                        ul { class: "text-sm text-muted-foreground list-disc list-inside space-y-1",
-                            li { "Keys stored securely in the extension" }
-                            li { "Websites can't access your private key" }
-                            li { "Works across all Nostr apps" }
-                            li { "You control which actions to approve" }
-                        }
+                    p { class: "text-sm text-muted-foreground mb-2",
+                        "Browser extensions like Alby, nos2x, and Flamingo store your keys securely and sign events on your behalf. Your private key never leaves the extension."
                     }
-                    div {
-                        h4 { class: "font-semibold text-foreground mb-2 flex items-center gap-2",
-                            "🔐 Remote Signer (NIP-46)"
-                            span { class: "px-2 py-0.5 text-xs bg-primary text-primary-foreground rounded-full",
-                                "RECOMMENDED"
-                            }
-                        }
-                        p { class: "text-sm text-muted-foreground mb-2",
-                            "Remote signers let you keep your keys on a separate device (like your phone with Amber) or a dedicated service (like nsecBunker). This app connects to your signer and requests signatures remotely."
-                        }
-                        ul { class: "text-sm text-muted-foreground list-disc list-inside space-y-1",
-                            li { "Keys stay on your signing device" }
-                            li { "Approve each action on your phone" }
-                            li { "Compatible signers: Amber (Android), nsecBunker" }
-                            li { "Most secure for untrusted devices" }
-                        }
-                        p { class: "text-xs text-primary mt-2",
-                            "To use: Get a bunker:// URI from your signing app and paste it above."
-                        }
-                    }
-                    div {
-                        h4 { class: "font-semibold text-foreground mb-2 flex items-center gap-2",
-                            "🔑 Private Key (nsec)"
-                            span { class: "px-2 py-0.5 text-xs bg-accent text-accent-foreground rounded-full",
-                                "USE WITH CAUTION"
-                            }
-                        }
-                        p { class: "text-sm text-muted-foreground mb-2",
-                            "Entering your private key (nsec) directly gives this app full access to your account. Your key is stored in browser localStorage."
-                        }
-                        ul { class: "text-sm text-muted-foreground list-disc list-inside space-y-1",
-                            li { "⚠️ Only use on devices you fully trust" }
-                            li { "⚠️ Never share your nsec with anyone" }
-                            li { "⚠️ Stored in browser (cleared if you clear data)" }
-                            li { "Can be compromised if device is compromised" }
-                        }
-                    }
-                    div {
-                        h4 { class: "font-semibold text-foreground mb-2",
-                            "👁️ Public Key (npub) - Read Only"
-                        }
-                        p { class: "text-sm text-muted-foreground",
-                            "Using just your public key (npub) lets you browse and view content, but you cannot post, react, or send messages. Perfect for exploring Nostr without committing."
-                        }
-                    }
-                    div {
-                        h4 { class: "font-semibold text-foreground mb-2",
-                            "🛡️ Security Best Practices"
-                        }
-                        ul { class: "text-sm text-muted-foreground list-disc list-inside space-y-1",
-                            li { "Always prefer browser extensions or remote signers" }
-                            li { "Never enter your nsec on untrusted websites" }
-                            li { "Backup your keys securely (offline)" }
-                            li { "Use different keys for testing and main account" }
-                        }
+                    ul { class: "text-sm text-muted-foreground list-disc list-inside space-y-1",
+                        li { "Keys stored securely in the extension" }
+                        li { "Websites can't access your private key" }
+                        li { "Works across all Nostr apps" }
+                        li { "You control which actions to approve" }
                     }
                 }
-                div { class: "sticky bottom-0 bg-muted border-t border-border px-6 py-4",
-                    button {
-                        class: "w-full px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition",
-                        onclick: move |_| on_close.call(()),
-                        "Got it!"
+                div {
+                    h4 { class: "font-semibold text-foreground mb-2 flex items-center gap-2",
+                        "🔐 Remote Signer (NIP-46)"
+                        span { class: "px-2 py-0.5 text-xs bg-primary text-primary-foreground rounded-full",
+                            "RECOMMENDED"
+                        }
                     }
+                    p { class: "text-sm text-muted-foreground mb-2",
+                        "Remote signers let you keep your keys on a separate device (like your phone with Amber) or a dedicated service (like nsecBunker). This app connects to your signer and requests signatures remotely."
+                    }
+                    ul { class: "text-sm text-muted-foreground list-disc list-inside space-y-1",
+                        li { "Keys stay on your signing device" }
+                        li { "Approve each action on your phone" }
+                        li { "Compatible signers: Amber (Android), nsecBunker" }
+                        li { "Most secure for untrusted devices" }
+                    }
+                    p { class: "text-xs text-primary mt-2",
+                        "To use: Get a bunker:// URI from your signing app and paste it above."
+                    }
+                }
+                div {
+                    h4 { class: "font-semibold text-foreground mb-2 flex items-center gap-2",
+                        "🔑 Private Key (nsec)"
+                        span { class: "px-2 py-0.5 text-xs bg-accent text-accent-foreground rounded-full",
+                            "USE WITH CAUTION"
+                        }
+                    }
+                    p { class: "text-sm text-muted-foreground mb-2",
+                        "Entering your private key (nsec) directly gives this app full access to your account. Your key is stored in browser localStorage."
+                    }
+                    ul { class: "text-sm text-muted-foreground list-disc list-inside space-y-1",
+                        li { "⚠️ Only use on devices you fully trust" }
+                        li { "⚠️ Never share your nsec with anyone" }
+                        li { "⚠️ Stored in browser (cleared if you clear data)" }
+                        li { "Can be compromised if device is compromised" }
+                    }
+                }
+                div {
+                    h4 { class: "font-semibold text-foreground mb-2",
+                        "👁️ Public Key (npub) - Read Only"
+                    }
+                    p { class: "text-sm text-muted-foreground",
+                        "Using just your public key (npub) lets you browse and view content, but you cannot post, react, or send messages. Perfect for exploring Nostr without committing."
+                    }
+                }
+                div {
+                    h4 { class: "font-semibold text-foreground mb-2",
+                        "🛡️ Security Best Practices"
+                    }
+                    ul { class: "text-sm text-muted-foreground list-disc list-inside space-y-1",
+                        li { "Always prefer browser extensions or remote signers" }
+                        li { "Never enter your nsec on untrusted websites" }
+                        li { "Backup your keys securely (offline)" }
+                        li { "Use different keys for testing and main account" }
+                    }
+                }
+            }
+            div { class: "sticky bottom-0 bg-muted border-t border-border px-6 py-4",
+                button {
+                    class: "w-full px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition",
+                    onclick: move |_| on_close.call(()),
+                    "Got it!"
                 }
             }
         }

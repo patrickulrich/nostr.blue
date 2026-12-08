@@ -5,6 +5,9 @@ use crate::stores::social::group_store::{
 };
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 
 fn has_perm(perms: &[GroupAdminPermission], perm: GroupAdminPermission) -> bool {
     perms.contains(&perm)
@@ -166,57 +169,58 @@ fn AddAdminModal(
     group_id: String,
     on_close: EventHandler<()>,
 ) -> Element {
+    let open = use_signal(|| true);
     let mut pubkey_input = use_signal(String::new);
     let mut saving = use_signal(|| false);
 
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-card border border-border rounded-lg p-6 max-w-sm w-full mx-4 space-y-4",
-                onclick: move |e| e.stop_propagation(),
-                h3 { class: "text-lg font-semibold text-foreground", "Add Admin" }
-                p { class: "text-sm text-muted-foreground", "Enter the pubkey of a group member to promote to admin (bishop permissions)." }
-                div { class: "flex gap-2",
-                    input {
-                        class: "flex-1 px-3 py-2 bg-background border border-border rounded-lg text-foreground text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary",
-                        placeholder: "Pubkey (hex)",
-                        value: "{pubkey_input}",
-                        oninput: move |e| pubkey_input.set(e.value()),
-                    }
+        Modal {
+            open: open,
+            size: ModalSize::Sm,
+            class: "p-6 mx-4 space-y-4".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            DialogTitle { class: "text-lg font-semibold text-foreground", "Add Admin" }
+            p { class: "text-sm text-muted-foreground", "Enter the pubkey of a group member to promote to admin (bishop permissions)." }
+            div { class: "flex gap-2",
+                input {
+                    class: "flex-1 px-3 py-2 bg-background border border-border rounded-lg text-foreground text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary",
+                    placeholder: "Pubkey (hex)",
+                    value: "{pubkey_input}",
+                    oninput: move |e| pubkey_input.set(e.value()),
                 }
-                div { class: "flex gap-2 justify-end",
-                    button {
-                        class: "px-4 py-2 rounded-lg hover:bg-accent transition text-sm",
-                        onclick: move |_| on_close.call(()),
-                        "Cancel"
-                    }
-                    button {
-                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 text-sm",
-                        disabled: pubkey_input().is_empty() || *saving.read(),
-                        onclick: {
-                            let relay = relay_url.clone();
-                            let gid = group_id.clone();
-                            move |_| {
-                                let relay = relay.clone();
-                                let gid = gid.clone();
-                                let pk = pubkey_input();
-                                saving.set(true);
-                                spawn(async move {
-                                    let bishop_perms = vec![
-                                        "add-user", "remove-user", "edit-metadata",
-                                        "delete-event", "edit-group-status", "create-invite",
-                                    ];
-                                    for perm in bishop_perms {
-                                        let _ = add_permission(&relay, &gid, &pk, perm).await;
-                                    }
-                                    saving.set(false);
-                                });
-                            }
-                        },
-                        if *saving.read() { "Adding..." } else { "Add Admin" }
-                    }
+            }
+            div { class: "flex gap-2 justify-end",
+                button {
+                    class: "px-4 py-2 rounded-lg hover:bg-accent transition text-sm",
+                    onclick: move |_| on_close.call(()),
+                    "Cancel"
+                }
+                button {
+                    class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 text-sm",
+                    disabled: pubkey_input().is_empty() || *saving.read(),
+                    onclick: {
+                        let relay = relay_url.clone();
+                        let gid = group_id.clone();
+                        move |_| {
+                            let relay = relay.clone();
+                            let gid = gid.clone();
+                            let pk = pubkey_input();
+                            saving.set(true);
+                            spawn(async move {
+                                let bishop_perms = vec![
+                                    "add-user", "remove-user", "edit-metadata",
+                                    "delete-event", "edit-group-status", "create-invite",
+                                ];
+                                for perm in bishop_perms {
+                                    let _ = add_permission(&relay, &gid, &pk, perm).await;
+                                }
+                                saving.set(false);
+                            });
+                        }
+                    },
+                    if *saving.read() { "Adding..." } else { "Add Admin" }
                 }
             }
         }
@@ -230,6 +234,7 @@ fn EditPermissionsModal(
     admin_pubkey: String,
     on_close: EventHandler<()>,
 ) -> Element {
+    let modal_shown = use_signal(|| true);
     let admins = get_cached_admins(&relay_url, &group_id);
     let admin = admins.iter().find(|a| a.pubkey == admin_pubkey);
     let current_perms: Vec<GroupAdminPermission> = admin
@@ -253,84 +258,84 @@ fn EditPermissionsModal(
     let all_perms_cloned = all_perms.clone();
 
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-card border border-border rounded-lg p-6 max-w-sm w-full mx-4 space-y-4",
-                onclick: move |e| e.stop_propagation(),
-                h3 { class: "text-lg font-semibold text-foreground", "Edit Permissions" }
-                p { class: "text-sm text-muted-foreground", "Toggle permissions for {truncate_pubkey(&admin_pubkey)}" }
-                div { class: "grid grid-cols-2 gap-2",
-                    for perm in &all_perms {
-                        {
-                            let is_active = local_perms().contains(perm);
-                            let label = perm.as_str();
-                            rsx! {
-                                button {
-                                    key: "{label}",
-                                    class: if is_active {
-                                        "p-2 rounded-lg border-2 border-primary bg-primary/10 text-left text-sm"
-                                    } else {
-                                        "p-2 rounded-lg border border-border bg-background text-left text-sm hover:border-primary/50 transition"
-                                    },
-                                    onclick: {
-                                        let perm = perm.clone();
-                                        move |_| {
-                                            let mut current = local_perms();
-                                            if current.contains(&perm) {
-                                                current.retain(|p| p != &perm);
-                                            } else {
-                                                current.push(perm.clone());
-                                            }
-                                            local_perms.set(current);
+        Modal {
+            open: modal_shown,
+            size: ModalSize::Sm,
+            class: "p-6 mx-4 space-y-4".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            DialogTitle { class: "text-lg font-semibold text-foreground", "Edit Permissions" }
+            p { class: "text-sm text-muted-foreground", "Toggle permissions for {truncate_pubkey(&admin_pubkey)}" }
+            div { class: "grid grid-cols-2 gap-2",
+                for perm in &all_perms {
+                    {
+                        let is_active = local_perms().contains(perm);
+                        let label = perm.as_str();
+                        rsx! {
+                            button {
+                                key: "{label}",
+                                class: if is_active {
+                                    "p-2 rounded-lg border-2 border-primary bg-primary/10 text-left text-sm"
+                                } else {
+                                    "p-2 rounded-lg border border-border bg-background text-left text-sm hover:border-primary/50 transition"
+                                },
+                                onclick: {
+                                    let perm = perm.clone();
+                                    move |_| {
+                                        let mut current = local_perms();
+                                        if current.contains(&perm) {
+                                            current.retain(|p| p != &perm);
+                                        } else {
+                                            current.push(perm.clone());
                                         }
-                                    },
-                                    "{label}"
-                                }
+                                        local_perms.set(current);
+                                    }
+                                },
+                                "{label}"
                             }
                         }
                     }
                 }
-                div { class: "flex gap-2 justify-end",
-                    button {
-                        class: "px-4 py-2 rounded-lg hover:bg-accent transition text-sm",
-                        onclick: move |_| on_close.call(()),
-                        "Cancel"
-                    }
-                    button {
-                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 text-sm",
-                        disabled: *saving.read(),
-                        onclick: {
-                            let relay = relay_url.clone();
-                            let gid = group_id.clone();
-                            let pk = admin_pubkey.clone();
-                            let initial = initial_perms.clone();
-                            let perms_list = all_perms_cloned.clone();
-                            move |_| {
-                                let relay = relay.clone();
-                                let gid = gid.clone();
-                                let pk = pk.clone();
-                                let initial = initial.clone();
-                                let perms = perms_list.clone();
-                                saving.set(true);
-                                spawn(async move {
-                                    let target = local_perms();
-                                    for perm in &perms {
-                                        let was_active = initial.contains(perm);
-                                        let should_be = target.contains(perm);
-                                        if should_be && !was_active {
-                                            let _ = add_permission(&relay, &gid, &pk, perm.as_str()).await;
-                                        } else if !should_be && was_active {
-                                            let _ = remove_permission(&relay, &gid, &pk, perm.as_str()).await;
-                                        }
+            }
+            div { class: "flex gap-2 justify-end",
+                button {
+                    class: "px-4 py-2 rounded-lg hover:bg-accent transition text-sm",
+                    onclick: move |_| on_close.call(()),
+                    "Cancel"
+                }
+                button {
+                    class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 text-sm",
+                    disabled: *saving.read(),
+                    onclick: {
+                        let relay = relay_url.clone();
+                        let gid = group_id.clone();
+                        let pk = admin_pubkey.clone();
+                        let initial = initial_perms.clone();
+                        let perms_list = all_perms_cloned.clone();
+                        move |_| {
+                            let relay = relay.clone();
+                            let gid = gid.clone();
+                            let pk = pk.clone();
+                            let initial = initial.clone();
+                            let perms = perms_list.clone();
+                            saving.set(true);
+                            spawn(async move {
+                                let target = local_perms();
+                                for perm in &perms {
+                                    let was_active = initial.contains(perm);
+                                    let should_be = target.contains(perm);
+                                    if should_be && !was_active {
+                                        let _ = add_permission(&relay, &gid, &pk, perm.as_str()).await;
+                                    } else if !should_be && was_active {
+                                        let _ = remove_permission(&relay, &gid, &pk, perm.as_str()).await;
                                     }
-                                    saving.set(false);
-                                });
-                            }
-                        },
-                        if *saving.read() { "Saving..." } else { "Save" }
-                    }
+                                }
+                                saving.set(false);
+                            });
+                        }
+                    },
+                    if *saving.read() { "Saving..." } else { "Save" }
                 }
             }
         }

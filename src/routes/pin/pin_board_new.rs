@@ -5,6 +5,7 @@ use crate::routes::Route;
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::pin_boards_store::{self, Pinboard, PinboardInput};
 use dioxus::prelude::*;
+use crate::components::ApiAuthRequiredState;
 #[component]
 pub fn PinBoardNew() -> Element {
     let navigator = use_navigator();
@@ -81,14 +82,10 @@ pub fn PinBoardNew() -> Element {
             if !*nostr_client::CLIENT_INITIALIZED.read() {
                 ClientInitializing {}
             } else if !*HAS_SIGNER.read() {
-                div { class: "p-4",
-                    div { class: "flex flex-col items-center justify-center py-12 text-center",
-                        span { class: "text-5xl mb-4", "🔐" }
-                        h2 { class: "text-xl font-semibold mb-2", "Sign In Required" }
-                        p { class: "text-muted-foreground mb-4",
-                            "You need to sign in to create a pinboard"
-                        }
-                    }
+                ApiAuthRequiredState {
+                    description: Some("You need to sign in to create a pinboard".to_string()),
+                    back_to: Some(Route::PinBoardsHome {}),
+                    back_label: "Back to Pinboards".to_string(),
                 }
             } else {
                 div { class: "p-4 max-w-2xl mx-auto",
@@ -311,14 +308,10 @@ pub fn PinBoardEdit(naddr: String) -> Element {
             if !*nostr_client::CLIENT_INITIALIZED.read() {
                 ClientInitializing {}
             } else if !*HAS_SIGNER.read() {
-                div { class: "p-4",
-                    div { class: "flex flex-col items-center justify-center py-12 text-center",
-                        span { class: "text-5xl mb-4", "🔐" }
-                        h2 { class: "text-xl font-semibold mb-2", "Sign In Required" }
-                        p { class: "text-muted-foreground mb-4",
-                            "You need to sign in to edit this board"
-                        }
-                    }
+                ApiAuthRequiredState {
+                    description: Some("You need to sign in to edit this board".to_string()),
+                    back_to: Some(Route::PinBoardsHome {}),
+                    back_label: "Back to Pinboards".to_string(),
                 }
             } else if *loading.read() {
                 div { class: "p-4 max-w-2xl mx-auto animate-pulse space-y-6",

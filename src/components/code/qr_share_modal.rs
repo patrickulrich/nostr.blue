@@ -7,6 +7,9 @@ use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use qrcode::render::svg;
 use qrcode::QrCode;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 
 fn canonical_external_origin() -> String {
     settings_store::get_canonical_external_origin()
@@ -15,6 +18,7 @@ fn canonical_external_origin() -> String {
 /// QR Share modal with Nostr and web URL tabs
 #[component]
 pub fn QrShareModal(naddr: String, repo_name: String, on_close: EventHandler<()>) -> Element {
+    let open = use_signal(|| true);
     let toast = consume_toast();
     let mut active_tab = use_signal(|| "nostr");
 
@@ -37,114 +41,105 @@ pub fn QrShareModal(naddr: String, repo_name: String, on_close: EventHandler<()>
     });
 
     rsx! {
-        // Backdrop
-        div {
-            class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm",
-            onclick: move |_| on_close.call(()),
-        }
-        // Modal
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center p-4",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-background border border-border rounded-lg p-6 w-full max-w-sm shadow-lg",
-                role: "dialog",
-                aria_modal: "true",
-                aria_labelledby: "qr-share-title",
-                onclick: move |evt| evt.stop_propagation(),
-                // Header
-                div { class: "flex justify-between items-center mb-4",
-                    h2 { id: "qr-share-title", class: "text-lg font-bold", "Share {repo_name}" }
-                    button {
-                        class: "p-1 hover:bg-accent rounded transition text-muted-foreground hover:text-foreground",
-                        aria_label: "Close share modal",
-                        r#type: "button",
-                        onclick: move |_| on_close.call(()),
-                        "\u{2715}"
-                    }
+        Modal {
+            open: open,
+            size: ModalSize::Sm,
+            class: "bg-background p-6 shadow-lg".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            // Header
+            div { class: "flex justify-between items-center mb-4",
+                DialogTitle { class: "text-lg font-bold", "Share {repo_name}" }
+                button {
+                    class: "p-1 hover:bg-accent rounded transition text-muted-foreground hover:text-foreground",
+                    aria_label: "Close share modal",
+                    r#type: "button",
+                    onclick: move |_| on_close.call(()),
+                    "\u{2715}"
                 }
-                // Tabs
-                div { class: "flex gap-1 mb-4 border-b border-border",
-                    {
-                        let is_nostr = *active_tab.read() == "nostr";
-                        let nostr_class = if is_nostr {
-                            "px-3 py-2 text-sm font-medium text-primary border-b-2 border-primary -mb-px"
-                        } else {
-                            "px-3 py-2 text-sm text-muted-foreground hover:text-foreground transition -mb-px"
-                        };
-                        let web_class = if !is_nostr {
-                            "px-3 py-2 text-sm font-medium text-primary border-b-2 border-primary -mb-px"
-                        } else {
-                            "px-3 py-2 text-sm text-muted-foreground hover:text-foreground transition -mb-px"
-                        };
-                        rsx! {
-                            button {
-                                class: nostr_class,
-                                r#type: "button",
-                                onclick: move |_| active_tab.set("nostr"),
-                                "Nostr"
-                            }
-                            button {
-                                class: web_class,
-                                r#type: "button",
-                                onclick: move |_| active_tab.set("web"),
-                                "Web URL"
-                            }
-                        }
-                    }
-                }
-                // QR Code
-                div { class: "flex justify-center mb-4",
-                    if let Some(ref svg_str) = qr_svg {
-                        div {
-                            class: "p-4 bg-black rounded-lg",
-                            dangerous_inner_html: "{svg_str}",
-                        }
+            }
+            // Tabs
+            div { class: "flex gap-1 mb-4 border-b border-border",
+                {
+                    let is_nostr = *active_tab.read() == "nostr";
+                    let nostr_class = if is_nostr {
+                        "px-3 py-2 text-sm font-medium text-primary border-b-2 border-primary -mb-px"
                     } else {
-                        div { class: "w-[200px] h-[200px] bg-muted rounded-lg flex items-center justify-center",
-                            p { class: "text-sm text-muted-foreground", "QR generation failed" }
-                        }
-                    }
-                }
-                // URL display + copy
-                div { class: "space-y-2",
-                    div { class: "flex items-center gap-2",
-                        code { class: "flex-1 text-xs font-mono bg-muted px-3 py-2 rounded-lg overflow-x-auto",
-                            "{current_url}"
+                        "px-3 py-2 text-sm text-muted-foreground hover:text-foreground transition -mb-px"
+                    };
+                    let web_class = if !is_nostr {
+                        "px-3 py-2 text-sm font-medium text-primary border-b-2 border-primary -mb-px"
+                    } else {
+                        "px-3 py-2 text-sm text-muted-foreground hover:text-foreground transition -mb-px"
+                    };
+                    rsx! {
+                        button {
+                            class: nostr_class,
+                            r#type: "button",
+                            onclick: move |_| active_tab.set("nostr"),
+                            "Nostr"
                         }
                         button {
-                            class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
-                            title: "Copy to clipboard",
-                            aria_label: "Copy URL to clipboard",
+                            class: web_class,
                             r#type: "button",
-                            onclick: {
-                                let url_to_copy = current_url.clone();
-                                move |_| {
-                                    let url_clone = url_to_copy.clone();
-                                    let toast = toast;
-                                    spawn(async move {
-                                        if copy_to_clipboard(&url_clone).await.is_ok() {
-                                            toast.success("Copied to clipboard".to_string(), ToastOptions::new());
-                                        } else {
-                                            toast.error("Failed to copy".to_string(), ToastOptions::new());
-                                        }
-                                    });
-                                }
-                            },
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                rect { x: "9", y: "9", width: "13", height: "13", rx: "2" }
-                                path { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }
+                            onclick: move |_| active_tab.set("web"),
+                            "Web URL"
+                        }
+                    }
+                }
+            }
+            // QR Code
+            div { class: "flex justify-center mb-4",
+                if let Some(ref svg_str) = qr_svg {
+                    div {
+                        class: "p-4 bg-black rounded-lg",
+                        dangerous_inner_html: "{svg_str}",
+                    }
+                } else {
+                    div { class: "w-[200px] h-[200px] bg-muted rounded-lg flex items-center justify-center",
+                        p { class: "text-sm text-muted-foreground", "QR generation failed" }
+                    }
+                }
+            }
+            // URL display + copy
+            div { class: "space-y-2",
+                div { class: "flex items-center gap-2",
+                    code { class: "flex-1 text-xs font-mono bg-muted px-3 py-2 rounded-lg overflow-x-auto",
+                        "{current_url}"
+                    }
+                    button {
+                        class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
+                        title: "Copy to clipboard",
+                        aria_label: "Copy URL to clipboard",
+                        r#type: "button",
+                        onclick: {
+                            let url_to_copy = current_url.clone();
+                            move |_| {
+                                let url_clone = url_to_copy.clone();
+                                let toast = toast;
+                                spawn(async move {
+                                    if copy_to_clipboard(&url_clone).await.is_ok() {
+                                        toast.success("Copied to clipboard".to_string(), ToastOptions::new());
+                                    } else {
+                                        toast.error("Failed to copy".to_string(), ToastOptions::new());
+                                    }
+                                });
                             }
+                        },
+                        svg {
+                            class: "w-4 h-4",
+                            xmlns: "http://www.w3.org/2000/svg",
+                            width: "24",
+                            height: "24",
+                            view_box: "0 0 24 24",
+                            fill: "none",
+                            stroke: "currentColor",
+                            stroke_width: "2",
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            rect { x: "9", y: "9", width: "13", height: "13", rx: "2" }
+                            path { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }
                         }
                     }
                 }

@@ -12,9 +12,7 @@
 //! - RSS Music tracks (rss:{feed_id}:{episode_id} format)
 
 use crate::components::{icons, ContentShareModal, ContentType};
-use crate::routes::podcast::podcast_shared_states::{
-    PodcastApiAuthRequiredState, PodcastApiInitializingState,
-};
+use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::{podcast_index, wavlake::WavlakeAPI};
 use crate::stores::{music_player, music_player::MusicPlayerStateStoreExt, nostr_client, nostr_music, profiles};
@@ -65,10 +63,10 @@ pub fn MusicTrackViewer(track_id: ReadSignal<String>) -> Element {
                     TrackDetailContent { track: *track }
                 },
                 TrackDetailState::AuthRequired => rsx! {
-                    PodcastApiAuthRequiredState { item_label: "track" }
+                    {podcast_index_auth_required("track", Route::MusicHome {}, "Back to Music")}
                 },
                 TrackDetailState::Initializing => rsx! {
-                    PodcastApiInitializingState { item_label: "track" }
+                    PodcastIndexInitializingState { item_label: "track" }
                 },
                 TrackDetailState::Error(e) => rsx! {
                     div { class: "p-4 text-center",

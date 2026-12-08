@@ -15,6 +15,7 @@ pub mod client_initializing;
 pub mod code;
 pub mod composer_body;
 pub mod confirm_modal;
+pub mod terms_acceptance_modal;
 pub mod content_menu;
 pub mod dvm_selector_modal;
 pub mod draft_discard_modal;
@@ -108,9 +109,13 @@ pub use article_content::ArticleContent;
 pub use client_initializing::ClientInitializing;
 pub use followers_modal::{FollowersModal, FollowersTab};
 #[allow(unused_imports)]
-pub use shared_states::{ApiAuthRequiredState, ApiInitializingState};
+pub use shared_states::{
+    podcast_index_auth_required, ApiAuthRequiredState, ApiInitializingState,
+    PodcastIndexInitializingState,
+};
 pub use composer_body::ComposerBody;
 pub use confirm_modal::ConfirmModal;
+pub use terms_acceptance_modal::{Terms, TermsAcceptanceModal};
 #[allow(unused_imports)]
 pub use live::{
     ChannelChat, LiveChat, LiveStreamPlayer, MiniLiveStreamCard, StreamStatus,
@@ -173,7 +178,7 @@ pub mod content_share_modal;
 pub use cashu::{
     CashuAddMintModal, CashuCreateRequestModal, CashuMintDiscoveryModal, CashuOptimizeModal,
     CashuPayRequestModal, CashuReceiveLightningModal, CashuReceiveModal, CashuSendLightningModal,
-    CashuSendModal, CashuSetupWizard, CashuTermsModal, CashuTokenCard, CashuTransferModal,
+    CashuSendModal, CashuSetupWizard, CashuTokenCard, CashuTransferModal,
 };
 pub use content_share_modal::{ContentShareModal, ContentType};
 pub use dvm_selector_modal::DvmSelectorModal;
@@ -194,10 +199,10 @@ pub use token_list::TokenList;
 pub use transaction_history::TransactionHistory;
 #[cfg(feature = "cashu")]
 pub use wallet_balance_card::WalletBalanceCard;
-pub mod dialog;
 pub mod modal;
+pub(crate) mod overlay;
 #[allow(unused_imports)]
-pub use modal::{Modal, ModalBody, ModalFooter, ModalHeader};
+pub use modal::{Modal, ModalAnchor, ModalBody, ModalFooter, ModalHeader};
 pub mod toast;
 pub use book_picker_modal::{BookPickerModal, BookSelection};
 pub use citation::{CitationPickerModal, CitationSelection};
@@ -215,7 +220,7 @@ pub use supported_spec_card::SupportedSpecCard;
 pub use profile_badges::ProfileBadgesSection;
 pub mod mostro;
 pub use mostro::{
-    DaemonDiscoveryModal, MostroTermsModal, P2PDepthChart, P2PDepthChartSkeleton, P2PLayerBadge,
+    DaemonDiscoveryModal, P2PDepthChart, P2PDepthChartSkeleton, P2PLayerBadge,
     P2PNetworkBadge, P2POrderCard, P2POrderCardSkeleton, P2POrderFilters, P2PStatusBadge,
     P2PTypeBadge, TakeMostroButton,
 };

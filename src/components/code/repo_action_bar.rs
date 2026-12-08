@@ -18,6 +18,9 @@ use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::*;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 
 fn fork_error_message(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
@@ -63,6 +66,7 @@ fn generate_fork_id(name: &str, fallback_id: &str) -> String {
 #[allow(clippy::clone_on_copy)]
 #[component]
 pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
+    let open = use_signal(|| true);
     let toast = consume_toast();
     let mut show_zap_modal = use_signal(|| false);
     let mut is_starred = use_signal(|| false);
@@ -536,122 +540,109 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                 }
             }
             if *show_fork_modal.read() {
-                div {
-                    class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm",
-                    onclick: move |_| {
+                Modal {
+                    open: open,
+                    size: ModalSize::Md,
+                    class: "bg-background p-6 shadow-lg max-h-[90vh] overflow-y-auto".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
                         if !*fork_loading.peek() {
-                            show_fork_modal.set(false);
+                        show_fork_modal.set(false);
                         }
-                    },
-                }
-                div {
-                    class: "fixed inset-0 z-50 flex items-center justify-center p-4",
-                    onclick: move |_| {
-                        if !*fork_loading.peek() {
-                            show_fork_modal.set(false);
+                    })),
+                    // Header
+                    div { class: "flex justify-between items-center mb-6",
+                        DialogTitle { class: "text-xl font-bold", "Fork Repository" }
+                        button {
+                            r#type: "button",
+                            class: "p-1 hover:bg-accent rounded transition text-muted-foreground hover:text-foreground disabled:opacity-50",
+                            disabled: *fork_loading.read(),
+                            onclick: move |_| {
+                                if !*fork_loading.peek() {
+                                    show_fork_modal.set(false);
+                                }
+                            },
+                            "✕"
                         }
-                    },
-                    div {
-                        role: "dialog",
-                        aria_modal: "true",
-                        aria_labelledby: "fork_modal_title",
-                        class: "bg-background border border-border rounded-lg p-6 w-full max-w-md shadow-lg max-h-[90vh] overflow-y-auto",
-                        onclick: move |evt| evt.stop_propagation(),
-                        // Header
-                        div { class: "flex justify-between items-center mb-6",
-                            h2 { id: "fork_modal_title", class: "text-xl font-bold", "Fork Repository" }
+                    }
+                    // Form
+                    div { class: "space-y-4",
+                        // Fork name
+                        div {
+                            label { class: "block text-sm font-medium mb-2", "Fork Name" }
+                            input {
+                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                                r#type: "text",
+                                placeholder: "my-project-fork",
+                                maxlength: "200",
+                                value: "{fork_form_name}",
+                                oninput: move |e| fork_form_name.set(e.value().clone()),
+                            }
+                        }
+                        // Description
+                        div {
+                            label { class: "block text-sm font-medium mb-2", "Description (optional)" }
+                            textarea {
+                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
+                                rows: "3",
+                                placeholder: "A brief description of this fork",
+                                maxlength: "500",
+                                value: "{fork_form_desc}",
+                                oninput: move |e| fork_form_desc.set(e.value().clone()),
+                            }
+                        }
+                        // Clone URLs
+                        div {
+                            label { class: "block text-sm font-medium mb-2", "Clone URLs (one per line)" }
+                            textarea {
+                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none font-mono text-sm",
+                                rows: "3",
+                                placeholder: "https://example.com/repo.git",
+                                value: "{fork_form_clone_urls}",
+                                oninput: move |e| fork_form_clone_urls.set(e.value().clone()),
+                            }
+                            p { class: "text-xs text-muted-foreground mt-1",
+                                "Enter the clone URLs for your fork, one per line."
+                            }
+                        }
+                        // Actions
+                        div { class: "flex gap-3 justify-end pt-2",
                             button {
                                 r#type: "button",
-                                class: "p-1 hover:bg-accent rounded transition text-muted-foreground hover:text-foreground disabled:opacity-50",
+                                class: "px-4 py-2 text-muted-foreground hover:text-foreground",
                                 disabled: *fork_loading.read(),
                                 onclick: move |_| {
                                     if !*fork_loading.peek() {
                                         show_fork_modal.set(false);
                                     }
                                 },
-                                "✕"
+                                "Cancel"
                             }
-                        }
-                        // Form
-                        div { class: "space-y-4",
-                            // Fork name
-                            div {
-                                label { class: "block text-sm font-medium mb-2", "Fork Name" }
-                                input {
-                                    class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                    r#type: "text",
-                                    placeholder: "my-project-fork",
-                                    maxlength: "200",
-                                    value: "{fork_form_name}",
-                                    oninput: move |e| fork_form_name.set(e.value().clone()),
-                                }
-                            }
-                            // Description
-                            div {
-                                label { class: "block text-sm font-medium mb-2", "Description (optional)" }
-                                textarea {
-                                    class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
-                                    rows: "3",
-                                    placeholder: "A brief description of this fork",
-                                    maxlength: "500",
-                                    value: "{fork_form_desc}",
-                                    oninput: move |e| fork_form_desc.set(e.value().clone()),
-                                }
-                            }
-                            // Clone URLs
-                            div {
-                                label { class: "block text-sm font-medium mb-2", "Clone URLs (one per line)" }
-                                textarea {
-                                    class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none font-mono text-sm",
-                                    rows: "3",
-                                    placeholder: "https://example.com/repo.git",
-                                    value: "{fork_form_clone_urls}",
-                                    oninput: move |e| fork_form_clone_urls.set(e.value().clone()),
-                                }
-                                p { class: "text-xs text-muted-foreground mt-1",
-                                    "Enter the clone URLs for your fork, one per line."
-                                }
-                            }
-                            // Actions
-                            div { class: "flex gap-3 justify-end pt-2",
-                                button {
-                                    r#type: "button",
-                                    class: "px-4 py-2 text-muted-foreground hover:text-foreground",
-                                    disabled: *fork_loading.read(),
-                                    onclick: move |_| {
-                                        if !*fork_loading.peek() {
-                                            show_fork_modal.set(false);
+                            button {
+                                class: "px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50 flex items-center gap-2",
+                                disabled: *fork_loading.read(),
+                                onclick: handle_fork_submit,
+                                if *fork_loading.read() {
+                                    svg {
+                                        class: "w-4 h-4 animate-spin",
+                                        xmlns: "http://www.w3.org/2000/svg",
+                                        width: "24",
+                                        height: "24",
+                                        view_box: "0 0 24 24",
+                                        fill: "none",
+                                        stroke: "currentColor",
+                                        stroke_width: "2",
+                                        circle {
+                                            cx: "12",
+                                            cy: "12",
+                                            r: "10",
+                                            stroke_opacity: "0.25",
                                         }
-                                    },
-                                    "Cancel"
-                                }
-                                button {
-                                    class: "px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50 flex items-center gap-2",
-                                    disabled: *fork_loading.read(),
-                                    onclick: handle_fork_submit,
-                                    if *fork_loading.read() {
-                                        svg {
-                                            class: "w-4 h-4 animate-spin",
-                                            xmlns: "http://www.w3.org/2000/svg",
-                                            width: "24",
-                                            height: "24",
-                                            view_box: "0 0 24 24",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            circle {
-                                                cx: "12",
-                                                cy: "12",
-                                                r: "10",
-                                                stroke_opacity: "0.25",
-                                            }
-                                            path { d: "M12 2a10 10 0 0 1 10 10", stroke_opacity: "1" }
-                                        }
-                                        "Forking..."
-                                    } else {
-                                        span { class: "w-4 h-4", dangerous_inner_html: "{icons::GIT_FORK}" }
-                                        "Fork Repository"
+                                        path { d: "M12 2a10 10 0 0 1 10 10", stroke_opacity: "1" }
                                     }
+                                    "Forking..."
+                                } else {
+                                    span { class: "w-4 h-4", dangerous_inner_html: "{icons::GIT_FORK}" }
+                                    "Fork Repository"
                                 }
                             }
                         }

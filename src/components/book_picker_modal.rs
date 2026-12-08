@@ -9,6 +9,8 @@ use crate::utils::nkbip08::BookReference;
 use dioxus::prelude::*;
 use dioxus_core::Task;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
 /// Validate book identifier (d-tag or chapter) against NKBIP-08 format.
 /// Only lowercase letters, digits, and hyphens are allowed.
 fn is_valid_book_id(input: &str) -> bool {
@@ -334,169 +336,150 @@ pub fn BookPickerModal(mut props: BookPickerModalProps) -> Element {
         return rsx! {};
     }
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4",
-            onclick: close_modal,
-            div {
-                class: "bg-background border border-border rounded-xl shadow-xl w-full max-w-3xl max-h-[85vh] overflow-hidden flex flex-col",
-                role: "dialog",
-                "aria-modal": "true",
-                "aria-labelledby": "book-picker-title",
-                tabindex: "-1",
-                onmounted: move |_evt| {
-                    #[cfg(feature = "web")]
-                    {
-                        if let Some(html_element) = _evt.data().downcast::<web_sys::HtmlElement>() {
-                            let _ = html_element.focus();
-                        }
+        Modal {
+            open: props.show,
+            class: "bg-background rounded-xl w-full max-w-3xl max-h-[85vh] overflow-hidden flex flex-col".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                if *is_searching.read() {
+                #[cfg(feature = "web")]
+                {
+                let confirmed = web_sys::window()
+                .and_then(|w| {
+                w.confirm_with_message("A search is in progress. Close anyway?")
+                .ok()
+                })
+                .unwrap_or(false);
+                if !confirmed {
+                return;
+                }
+                }
+                }
+                props.show.set(false);
+            })),
+            div { class: "flex items-center justify-between px-6 py-4 border-b border-border",
+                div { class: "flex items-center gap-2",
+                    BookOpenIcon { class: "w-5 h-5 text-primary".to_string() }
+                    DialogTitle {
+                        class: "text-lg font-semibold",
+                        "Insert Book Reference"
                     }
-                },
-                onclick: move |e| e.stop_propagation(),
-                onkeydown: move |evt: KeyboardEvent| {
-                    if evt.key() == Key::Escape {
-                        if *is_searching.read() {
-                            #[cfg(feature = "web")]
-                            {
-                                let confirmed = web_sys::window()
-                                    .and_then(|w| {
-                                        w.confirm_with_message("A search is in progress. Close anyway?")
-                                            .ok()
-                                    })
-                                    .unwrap_or(false);
-                                if !confirmed {
-                                    return;
-                                }
+                }
+                button {
+                    class: "p-2 text-muted-foreground hover:text-foreground rounded-lg hover:bg-accent transition-colors",
+                    r#type: "button",
+                    onclick: close_modal,
+                    aria_label: "Close",
+                    title: "Close",
+                    XIcon { class: "w-5 h-5".to_string() }
+                }
+            }
+            div { class: "px-6 py-3 border-b border-border space-y-3",
+                div { class: "flex gap-2",
+                    button {
+                        class: if *active_tab.read() == BookPickerTab::Browse { "px-3 py-1.5 text-sm font-medium rounded-lg bg-primary text-primary-foreground" } else { "px-3 py-1.5 text-sm font-medium rounded-lg text-muted-foreground hover:bg-accent transition-colors" },
+                        onclick: move |_| {
+                            active_tab.set(BookPickerTab::Browse);
+                            debounce_counter.set(debounce_counter().wrapping_add(1));
+                            if let Some(search_task) = search_task.take() {
+                                search_task.cancel();
                             }
-                        }
-                        props.show.set(false);
-                    }
-                },
-                div { class: "flex items-center justify-between px-6 py-4 border-b border-border",
-                    div { class: "flex items-center gap-2",
-                        BookOpenIcon { class: "w-5 h-5 text-primary".to_string() }
-                        h2 {
-                            id: "book-picker-title",
-                            class: "text-lg font-semibold",
-                            "Insert Book Reference"
-                        }
+                            search_query.set(String::new());
+                            search_results.set(Vec::new());
+                            is_searching.set(false);
+                            fetch_error.set(None);
+                        },
+                        "Browse"
                     }
                     button {
-                        class: "p-2 text-muted-foreground hover:text-foreground rounded-lg hover:bg-accent transition-colors",
-                        r#type: "button",
-                        onclick: close_modal,
-                        aria_label: "Close",
-                        title: "Close",
-                        XIcon { class: "w-5 h-5".to_string() }
+                        class: if *active_tab.read() == BookPickerTab::Search { "px-3 py-1.5 text-sm font-medium rounded-lg bg-primary text-primary-foreground" } else { "px-3 py-1.5 text-sm font-medium rounded-lg text-muted-foreground hover:bg-accent transition-colors" },
+                        onclick: move |_| active_tab.set(BookPickerTab::Search),
+                        "Search"
                     }
                 }
-                div { class: "px-6 py-3 border-b border-border space-y-3",
-                    div { class: "flex gap-2",
-                        button {
-                            class: if *active_tab.read() == BookPickerTab::Browse { "px-3 py-1.5 text-sm font-medium rounded-lg bg-primary text-primary-foreground" } else { "px-3 py-1.5 text-sm font-medium rounded-lg text-muted-foreground hover:bg-accent transition-colors" },
-                            onclick: move |_| {
-                                active_tab.set(BookPickerTab::Browse);
-                                debounce_counter.set(debounce_counter().wrapping_add(1));
-                                if let Some(search_task) = search_task.take() {
-                                    search_task.cancel();
-                                }
-                                search_query.set(String::new());
-                                search_results.set(Vec::new());
-                                is_searching.set(false);
-                                fetch_error.set(None);
-                            },
-                            "Browse"
+                if *active_tab.read() == BookPickerTab::Search {
+                    div { class: "relative",
+                        div { class: "absolute inset-y-0 left-3 flex items-center pointer-events-none",
+                            SearchIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                         }
-                        button {
-                            class: if *active_tab.read() == BookPickerTab::Search { "px-3 py-1.5 text-sm font-medium rounded-lg bg-primary text-primary-foreground" } else { "px-3 py-1.5 text-sm font-medium rounded-lg text-muted-foreground hover:bg-accent transition-colors" },
-                            onclick: move |_| active_tab.set(BookPickerTab::Search),
-                            "Search"
-                        }
-                    }
-                    if *active_tab.read() == BookPickerTab::Search {
-                        div { class: "relative",
-                            div { class: "absolute inset-y-0 left-3 flex items-center pointer-events-none",
-                                SearchIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
-                            }
-                            input {
-                                r#type: "text",
-                                class: "w-full pl-10 pr-4 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                placeholder: "Search by title, author...",
-                                value: "{search_query}",
-                                oninput: move |e| handle_search(e.value()),
-                            }
+                        input {
+                            r#type: "text",
+                            class: "w-full pl-10 pr-4 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                            placeholder: "Search by title, author...",
+                            value: "{search_query}",
+                            oninput: move |e| handle_search(e.value()),
                         }
                     }
                 }
-                div { class: "flex-1 overflow-hidden flex flex-col md:flex-row",
-                    div { class: "flex-1 overflow-y-auto p-4 border-b md:border-b-0 md:border-r border-border",
-                        if *loading.read() || *is_searching.read() {
-                            div { class: "flex items-center justify-center py-8",
-                                div { class: "animate-spin rounded-full h-8 w-8 border-b-2 border-primary" }
+            }
+            div { class: "flex-1 overflow-hidden flex flex-col md:flex-row",
+                div { class: "flex-1 overflow-y-auto p-4 border-b md:border-b-0 md:border-r border-border",
+                    if *loading.read() || *is_searching.read() {
+                        div { class: "flex items-center justify-center py-8",
+                            div { class: "animate-spin rounded-full h-8 w-8 border-b-2 border-primary" }
+                        }
+                    } else if let Some(ref err) = *fetch_error.read() {
+                        div { class: "text-center py-8",
+                            p { class: "text-red-600 dark:text-red-400", "{err}" }
+                            p { class: "text-sm mt-2 text-muted-foreground",
+                                "Check your connection and try again"
                             }
-                        } else if let Some(ref err) = *fetch_error.read() {
-                            div { class: "text-center py-8",
-                                p { class: "text-red-600 dark:text-red-400", "{err}" }
-                                p { class: "text-sm mt-2 text-muted-foreground",
-                                    "Check your connection and try again"
-                                }
+                        }
+                    } else if publications_to_display.read().is_empty() {
+                        div { class: "text-center py-8 text-muted-foreground",
+                            p { "No publications found" }
+                            p { class: "text-sm mt-2",
+                                "Try searching or check your relay connections"
                             }
-                        } else if publications_to_display.read().is_empty() {
-                            div { class: "text-center py-8 text-muted-foreground",
-                                p { "No publications found" }
-                                p { class: "text-sm mt-2",
-                                    "Try searching or check your relay connections"
-                                }
-                            }
-                        } else {
-                            div { class: "space-y-2",
-                                for publication in publications_to_display.read().iter() {
-                                    {
-                                        let pub_clone = publication.clone();
-                                        let is_selected = selected_publication
-                                            .read()
-                                            .as_ref()
-                                            .map(|s| s.a_tag == publication.a_tag)
-                                            .unwrap_or(false);
-                                        rsx! {
-                                            button {
-                                                key: "{publication.a_tag}",
-                                                class: format!(
-                                                    "w-full text-left p-3 rounded-lg border transition-colors {}",
-                                                    if is_selected {
-                                                        "border-primary bg-primary/10"
-                                                    } else {
-                                                        "border-border hover:bg-accent/50"
-                                                    },
-                                                ),
-                                                onclick: move |_| handle_publication_click(pub_clone.clone()),
-                                                div { class: "flex items-start gap-3",
-                                                    div { class: "w-12 h-16 shrink-0 rounded bg-muted flex items-center justify-center",
-                                                        if let Some(ref img) = publication.cover_image {
-                                                            if is_safe_image_url(img) {
-                                                                img {
-                                                                    class: "w-full h-full object-cover rounded",
-                                                                    src: "{img}",
-                                                                    alt: "",
-                                                                }
-                                                            } else {
-                                                                BookOpenIcon { class: "w-6 h-6 text-muted-foreground".to_string() }
+                        }
+                    } else {
+                        div { class: "space-y-2",
+                            for publication in publications_to_display.read().iter() {
+                                {
+                                    let pub_clone = publication.clone();
+                                    let is_selected = selected_publication
+                                        .read()
+                                        .as_ref()
+                                        .map(|s| s.a_tag == publication.a_tag)
+                                        .unwrap_or(false);
+                                    rsx! {
+                                        button {
+                                            key: "{publication.a_tag}",
+                                            class: format!(
+                                                "w-full text-left p-3 rounded-lg border transition-colors {}",
+                                                if is_selected {
+                                                    "border-primary bg-primary/10"
+                                                } else {
+                                                    "border-border hover:bg-accent/50"
+                                                },
+                                            ),
+                                            onclick: move |_| handle_publication_click(pub_clone.clone()),
+                                            div { class: "flex items-start gap-3",
+                                                div { class: "w-12 h-16 shrink-0 rounded bg-muted flex items-center justify-center",
+                                                    if let Some(ref img) = publication.cover_image {
+                                                        if is_safe_image_url(img) {
+                                                            img {
+                                                                class: "w-full h-full object-cover rounded",
+                                                                src: "{img}",
+                                                                alt: "",
                                                             }
                                                         } else {
                                                             BookOpenIcon { class: "w-6 h-6 text-muted-foreground".to_string() }
                                                         }
+                                                    } else {
+                                                        BookOpenIcon { class: "w-6 h-6 text-muted-foreground".to_string() }
                                                     }
-                                                    div { class: "flex-1 min-w-0",
-                                                        p { class: "font-medium text-foreground truncate", "{publication.title}" }
-                                                        if let Some(ref author) = publication.author {
-                                                            p { class: "text-sm text-muted-foreground truncate", "by {author}" }
-                                                        }
-                                                        p { class: "text-xs text-muted-foreground mt-1",
-                                                            "{publication.section_addresses.len()} sections"
-                                                        }
+                                                }
+                                                div { class: "flex-1 min-w-0",
+                                                    p { class: "font-medium text-foreground truncate", "{publication.title}" }
+                                                    if let Some(ref author) = publication.author {
+                                                        p { class: "text-sm text-muted-foreground truncate", "by {author}" }
                                                     }
-                                                    if is_selected {
-                                                        ChevronDownIcon { class: "w-5 h-5 text-primary shrink-0 -rotate-90".to_string() }
+                                                    p { class: "text-xs text-muted-foreground mt-1",
+                                                        "{publication.section_addresses.len()} sections"
                                                     }
+                                                }
+                                                if is_selected {
+                                                    ChevronDownIcon { class: "w-5 h-5 text-primary shrink-0 -rotate-90".to_string() }
                                                 }
                                             }
                                         }
@@ -505,40 +488,40 @@ pub fn BookPickerModal(mut props: BookPickerModalProps) -> Element {
                             }
                         }
                     }
-                    div { class: "w-full md:w-80 p-4 bg-muted/30 flex flex-col",
-                        if selected_publication.read().is_some() {
-                            div { class: "space-y-4 flex-1",
-                                if *book_id_error.read() {
-                                    p { class: "text-xs text-destructive",
-                                        "Selected publication has an invalid identifier"
-                                    }
+                }
+                div { class: "w-full md:w-80 p-4 bg-muted/30 flex flex-col",
+                    if selected_publication.read().is_some() {
+                        div { class: "space-y-4 flex-1",
+                            if *book_id_error.read() {
+                                p { class: "text-xs text-destructive",
+                                    "Selected publication has an invalid identifier"
                                 }
-                                if let Some(ref pub_) = *selected_publication.read() {
-                                    if !pub_.section_addresses.is_empty() {
-                                        div {
-                                            h3 { class: "text-sm font-medium mb-2",
-                                                "Chapter/Section (optional)"
-                                            }
-                                            select {
-                                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                                value: selected_chapter.read().clone().unwrap_or_default(),
-                                                onchange: move |e| {
-                                                    let val = e.value();
-                                                    if val.is_empty() {
-                                                        selected_chapter.set(None);
-                                                    } else {
-                                                        handle_chapter_click(val);
-                                                    }
-                                                },
-                                                option { value: "", "Entire book" }
-                                                for (idx , section_ref) in pub_.section_addresses.iter().enumerate() {
-                                                    if let Some(d_tag) = section_ref.address.splitn(3, ':').nth(2) {
-                                                        if !d_tag.is_empty() && is_valid_book_id(d_tag) {
-                                                            {
-                                                                let display_label = format!("{}. {}", idx + 1, d_tag);
-                                                                rsx! {
-                                                                    option { key: "{section_ref.address}", value: "{d_tag}", "{display_label}" }
-                                                                }
+                            }
+                            if let Some(ref pub_) = *selected_publication.read() {
+                                if !pub_.section_addresses.is_empty() {
+                                    div {
+                                        h3 { class: "text-sm font-medium mb-2",
+                                            "Chapter/Section (optional)"
+                                        }
+                                        select {
+                                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                            value: selected_chapter.read().clone().unwrap_or_default(),
+                                            onchange: move |e| {
+                                                let val = e.value();
+                                                if val.is_empty() {
+                                                    selected_chapter.set(None);
+                                                } else {
+                                                    handle_chapter_click(val);
+                                                }
+                                            },
+                                            option { value: "", "Entire book" }
+                                            for (idx , section_ref) in pub_.section_addresses.iter().enumerate() {
+                                                if let Some(d_tag) = section_ref.address.splitn(3, ':').nth(2) {
+                                                    if !d_tag.is_empty() && is_valid_book_id(d_tag) {
+                                                        {
+                                                            let display_label = format!("{}. {}", idx + 1, d_tag);
+                                                            rsx! {
+                                                                option { key: "{section_ref.address}", value: "{d_tag}", "{display_label}" }
                                                             }
                                                         }
                                                     }
@@ -547,72 +530,72 @@ pub fn BookPickerModal(mut props: BookPickerModalProps) -> Element {
                                         }
                                     }
                                 }
-                                div {
-                                    h3 { class: "text-sm font-medium mb-2",
-                                        "Verse/Paragraph Range (optional)"
-                                    }
-                                    input {
-                                        r#type: "text",
-                                        class: if *sections_has_error.read() { "w-full px-3 py-2 bg-background border-2 border-red-500 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-red-500/50" } else { "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50" },
-                                        placeholder: "e.g., 4-9 or 1,3,5",
-                                        value: "{selected_sections}",
-                                        oninput: move |e| selected_sections.set(e.value()),
-                                    }
-                                    if *sections_has_error.read() {
-                                        p { class: "text-xs text-red-600 dark:text-red-400 mt-1",
-                                            "Only digits, commas, and hyphens allowed (no spaces)"
-                                        }
-                                    } else {
-                                        p { class: "text-xs text-muted-foreground mt-1",
-                                            "Use ranges (4-9) or comma-separated (1,3,5)"
-                                        }
-                                    }
+                            }
+                            div {
+                                h3 { class: "text-sm font-medium mb-2",
+                                    "Verse/Paragraph Range (optional)"
                                 }
-                                div {
-                                    h3 { class: "text-sm font-medium mb-2",
-                                        "Version/Edition (optional)"
-                                    }
-                                    input {
-                                        r#type: "text",
-                                        class: if *version_has_error.read() { "w-full px-3 py-2 bg-background border-2 border-red-500 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-red-500/50" } else { "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50" },
-                                        placeholder: "e.g., kjv, 1st-edition",
-                                        value: "{selected_version}",
-                                        oninput: move |e| selected_version.set(e.value()),
-                                    }
-                                    if *version_has_error.read() {
-                                        p { class: "text-xs text-red-600 dark:text-red-400 mt-1",
-                                            "Only lowercase letters, numbers, and hyphens allowed"
-                                        }
-                                    }
+                                input {
+                                    r#type: "text",
+                                    class: if *sections_has_error.read() { "w-full px-3 py-2 bg-background border-2 border-red-500 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-red-500/50" } else { "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50" },
+                                    placeholder: "e.g., 4-9 or 1,3,5",
+                                    value: "{selected_sections}",
+                                    oninput: move |e| selected_sections.set(e.value()),
                                 }
-                                div { class: "mt-4",
-                                    h3 { class: "text-sm font-medium mb-2", "Markup Preview" }
-                                    div { class: "p-3 bg-muted rounded-lg text-sm font-mono break-all",
-                                        "{markup_preview}"
+                                if *sections_has_error.read() {
+                                    p { class: "text-xs text-red-600 dark:text-red-400 mt-1",
+                                        "Only digits, commas, and hyphens allowed (no spaces)"
                                     }
-                                }
-                                if let Some(ref reference) = *book_reference.read() {
-                                    div { class: "mt-2",
-                                        h3 { class: "text-sm font-medium mb-2", "Display Preview" }
-                                        div { class: "p-3 bg-muted rounded-lg text-sm",
-                                            "{reference.display_text()}"
-                                        }
+                                } else {
+                                    p { class: "text-xs text-muted-foreground mt-1",
+                                        "Use ranges (4-9) or comma-separated (1,3,5)"
                                     }
                                 }
                             }
-                            button {
-                                class: "w-full mt-4 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors font-medium disabled:opacity-50 disabled:cursor-not-allowed",
-                                disabled: *has_validation_error.read() || book_reference.read().is_none(),
-                                onclick: handle_insert,
-                                "Insert Book Reference"
-                            }
-                        } else {
-                            div { class: "flex-1 flex items-center justify-center text-center text-muted-foreground",
-                                div {
-                                    BookOpenIcon { class: "w-12 h-12 mx-auto mb-3 opacity-50".to_string() }
-                                    p { "Select a publication from the list" }
-                                    p { class: "text-sm mt-1", "Then customize your book reference" }
+                            div {
+                                h3 { class: "text-sm font-medium mb-2",
+                                    "Version/Edition (optional)"
                                 }
+                                input {
+                                    r#type: "text",
+                                    class: if *version_has_error.read() { "w-full px-3 py-2 bg-background border-2 border-red-500 rounded-lg focus:outline-hidden focus:ring-2 focus:ring-red-500/50" } else { "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50" },
+                                    placeholder: "e.g., kjv, 1st-edition",
+                                    value: "{selected_version}",
+                                    oninput: move |e| selected_version.set(e.value()),
+                                }
+                                if *version_has_error.read() {
+                                    p { class: "text-xs text-red-600 dark:text-red-400 mt-1",
+                                        "Only lowercase letters, numbers, and hyphens allowed"
+                                    }
+                                }
+                            }
+                            div { class: "mt-4",
+                                h3 { class: "text-sm font-medium mb-2", "Markup Preview" }
+                                div { class: "p-3 bg-muted rounded-lg text-sm font-mono break-all",
+                                    "{markup_preview}"
+                                }
+                            }
+                            if let Some(ref reference) = *book_reference.read() {
+                                div { class: "mt-2",
+                                    h3 { class: "text-sm font-medium mb-2", "Display Preview" }
+                                    div { class: "p-3 bg-muted rounded-lg text-sm",
+                                        "{reference.display_text()}"
+                                    }
+                                }
+                            }
+                        }
+                        button {
+                            class: "w-full mt-4 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors font-medium disabled:opacity-50 disabled:cursor-not-allowed",
+                            disabled: *has_validation_error.read() || book_reference.read().is_none(),
+                            onclick: handle_insert,
+                            "Insert Book Reference"
+                        }
+                    } else {
+                        div { class: "flex-1 flex items-center justify-center text-center text-muted-foreground",
+                            div {
+                                BookOpenIcon { class: "w-12 h-12 mx-auto mb-3 opacity-50".to_string() }
+                                p { "Select a publication from the list" }
+                                p { class: "text-sm mt-1", "Then customize your book reference" }
                             }
                         }
                     }

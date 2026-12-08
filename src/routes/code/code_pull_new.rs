@@ -8,6 +8,7 @@ use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::ApiAuthRequiredState;
 /// Validate a git branch name per git-check-ref-format rules.
 /// Rejects `HEAD`, leading `-`, and other invalid ref characters.
 fn is_valid_git_refname(name: &str) -> bool {
@@ -153,7 +154,11 @@ pub fn CodePullNew(naddr: String) -> Element {
     });
     if !auth.is_authenticated {
         return rsx! {
-            NotAuthenticatedState { naddr: naddr.clone() }
+ApiAuthRequiredState {
+                description: Some("Connect with your Nostr identity to create pull requests.".to_string()),
+                back_to: Some(Route::AddressViewer { address: naddr.clone() }),
+                back_label: "Back to Repository".to_string(),
+            }
         };
     }
     let handle_submit = {
@@ -491,40 +496,6 @@ pub fn CodePullNew(naddr: String) -> Element {
                         oninput: move |e| closes_issues.set(e.value()),
                     }
                     p { class: "text-xs text-muted-foreground mt-1", "Comma-separated 64-character hex event IDs of issues this PR closes" }
-                }
-            }
-        }
-    }
-}
-#[component]
-fn NotAuthenticatedState(naddr: String) -> Element {
-    rsx! {
-        div { class: "min-h-screen flex items-center justify-center p-4",
-            div { class: "text-center max-w-md",
-                div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                    svg {
-                        class: "w-10 h-10 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                        circle { cx: "12", cy: "7", r: "4" }
-                    }
-                }
-                h2 { class: "font-semibold text-xl mb-2", "Sign In Required" }
-                p { class: "text-muted-foreground mb-6",
-                    "Connect with your Nostr identity to create pull requests."
-                }
-                Link {
-                    to: Route::AddressViewer { address: naddr },
-                    class: "text-primary hover:underline",
-                    "Back to Repository"
                 }
             }
         }

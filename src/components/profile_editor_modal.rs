@@ -4,6 +4,9 @@ use crate::utils::nips::{nip39, nipa3::PayToTarget};
 use dioxus::prelude::*;
 use nostr::nips::nip39::Identity;
 use nostr::nips::nip01::Metadata;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 
 /// One editable row in the payment-addresses section.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +24,7 @@ pub struct ProfileEditorModalProps {
 }
 #[component]
 pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
+    let open = use_signal(|| true);
     let mut name = use_signal(String::new);
     let mut display_name = use_signal(String::new);
     let mut about = use_signal(String::new);
@@ -360,188 +364,223 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
         };
     }
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-            onclick: close_modal,
-            div {
-                class: "bg-white dark:bg-gray-800 rounded-xl shadow-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "sticky top-0 bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700 p-6 flex items-center justify-between z-10",
-                    h2 { class: "text-2xl font-bold text-gray-900 dark:text-white",
-                        "✏️ Edit Profile"
+        Modal {
+            open: open,
+            size: ModalSize::Xl,
+            class: "bg-white dark:bg-gray-800 rounded-xl shadow-2xl max-h-[90vh] overflow-y-auto".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                props.show.set(false);
+                error.set(None);
+                success.set(false);
+                show_picture_uploader.set(false);
+                show_banner_uploader.set(false);
+            })),
+            div { class: "sticky top-0 bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700 p-6 flex items-center justify-between z-10",
+                DialogTitle { class: "text-2xl font-bold text-gray-900 dark:text-white",
+                    "✏️ Edit Profile"
+                }
+                button {
+                    class: "text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 text-2xl",
+                    onclick: close_modal,
+                    "✕"
+                }
+            }
+            div { class: "p-6 space-y-6",
+                div { class: "space-y-3",
+                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300",
+                        "Profile Picture"
                     }
-                    button {
-                        class: "text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 text-2xl",
-                        onclick: close_modal,
-                        "✕"
+                    if !picture.read().is_empty() {
+                        div { class: "flex items-center gap-4",
+                            img {
+                                class: "w-24 h-24 rounded-full object-cover",
+                                src: "{picture}",
+                                alt: "Profile picture",
+                                loading: "lazy",
+                            }
+                            button {
+                                class: "px-3 py-1 text-sm text-red-600 hover:text-red-700 dark:text-red-400",
+                                onclick: move |_| {
+                                    picture.set(String::new());
+                                    show_picture_uploader.set(true);
+                                },
+                                "Remove"
+                            }
+                        }
+                    }
+                    if *show_picture_uploader.read() || picture.read().is_empty() {
+                        MediaUploader {
+                            accept: "image/*".to_string(),
+                            on_upload: handle_picture_uploaded,
+                            button_label: "Upload Profile Picture",
+                        }
+                    } else {
+                        button {
+                            class: "p-2 bg-muted text-foreground hover:bg-accent rounded-lg text-sm transition",
+                            onclick: move |_| show_picture_uploader.set(true),
+                            "Change Picture"
+                        }
                     }
                 }
-                div { class: "p-6 space-y-6",
-                    div { class: "space-y-3",
-                        label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300",
-                            "Profile Picture"
-                        }
-                        if !picture.read().is_empty() {
-                            div { class: "flex items-center gap-4",
-                                img {
-                                    class: "w-24 h-24 rounded-full object-cover",
-                                    src: "{picture}",
-                                    alt: "Profile picture",
-                                    loading: "lazy",
-                                }
-                                button {
-                                    class: "px-3 py-1 text-sm text-red-600 hover:text-red-700 dark:text-red-400",
-                                    onclick: move |_| {
-                                        picture.set(String::new());
-                                        show_picture_uploader.set(true);
-                                    },
-                                    "Remove"
-                                }
+                div { class: "space-y-3",
+                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300",
+                        "Banner Image"
+                    }
+                    if !banner.read().is_empty() {
+                        div { class: "space-y-2",
+                            img {
+                                class: "w-full h-32 rounded-lg object-cover",
+                                src: "{banner}",
+                                alt: "Banner",
+                                loading: "lazy",
                             }
-                        }
-                        if *show_picture_uploader.read() || picture.read().is_empty() {
-                            MediaUploader {
-                                accept: "image/*".to_string(),
-                                on_upload: handle_picture_uploaded,
-                                button_label: "Upload Profile Picture",
-                            }
-                        } else {
                             button {
-                                class: "p-2 bg-muted text-foreground hover:bg-accent rounded-lg text-sm transition",
-                                onclick: move |_| show_picture_uploader.set(true),
-                                "Change Picture"
+                                class: "px-3 py-1 text-sm text-red-600 hover:text-red-700 dark:text-red-400",
+                                onclick: move |_| {
+                                    banner.set(String::new());
+                                    show_banner_uploader.set(true);
+                                },
+                                "Remove"
                             }
                         }
                     }
-                    div { class: "space-y-3",
-                        label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300",
-                            "Banner Image"
+                    if *show_banner_uploader.read() || banner.read().is_empty() {
+                        MediaUploader {
+                            accept: "image/*".to_string(),
+                            on_upload: handle_banner_uploaded,
+                            button_label: "Upload Banner",
                         }
-                        if !banner.read().is_empty() {
-                            div { class: "space-y-2",
-                                img {
-                                    class: "w-full h-32 rounded-lg object-cover",
-                                    src: "{banner}",
-                                    alt: "Banner",
-                                    loading: "lazy",
-                                }
-                                button {
-                                    class: "px-3 py-1 text-sm text-red-600 hover:text-red-700 dark:text-red-400",
-                                    onclick: move |_| {
-                                        banner.set(String::new());
-                                        show_banner_uploader.set(true);
-                                    },
-                                    "Remove"
-                                }
-                            }
-                        }
-                        if *show_banner_uploader.read() || banner.read().is_empty() {
-                            MediaUploader {
-                                accept: "image/*".to_string(),
-                                on_upload: handle_banner_uploaded,
-                                button_label: "Upload Banner",
-                            }
-                        } else {
-                            button {
-                                class: "p-2 bg-muted text-foreground hover:bg-accent rounded-lg text-sm transition",
-                                onclick: move |_| show_banner_uploader.set(true),
-                                "Change Banner"
-                            }
+                    } else {
+                        button {
+                            class: "p-2 bg-muted text-foreground hover:bg-accent rounded-lg text-sm transition",
+                            onclick: move |_| show_banner_uploader.set(true),
+                            "Change Banner"
                         }
                     }
-                    div {
-                        label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
-                            "Name"
-                        }
-                        input {
-                            class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
-                            r#type: "text",
-                            placeholder: "Your name",
-                            value: "{name}",
-                            oninput: move |evt| name.set(evt.value()),
-                        }
+                }
+                div {
+                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                        "Name"
                     }
-                    div {
-                        label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
-                            "Display Name"
-                        }
-                        input {
-                            class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
-                            r#type: "text",
-                            placeholder: "Display name",
-                            value: "{display_name}",
-                            oninput: move |evt| display_name.set(evt.value()),
-                        }
+                    input {
+                        class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        r#type: "text",
+                        placeholder: "Your name",
+                        value: "{name}",
+                        oninput: move |evt| name.set(evt.value()),
                     }
-                    div {
-                        label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
-                            "About"
-                        }
-                        textarea {
-                            class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white resize-none focus:ring-2 focus:ring-blue-500 focus:border-transparent",
-                            rows: "4",
-                            placeholder: "Tell us about yourself...",
-                            value: "{about}",
-                            oninput: move |evt| about.set(evt.value()),
-                        }
+                }
+                div {
+                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                        "Display Name"
                     }
-                    div {
-                        label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
-                            "Website"
-                        }
-                        input {
-                            class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
-                            r#type: "url",
-                            placeholder: "https://example.com",
-                            value: "{website}",
-                            oninput: move |evt| website.set(evt.value()),
-                        }
+                    input {
+                        class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        r#type: "text",
+                        placeholder: "Display name",
+                        value: "{display_name}",
+                        oninput: move |evt| display_name.set(evt.value()),
                     }
-                    div {
-                        label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
-                            "NIP-05 Identifier"
-                        }
-                        input {
-                            class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
-                            r#type: "text",
-                            placeholder: "user@domain.com",
-                            value: "{nip05}",
-                            oninput: move |evt| nip05.set(evt.value()),
-                        }
+                }
+                div {
+                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                        "About"
                     }
-                    div {
-                        label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
-                            "Lightning Address"
-                        }
-                        input {
-                            class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
-                            r#type: "text",
-                            placeholder: "user@getalby.com",
-                            value: "{lud16}",
-                            oninput: move |evt| lud16.set(evt.value()),
-                        }
+                    textarea {
+                        class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white resize-none focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        rows: "4",
+                        placeholder: "Tell us about yourself...",
+                        value: "{about}",
+                        oninput: move |evt| about.set(evt.value()),
                     }
-                    div { class: "space-y-2",
-                        label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1",
-                            "Payment Addresses (NIP-A3)"
-                        }
-                        p { class: "text-xs text-gray-500 dark:text-gray-400 mb-2",
-                            "Declare payment addresses for other networks (Bitcoin, Monero, Ethereum, Cash App, …) so others can pay you directly."
-                        }
-                        for row in payto_rows.read().iter() {
-                            {
-                                let row = row.clone();
-                                let row_key = row.key;
-                                let is_custom = crate::utils::nips::nipa3::method_for(&row.payto_type).is_none();
-                                let placeholder = crate::utils::nips::nipa3::method_for(&row.payto_type)
-                                    .map(|m| m.placeholder)
-                                    .unwrap_or("Address");
-                                rsx! {
-                                    div { key: "{row_key}", class: "flex flex-wrap items-center gap-2",
-                                        select {
-                                            class: "w-36 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
-                                            aria_label: "Payment method",
-                                            onchange: {
+                }
+                div {
+                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                        "Website"
+                    }
+                    input {
+                        class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        r#type: "url",
+                        placeholder: "https://example.com",
+                        value: "{website}",
+                        oninput: move |evt| website.set(evt.value()),
+                    }
+                }
+                div {
+                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                        "NIP-05 Identifier"
+                    }
+                    input {
+                        class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        r#type: "text",
+                        placeholder: "user@domain.com",
+                        value: "{nip05}",
+                        oninput: move |evt| nip05.set(evt.value()),
+                    }
+                }
+                div {
+                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                        "Lightning Address"
+                    }
+                    input {
+                        class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                        r#type: "text",
+                        placeholder: "user@getalby.com",
+                        value: "{lud16}",
+                        oninput: move |evt| lud16.set(evt.value()),
+                    }
+                }
+                div { class: "space-y-2",
+                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1",
+                        "Payment Addresses (NIP-A3)"
+                    }
+                    p { class: "text-xs text-gray-500 dark:text-gray-400 mb-2",
+                        "Declare payment addresses for other networks (Bitcoin, Monero, Ethereum, Cash App, …) so others can pay you directly."
+                    }
+                    for row in payto_rows.read().iter() {
+                        {
+                            let row = row.clone();
+                            let row_key = row.key;
+                            let is_custom = crate::utils::nips::nipa3::method_for(&row.payto_type).is_none();
+                            let placeholder = crate::utils::nips::nipa3::method_for(&row.payto_type)
+                                .map(|m| m.placeholder)
+                                .unwrap_or("Address");
+                            rsx! {
+                                div { key: "{row_key}", class: "flex flex-wrap items-center gap-2",
+                                    select {
+                                        class: "w-36 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
+                                        aria_label: "Payment method",
+                                        onchange: {
+                                            let key = row_key;
+                                            move |evt| {
+                                                let val = evt.value();
+                                                payto_rows.with_mut(|rows| {
+                                                    if let Some(r) = rows.iter_mut().find(|r| r.key == key) {
+                                                        r.payto_type = val;
+                                                    }
+                                                });
+                                            }
+                                        },
+                                        for method in crate::utils::nips::nipa3::PAYMENT_METHODS.iter() {
+                                            option {
+                                                value: "{method.type_key}",
+                                                selected: row.payto_type == method.type_key,
+                                                "{method.label}"
+                                            }
+                                        }
+                                        option {
+                                            value: "",
+                                            selected: is_custom,
+                                            "Custom…"
+                                        }
+                                    }
+                                    if is_custom {
+                                        input {
+                                            class: "w-28 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
+                                            r#type: "text",
+                                            placeholder: "e.g. bitcoin",
+                                            value: "{row.payto_type}",
+                                            oninput: {
                                                 let key = row_key;
                                                 move |evt| {
                                                     let val = evt.value();
@@ -552,280 +591,249 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                                                     });
                                                 }
                                             },
-                                            for method in crate::utils::nips::nipa3::PAYMENT_METHODS.iter() {
-                                                option {
-                                                    value: "{method.type_key}",
-                                                    selected: row.payto_type == method.type_key,
-                                                    "{method.label}"
-                                                }
-                                            }
-                                            option {
-                                                value: "",
-                                                selected: is_custom,
-                                                "Custom…"
-                                            }
                                         }
-                                        if is_custom {
-                                            input {
-                                                class: "w-28 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
-                                                r#type: "text",
-                                                placeholder: "e.g. bitcoin",
-                                                value: "{row.payto_type}",
-                                                oninput: {
-                                                    let key = row_key;
-                                                    move |evt| {
-                                                        let val = evt.value();
-                                                        payto_rows.with_mut(|rows| {
-                                                            if let Some(r) = rows.iter_mut().find(|r| r.key == key) {
-                                                                r.payto_type = val;
-                                                            }
-                                                        });
+                                    }
+                                    input {
+                                        class: "flex-1 min-w-40 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 font-mono text-xs",
+                                        r#type: "text",
+                                        placeholder: "{placeholder}",
+                                        value: "{row.address}",
+                                        oninput: {
+                                            let key = row_key;
+                                            move |evt| {
+                                                let val = evt.value();
+                                                payto_rows.with_mut(|rows| {
+                                                    if let Some(r) = rows.iter_mut().find(|r| r.key == key) {
+                                                        r.address = val;
                                                     }
-                                                },
+                                                });
                                             }
-                                        }
-                                        input {
-                                            class: "flex-1 min-w-40 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 font-mono text-xs",
-                                            r#type: "text",
-                                            placeholder: "{placeholder}",
-                                            value: "{row.address}",
-                                            oninput: {
-                                                let key = row_key;
-                                                move |evt| {
-                                                    let val = evt.value();
-                                                    payto_rows.with_mut(|rows| {
-                                                        if let Some(r) = rows.iter_mut().find(|r| r.key == key) {
-                                                            r.address = val;
-                                                        }
-                                                    });
-                                                }
-                                            },
-                                        }
-                                        button {
-                                            class: "p-2 text-gray-400 hover:text-red-500 transition",
-                                            r#type: "button",
-                                            title: "Remove payment method",
-                                            aria_label: "Remove payment method",
-                                            onclick: {
-                                                let key = row_key;
-                                                move |_| {
-                                                    payto_rows.with_mut(|rows| {
-                                                        rows.retain(|r| r.key != key);
-                                                    });
-                                                }
-                                            },
-                                            "✕"
-                                        }
+                                        },
+                                    }
+                                    button {
+                                        class: "p-2 text-gray-400 hover:text-red-500 transition",
+                                        r#type: "button",
+                                        title: "Remove payment method",
+                                        aria_label: "Remove payment method",
+                                        onclick: {
+                                            let key = row_key;
+                                            move |_| {
+                                                payto_rows.with_mut(|rows| {
+                                                    rows.retain(|r| r.key != key);
+                                                });
+                                            }
+                                        },
+                                        "✕"
                                     }
                                 }
                             }
                         }
-                        button {
-                            class: "px-3 py-1.5 text-sm border border-dashed border-gray-300 dark:border-gray-600 text-gray-600 dark:text-gray-400 hover:border-blue-500 hover:text-blue-500 rounded-lg transition",
-                            r#type: "button",
-                            onclick: add_payto_row,
-                            "+ Add payment method"
-                        }
                     }
-                    div { class: "flex items-center justify-between",
-                        div {
-                            label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300",
-                                "Bot Account"
-                            }
-                            p { class: "text-xs text-gray-500 dark:text-gray-400",
-                                "Mark this account as a bot or automated account"
-                            }
-                        }
-                        button {
-                            class: if *is_bot.read() { "relative inline-flex h-6 w-11 items-center rounded-full bg-blue-600 transition" } else { "relative inline-flex h-6 w-11 items-center rounded-full bg-gray-300 dark:bg-gray-600 transition" },
-                            r#type: "button",
-                            onclick: move |_| {
-                                let current = *is_bot.read();
-                                is_bot.set(!current);
-                            },
-                            span { class: if *is_bot.read() { "inline-block h-4 w-4 transform rounded-full bg-white transition translate-x-6" } else { "inline-block h-4 w-4 transform rounded-full bg-white transition translate-x-1" } }
-                        }
+                    button {
+                        class: "px-3 py-1.5 text-sm border border-dashed border-gray-300 dark:border-gray-600 text-gray-600 dark:text-gray-400 hover:border-blue-500 hover:text-blue-500 rounded-lg transition",
+                        r#type: "button",
+                        onclick: add_payto_row,
+                        "+ Add payment method"
                     }
+                }
+                div { class: "flex items-center justify-between",
                     div {
-                        label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
-                            "Birthday (optional)"
-                        }
-                        div { class: "flex gap-2",
-                            select {
-                                class: "flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
-                                onchange: move |evt| {
-                                    let val = evt.value();
-                                    birthday_month.set(val.parse::<u8>().ok());
-                                },
-                                option {
-                                    value: "",
-                                    selected: birthday_month.read().is_none(),
-                                    "Month"
-                                }
-                                option {
-                                    value: "1",
-                                    selected: *birthday_month.read() == Some(1),
-                                    "January"
-                                }
-                                option {
-                                    value: "2",
-                                    selected: *birthday_month.read() == Some(2),
-                                    "February"
-                                }
-                                option {
-                                    value: "3",
-                                    selected: *birthday_month.read() == Some(3),
-                                    "March"
-                                }
-                                option {
-                                    value: "4",
-                                    selected: *birthday_month.read() == Some(4),
-                                    "April"
-                                }
-                                option {
-                                    value: "5",
-                                    selected: *birthday_month.read() == Some(5),
-                                    "May"
-                                }
-                                option {
-                                    value: "6",
-                                    selected: *birthday_month.read() == Some(6),
-                                    "June"
-                                }
-                                option {
-                                    value: "7",
-                                    selected: *birthday_month.read() == Some(7),
-                                    "July"
-                                }
-                                option {
-                                    value: "8",
-                                    selected: *birthday_month.read() == Some(8),
-                                    "August"
-                                }
-                                option {
-                                    value: "9",
-                                    selected: *birthday_month.read() == Some(9),
-                                    "September"
-                                }
-                                option {
-                                    value: "10",
-                                    selected: *birthday_month.read() == Some(10),
-                                    "October"
-                                }
-                                option {
-                                    value: "11",
-                                    selected: *birthday_month.read() == Some(11),
-                                    "November"
-                                }
-                                option {
-                                    value: "12",
-                                    selected: *birthday_month.read() == Some(12),
-                                    "December"
-                                }
-                            }
-                            select {
-                                class: "w-20 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
-                                onchange: move |evt| {
-                                    let val = evt.value();
-                                    birthday_day.set(val.parse::<u8>().ok());
-                                },
-                                option {
-                                    value: "",
-                                    selected: birthday_day.read().is_none(),
-                                    "Day"
-                                }
-                                {(1..=31).map(|d| rsx! {
-                                    option { value: "{d}", selected: *birthday_day.read() == Some(d), "{d}" }
-                                })}
-                            }
-                            select {
-                                class: "w-24 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
-                                onchange: move |evt| {
-                                    let val = evt.value();
-                                    birthday_year.set(val.parse::<u16>().ok());
-                                },
-                                option {
-                                    value: "",
-                                    selected: birthday_year.read().is_none(),
-                                    "Year"
-                                }
-                                {(1920..=2024).rev().map(|y| rsx! {
-                                    option { value: "{y}", selected: *birthday_year.read() == Some(y), "{y}" }
-                                })}
-                            }
-                        }
-                    }
-                    div { class: "space-y-3",
                         label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300",
-                            "External Identities"
+                            "Bot Account"
                         }
                         p { class: "text-xs text-gray-500 dark:text-gray-400",
-                            "Link your external accounts to verify your identity"
-                        }
-                        div {
-                            label { class: "block text-xs text-gray-600 dark:text-gray-400 mb-1",
-                                "GitHub Proof URL"
-                            }
-                            input {
-                                class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
-                                r#type: "url",
-                                placeholder: "https://gist.github.com/<user>/<gist>",
-                                value: "{github_proof}",
-                                oninput: move |evt| github_proof.set(evt.value()),
-                            }
-                        }
-                        div {
-                            label { class: "block text-xs text-gray-600 dark:text-gray-400 mb-1",
-                                "X (Twitter) Proof URL"
-                            }
-                            input {
-                                class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
-                                r#type: "url",
-                                placeholder: "https://x.com/<user>/status/<proof>",
-                                value: "{twitter_proof}",
-                                oninput: move |evt| twitter_proof.set(evt.value()),
-                            }
-                        }
-                        div {
-                            label { class: "block text-xs text-gray-600 dark:text-gray-400 mb-1",
-                                "Mastodon Proof URL"
-                            }
-                            input {
-                                class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
-                                r#type: "url",
-                                placeholder: "https://<server>/@<user>/<post>",
-                                value: "{mastodon_proof}",
-                                oninput: move |evt| mastodon_proof.set(evt.value()),
-                            }
+                            "Mark this account as a bot or automated account"
                         }
                     }
-                    if let Some(err) = error.read().as_ref() {
-                        div { class: "p-3 bg-red-100 dark:bg-red-900 text-red-800 dark:text-red-200 rounded-lg",
-                            "❌ {err}"
-                        }
+                    button {
+                        class: if *is_bot.read() { "relative inline-flex h-6 w-11 items-center rounded-full bg-blue-600 transition" } else { "relative inline-flex h-6 w-11 items-center rounded-full bg-gray-300 dark:bg-gray-600 transition" },
+                        r#type: "button",
+                        onclick: move |_| {
+                            let current = *is_bot.read();
+                            is_bot.set(!current);
+                        },
+                        span { class: if *is_bot.read() { "inline-block h-4 w-4 transform rounded-full bg-white transition translate-x-6" } else { "inline-block h-4 w-4 transform rounded-full bg-white transition translate-x-1" } }
                     }
-                    if *success.read() {
-                        div { class: "p-3 bg-green-100 dark:bg-green-900 text-green-800 dark:text-green-200 rounded-lg",
-                            "✅ Profile updated successfully!"
+                }
+                div {
+                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                        "Birthday (optional)"
+                    }
+                    div { class: "flex gap-2",
+                        select {
+                            class: "flex-1 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
+                            onchange: move |evt| {
+                                let val = evt.value();
+                                birthday_month.set(val.parse::<u8>().ok());
+                            },
+                            option {
+                                value: "",
+                                selected: birthday_month.read().is_none(),
+                                "Month"
+                            }
+                            option {
+                                value: "1",
+                                selected: *birthday_month.read() == Some(1),
+                                "January"
+                            }
+                            option {
+                                value: "2",
+                                selected: *birthday_month.read() == Some(2),
+                                "February"
+                            }
+                            option {
+                                value: "3",
+                                selected: *birthday_month.read() == Some(3),
+                                "March"
+                            }
+                            option {
+                                value: "4",
+                                selected: *birthday_month.read() == Some(4),
+                                "April"
+                            }
+                            option {
+                                value: "5",
+                                selected: *birthday_month.read() == Some(5),
+                                "May"
+                            }
+                            option {
+                                value: "6",
+                                selected: *birthday_month.read() == Some(6),
+                                "June"
+                            }
+                            option {
+                                value: "7",
+                                selected: *birthday_month.read() == Some(7),
+                                "July"
+                            }
+                            option {
+                                value: "8",
+                                selected: *birthday_month.read() == Some(8),
+                                "August"
+                            }
+                            option {
+                                value: "9",
+                                selected: *birthday_month.read() == Some(9),
+                                "September"
+                            }
+                            option {
+                                value: "10",
+                                selected: *birthday_month.read() == Some(10),
+                                "October"
+                            }
+                            option {
+                                value: "11",
+                                selected: *birthday_month.read() == Some(11),
+                                "November"
+                            }
+                            option {
+                                value: "12",
+                                selected: *birthday_month.read() == Some(12),
+                                "December"
+                            }
+                        }
+                        select {
+                            class: "w-20 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
+                            onchange: move |evt| {
+                                let val = evt.value();
+                                birthday_day.set(val.parse::<u8>().ok());
+                            },
+                            option {
+                                value: "",
+                                selected: birthday_day.read().is_none(),
+                                "Day"
+                            }
+                            {(1..=31).map(|d| rsx! {
+                                option { value: "{d}", selected: *birthday_day.read() == Some(d), "{d}" }
+                            })}
+                        }
+                        select {
+                            class: "w-24 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500",
+                            onchange: move |evt| {
+                                let val = evt.value();
+                                birthday_year.set(val.parse::<u16>().ok());
+                            },
+                            option {
+                                value: "",
+                                selected: birthday_year.read().is_none(),
+                                "Year"
+                            }
+                            {(1920..=2024).rev().map(|y| rsx! {
+                                option { value: "{y}", selected: *birthday_year.read() == Some(y), "{y}" }
+                            })}
                         }
                     }
                 }
-                div { class: "sticky bottom-0 bg-white dark:bg-gray-800 border-t border-gray-200 dark:border-gray-700 p-6 flex gap-3 justify-end",
-                    button {
-                        class: "px-6 py-2 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 rounded-lg font-medium hover:bg-gray-50 dark:hover:bg-gray-700 transition",
-                        onclick: close_modal,
-                        disabled: *saving.read(),
-                        "Cancel"
+                div { class: "space-y-3",
+                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300",
+                        "External Identities"
                     }
-                    button {
-                        class: "px-6 py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 text-white rounded-lg font-medium transition",
-                        disabled: *saving.read(),
-                        onclick: handle_save,
-                        if *saving.read() {
-                            "Saving..."
-                        } else {
-                            "Save Profile"
+                    p { class: "text-xs text-gray-500 dark:text-gray-400",
+                        "Link your external accounts to verify your identity"
+                    }
+                    div {
+                        label { class: "block text-xs text-gray-600 dark:text-gray-400 mb-1",
+                            "GitHub Proof URL"
                         }
+                        input {
+                            class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                            r#type: "url",
+                            placeholder: "https://gist.github.com/<user>/<gist>",
+                            value: "{github_proof}",
+                            oninput: move |evt| github_proof.set(evt.value()),
+                        }
+                    }
+                    div {
+                        label { class: "block text-xs text-gray-600 dark:text-gray-400 mb-1",
+                            "X (Twitter) Proof URL"
+                        }
+                        input {
+                            class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                            r#type: "url",
+                            placeholder: "https://x.com/<user>/status/<proof>",
+                            value: "{twitter_proof}",
+                            oninput: move |evt| twitter_proof.set(evt.value()),
+                        }
+                    }
+                    div {
+                        label { class: "block text-xs text-gray-600 dark:text-gray-400 mb-1",
+                            "Mastodon Proof URL"
+                        }
+                        input {
+                            class: "w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                            r#type: "url",
+                            placeholder: "https://<server>/@<user>/<post>",
+                            value: "{mastodon_proof}",
+                            oninput: move |evt| mastodon_proof.set(evt.value()),
+                        }
+                    }
+                }
+                if let Some(err) = error.read().as_ref() {
+                    div { class: "p-3 bg-red-100 dark:bg-red-900 text-red-800 dark:text-red-200 rounded-lg",
+                        "❌ {err}"
+                    }
+                }
+                if *success.read() {
+                    div { class: "p-3 bg-green-100 dark:bg-green-900 text-green-800 dark:text-green-200 rounded-lg",
+                        "✅ Profile updated successfully!"
+                    }
+                }
+            }
+            div { class: "sticky bottom-0 bg-white dark:bg-gray-800 border-t border-gray-200 dark:border-gray-700 p-6 flex gap-3 justify-end",
+                button {
+                    class: "px-6 py-2 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 rounded-lg font-medium hover:bg-gray-50 dark:hover:bg-gray-700 transition",
+                    onclick: close_modal,
+                    disabled: *saving.read(),
+                    "Cancel"
+                }
+                button {
+                    class: "px-6 py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-400 text-white rounded-lg font-medium transition",
+                    disabled: *saving.read(),
+                    onclick: handle_save,
+                    if *saving.read() {
+                        "Saving..."
+                    } else {
+                        "Save Profile"
                     }
                 }
             }

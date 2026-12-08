@@ -4,7 +4,7 @@ use crate::components::nests::{
     SpeakerQueue, StageGrid,
 };
 use crate::components::ConfirmModal;
-use crate::components::dialog::{DialogContent, DialogDescription, DialogRoot, DialogTitle};
+use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use crate::hooks::use_relay_subscription_to;
 use crate::routes::Route;
 use crate::stores::auth_store::get_pubkey;
@@ -1754,32 +1754,29 @@ async fn recycle_session(pid: &str) -> Result<(), String> {
 /// muted. Any dismissal (Decline, Escape, backdrop) is a decline.
 #[component]
 fn SpeakerInviteDialog(on_accept: EventHandler<()>, on_decline: EventHandler<()>) -> Element {
+    // Rendered only while the invitation stands.
+    let open = use_signal(|| true);
     rsx! {
-        DialogRoot {
-            open: true,
-            on_open_change: move |is_open: bool| {
-                if !is_open {
-                    on_decline.call(());
+        Modal {
+            open,
+            on_close: Some(EventHandler::new(move |_| on_decline.call(()))),
+            class: "w-full max-w-md p-6".to_string(),
+            DialogTitle { class: "text-lg font-bold", "Invited to speak" }
+            DialogDescription { class: "text-muted-foreground text-sm",
+                "The host invited you to speak in this nest. If you join the stage you start muted — nothing from your microphone is sent until you unmute yourself."
+            }
+            div { class: "mt-6 flex gap-3 justify-end",
+                button {
+                    class: "px-4 py-2 rounded-lg hover:bg-accent transition",
+                    r#type: "button",
+                    onclick: move |_| on_decline.call(()),
+                    "Decline"
                 }
-            },
-            DialogContent { class: "max-w-md",
-                DialogTitle { class: "text-lg font-bold", "Invited to speak" }
-                DialogDescription { class: "text-muted-foreground text-sm",
-                    "The host invited you to speak in this nest. If you join the stage you start muted — nothing from your microphone is sent until you unmute yourself."
-                }
-                div { class: "mt-6 flex gap-3 justify-end",
-                    button {
-                        class: "px-4 py-2 rounded-lg hover:bg-accent transition",
-                        r#type: "button",
-                        onclick: move |_| on_decline.call(()),
-                        "Decline"
-                    }
-                    button {
-                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                        r#type: "button",
-                        onclick: move |_| on_accept.call(()),
-                        "Join stage muted"
-                    }
+                button {
+                    class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                    r#type: "button",
+                    onclick: move |_| on_accept.call(()),
+                    "Join stage muted"
                 }
             }
         }

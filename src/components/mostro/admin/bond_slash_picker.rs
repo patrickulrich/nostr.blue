@@ -5,6 +5,9 @@
 //! provides a 3-way choice: no slash, slash seller, or slash buyer.
 
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 
 /// The slash decision chosen by the solver.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,6 +58,7 @@ pub struct BondSlashPickerProps {
 /// finalizing a dispute.
 #[component]
 pub fn BondSlashPicker(props: BondSlashPickerProps) -> Element {
+    let open = use_signal(|| true);
     let choice = use_signal(|| BondSlashChoice::None);
 
     if !props.show {
@@ -69,58 +73,59 @@ pub fn BondSlashPicker(props: BondSlashPickerProps) -> Element {
     };
 
     rsx! {
-        div { class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm",
-            onclick: move |_| props.on_cancel.call(()),
-            div {
-                class: "bg-card border border-border rounded-lg p-6 max-w-sm w-full mx-4 space-y-4",
-                onclick: move |e| e.stop_propagation(),
-                h3 { class: "text-lg font-semibold", "Bond Resolution" }
-                p { class: "text-sm text-muted-foreground",
-                    "Choose whether to slash the anti-abuse bonds before {action_label.to_lowercase()}ing this dispute."
+        Modal {
+            open: open,
+            size: ModalSize::Sm,
+            class: "p-6 mx-4 space-y-4".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                props.on_cancel.call(());
+            })),
+            DialogTitle { class: "text-lg font-semibold", "Bond Resolution" }
+            p { class: "text-sm text-muted-foreground",
+                "Choose whether to slash the anti-abuse bonds before {action_label.to_lowercase()}ing this dispute."
+            }
+            div { class: "space-y-2",
+                { render_slash_option(
+                    "No slash (release both bonds)",
+                    BondSlashChoice::None,
+                    choice,
+                )}
+                { render_slash_option(
+                    "Slash seller's bond",
+                    BondSlashChoice::SlashSeller,
+                    choice,
+                )}
+                { render_slash_option(
+                    "Slash buyer's bond",
+                    BondSlashChoice::SlashBuyer,
+                    choice,
+                )}
+                { render_slash_option(
+                    "Slash both bonds",
+                    BondSlashChoice::SlashBoth,
+                    choice,
+                )}
+            }
+            {render_node_share_info(*choice.read())}
+            div { class: "flex gap-2 pt-2",
+                button {
+                    class: "flex-1 px-4 py-2 border border-border rounded-lg text-sm",
+                    onclick: move |_| props.on_cancel.call(()),
+                    "Back"
                 }
-                div { class: "space-y-2",
-                    { render_slash_option(
-                        "No slash (release both bonds)",
-                        BondSlashChoice::None,
-                        choice,
-                    )}
-                    { render_slash_option(
-                        "Slash seller's bond",
-                        BondSlashChoice::SlashSeller,
-                        choice,
-                    )}
-                    { render_slash_option(
-                        "Slash buyer's bond",
-                        BondSlashChoice::SlashBuyer,
-                        choice,
-                    )}
-                    { render_slash_option(
-                        "Slash both bonds",
-                        BondSlashChoice::SlashBoth,
-                        choice,
-                    )}
-                }
-                {render_node_share_info(*choice.read())}
-                div { class: "flex gap-2 pt-2",
-                    button {
-                        class: "flex-1 px-4 py-2 border border-border rounded-lg text-sm",
-                        onclick: move |_| props.on_cancel.call(()),
-                        "Back"
-                    }
-                    button {
-                        class: "flex-1 px-4 py-2 {action_cls} rounded-lg text-sm font-medium",
-                        onclick: move |_| {
-                            let c = *choice.read();
-                            let (ss, sb) = match c {
-                                BondSlashChoice::None => (false, false),
-                                BondSlashChoice::SlashSeller => (true, false),
-                                BondSlashChoice::SlashBuyer => (false, true),
-                                BondSlashChoice::SlashBoth => (true, true),
-                            };
-                            props.on_confirm.call((ss, sb));
-                        },
-                        "{action_label}"
-                    }
+                button {
+                    class: "flex-1 px-4 py-2 {action_cls} rounded-lg text-sm font-medium",
+                    onclick: move |_| {
+                        let c = *choice.read();
+                        let (ss, sb) = match c {
+                            BondSlashChoice::None => (false, false),
+                            BondSlashChoice::SlashSeller => (true, false),
+                            BondSlashChoice::SlashBuyer => (false, true),
+                            BondSlashChoice::SlashBoth => (true, true),
+                        };
+                        props.on_confirm.call((ss, sb));
+                    },
+                    "{action_label}"
                 }
             }
         }

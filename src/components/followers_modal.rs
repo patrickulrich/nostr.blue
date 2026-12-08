@@ -3,6 +3,8 @@ use crate::stores::{auth_store, nostr_client, profiles};
 use crate::utils::format::truncate_pubkey;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FollowersTab {
@@ -49,6 +51,7 @@ fn get_picture_from_metadata(meta: &ProfileMetadata) -> Option<String> {
 
 #[component]
 pub fn FollowersModal(props: FollowersModalProps) -> Element {
+    let modal_shown = use_signal(|| true);
     let mut open = props.open;
 
     let mut active_tab = use_signal(|| props.initial_tab);
@@ -161,229 +164,229 @@ pub fn FollowersModal(props: FollowersModalProps) -> Element {
     };
 
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm",
-            onclick: move |_| open.set(false),
-            div {
-                class: "bg-card border border-border rounded-lg shadow-xl w-full max-w-lg max-h-[85vh] flex flex-col",
-                onclick: move |e: MouseEvent| e.stop_propagation(),
+        Modal {
+            open: modal_shown,
+            size: ModalSize::Lg,
+            label: "Following and followers".to_string(),
+            class: "max-h-[85vh] flex flex-col".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                open.set(false);
+            })),
+            // Header with tabs
+            div { class: "flex items-center justify-between border-b border-border px-4 pt-4",
+                div { class: "flex gap-1",
+                    button {
+                        class: if matches!(*active_tab.read(), FollowersTab::Following) {
+                            "px-4 py-2 text-sm font-semibold border-b-2 border-foreground text-foreground"
+                        } else {
+                            "px-4 py-2 text-sm font-semibold border-b-2 border-transparent text-muted-foreground hover:text-foreground transition"
+                        },
+                        onclick: move |_| {
+                            active_tab.set(FollowersTab::Following);
+                            if *following_total.read() == 0 && following_entries.read().is_empty() {
+                                error.set(None);
+                                let hex = hex_for_following_tab.clone();
+                                loading.set(true);
+                                spawn(async move {
+                                    match social_graph::fetch_social_graph(&hex, 100, 0, 0, 0).await {
+                                        Ok(response) => {
+                                            following_total.set(response.follows.count);
+                                            following_loaded.set(response.follows.pubkeys.len() as i64);
+                                            let entries = resolve_pubkeys(response.follows.pubkeys).await;
+                                            following_entries.set(entries);
+                                        }
+                                        Err(e) => {
+                                            log::error!("Failed to fetch following: {}", e);
+                                            error.set(Some("Failed to load following list.".to_string()));
+                                        }
+                                    }
+                                    loading.set(false);
+                                });
+                            }
+                        },
+                        "Following{following_count_str}"
+                    }
+                    button {
+                        class: if matches!(*active_tab.read(), FollowersTab::Followers) {
+                            "px-4 py-2 text-sm font-semibold border-b-2 border-foreground text-foreground"
+                        } else {
+                            "px-4 py-2 text-sm font-semibold border-b-2 border-transparent text-muted-foreground hover:text-foreground transition"
+                        },
+                        onclick: move |_| {
+                            active_tab.set(FollowersTab::Followers);
+                            if *followers_total.read() == 0 && followers_entries.read().is_empty() {
+                                error.set(None);
+                                let hex = hex_for_followers_tab.clone();
+                                loading.set(true);
+                                spawn(async move {
+                                    match social_graph::fetch_social_graph(&hex, 0, 0, 100, 0).await {
+                                        Ok(response) => {
+                                            followers_total.set(response.followers.count);
+                                            followers_loaded.set(response.followers.pubkeys.len() as i64);
+                                            let entries = resolve_pubkeys(response.followers.pubkeys).await;
+                                            followers_entries.set(entries);
+                                        }
+                                        Err(e) => {
+                                            log::error!("Failed to fetch followers: {}", e);
+                                            error.set(Some("Failed to load followers list.".to_string()));
+                                        }
+                                    }
+                                    loading.set(false);
+                                });
+                            }
+                        },
+                        "Followers{followers_count_str}"
+                    }
+                }
+                button {
+                    class: "p-2 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition",
+                    onclick: move |_| open.set(false),
+                    svg {
+                        class: "w-5 h-5",
+                        fill: "none",
+                        stroke: "currentColor",
+                        stroke_width: "2",
+                        view_box: "0 0 24 24",
+                        path {
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            d: "M6 18L18 6M6 6l12 12",
+                        }
+                    }
+                }
+            }
 
-                // Header with tabs
-                div { class: "flex items-center justify-between border-b border-border px-4 pt-4",
-                    div { class: "flex gap-1",
+            // User list
+            div { class: "flex-1 overflow-y-auto scrollbar-hide",
+                if let Some(err) = error.read().as_ref() {
+                    div { class: "flex flex-col items-center justify-center py-12 gap-3",
+                        p { class: "text-red-500 text-sm text-center px-4", "{err}" }
                         button {
-                            class: if matches!(*active_tab.read(), FollowersTab::Following) {
-                                "px-4 py-2 text-sm font-semibold border-b-2 border-foreground text-foreground"
-                            } else {
-                                "px-4 py-2 text-sm font-semibold border-b-2 border-transparent text-muted-foreground hover:text-foreground transition"
-                            },
+                            class: "px-4 py-2 text-sm border border-border rounded-lg hover:bg-accent transition",
                             onclick: move |_| {
-                                active_tab.set(FollowersTab::Following);
-                                if *following_total.read() == 0 && following_entries.read().is_empty() {
-                                    error.set(None);
-                                    let hex = hex_for_following_tab.clone();
-                                    loading.set(true);
-                                    spawn(async move {
-                                        match social_graph::fetch_social_graph(&hex, 100, 0, 0, 0).await {
-                                            Ok(response) => {
+                                error.set(None);
+                                let hex = hex_for_retry.clone();
+                                let tab = *active_tab.read();
+                                loading.set(true);
+                                spawn(async move {
+                                    let fetch_follows = matches!(tab, FollowersTab::Following);
+                                    let fetch_followers = matches!(tab, FollowersTab::Followers);
+                                    match social_graph::fetch_social_graph(
+                                        &hex,
+                                        if fetch_follows { 100 } else { 0 },
+                                        0,
+                                        if fetch_followers { 100 } else { 0 },
+                                        0,
+                                    )
+                                    .await
+                                    {
+                                        Ok(response) => {
+                                            if fetch_follows {
                                                 following_total.set(response.follows.count);
                                                 following_loaded.set(response.follows.pubkeys.len() as i64);
                                                 let entries = resolve_pubkeys(response.follows.pubkeys).await;
                                                 following_entries.set(entries);
                                             }
-                                            Err(e) => {
-                                                log::error!("Failed to fetch following: {}", e);
-                                                error.set(Some("Failed to load following list.".to_string()));
-                                            }
-                                        }
-                                        loading.set(false);
-                                    });
-                                }
-                            },
-                            "Following{following_count_str}"
-                        }
-                        button {
-                            class: if matches!(*active_tab.read(), FollowersTab::Followers) {
-                                "px-4 py-2 text-sm font-semibold border-b-2 border-foreground text-foreground"
-                            } else {
-                                "px-4 py-2 text-sm font-semibold border-b-2 border-transparent text-muted-foreground hover:text-foreground transition"
-                            },
-                            onclick: move |_| {
-                                active_tab.set(FollowersTab::Followers);
-                                if *followers_total.read() == 0 && followers_entries.read().is_empty() {
-                                    error.set(None);
-                                    let hex = hex_for_followers_tab.clone();
-                                    loading.set(true);
-                                    spawn(async move {
-                                        match social_graph::fetch_social_graph(&hex, 0, 0, 100, 0).await {
-                                            Ok(response) => {
+                                            if fetch_followers {
                                                 followers_total.set(response.followers.count);
                                                 followers_loaded.set(response.followers.pubkeys.len() as i64);
                                                 let entries = resolve_pubkeys(response.followers.pubkeys).await;
                                                 followers_entries.set(entries);
                                             }
-                                            Err(e) => {
-                                                log::error!("Failed to fetch followers: {}", e);
-                                                error.set(Some("Failed to load followers list.".to_string()));
-                                            }
                                         }
-                                        loading.set(false);
-                                    });
-                                }
+                                        Err(e) => {
+                                            log::error!("Retry failed: {}", e);
+                                            error.set(Some("Failed to load data. Please try again.".to_string()));
+                                        }
+                                    }
+                                    loading.set(false);
+                                });
                             },
-                            "Followers{followers_count_str}"
+                            "Retry"
                         }
                     }
-                    button {
-                        class: "p-2 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition",
-                        onclick: move |_| open.set(false),
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M6 18L18 6M6 6l12 12",
+                } else if *loading.read() && current_entries.is_empty() {
+                    div { class: "flex items-center justify-center py-12",
+                        div { class: "animate-spin w-8 h-8 border-2 border-foreground border-t-transparent rounded-full" }
+                    }
+                } else if current_entries.is_empty() && !*loading.read() {
+                    div { class: "text-center py-12",
+                        p { class: "text-muted-foreground",
+                            match *active_tab.read() {
+                                FollowersTab::Following => "Not following anyone yet",
+                                FollowersTab::Followers => "No followers yet",
                             }
                         }
                     }
-                }
+                } else {
+                    {current_entries.into_iter().map(|entry| {
+                        let pk_for_nav = entry.npub.clone();
+                        let pk_for_follow = entry.pubkey.clone();
+                        let display_name = entry.display_name.clone();
+                        let picture = entry.picture.clone();
+                        let initial = display_name.chars().next().unwrap_or('?').to_uppercase().to_string();
 
-                // User list
-                div { class: "flex-1 overflow-y-auto scrollbar-hide",
-                    if let Some(err) = error.read().as_ref() {
-                        div { class: "flex flex-col items-center justify-center py-12 gap-3",
-                            p { class: "text-red-500 text-sm text-center px-4", "{err}" }
+                        rsx! {
+                            UserRow {
+                                key: "{pk_for_follow}",
+                                pubkey: pk_for_follow,
+                                display_name: display_name,
+                                picture: picture,
+                                initial: initial,
+                                npub: pk_for_nav,
+                                hex_for_follow: entry.pubkey.clone(),
+                            }
+                        }
+                    })}
+                    if has_more {
+                        div { class: "p-4 flex justify-center",
                             button {
-                                class: "px-4 py-2 text-sm border border-border rounded-lg hover:bg-accent transition",
+                                class: "px-4 py-2 text-sm border border-border rounded-lg hover:bg-accent transition disabled:opacity-50",
+                                disabled: *loading.read(),
                                 onclick: move |_| {
                                     error.set(None);
-                                    let hex = hex_for_retry.clone();
                                     let tab = *active_tab.read();
+                                    let hex = hex_for_load_more.clone();
                                     loading.set(true);
                                     spawn(async move {
-                                        let fetch_follows = matches!(tab, FollowersTab::Following);
-                                        let fetch_followers = matches!(tab, FollowersTab::Followers);
-                                        match social_graph::fetch_social_graph(
-                                            &hex,
-                                            if fetch_follows { 100 } else { 0 },
-                                            0,
-                                            if fetch_followers { 100 } else { 0 },
-                                            0,
-                                        )
-                                        .await
-                                        {
-                                            Ok(response) => {
-                                                if fetch_follows {
-                                                    following_total.set(response.follows.count);
-                                                    following_loaded.set(response.follows.pubkeys.len() as i64);
-                                                    let entries = resolve_pubkeys(response.follows.pubkeys).await;
-                                                    following_entries.set(entries);
-                                                }
-                                                if fetch_followers {
-                                                    followers_total.set(response.followers.count);
-                                                    followers_loaded.set(response.followers.pubkeys.len() as i64);
-                                                    let entries = resolve_pubkeys(response.followers.pubkeys).await;
-                                                    followers_entries.set(entries);
+                                        match tab {
+                                            FollowersTab::Following => {
+                                                let offset = *following_loaded.read();
+                                                match social_graph::fetch_social_graph(&hex, 100, offset, 0, 0).await {
+                                                    Ok(response) => {
+                                                        let new_entries = resolve_pubkeys(response.follows.pubkeys).await;
+                                                        following_loaded.set(offset + new_entries.len() as i64);
+                                                        let mut current = following_entries.read().clone();
+                                                        current.extend(new_entries);
+                                                        following_entries.set(current);
+                                                    }
+                                                    Err(e) => {
+                                                        log::error!("Failed to load more: {}", e);
+                                                        error.set(Some("Failed to load more.".to_string()));
+                                                    }
                                                 }
                                             }
-                                            Err(e) => {
-                                                log::error!("Retry failed: {}", e);
-                                                error.set(Some("Failed to load data. Please try again.".to_string()));
+                                            FollowersTab::Followers => {
+                                                let offset = *followers_loaded.read();
+                                                match social_graph::fetch_social_graph(&hex, 0, 0, 100, offset).await {
+                                                    Ok(response) => {
+                                                        let new_entries = resolve_pubkeys(response.followers.pubkeys).await;
+                                                        followers_loaded.set(offset + new_entries.len() as i64);
+                                                        let mut current = followers_entries.read().clone();
+                                                        current.extend(new_entries);
+                                                        followers_entries.set(current);
+                                                    }
+                                                    Err(e) => {
+                                                        log::error!("Failed to load more: {}", e);
+                                                        error.set(Some("Failed to load more.".to_string()));
+                                                    }
+                                                }
                                             }
                                         }
                                         loading.set(false);
                                     });
                                 },
-                                "Retry"
-                            }
-                        }
-                    } else if *loading.read() && current_entries.is_empty() {
-                        div { class: "flex items-center justify-center py-12",
-                            div { class: "animate-spin w-8 h-8 border-2 border-foreground border-t-transparent rounded-full" }
-                        }
-                    } else if current_entries.is_empty() && !*loading.read() {
-                        div { class: "text-center py-12",
-                            p { class: "text-muted-foreground",
-                                match *active_tab.read() {
-                                    FollowersTab::Following => "Not following anyone yet",
-                                    FollowersTab::Followers => "No followers yet",
-                                }
-                            }
-                        }
-                    } else {
-                        {current_entries.into_iter().map(|entry| {
-                            let pk_for_nav = entry.npub.clone();
-                            let pk_for_follow = entry.pubkey.clone();
-                            let display_name = entry.display_name.clone();
-                            let picture = entry.picture.clone();
-                            let initial = display_name.chars().next().unwrap_or('?').to_uppercase().to_string();
-
-                            rsx! {
-                                UserRow {
-                                    key: "{pk_for_follow}",
-                                    pubkey: pk_for_follow,
-                                    display_name: display_name,
-                                    picture: picture,
-                                    initial: initial,
-                                    npub: pk_for_nav,
-                                    hex_for_follow: entry.pubkey.clone(),
-                                }
-                            }
-                        })}
-                        if has_more {
-                            div { class: "p-4 flex justify-center",
-                                button {
-                                    class: "px-4 py-2 text-sm border border-border rounded-lg hover:bg-accent transition disabled:opacity-50",
-                                    disabled: *loading.read(),
-                                    onclick: move |_| {
-                                        error.set(None);
-                                        let tab = *active_tab.read();
-                                        let hex = hex_for_load_more.clone();
-                                        loading.set(true);
-                                        spawn(async move {
-                                            match tab {
-                                                FollowersTab::Following => {
-                                                    let offset = *following_loaded.read();
-                                                    match social_graph::fetch_social_graph(&hex, 100, offset, 0, 0).await {
-                                                        Ok(response) => {
-                                                            let new_entries = resolve_pubkeys(response.follows.pubkeys).await;
-                                                            following_loaded.set(offset + new_entries.len() as i64);
-                                                            let mut current = following_entries.read().clone();
-                                                            current.extend(new_entries);
-                                                            following_entries.set(current);
-                                                        }
-                                                        Err(e) => {
-                                                            log::error!("Failed to load more: {}", e);
-                                                            error.set(Some("Failed to load more.".to_string()));
-                                                        }
-                                                    }
-                                                }
-                                                FollowersTab::Followers => {
-                                                    let offset = *followers_loaded.read();
-                                                    match social_graph::fetch_social_graph(&hex, 0, 0, 100, offset).await {
-                                                        Ok(response) => {
-                                                            let new_entries = resolve_pubkeys(response.followers.pubkeys).await;
-                                                            followers_loaded.set(offset + new_entries.len() as i64);
-                                                            let mut current = followers_entries.read().clone();
-                                                            current.extend(new_entries);
-                                                            followers_entries.set(current);
-                                                        }
-                                                        Err(e) => {
-                                                            log::error!("Failed to load more: {}", e);
-                                                            error.set(Some("Failed to load more.".to_string()));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            loading.set(false);
-                                        });
-                                    },
-                                    if *loading.read() { "Loading..." } else { "Load more" }
-                                }
+                                if *loading.read() { "Loading..." } else { "Load more" }
                             }
                         }
                     }

@@ -4,6 +4,10 @@
 use super::file_tree::split_path;
 use crate::routes::Route;
 use dioxus::prelude::*;
+use crate::components::Modal;
+use crate::components::modal::DialogTitle;
+use crate::components::modal::ModalAnchor;
+use crate::components::modal::ModalSize;
 
 /// Modal fuzzy file finder for repository file navigation
 #[component]
@@ -13,6 +17,7 @@ pub fn FuzzyFinder(
     git_ref: String,
     on_close: EventHandler<()>,
 ) -> Element {
+    let open = use_signal(|| true);
     let mut query = use_signal(String::new);
     let mut selected_index = use_signal(|| 0usize);
     let nav = use_navigator();
@@ -34,48 +39,51 @@ pub fn FuzzyFinder(
     }));
 
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-start justify-center pt-[20vh]",
-            onclick: move |_| on_close.call(()),
-            tabindex: 0,
-            onkeydown: move |evt: Event<KeyboardData>| {
-                let key = evt.key();
-                match key {
-                    Key::Escape => on_close.call(()),
-                    Key::ArrowDown => {
-                        let max = filtered.read().len().saturating_sub(1);
-                        let cur = *selected_index.read();
-                        if cur < max {
-                            selected_index.set(cur + 1);
+        Modal {
+            open: open,
+            anchor: ModalAnchor::Top,
+            size: ModalSize::Lg,
+            class: "overflow-hidden".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            // The keys are read here, where the search field has the focus.
+            div { class: "flex flex-col",
+                onkeydown: move |evt: Event<KeyboardData>| {
+                    let key = evt.key();
+                    match key {
+                        Key::ArrowDown => {
+                            let max = filtered.read().len().saturating_sub(1);
+                            let cur = *selected_index.read();
+                            if cur < max {
+                                selected_index.set(cur + 1);
+                            }
                         }
-                    }
-                    Key::ArrowUp => {
-                        let cur = *selected_index.read();
-                        if cur > 0 {
-                            selected_index.set(cur - 1);
+                        Key::ArrowUp => {
+                            let cur = *selected_index.read();
+                            if cur > 0 {
+                                selected_index.set(cur - 1);
+                            }
                         }
-                    }
-                    Key::Enter => {
-                        let items = filtered.read();
-                        let idx = *selected_index.read();
-                        if let Some(file_path) = items.get(idx) {
-                            nav.push(Route::CodeRepoBlob {
-                                naddr: naddr_nav.clone(),
-                                git_ref: git_ref_nav.clone(),
-                                path: split_path(file_path),
-                            });
-                            on_close.call(());
+                        Key::Enter => {
+                            let items = filtered.read();
+                            let idx = *selected_index.read();
+                            if let Some(file_path) = items.get(idx) {
+                                nav.push(Route::CodeRepoBlob {
+                                    naddr: naddr_nav.clone(),
+                                    git_ref: git_ref_nav.clone(),
+                                    path: split_path(file_path),
+                                });
+                                on_close.call(());
+                            }
                         }
+                        Key::Tab => {
+                            evt.prevent_default();
+                        }
+                        _ => {}
                     }
-                    Key::Tab => {
-                        evt.prevent_default();
-                    }
-                    _ => {}
-                }
-            },
-            div {
-                class: "w-full max-w-lg bg-background border border-border rounded-lg shadow-2xl overflow-hidden",
-                onclick: move |evt| evt.stop_propagation(),
+                },
+                DialogTitle { class: "sr-only", "Jump to file" }
                 input {
                     class: "w-full px-4 py-3 bg-background text-foreground border-b border-border outline-none text-sm",
                     placeholder: "Search files...",

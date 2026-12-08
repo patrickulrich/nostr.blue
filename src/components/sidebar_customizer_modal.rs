@@ -10,12 +10,16 @@ use crate::stores::sidebar_store::{
     MAX_MAIN_SIDEBAR_SLOTS, SIDEBAR_ITEMS, SIDEBAR_SLOT_COUNT,
 };
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 #[derive(Props, Clone, PartialEq)]
 pub struct SidebarCustomizerModalProps {
     pub on_close: EventHandler<()>,
 }
 #[component]
 pub fn SidebarCustomizerModal(props: SidebarCustomizerModalProps) -> Element {
+    let open = use_signal(|| true);
     let mut local_items = use_signal(|| SIDEBAR_ITEMS.read().clone());
     let mut local_slot_count = use_signal(|| *SIDEBAR_SLOT_COUNT.read());
     let mut saving = use_signal(|| false);
@@ -56,11 +60,6 @@ pub fn SidebarCustomizerModal(props: SidebarCustomizerModalProps) -> Element {
             }
         });
     };
-    let handle_backdrop_click = move |_| {
-        if !*saving.read() {
-            props.on_close.call(());
-        }
-    };
     let total_count = local_items.read().len();
     let slot_count = (*local_slot_count.read()).max(1);
     let total_pages = if slot_count > 0 {
@@ -69,207 +68,209 @@ pub fn SidebarCustomizerModal(props: SidebarCustomizerModalProps) -> Element {
         1
     };
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4",
-            onclick: handle_backdrop_click,
-            div {
-                class: "bg-card rounded-lg shadow-xl max-w-lg w-full p-6 max-h-[90vh] overflow-y-auto",
-                onclick: |e| e.stop_propagation(),
-                div { class: "flex items-center justify-between mb-4",
-                    div { class: "flex items-center gap-2",
-                        SettingsIcon { class: "w-5 h-5 text-muted-foreground" }
-                        h3 { class: "text-xl font-semibold text-foreground",
-                            "Customize Sidebar"
-                        }
+        Modal {
+            open: open,
+            size: ModalSize::Lg,
+            class: "p-6 max-h-[90vh] overflow-y-auto".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                if !*saving.read() {
+                props.on_close.call(());
+                }
+            })),
+            div { class: "flex items-center justify-between mb-4",
+                div { class: "flex items-center gap-2",
+                    SettingsIcon { class: "w-5 h-5 text-muted-foreground" }
+                    DialogTitle { class: "text-xl font-semibold text-foreground",
+                        "Customize Sidebar"
+                    }
+                }
+                button {
+                    class: "text-muted-foreground hover:text-foreground text-xl font-bold",
+                    onclick: move |_| props.on_close.call(()),
+                    disabled: *saving.read(),
+                    "×"
+                }
+            }
+            p { class: "text-sm text-muted-foreground mb-2",
+                "Drag to reorder items. Adjust how many items appear per page."
+            }
+            div { class: "flex items-center gap-3 mb-4 p-2 bg-muted rounded-lg",
+                span { class: "text-sm text-foreground", "Items per page:" }
+                div { class: "flex items-center gap-1",
+                    button {
+                        class: "w-8 h-8 flex items-center justify-center rounded bg-muted \
+                                hover:bg-accent disabled:opacity-50 transition",
+                        disabled: *local_slot_count.read() <= 1,
+                        onclick: move |_| {
+                            local_slot_count
+                                .with_mut(|c| {
+                                    if *c > 1 {
+                                        *c -= 1;
+                                    }
+                                });
+                        },
+                        "−"
+                    }
+                    span { class: "w-8 text-center font-medium text-foreground",
+                        "{slot_count}"
                     }
                     button {
-                        class: "text-muted-foreground hover:text-foreground text-xl font-bold",
-                        onclick: move |_| props.on_close.call(()),
-                        disabled: *saving.read(),
-                        "×"
-                    }
-                }
-                p { class: "text-sm text-muted-foreground mb-2",
-                    "Drag to reorder items. Adjust how many items appear per page."
-                }
-                div { class: "flex items-center gap-3 mb-4 p-2 bg-muted rounded-lg",
-                    span { class: "text-sm text-foreground", "Items per page:" }
-                    div { class: "flex items-center gap-1",
-                        button {
-                            class: "w-8 h-8 flex items-center justify-center rounded bg-muted \
-                                    hover:bg-accent disabled:opacity-50 transition",
-                            disabled: *local_slot_count.read() <= 1,
-                            onclick: move |_| {
-                                local_slot_count
-                                    .with_mut(|c| {
-                                        if *c > 1 {
-                                            *c -= 1;
-                                        }
-                                    });
-                            },
-                            "−"
-                        }
-                        span { class: "w-8 text-center font-medium text-foreground",
-                            "{slot_count}"
-                        }
-                        button {
-                            class: "w-8 h-8 flex items-center justify-center rounded bg-muted \
-                                    hover:bg-accent disabled:opacity-50 transition",
-                            disabled: *local_slot_count.read() >= MAX_MAIN_SIDEBAR_SLOTS,
-                            onclick: move |_| {
-                                local_slot_count
-                                    .with_mut(|c| {
-                                        if *c < MAX_MAIN_SIDEBAR_SLOTS {
-                                            *c += 1;
-                                        }
-                                    });
-                            },
-                            "+"
-                        }
-                    }
-                    span { class: "text-xs text-muted-foreground",
-                        "{total_count} items · {total_pages} pages"
-                    }
-                }
-                div { class: "mb-6",
-                    div { class: "flex items-center justify-between mb-2",
-                        h4 { class: "font-medium text-foreground",
-                            "Item Order"
-                        }
-                    }
-                    div {
-                        class: "flex flex-wrap gap-2 p-3 bg-muted rounded-lg min-h-[60px] transition-colors",
-                        for (index , item) in local_items.read().iter().cloned().enumerate() {
-                            if index > 0 && index % slot_count == 0 {
-                                div {
-                                    key: "sidebar-page-break-{index / slot_count}",
-                                    class: "w-full flex items-center gap-2 my-1",
-                                    div { class: "flex-1 border-t border-dashed border-border" }
-                                    span { class: "text-xs text-muted-foreground px-2",
-                                        "Page {index / slot_count + 1}"
+                        class: "w-8 h-8 flex items-center justify-center rounded bg-muted \
+                                hover:bg-accent disabled:opacity-50 transition",
+                        disabled: *local_slot_count.read() >= MAX_MAIN_SIDEBAR_SLOTS,
+                        onclick: move |_| {
+                            local_slot_count
+                                .with_mut(|c| {
+                                    if *c < MAX_MAIN_SIDEBAR_SLOTS {
+                                        *c += 1;
                                     }
-                                    div { class: "flex-1 border-t border-dashed border-border" }
+                                });
+                        },
+                        "+"
+                    }
+                }
+                span { class: "text-xs text-muted-foreground",
+                    "{total_count} items · {total_pages} pages"
+                }
+            }
+            div { class: "mb-6",
+                div { class: "flex items-center justify-between mb-2",
+                    h4 { class: "font-medium text-foreground",
+                        "Item Order"
+                    }
+                }
+                div {
+                    class: "flex flex-wrap gap-2 p-3 bg-muted rounded-lg min-h-[60px] transition-colors",
+                    for (index , item) in local_items.read().iter().cloned().enumerate() {
+                        if index > 0 && index % slot_count == 0 {
+                            div {
+                                key: "sidebar-page-break-{index / slot_count}",
+                                class: "w-full flex items-center gap-2 my-1",
+                                div { class: "flex-1 border-t border-dashed border-border" }
+                                span { class: "text-xs text-muted-foreground px-2",
+                                    "Page {index / slot_count + 1}"
                                 }
+                                div { class: "flex-1 border-t border-dashed border-border" }
                             }
-                            {
-                                let item_key = format!("sidebar-item-{item:?}");
-                                rsx! {
-                                    div {
-                                        key: "{item_key}",
-                                        id: "sidebar-item-{index}",
-                                        class: "relative",
-                                        draggable: "true",
-                                        ondragstart: move |e| {
-                                            dragging_from_index.set(Some(index));
-                                            let _ = e.data_transfer().set_data("text/plain", &format!("{}", index));
-                                        },
-                                        ondragend: move |_| {
-                                            dragging_from_index.set(None);
+                        }
+                        {
+                            let item_key = format!("sidebar-item-{item:?}");
+                            rsx! {
+                                div {
+                                    key: "{item_key}",
+                                    id: "sidebar-item-{index}",
+                                    class: "relative",
+                                    draggable: "true",
+                                    ondragstart: move |e| {
+                                        dragging_from_index.set(Some(index));
+                                        let _ = e.data_transfer().set_data("text/plain", &format!("{}", index));
+                                    },
+                                    ondragend: move |_| {
+                                        dragging_from_index.set(None);
+                                        drag_over_index.set(None);
+                                    },
+                                    ondragover: move |e| {
+                                        e.prevent_default();
+                                        drag_over_index.set(Some(index));
+                                    },
+                                    ondragleave: move |_| {
+                                        if drag_over_index() == Some(index) {
                                             drag_over_index.set(None);
-                                        },
-                                        ondragover: move |e| {
-                                            e.prevent_default();
-                                            drag_over_index.set(Some(index));
-                                        },
-                                        ondragleave: move |_| {
-                                            if drag_over_index() == Some(index) {
-                                                drag_over_index.set(None);
-                                            }
-                                        },
-                                        ondrop: move |e| {
-                                            e.prevent_default();
-                                            e.stop_propagation();
-                                            if let Some(from_idx) = *dragging_from_index.read() {
-                                                reorder_items(from_idx, index);
-                                            }
-                                            drag_over_index.set(None);
-                                            dragging_from_index.set(None);
-                                        },
-                                        ontouchstart: move |_| {
-                                            touch_dragging_index.set(Some(index));
-                                            touch_over_index.set(Some(index));
-                                            is_touch_dragging.set(true);
-                                        },
-                                        ontouchmove: move |e| {
-                                            if !*is_touch_dragging.read() {
-                                                return;
-                                            }
-                                            e.prevent_default();
-                                            #[cfg(feature = "web")]
-                                            if let Some(touch) = e.touches().first() {
-                                                let coords = touch.client_coordinates();
-                                                let x = coords.x;
-                                                let y = coords.y;
-                                                if let Some(window) = web_sys::window() {
-                                                    if let Some(document) = window.document() {
-                                                        if let Some(element) = document
-                                                            .element_from_point(x as f32, y as f32)
-                                                        {
-                                                            let mut current = Some(element);
-                                                            while let Some(el) = current {
-                                                                if let Some(id) = el.get_attribute("id") {
-                                                                    if id.starts_with("sidebar-item-") {
-                                                                        if let Ok(target_idx) = id
-                                                                            .replace("sidebar-item-", "")
-                                                                            .parse::<usize>()
-                                                                        {
-                                                                            touch_over_index.set(Some(target_idx));
-                                                                        }
-                                                                        break;
+                                        }
+                                    },
+                                    ondrop: move |e| {
+                                        e.prevent_default();
+                                        e.stop_propagation();
+                                        if let Some(from_idx) = *dragging_from_index.read() {
+                                            reorder_items(from_idx, index);
+                                        }
+                                        drag_over_index.set(None);
+                                        dragging_from_index.set(None);
+                                    },
+                                    ontouchstart: move |_| {
+                                        touch_dragging_index.set(Some(index));
+                                        touch_over_index.set(Some(index));
+                                        is_touch_dragging.set(true);
+                                    },
+                                    ontouchmove: move |e| {
+                                        if !*is_touch_dragging.read() {
+                                            return;
+                                        }
+                                        e.prevent_default();
+                                        #[cfg(feature = "web")]
+                                        if let Some(touch) = e.touches().first() {
+                                            let coords = touch.client_coordinates();
+                                            let x = coords.x;
+                                            let y = coords.y;
+                                            if let Some(window) = web_sys::window() {
+                                                if let Some(document) = window.document() {
+                                                    if let Some(element) = document
+                                                        .element_from_point(x as f32, y as f32)
+                                                    {
+                                                        let mut current = Some(element);
+                                                        while let Some(el) = current {
+                                                            if let Some(id) = el.get_attribute("id") {
+                                                                if id.starts_with("sidebar-item-") {
+                                                                    if let Ok(target_idx) = id
+                                                                        .replace("sidebar-item-", "")
+                                                                        .parse::<usize>()
+                                                                    {
+                                                                        touch_over_index.set(Some(target_idx));
                                                                     }
+                                                                    break;
                                                                 }
-                                                                current = el.parent_element();
                                                             }
+                                                            current = el.parent_element();
                                                         }
                                                     }
                                                 }
                                             }
-                                        },
-                                        ontouchend: move |_| {
-                                            if !*is_touch_dragging.read() {
-                                                return;
+                                        }
+                                    },
+                                    ontouchend: move |_| {
+                                        if !*is_touch_dragging.read() {
+                                            return;
+                                        }
+                                        if let (Some(from_idx), Some(to_idx)) = (
+                                            *touch_dragging_index.read(),
+                                            *touch_over_index.read(),
+                                        ) {
+                                            if from_idx != to_idx {
+                                                reorder_items(from_idx, to_idx);
                                             }
-                                            if let (Some(from_idx), Some(to_idx)) = (
-                                                *touch_dragging_index.read(),
-                                                *touch_over_index.read(),
-                                            ) {
-                                                if from_idx != to_idx {
-                                                    reorder_items(from_idx, to_idx);
-                                                }
-                                            }
-                                            touch_dragging_index.set(None);
-                                            touch_over_index.set(None);
-                                            is_touch_dragging.set(false);
-                                        },
-                                        ontouchcancel: move |_| {
-                                            touch_dragging_index.set(None);
-                                            touch_over_index.set(None);
-                                            is_touch_dragging.set(false);
-                                        },
-                                        div {
-                                            class: format!(
-                                                "px-3 py-2 bg-card rounded-lg cursor-move \
-                                                 transition-all flex items-center gap-2 {} {}",
-                                                if dragging_from_index() == Some(index) || touch_dragging_index() == Some(index)
-                                                {
-                                                    "opacity-50 scale-95"
-                                                } else {
-                                                    "opacity-100"
-                                                },
-                                                if (drag_over_index() == Some(index)
-                                                    && dragging_from_index() != Some(index))
-                                                    || (touch_over_index() == Some(index)
-                                                        && touch_dragging_index() != Some(index) && *is_touch_dragging.read())
-                                                {
-                                                    "ring-2 ring-primary ring-offset-2"
-                                                } else {
-                                                    ""
-                                                },
-                                            ),
-                                            {render_sidebar_icon(&item, "w-5 h-5")}
-                                            span { class: "text-sm text-foreground",
-                                                "{item.label()}"
-                                            }
+                                        }
+                                        touch_dragging_index.set(None);
+                                        touch_over_index.set(None);
+                                        is_touch_dragging.set(false);
+                                    },
+                                    ontouchcancel: move |_| {
+                                        touch_dragging_index.set(None);
+                                        touch_over_index.set(None);
+                                        is_touch_dragging.set(false);
+                                    },
+                                    div {
+                                        class: format!(
+                                            "px-3 py-2 bg-card rounded-lg cursor-move \
+                                             transition-all flex items-center gap-2 {} {}",
+                                            if dragging_from_index() == Some(index) || touch_dragging_index() == Some(index)
+                                            {
+                                                "opacity-50 scale-95"
+                                            } else {
+                                                "opacity-100"
+                                            },
+                                            if (drag_over_index() == Some(index)
+                                                && dragging_from_index() != Some(index))
+                                                || (touch_over_index() == Some(index)
+                                                    && touch_dragging_index() != Some(index) && *is_touch_dragging.read())
+                                            {
+                                                "ring-2 ring-primary ring-offset-2"
+                                            } else {
+                                                ""
+                                            },
+                                        ),
+                                        {render_sidebar_icon(&item, "w-5 h-5")}
+                                        span { class: "text-sm text-foreground",
+                                            "{item.label()}"
                                         }
                                     }
                                 }
@@ -277,41 +278,41 @@ pub fn SidebarCustomizerModal(props: SidebarCustomizerModalProps) -> Element {
                         }
                     }
                 }
-                if let Some(err) = error_msg.read().as_ref() {
-                    div { class: "bg-red-50 dark:bg-red-900/30 border border-red-200 \
-                                dark:border-red-800 rounded p-3 mb-4",
-                        p { class: "text-red-600 dark:text-red-400 text-sm", "{err}" }
-                    }
+            }
+            if let Some(err) = error_msg.read().as_ref() {
+                div { class: "bg-red-50 dark:bg-red-900/30 border border-red-200 \
+                            dark:border-red-800 rounded p-3 mb-4",
+                    p { class: "text-red-600 dark:text-red-400 text-sm", "{err}" }
                 }
-                div { class: "flex justify-between items-center pt-2 border-t \
-                            border-border",
+            }
+            div { class: "flex justify-between items-center pt-2 border-t \
+                        border-border",
+                button {
+                    class: "text-sm text-muted-foreground hover:text-foreground",
+                    onclick: move |_| {
+                        local_items.set(default_sidebar_items());
+                        local_slot_count.set(DEFAULT_MAIN_SIDEBAR_SLOTS);
+                    },
+                    disabled: *saving.read(),
+                    "Reset to defaults"
+                }
+                div { class: "flex gap-2",
                     button {
-                        class: "text-sm text-muted-foreground hover:text-foreground",
-                        onclick: move |_| {
-                            local_items.set(default_sidebar_items());
-                            local_slot_count.set(DEFAULT_MAIN_SIDEBAR_SLOTS);
-                        },
+                        class: "px-4 py-2 text-muted-foreground \
+                                hover:text-foreground",
+                        onclick: move |_| props.on_close.call(()),
                         disabled: *saving.read(),
-                        "Reset to defaults"
+                        "Cancel"
                     }
-                    div { class: "flex gap-2",
-                        button {
-                            class: "px-4 py-2 text-muted-foreground \
-                                    hover:text-foreground",
-                            onclick: move |_| props.on_close.call(()),
-                            disabled: *saving.read(),
-                            "Cancel"
-                        }
-                        button {
-                            class: "px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground \
-                                    rounded font-medium disabled:opacity-50",
-                            disabled: *saving.read() || local_items.read().is_empty(),
-                            onclick: handle_save,
-                            if *saving.read() {
-                                "Saving..."
-                            } else {
-                                "Save"
-                            }
+                    button {
+                        class: "px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground \
+                                rounded font-medium disabled:opacity-50",
+                        disabled: *saving.read() || local_items.read().is_empty(),
+                        onclick: handle_save,
+                        if *saving.read() {
+                            "Saving..."
+                        } else {
+                            "Save"
                         }
                     }
                 }

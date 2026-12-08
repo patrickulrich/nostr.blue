@@ -9,6 +9,9 @@ use wasm_bindgen::JsCast;
 #[cfg(feature = "web")]
 use web_sys::HtmlInputElement;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 #[derive(Props, Clone, PartialEq)]
 pub struct GifUploadModalProps {
     /// Signal to control modal visibility
@@ -27,6 +30,7 @@ enum UploadServer {
 const MAX_GIF_UPLOAD_BYTES: usize = 21 * 1024 * 1024;
 #[component]
 pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
+    let open = use_signal(|| true);
     let mut show = props.show;
     let mut selected_file = use_signal(|| None::<(String, Vec<u8>, String, Option<String>)>);
     let mut caption = use_signal(String::new);
@@ -278,221 +282,233 @@ pub fn GifUploadModal(props: GifUploadModalProps) -> Element {
         };
     }
     rsx! {
-        div {
-            class: "fixed inset-0 z-[70] backdrop-blur-sm flex items-center justify-center bg-black/50",
-            onclick: close_modal,
-            div {
-                class: "bg-white dark:bg-gray-800 rounded-xl shadow-2xl max-w-lg w-full mx-4",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex items-center justify-between p-4 border-b border-gray-200 dark:border-gray-700",
-                    h2 { class: "text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2",
-                        span { "🎬" }
-                        "Upload GIF"
-                    }
-                    button {
-                        class: "text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full p-1 transition",
-                        onclick: close_modal,
-                        "✕"
+        Modal {
+            open: open,
+            size: ModalSize::Lg,
+            class: "bg-white dark:bg-gray-800 rounded-xl shadow-2xl mx-4".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                if *uploading.peek() {
+                return;
+                }
+                upload_session_token.bump();
+                uploading.set(false);
+                current_upload_id.set(None);
+                show.set(false);
+                release_preview_url(&selected_file.read());
+                selected_file.set(None);
+                caption.set(String::new());
+                error.set(None);
+                success.set(false);
+                clear_file_input(&input_id.read());
+            })),
+            div { class: "flex items-center justify-between p-4 border-b border-gray-200 dark:border-gray-700",
+                DialogTitle { class: "text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2",
+                    span { "🎬" }
+                    "Upload GIF"
+                }
+                button {
+                    class: "text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full p-1 transition",
+                    onclick: close_modal,
+                    "✕"
+                }
+            }
+            div { class: "p-4 space-y-4",
+                if *success.read() {
+                    div { class: "p-4 bg-green-100 dark:bg-green-900/30 border border-green-500/30 rounded-lg text-green-700 dark:text-green-300 text-center",
+                        span { class: "text-2xl", "✓" }
+                        p { class: "font-medium mt-2", "GIF uploaded successfully!" }
+                        p { class: "text-sm opacity-75",
+                            "Your GIF is now available in the GIF picker."
+                        }
                     }
                 }
-                div { class: "p-4 space-y-4",
-                    if *success.read() {
-                        div { class: "p-4 bg-green-100 dark:bg-green-900/30 border border-green-500/30 rounded-lg text-green-700 dark:text-green-300 text-center",
-                            span { class: "text-2xl", "✓" }
-                            p { class: "font-medium mt-2", "GIF uploaded successfully!" }
-                            p { class: "text-sm opacity-75",
-                                "Your GIF is now available in the GIF picker."
-                            }
-                        }
-                    }
-                    if !*success.read() {
-                        if selected_file.read().is_none() {
-                            div { class: "flex items-center justify-center w-full",
-                                if cfg!(feature = "web") {
-                                    label { class: "flex flex-col items-center justify-center w-full h-40 border-2 border-gray-300 dark:border-gray-600 border-dashed rounded-xl cursor-pointer bg-gray-50 dark:bg-gray-700/50 hover:bg-gray-100 dark:hover:bg-gray-700 transition",
-                                        div { class: "flex flex-col items-center justify-center py-4",
-                                            span { class: "text-5xl mb-3", "🎬" }
-                                            p { class: "mb-2 text-sm text-gray-500 dark:text-gray-400",
-                                                span { class: "font-semibold", "Click to upload" }
-                                                " or drag and drop"
-                                            }
-                                            p { class: "text-xs text-gray-500 dark:text-gray-400",
-                                                "GIF files only (max 21MB)"
-                                            }
+                if !*success.read() {
+                    if selected_file.read().is_none() {
+                        div { class: "flex items-center justify-center w-full",
+                            if cfg!(feature = "web") {
+                                label { class: "flex flex-col items-center justify-center w-full h-40 border-2 border-gray-300 dark:border-gray-600 border-dashed rounded-xl cursor-pointer bg-gray-50 dark:bg-gray-700/50 hover:bg-gray-100 dark:hover:bg-gray-700 transition",
+                                    div { class: "flex flex-col items-center justify-center py-4",
+                                        span { class: "text-5xl mb-3", "🎬" }
+                                        p { class: "mb-2 text-sm text-gray-500 dark:text-gray-400",
+                                            span { class: "font-semibold", "Click to upload" }
+                                            " or drag and drop"
                                         }
-                                        input {
-                                            id: "{input_id}",
-                                            class: "hidden",
-                                            r#type: "file",
-                                            accept: "image/gif,.gif",
-                                            onchange: handle_file_select,
+                                        p { class: "text-xs text-gray-500 dark:text-gray-400",
+                                            "GIF files only (max 21MB)"
                                         }
                                     }
-                                } else {
-                                    div { class: "flex flex-col items-center justify-center w-full h-40 border-2 border-gray-300 dark:border-gray-600 border-dashed rounded-xl bg-gray-50 dark:bg-gray-700/50 text-center px-4",
-                                        span { class: "text-4xl mb-2", "📱" }
-                                        p { class: "text-sm text-gray-600 dark:text-gray-300",
-                                            "GIF upload from this modal is currently web-only."
-                                        }
-                                        p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
-                                            "Use a web build to upload GIF files."
-                                        }
+                                    input {
+                                        id: "{input_id}",
+                                        class: "hidden",
+                                        r#type: "file",
+                                        accept: "image/gif,.gif",
+                                        onchange: handle_file_select,
+                                    }
+                                }
+                            } else {
+                                div { class: "flex flex-col items-center justify-center w-full h-40 border-2 border-gray-300 dark:border-gray-600 border-dashed rounded-xl bg-gray-50 dark:bg-gray-700/50 text-center px-4",
+                                    span { class: "text-4xl mb-2", "📱" }
+                                    p { class: "text-sm text-gray-600 dark:text-gray-300",
+                                        "GIF upload from this modal is currently web-only."
+                                    }
+                                    p { class: "text-xs text-gray-500 dark:text-gray-400 mt-1",
+                                        "Use a web build to upload GIF files."
                                     }
                                 }
                             }
-                        } else {
-                            if let Some((filename, data, _, preview_url)) = selected_file.read().as_ref() {
-                                div { class: "p-4 bg-gray-50 dark:bg-gray-700/50 rounded-xl space-y-3",
-                                    div { class: "flex items-start gap-4",
-                                        div { class: "w-24 h-24 rounded-lg overflow-hidden bg-gray-200 dark:bg-gray-600 shrink-0",
-                                            if let Some(url) = preview_url {
-                                                img {
-                                                    class: "w-full h-full object-cover",
-                                                    src: "{url}",
-                                                    alt: "Preview",
-                                                }
-                                            } else {
-                                                img {
-                                                    class: "w-full h-full object-cover",
-                                                    src: format!(
-                                                        "data:image/gif;base64,{}",
-                                                        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data),
-                                                    ),
-                                                    alt: "Preview",
-                                                }
+                        }
+                    } else {
+                        if let Some((filename, data, _, preview_url)) = selected_file.read().as_ref() {
+                            div { class: "p-4 bg-gray-50 dark:bg-gray-700/50 rounded-xl space-y-3",
+                                div { class: "flex items-start gap-4",
+                                    div { class: "w-24 h-24 rounded-lg overflow-hidden bg-gray-200 dark:bg-gray-600 shrink-0",
+                                        if let Some(url) = preview_url {
+                                            img {
+                                                class: "w-full h-full object-cover",
+                                                src: "{url}",
+                                                alt: "Preview",
+                                            }
+                                        } else {
+                                            img {
+                                                class: "w-full h-full object-cover",
+                                                src: format!(
+                                                    "data:image/gif;base64,{}",
+                                                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data),
+                                                ),
+                                                alt: "Preview",
                                             }
                                         }
-                                        div { class: "flex-1 min-w-0",
-                                            p { class: "text-sm font-medium text-gray-900 dark:text-white truncate",
-                                                "{filename}"
-                                            }
-                                            p { class: "text-xs text-gray-500 dark:text-gray-400",
-                                                "{format_file_size(data.len())}"
-                                            }
-                                            button {
-                                                class: "mt-2 px-3 py-1 text-xs text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/30 rounded transition",
-                                                onclick: handle_clear,
-                                                "Remove"
-                                            }
+                                    }
+                                    div { class: "flex-1 min-w-0",
+                                        p { class: "text-sm font-medium text-gray-900 dark:text-white truncate",
+                                            "{filename}"
+                                        }
+                                        p { class: "text-xs text-gray-500 dark:text-gray-400",
+                                            "{format_file_size(data.len())}"
+                                        }
+                                        button {
+                                            class: "mt-2 px-3 py-1 text-xs text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/30 rounded transition",
+                                            onclick: handle_clear,
+                                            "Remove"
                                         }
                                     }
                                 }
                             }
                         }
-                        if cfg!(feature = "web") {
-                            div {
-                                label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
-                                    "Caption / Search Terms"
+                    }
+                    if cfg!(feature = "web") {
+                        div {
+                            label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                                "Caption / Search Terms"
+                            }
+                            input {
+                                class: "w-full px-4 py-3 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 placeholder-gray-500 dark:placeholder-gray-400 focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                                r#type: "text",
+                                placeholder: "e.g., funny cat, reaction, celebration...",
+                                value: "{caption}",
+                                disabled: *uploading.read(),
+                                oninput: move |evt| caption.set(evt.value().clone()),
+                            }
+                            p { class: "mt-1 text-xs text-gray-500 dark:text-gray-400",
+                                "This will be used for search and accessibility"
+                            }
+                        }
+                        div {
+                            label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
+                                "Upload to"
+                            }
+                            select {
+                                class: "w-full px-4 py-3 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
+                                disabled: *uploading.read(),
+                                onchange: move |evt| {
+                                    match evt.value().as_str() {
+                                        "nostr.build" => upload_server.set(UploadServer::NostrBuild),
+                                        "blossom" => upload_server.set(UploadServer::Blossom),
+                                        _ => {}
+                                    }
+                                },
+                                option {
+                                    value: "nostr.build",
+                                    selected: *upload_server.read() == UploadServer::NostrBuild,
+                                    "nostr.build (Recommended)"
                                 }
-                                input {
-                                    class: "w-full px-4 py-3 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 placeholder-gray-500 dark:placeholder-gray-400 focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
-                                    r#type: "text",
-                                    placeholder: "e.g., funny cat, reaction, celebration...",
-                                    value: "{caption}",
-                                    disabled: *uploading.read(),
-                                    oninput: move |evt| caption.set(evt.value().clone()),
-                                }
-                                p { class: "mt-1 text-xs text-gray-500 dark:text-gray-400",
-                                    "This will be used for search and accessibility"
+                                option {
+                                    value: "blossom",
+                                    selected: *upload_server.read() == UploadServer::Blossom,
+                                    "Blossom"
                                 }
                             }
+                        }
+                        if *upload_server.read() == UploadServer::Blossom {
                             div {
                                 label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
-                                    "Upload to"
+                                    "Blossom Server"
                                 }
                                 select {
                                     class: "w-full px-4 py-3 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
                                     disabled: *uploading.read(),
                                     onchange: move |evt| {
-                                        match evt.value().as_str() {
-                                            "nostr.build" => upload_server.set(UploadServer::NostrBuild),
-                                            "blossom" => upload_server.set(UploadServer::Blossom),
-                                            _ => {}
-                                        }
+                                        selected_blossom_server.set(evt.value());
                                     },
-                                    option {
-                                        value: "nostr.build",
-                                        selected: *upload_server.read() == UploadServer::NostrBuild,
-                                        "nostr.build (Recommended)"
-                                    }
-                                    option {
-                                        value: "blossom",
-                                        selected: *upload_server.read() == UploadServer::Blossom,
-                                        "Blossom"
-                                    }
-                                }
-                            }
-                            if *upload_server.read() == UploadServer::Blossom {
-                                div {
-                                    label { class: "block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2",
-                                        "Blossom Server"
-                                    }
-                                    select {
-                                        class: "w-full px-4 py-3 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-blue-500 focus:border-transparent",
-                                        disabled: *uploading.read(),
-                                        onchange: move |evt| {
-                                            selected_blossom_server.set(evt.value());
-                                        },
-                                        {
-                                            let servers = blossom_store::get_servers();
-                                            let current_server = selected_blossom_server.read().clone();
-                                            rsx! {
-                                                for server in servers.iter() {
-                                                    option { value: "{server}", selected: *server == current_server, "{display_server_url(server)}" }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if *uploading.read() {
-                                div { class: "space-y-2",
-                                    div { class: "w-full bg-gray-200 dark:bg-gray-600 rounded-full h-2",
-                                        div {
-                                            class: "bg-blue-600 h-2 rounded-full transition-all duration-300",
-                                            style: format!("width: {}%", progress.read().unwrap_or(0.0)),
-                                        }
-                                    }
-                                    p { class: "text-xs text-gray-500 dark:text-gray-400 text-center",
-                                        {
-                                            if let Some(p) = *progress.read() {
-                                                format!("Uploading... {:.0}%", p)
-                                            } else {
-                                                "Uploading...".to_string()
+                                    {
+                                        let servers = blossom_store::get_servers();
+                                        let current_server = selected_blossom_server.read().clone();
+                                        rsx! {
+                                            for server in servers.iter() {
+                                                option { value: "{server}", selected: *server == current_server, "{display_server_url(server)}" }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                        if let Some(err) = error.read().as_ref() {
-                            div { class: "p-3 bg-red-100 dark:bg-red-900/30 border border-red-500/30 rounded-lg text-red-700 dark:text-red-300 text-sm",
-                                "{err}"
+                        if *uploading.read() {
+                            div { class: "space-y-2",
+                                div { class: "w-full bg-gray-200 dark:bg-gray-600 rounded-full h-2",
+                                    div {
+                                        class: "bg-blue-600 h-2 rounded-full transition-all duration-300",
+                                        style: format!("width: {}%", progress.read().unwrap_or(0.0)),
+                                    }
+                                }
+                                p { class: "text-xs text-gray-500 dark:text-gray-400 text-center",
+                                    {
+                                        if let Some(p) = *progress.read() {
+                                            format!("Uploading... {:.0}%", p)
+                                        } else {
+                                            "Uploading...".to_string()
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                }
-                if !*success.read() {
-                    div { class: "flex justify-end gap-3 p-4 border-t border-gray-200 dark:border-gray-700",
-                        button {
-                            class: "px-4 py-2 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition",
-                            disabled: *uploading.read(),
-                            onclick: close_modal,
-                            if cfg!(feature = "web") { "Cancel" } else { "Close" }
+                    if let Some(err) = error.read().as_ref() {
+                        div { class: "p-3 bg-red-100 dark:bg-red-900/30 border border-red-500/30 rounded-lg text-red-700 dark:text-red-300 text-sm",
+                            "{err}"
                         }
-                        if cfg!(feature = "web") {
-                            button {
-                                class: "px-6 py-2 bg-gradient-to-r from-green-500 to-green-600 hover:from-green-600 hover:to-green-700 text-white rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2",
-                                disabled: *uploading.read() || selected_file.read().is_none()
-                                    || caption.read().trim().is_empty(),
-                                onclick: handle_upload,
-                                if *uploading.read() {
-                                    span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
-                                    "Uploading..."
-                                } else {
-                                    span { "⬆️" }
-                                    "Upload GIF"
-                                }
+                    }
+                }
+            }
+            if !*success.read() {
+                div { class: "flex justify-end gap-3 p-4 border-t border-gray-200 dark:border-gray-700",
+                    button {
+                        class: "px-4 py-2 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition",
+                        disabled: *uploading.read(),
+                        onclick: close_modal,
+                        if cfg!(feature = "web") { "Cancel" } else { "Close" }
+                    }
+                    if cfg!(feature = "web") {
+                        button {
+                            class: "px-6 py-2 bg-gradient-to-r from-green-500 to-green-600 hover:from-green-600 hover:to-green-700 text-white rounded-lg font-medium transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2",
+                            disabled: *uploading.read() || selected_file.read().is_none()
+                                || caption.read().trim().is_empty(),
+                            onclick: handle_upload,
+                            if *uploading.read() {
+                                span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
+                                "Uploading..."
+                            } else {
+                                span { "⬆️" }
+                                "Upload GIF"
                             }
                         }
                     }

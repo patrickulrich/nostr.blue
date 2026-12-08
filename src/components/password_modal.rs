@@ -2,7 +2,7 @@
 //!
 //! Modal for entering password to decrypt encrypted private keys or
 //! to set a password for migrating unencrypted keys.
-use crate::components::dialog::{DialogContent, DialogDescription, DialogRoot, DialogTitle};
+use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use crate::stores::auth_store::{cancel_password_prompt, restore_with_password, PASSWORD_PROMPT};
 use dioxus::prelude::*;
 /// Password entry modal for NIP-49 encrypted key decryption
@@ -13,6 +13,7 @@ pub fn PasswordModal() -> Element {
         return rsx! {};
     }
     let mut password = use_signal(String::new);
+    let open = use_signal(|| true);
     let mut confirm_password = use_signal(String::new);
     let mut show_password = use_signal(|| false);
     let is_migration = prompt_state.ncryptsec.is_none();
@@ -52,127 +53,122 @@ pub fn PasswordModal() -> Element {
         }
     };
     rsx! {
-        DialogRoot {
-            open: true,
-            on_open_change: move |open: bool| {
-                if !open {
-                    cancel_password_prompt();
+        Modal {
+            open,
+            on_close: Some(EventHandler::new(move |_| cancel_password_prompt())),
+            class: "relative w-full max-w-md p-6".to_string(),
+            button {
+                class: "absolute top-4 right-4 text-muted-foreground hover:text-foreground transition-colors",
+                onclick: handle_cancel,
+                "aria-label": "Close",
+                disabled: prompt_state.loading,
+                crate::components::icons::XIcon { class: "w-5 h-5" }
+            }
+            DialogTitle { class: "flex items-center gap-2 text-lg font-bold",
+                span { class: "text-2xl",
+                    if is_migration {
+                        "🔐"
+                    } else {
+                        "🔓"
+                    }
                 }
-            },
-            DialogContent { class: "max-w-md",
-                button {
-                    class: "absolute top-4 right-4 text-muted-foreground hover:text-foreground transition-colors",
-                    onclick: handle_cancel,
-                    "aria-label": "Close",
-                    disabled: prompt_state.loading,
-                    crate::components::icons::XIcon { class: "w-5 h-5" }
+                if is_migration {
+                    "Secure Your Private Key"
+                } else {
+                    "Unlock Your Account"
                 }
-                DialogTitle { class: "flex items-center gap-2 text-lg font-bold",
-                    span { class: "text-2xl",
-                        if is_migration {
-                            "🔐"
-                        } else {
-                            "🔓"
+            }
+            DialogDescription { class: "text-muted-foreground text-sm mt-2",
+                if is_migration {
+                    "Your private key will be encrypted with this password. You'll need it to unlock your account on this device."
+                } else {
+                    "Enter your password to decrypt your private key and access your account."
+                }
+            }
+            if let Some(err) = prompt_state.error.as_ref() {
+                div { class: "mt-4 p-3 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-lg",
+                    p { class: "text-sm text-red-800 dark:text-red-200", "{err}" }
+                }
+            }
+            div { class: "mt-6 space-y-4",
+                div {
+                    label { class: "block text-sm font-medium mb-1", "Password" }
+                    div { class: "relative",
+                        input {
+                            class: "w-full px-4 py-2 border border-border rounded-lg bg-background pr-12 focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            r#type: if *show_password.read() { "text" } else { "password" },
+                            placeholder: "Enter password",
+                            value: "{password}",
+                            oninput: move |evt| password.set(evt.value()),
+                            onkeypress: handle_key_press,
+                            disabled: prompt_state.loading,
+                            autofocus: true,
+                        }
+                        button {
+                            class: "absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors text-sm",
+                            r#type: "button",
+                            onclick: move |_| {
+                                let current = *show_password.read();
+                                show_password.set(!current);
+                            },
+                            if *show_password.read() {
+                                "🙈"
+                            } else {
+                                "👁️"
+                            }
                         }
                     }
-                    if is_migration {
-                        "Secure Your Private Key"
-                    } else {
-                        "Unlock Your Account"
-                    }
                 }
-                DialogDescription { class: "text-muted-foreground text-sm mt-2",
-                    if is_migration {
-                        "Your private key will be encrypted with this password. You'll need it to unlock your account on this device."
-                    } else {
-                        "Enter your password to decrypt your private key and access your account."
-                    }
-                }
-                if let Some(err) = prompt_state.error.as_ref() {
-                    div { class: "mt-4 p-3 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-lg",
-                        p { class: "text-sm text-red-800 dark:text-red-200", "{err}" }
-                    }
-                }
-                div { class: "mt-6 space-y-4",
+                if is_migration {
                     div {
-                        label { class: "block text-sm font-medium mb-1", "Password" }
-                        div { class: "relative",
-                            input {
-                                class: "w-full px-4 py-2 border border-border rounded-lg bg-background pr-12 focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                r#type: if *show_password.read() { "text" } else { "password" },
-                                placeholder: "Enter password",
-                                value: "{password}",
-                                oninput: move |evt| password.set(evt.value()),
-                                onkeypress: handle_key_press,
-                                disabled: prompt_state.loading,
-                                autofocus: true,
-                            }
-                            button {
-                                class: "absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors text-sm",
-                                r#type: "button",
-                                onclick: move |_| {
-                                    let current = *show_password.read();
-                                    show_password.set(!current);
-                                },
-                                if *show_password.read() {
-                                    "🙈"
-                                } else {
-                                    "👁️"
-                                }
-                            }
+                        label { class: "block text-sm font-medium mb-1", "Confirm Password" }
+                        input {
+                            class: "w-full px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            r#type: if *show_password.read() { "text" } else { "password" },
+                            placeholder: "Confirm password",
+                            value: "{confirm_password}",
+                            oninput: move |evt| confirm_password.set(evt.value()),
+                            onkeypress: handle_key_press,
+                            disabled: prompt_state.loading,
                         }
                     }
-                    if is_migration {
-                        div {
-                            label { class: "block text-sm font-medium mb-1", "Confirm Password" }
-                            input {
-                                class: "w-full px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                r#type: if *show_password.read() { "text" } else { "password" },
-                                placeholder: "Confirm password",
-                                value: "{confirm_password}",
-                                oninput: move |evt| confirm_password.set(evt.value()),
-                                onkeypress: handle_key_press,
-                                disabled: prompt_state.loading,
-                            }
+                    div { class: "text-xs space-y-1",
+                        div { class: if password.read().len() >= 8 { "text-green-600 dark:text-green-400" } else { "text-muted-foreground" },
+                            "• At least 8 characters"
                         }
-                        div { class: "text-xs space-y-1",
-                            div { class: if password.read().len() >= 8 { "text-green-600 dark:text-green-400" } else { "text-muted-foreground" },
-                                "• At least 8 characters"
-                            }
-                            div { class: if passwords_match && !password.read().is_empty() { "text-green-600 dark:text-green-400" } else { "text-muted-foreground" },
-                                "• Passwords match"
-                            }
+                        div { class: if passwords_match && !password.read().is_empty() { "text-green-600 dark:text-green-400" } else { "text-muted-foreground" },
+                            "• Passwords match"
                         }
-                        p { class: "text-xs text-amber-600 dark:text-amber-400 mt-2",
-                            "Remember this password! Without it, you cannot access your account on this device."
-                        }
+                    }
+                    p { class: "text-xs text-amber-600 dark:text-amber-400 mt-2",
+                        "Remember this password! Without it, you cannot access your account on this device."
                     }
                 }
-                div { class: "flex gap-3 mt-6",
-                    button {
-                        class: "flex-1 px-4 py-2 rounded-lg border border-border hover:bg-accent transition-colors disabled:opacity-50",
-                        onclick: handle_cancel,
-                        disabled: prompt_state.loading,
-                        "Cancel"
-                    }
-                    button {
-                        class: "flex-1 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
-                        onclick: handle_submit,
-                        disabled: !can_submit,
-                        if prompt_state.loading {
-                            span { class: "inline-flex items-center gap-2",
-                                span { class: "w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
-                                if is_migration {
-                                    "Encrypting..."
-                                } else {
-                                    "Unlocking..."
-                                }
+            }
+            div { class: "flex gap-3 mt-6",
+                button {
+                    class: "flex-1 px-4 py-2 rounded-lg border border-border hover:bg-accent transition-colors disabled:opacity-50",
+                    onclick: handle_cancel,
+                    disabled: prompt_state.loading,
+                    "Cancel"
+                }
+                button {
+                    class: "flex-1 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                    onclick: handle_submit,
+                    disabled: !can_submit,
+                    if prompt_state.loading {
+                        span { class: "inline-flex items-center gap-2",
+                            span { class: "w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                            if is_migration {
+                                "Encrypting..."
+                            } else {
+                                "Unlocking..."
                             }
-                        } else if is_migration {
-                            "Set Password"
-                        } else {
-                            "Unlock"
                         }
+                    } else if is_migration {
+                        "Set Password"
+                    } else {
+                        "Unlock"
                     }
                 }
             }

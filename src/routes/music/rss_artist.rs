@@ -1,7 +1,5 @@
 use crate::components::icons::*;
-use crate::routes::podcast::podcast_shared_states::{
-    PodcastApiAuthRequiredState, PodcastApiInitializingState,
-};
+use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::podcast_index::{self, PodcastFeed};
 use crate::stores::nostr_client;
@@ -48,10 +46,10 @@ pub fn MusicRssArtist(artist: String) -> Element {
             }
             match &*artist_data.read() {
                 Some(RssArtistState::Initializing) => rsx! {
-                    PodcastApiInitializingState { item_label: "artist" }
+                    PodcastIndexInitializingState { item_label: "artist" }
                 },
                 Some(RssArtistState::AuthRequired) => rsx! {
-                    PodcastApiAuthRequiredState { item_label: "artist" }
+                    {podcast_index_auth_required("artist", Route::MusicHome {}, "Back to Music")}
                 },
                 Some(RssArtistState::Error(e)) => rsx! {
                     div { class: "bg-muted/30 rounded-lg border border-border p-8 text-center",

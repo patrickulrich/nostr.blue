@@ -10,6 +10,7 @@ use crate::utils::nip34::{Issue, IssueStatus};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::PublicKey;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::ApiAuthRequiredState;
 
 #[derive(Clone, Copy, PartialEq)]
 enum FilterTab {
@@ -101,7 +102,13 @@ pub fn CodeGlobalIssues() -> Element {
     ));
 
     if !auth_store::AUTH_STATE.read().is_authenticated {
-        return rsx! { NotAuthenticatedState {} };
+        return rsx! {
+            ApiAuthRequiredState {
+                description: Some("Connect with your Nostr identity to view your issues.".to_string()),
+                back_to: Some(Route::CodeHome {}),
+                back_label: "Back to Code".to_string(),
+            }
+        };
     }
 
     let all_issues_for_tab = use_memo(move || -> Vec<Issue> {
@@ -325,37 +332,6 @@ pub fn CodeGlobalIssues() -> Element {
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-#[component]
-fn NotAuthenticatedState() -> Element {
-    rsx! {
-        div { class: "min-h-screen flex items-center justify-center p-4",
-            div { class: "text-center max-w-md",
-                div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                    svg {
-                        class: "w-10 h-10 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                        circle { cx: "12", cy: "7", r: "4" }
-                    }
-                }
-                h2 { class: "font-semibold text-xl mb-2", "Sign In Required" }
-                p { class: "text-muted-foreground mb-6",
-                    "Connect with your Nostr identity to view your issues."
-                }
-                Link { to: Route::CodeHome {}, class: "text-primary hover:underline", "Back to Code" }
             }
         }
     }

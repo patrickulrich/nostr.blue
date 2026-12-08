@@ -16,6 +16,9 @@ use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use futures::future::{select, Either};
 use nostr_sdk::prelude::{EventId, PublicKey, RelayUrl};
 use std::collections::HashSet;
+use crate::components::Modal;
+use crate::components::modal::DialogTitle;
+use crate::components::modal::ModalSize;
 
 /// A single recipient in the zap distribution
 #[derive(Clone, Debug)]
@@ -211,6 +214,7 @@ pub fn ZapDistribution(
     /// Close callback
     on_close: EventHandler<()>,
 ) -> Element {
+    let open = use_signal(|| true);
     let toast = consume_toast();
     let mut total_amount = use_signal(|| 1000u64);
     let mut custom_amount = use_signal(String::new);
@@ -612,10 +616,11 @@ pub fn ZapDistribution(
     let nwc_connected = nwc_store::NWC_CLIENT.read().is_some();
 
     rsx! {
-        // Backdrop
-        div {
-            class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm",
-            onclick: move |_| {
+        Modal {
+            open: open,
+            size: ModalSize::Lg,
+            class: "max-h-[80vh] overflow-y-auto".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
                 if !*is_sending.peek() {
                     timed_out_pubkeys.set(HashSet::new());
                     persisted_send_pubkeys.set(Vec::new());
@@ -624,18 +629,10 @@ pub fn ZapDistribution(
                     persisted_send_split_signature.set(Vec::new());
                     on_close.call(());
                 }
-            },
-        }
-        div {
-            class: "fixed inset-x-4 top-[10%] z-50 max-w-lg mx-auto bg-background border border-border rounded-xl shadow-xl max-h-[80vh] overflow-y-auto",
-            role: "dialog",
-            aria_modal: "true",
-            aria_labelledby: "distribute-zaps-title",
-            onclick: move |evt| evt.stop_propagation(),
-
+            })),
             // Header
             div { class: "p-4 border-b border-border flex items-center justify-between",
-                h3 { id: "distribute-zaps-title", class: "text-lg font-semibold", "Distribute Zaps" }
+                DialogTitle { class: "text-lg font-semibold", "Distribute Zaps" }
                 button {
                     class: if *is_sending.read() { "p-1 rounded-lg text-muted-foreground opacity-50" } else { "p-1 hover:bg-accent rounded-lg transition text-muted-foreground" },
                     aria_label: "Close",

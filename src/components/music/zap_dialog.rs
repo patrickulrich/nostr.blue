@@ -17,6 +17,9 @@ use nostr_sdk::prelude::{PublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 
 fn redact_url(url: &str) -> String {
     match reqwest::Url::parse(url) {
@@ -84,6 +87,7 @@ struct InvoiceResponse {
 }
 #[component]
 pub fn MusicZapDialog() -> Element {
+    let open = use_signal(|| true);
     let store = MUSIC_PLAYER.resolve();
     let show_dialog = *store.show_zap_dialog().read();
     let track = store.zap_track().cloned();
@@ -410,252 +414,250 @@ pub fn MusicZapDialog() -> Element {
     };
     rsx! {
         if show_dialog {
-            div {
-                id: "wavlake-zap-dialog",
-                class: "fixed inset-0 z-[99999] flex items-center justify-center bg-background/80 backdrop-blur-sm overflow-y-auto p-4",
-                onclick: move |_: Event<MouseData>| {
+            Modal {
+                open: open,
+                size: ModalSize::Md,
+                on_close: Some(EventHandler::new(move |_| {
                     music_player::hide_zap_dialog();
                     invoice.set(None);
                     qr_code_url.set(None);
                     error_msg.set(None);
-                },
-                div { class: "w-full max-w-md",
-                    div {
-                        class: "bg-card border border-border rounded-lg shadow-lg p-6",
-                        onclick: move |e: Event<MouseData>| e.stop_propagation(),
-                        div { class: "flex items-center justify-between mb-4",
+                })),
+                div {
+                    class: "bg-card border border-border rounded-lg shadow-lg p-6",
+                    onclick: move |e: Event<MouseData>| e.stop_propagation(),
+                    div { class: "flex items-center justify-between mb-4",
+                        div {
+                            DialogTitle { class: "text-lg font-semibold flex items-center gap-2",
+                                "Zap Artist"
+                                if is_nostr_track {
+                                    span { class: "text-xs px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-400",
+                                        "Nostr"
+                                    }
+                                } else if is_v4v_track {
+                                    span { class: "text-xs px-2 py-0.5 rounded-full bg-green-500/20 text-green-400",
+                                        "V4V"
+                                    }
+                                } else {
+                                    span { class: "text-xs px-2 py-0.5 rounded-full bg-orange-500/20 text-orange-400",
+                                        "Wavlake"
+                                    }
+                                }
+                            }
+                            p { class: "text-sm text-muted-foreground",
+                                "{track.title} by {track.artist}"
+                            }
+                        }
+                        button {
+                            class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent transition-colors",
+                            onclick: move |e: Event<MouseData>| {
+                                e.stop_propagation();
+                                music_player::hide_zap_dialog();
+                            },
+                            "✕"
+                        }
+                    }
+                    if let Some(error) = error_msg.read().as_ref() {
+                        div { class: "mb-4 p-3 bg-destructive/10 text-destructive rounded-md text-sm",
+                            "{error}"
+                        }
+                    }
+                    if invoice.read().is_none() {
+                        div { class: "space-y-4",
                             div {
-                                h3 { class: "text-lg font-semibold flex items-center gap-2",
-                                    "Zap Artist"
-                                    if is_nostr_track {
-                                        span { class: "text-xs px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-400",
-                                            "Nostr"
-                                        }
-                                    } else if is_v4v_track {
-                                        span { class: "text-xs px-2 py-0.5 rounded-full bg-green-500/20 text-green-400",
-                                            "V4V"
-                                        }
-                                    } else {
-                                        span { class: "text-xs px-2 py-0.5 rounded-full bg-orange-500/20 text-orange-400",
-                                            "Wavlake"
+                                p { class: "text-sm font-medium mb-2", "Select Amount (sats)" }
+                                div { class: "flex flex-wrap gap-2",
+                                    for preset in preset_amounts.iter() {
+                                        {
+                                            let is_selected = *amount.read() == *preset;
+                                            let preset_val = *preset;
+                                            rsx! {
+                                                button {
+                                                    key: "{preset}",
+                                                    class: if is_selected { "px-4 py-2 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 transition-colors" } else { "px-4 py-2 rounded-md bg-muted hover:bg-muted/80 transition-colors" },
+                                                    onclick: move |e: Event<MouseData>| {
+                                                        e.stop_propagation();
+                                                        amount.set(preset_val);
+                                                    },
+                                                    "{preset}"
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                                p { class: "text-sm text-muted-foreground",
-                                    "{track.title} by {track.artist}"
+                            }
+                            div {
+                                label { class: "text-sm font-medium", "Custom Amount" }
+                                input {
+                                    r#type: "number",
+                                    value: "{amount}",
+                                    class: "w-full mt-1 px-3 py-2 border border-border rounded-md bg-background",
+                                    oninput: move |evt| {
+                                        if let Ok(val) = evt.value().parse::<u64>() {
+                                            amount.set(val);
+                                        }
+                                    },
+                                }
+                            }
+                            if is_nostr_track {
+                                div {
+                                    label { class: "text-sm font-medium", "Visibility" }
+                                    div { class: "grid grid-cols-3 gap-2 mt-1",
+                                        for (mode, mode_label) in [
+                                            (ZapVisibility::Public, "Public"),
+                                            (ZapVisibility::Anonymous, "Anonymous"),
+                                            (ZapVisibility::Private, "Private"),
+                                        ] {
+                                            button {
+                                                class: if *zap_visibility.read() == mode {
+                                                    "px-3 py-1.5 rounded bg-primary text-primary-foreground text-sm font-medium"
+                                                } else {
+                                                    "px-3 py-1.5 rounded bg-secondary text-secondary-foreground hover:bg-secondary/80 text-sm"
+                                                },
+                                                onclick: move |_| zap_visibility.set(mode),
+                                                "{mode_label}"
+                                            }
+                                        }
+                                    }
+                                    p { class: "text-xs text-muted-foreground mt-1",
+                                        if *zap_visibility.read() == ZapVisibility::Private {
+                                            "Only the artist can see your identity and message"
+                                        } else if *zap_visibility.read() == ZapVisibility::Anonymous {
+                                            "Your identity is hidden from everyone"
+                                        } else {
+                                            "Everyone can see your identity and message"
+                                        }
+                                    }
+                                }
+                            }
+                            div {
+                                label { class: "text-sm font-medium", "Comment (optional)" }
+                                textarea {
+                                    value: "{comment}",
+                                    placeholder: "Great track!",
+                                    class: "w-full mt-1 px-3 py-2 border border-border rounded-md bg-background",
+                                    rows: "3",
+                                    oninput: move |evt| comment.set(evt.value()),
                                 }
                             }
                             button {
-                                class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent transition-colors",
-                                onclick: move |e: Event<MouseData>| {
-                                    e.stop_propagation();
-                                    music_player::hide_zap_dialog();
-                                },
-                                "✕"
+                                class: "w-full py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 transition-colors disabled:opacity-50",
+                                disabled: *is_generating.read(),
+                                onclick: generate_invoice,
+                                if *is_generating.read() {
+                                    if is_v4v_track && nwc_store::is_connected() {
+                                        "Sending Boost..."
+                                    } else {
+                                        "Generating Invoice..."
+                                    }
+                                } else if is_v4v_track && nwc_store::is_connected() {
+                                    "Boost {amount} sats"
+                                } else {
+                                    "Generate Invoice for {amount} sats"
+                                }
                             }
-                        }
-                        if let Some(error) = error_msg.read().as_ref() {
-                            div { class: "mb-4 p-3 bg-destructive/10 text-destructive rounded-md text-sm",
-                                "{error}"
-                            }
-                        }
-                        if invoice.read().is_none() {
-                            div { class: "space-y-4",
-                                div {
-                                    p { class: "text-sm font-medium mb-2", "Select Amount (sats)" }
-                                    div { class: "flex flex-wrap gap-2",
-                                        for preset in preset_amounts.iter() {
-                                            {
-                                                let is_selected = *amount.read() == *preset;
-                                                let preset_val = *preset;
-                                                rsx! {
-                                                    button {
-                                                        key: "{preset}",
-                                                        class: if is_selected { "px-4 py-2 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 transition-colors" } else { "px-4 py-2 rounded-md bg-muted hover:bg-muted/80 transition-colors" },
-                                                        onclick: move |e: Event<MouseData>| {
-                                                            e.stop_propagation();
-                                                            amount.set(preset_val);
+                            if !v4v_splits.read().is_empty() {
+                                div { class: "mt-3 space-y-2",
+                                    div { class: "text-xs font-medium text-muted-foreground uppercase tracking-wide",
+                                        "Payment Status"
+                                    }
+                                    for (idx , split) in v4v_splits.read().iter().enumerate() {
+                                        {
+                                            let status = v4v_statuses.read().get(idx).cloned().unwrap_or(RecipientPaymentStatus::Pending);
+                                            let name = split.recipient.name.clone().unwrap_or_else(|| split.recipient.address.clone());
+                                            let sats = split.amount_sats;
+                                            let pct = split.percentage;
+                                            rsx! {
+                                                div {
+                                                    key: "{idx}",
+                                                    class: "flex items-center gap-2 p-2 rounded-lg bg-muted/50 text-sm",
+                                                    match &status {
+                                                        RecipientPaymentStatus::Pending => rsx! {
+                                                            span { class: "w-4 h-4 text-muted-foreground", "○" }
                                                         },
-                                                        "{preset}"
+                                                        RecipientPaymentStatus::Paying => rsx! {
+                                                            span { class: "w-4 h-4 text-amber-500 animate-spin", "⟳" }
+                                                        },
+                                                        RecipientPaymentStatus::Success => rsx! {
+                                                            span { class: "w-4 h-4 text-green-500", "✓" }
+                                                        },
+                                                        RecipientPaymentStatus::Failed(_) => rsx! {
+                                                            span { class: "w-4 h-4 text-red-500", "✗" }
+                                                        },
+                                                        RecipientPaymentStatus::Skipped(_) => rsx! {
+                                                            span { class: "w-4 h-4 text-muted-foreground", "—" }
+                                                        },
+                                                    }
+                                                    div { class: "flex-1 min-w-0 truncate", "{name}" }
+                                                    span { class: "text-xs text-muted-foreground",
+                                                        "{sats} sats ({pct}%)"
                                                     }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                                div {
-                                    label { class: "text-sm font-medium", "Custom Amount" }
-                                    input {
-                                        r#type: "number",
-                                        value: "{amount}",
-                                        class: "w-full mt-1 px-3 py-2 border border-border rounded-md bg-background",
-                                        oninput: move |evt| {
-                                            if let Ok(val) = evt.value().parse::<u64>() {
-                                                amount.set(val);
-                                            }
-                                        },
+                            }
+                        }
+                    } else {
+                        div { class: "space-y-4",
+                            if let Some(qr_url) = qr_code_url.read().as_ref() {
+                                div { class: "flex justify-center",
+                                    img {
+                                        src: "{qr_url}",
+                                        alt: "Invoice QR Code",
+                                        class: "w-64 h-64",
+                                        loading: "lazy",
                                     }
                                 }
-                                if is_nostr_track {
-                                    div {
-                                        label { class: "text-sm font-medium", "Visibility" }
-                                        div { class: "grid grid-cols-3 gap-2 mt-1",
-                                            for (mode, mode_label) in [
-                                                (ZapVisibility::Public, "Public"),
-                                                (ZapVisibility::Anonymous, "Anonymous"),
-                                                (ZapVisibility::Private, "Private"),
-                                            ] {
-                                                button {
-                                                    class: if *zap_visibility.read() == mode {
-                                                        "px-3 py-1.5 rounded bg-primary text-primary-foreground text-sm font-medium"
-                                                    } else {
-                                                        "px-3 py-1.5 rounded bg-secondary text-secondary-foreground hover:bg-secondary/80 text-sm"
-                                                    },
-                                                    onclick: move |_| zap_visibility.set(mode),
-                                                    "{mode_label}"
+                            }
+                            div {
+                                label { class: "text-sm font-medium", "Lightning Invoice" }
+                                div { class: "mt-1 p-3 bg-muted rounded-md break-all text-xs font-mono",
+                                    "{invoice.read().as_ref().unwrap()}"
+                                }
+                            }
+                            div { class: "space-y-2",
+                                if cfg!(feature = "web") {
+                                    button {
+                                        class: "w-full py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 transition-colors",
+                                        onclick: pay_with_webln,
+                                        "⚡ Pay with WebLN"
+                                    }
+                                    button {
+                                        class: "w-full py-2 bg-secondary text-secondary-foreground rounded-md hover:bg-secondary/80 transition-colors",
+                                        onclick: {
+                                            let inv = invoice.read().clone();
+                                            move |e: Event<MouseData>| {
+                                                e.stop_propagation();
+                                                if let Some(invoice_str) = inv.as_ref() {
+                                                    let url = format!("lightning:{}", invoice_str);
+                                                    #[cfg(feature = "web")]
+                                                    {
+                                                        let _ = web_sys::window()
+                                                            .and_then(|w| w.open_with_url_and_target(&url, "_blank").ok());
+                                                    }
+                                                    #[cfg(not(feature = "web"))]
+                                                    let _ = url;
                                                 }
                                             }
-                                        }
-                                        p { class: "text-xs text-muted-foreground mt-1",
-                                            if *zap_visibility.read() == ZapVisibility::Private {
-                                                "Only the artist can see your identity and message"
-                                            } else if *zap_visibility.read() == ZapVisibility::Anonymous {
-                                                "Your identity is hidden from everyone"
-                                            } else {
-                                                "Everyone can see your identity and message"
-                                            }
-                                        }
+                                        },
+                                        "Open in Wallet"
                                     }
-                                }
-                                div {
-                                    label { class: "text-sm font-medium", "Comment (optional)" }
-                                    textarea {
-                                        value: "{comment}",
-                                        placeholder: "Great track!",
-                                        class: "w-full mt-1 px-3 py-2 border border-border rounded-md bg-background",
-                                        rows: "3",
-                                        oninput: move |evt| comment.set(evt.value()),
+                                } else {
+                                    p {
+                                        class: "text-sm text-muted-foreground text-center py-2",
+                                        "Copy the invoice above to pay with your Lightning wallet."
                                     }
                                 }
                                 button {
-                                    class: "w-full py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 transition-colors disabled:opacity-50",
-                                    disabled: *is_generating.read(),
-                                    onclick: generate_invoice,
-                                    if *is_generating.read() {
-                                        if is_v4v_track && nwc_store::is_connected() {
-                                            "Sending Boost..."
-                                        } else {
-                                            "Generating Invoice..."
-                                        }
-                                    } else if is_v4v_track && nwc_store::is_connected() {
-                                        "Boost {amount} sats"
-                                    } else {
-                                        "Generate Invoice for {amount} sats"
-                                    }
-                                }
-                                if !v4v_splits.read().is_empty() {
-                                    div { class: "mt-3 space-y-2",
-                                        div { class: "text-xs font-medium text-muted-foreground uppercase tracking-wide",
-                                            "Payment Status"
-                                        }
-                                        for (idx , split) in v4v_splits.read().iter().enumerate() {
-                                            {
-                                                let status = v4v_statuses.read().get(idx).cloned().unwrap_or(RecipientPaymentStatus::Pending);
-                                                let name = split.recipient.name.clone().unwrap_or_else(|| split.recipient.address.clone());
-                                                let sats = split.amount_sats;
-                                                let pct = split.percentage;
-                                                rsx! {
-                                                    div {
-                                                        key: "{idx}",
-                                                        class: "flex items-center gap-2 p-2 rounded-lg bg-muted/50 text-sm",
-                                                        match &status {
-                                                            RecipientPaymentStatus::Pending => rsx! {
-                                                                span { class: "w-4 h-4 text-muted-foreground", "○" }
-                                                            },
-                                                            RecipientPaymentStatus::Paying => rsx! {
-                                                                span { class: "w-4 h-4 text-amber-500 animate-spin", "⟳" }
-                                                            },
-                                                            RecipientPaymentStatus::Success => rsx! {
-                                                                span { class: "w-4 h-4 text-green-500", "✓" }
-                                                            },
-                                                            RecipientPaymentStatus::Failed(_) => rsx! {
-                                                                span { class: "w-4 h-4 text-red-500", "✗" }
-                                                            },
-                                                            RecipientPaymentStatus::Skipped(_) => rsx! {
-                                                                span { class: "w-4 h-4 text-muted-foreground", "—" }
-                                                            },
-                                                        }
-                                                        div { class: "flex-1 min-w-0 truncate", "{name}" }
-                                                        span { class: "text-xs text-muted-foreground",
-                                                            "{sats} sats ({pct}%)"
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            div { class: "space-y-4",
-                                if let Some(qr_url) = qr_code_url.read().as_ref() {
-                                    div { class: "flex justify-center",
-                                        img {
-                                            src: "{qr_url}",
-                                            alt: "Invoice QR Code",
-                                            class: "w-64 h-64",
-                                            loading: "lazy",
-                                        }
-                                    }
-                                }
-                                div {
-                                    label { class: "text-sm font-medium", "Lightning Invoice" }
-                                    div { class: "mt-1 p-3 bg-muted rounded-md break-all text-xs font-mono",
-                                        "{invoice.read().as_ref().unwrap()}"
-                                    }
-                                }
-                                div { class: "space-y-2",
-                                    if cfg!(feature = "web") {
-                                        button {
-                                            class: "w-full py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 transition-colors",
-                                            onclick: pay_with_webln,
-                                            "⚡ Pay with WebLN"
-                                        }
-                                        button {
-                                            class: "w-full py-2 bg-secondary text-secondary-foreground rounded-md hover:bg-secondary/80 transition-colors",
-                                            onclick: {
-                                                let inv = invoice.read().clone();
-                                                move |e: Event<MouseData>| {
-                                                    e.stop_propagation();
-                                                    if let Some(invoice_str) = inv.as_ref() {
-                                                        let url = format!("lightning:{}", invoice_str);
-                                                        #[cfg(feature = "web")]
-                                                        {
-                                                            let _ = web_sys::window()
-                                                                .and_then(|w| w.open_with_url_and_target(&url, "_blank").ok());
-                                                        }
-                                                        #[cfg(not(feature = "web"))]
-                                                        let _ = url;
-                                                    }
-                                                }
-                                            },
-                                            "Open in Wallet"
-                                        }
-                                    } else {
-                                        p {
-                                            class: "text-sm text-muted-foreground text-center py-2",
-                                            "Copy the invoice above to pay with your Lightning wallet."
-                                        }
-                                    }
-                                    button {
-                                        class: "w-full py-2 bg-muted text-foreground rounded-md hover:bg-muted/80 transition-colors",
-                                        onclick: move |e: Event<MouseData>| {
-                                            e.stop_propagation();
-                                            invoice.set(None);
-                                            qr_code_url.set(None);
-                                        },
-                                        "← Back"
-                                    }
+                                    class: "w-full py-2 bg-muted text-foreground rounded-md hover:bg-muted/80 transition-colors",
+                                    onclick: move |e: Event<MouseData>| {
+                                        e.stop_propagation();
+                                        invoice.set(None);
+                                        qr_code_url.set(None);
+                                    },
+                                    "← Back"
                                 }
                             }
                         }

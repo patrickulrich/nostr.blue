@@ -15,6 +15,8 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::{Tag};
 use nostr_sdk::prelude::{PublicKey, RelayUrl};
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::ApiAuthRequiredState;
+use crate::components::ConfirmModal;
 /// Repository settings page component
 #[component]
 pub fn CodeRepoSettings(naddr: String) -> Element {
@@ -109,7 +111,11 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
     };
     if !auth.is_authenticated {
         return rsx! {
-            NotAuthenticatedState { naddr: naddr.clone() }
+ApiAuthRequiredState {
+                description: Some("Connect with your Nostr identity to manage repository settings.".to_string()),
+                back_to: Some(Route::AddressViewer { address: naddr.clone() }),
+                back_label: "Back to Repository".to_string(),
+            }
         };
     }
     if !is_owner && matches!(repo_result.read().as_ref(), Some(Ok(_))) {
@@ -1087,68 +1093,17 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                 }
             }
             if *show_delete_confirm.read() {
-                DeleteConfirmModal {
-                    repo_name: repo_name.read().clone(),
+                ConfirmModal {
+                    title: "Remove Repository?".to_string(),
+                    message: format!(
+                        "Remove \"{}\" from your list? The repository will remain on the Nostr network.",
+                        repo_name.read()
+                    ),
+                    confirm_text: Some("Remove".to_string()),
                     on_cancel: move |_| show_delete_confirm.set(false),
                     on_confirm: move |_| {
                         let _ = nav.push(Route::CodeRepositories {});
                     },
-                }
-            }
-        }
-    }
-}
-#[component]
-fn DeleteConfirmModal(
-    repo_name: String,
-    on_cancel: EventHandler<MouseEvent>,
-    on_confirm: EventHandler<MouseEvent>,
-) -> Element {
-    rsx! {
-        div {
-            class: "fixed inset-0 z-40 bg-black/50 backdrop-blur-sm",
-            onclick: move |e| on_cancel.call(e),
-        }
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center",
-            onclick: move |e| on_cancel.call(e),
-            div {
-                class: "bg-background border border-border rounded-lg p-6 max-w-md w-full mx-4 shadow-xl",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "w-12 h-12 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                    svg {
-                        class: "w-6 h-6 text-destructive",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M3 6h18" }
-                        path { d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" }
-                        path { d: "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }
-                    }
-                }
-                h3 { class: "text-lg font-semibold text-center mb-2", "Remove Repository?" }
-                p { class: "text-sm text-muted-foreground text-center mb-6",
-                    "Remove \""
-                    span { class: "font-medium text-foreground", "{repo_name}" }
-                    "\" from your list? The repository will remain on the Nostr network."
-                }
-                div { class: "flex gap-3",
-                    button {
-                        class: "flex-1 py-2 border border-border rounded-lg font-medium hover:bg-muted transition",
-                        onclick: move |e| on_cancel.call(e),
-                        "Cancel"
-                    }
-                    button {
-                        class: "flex-1 py-2 bg-destructive text-destructive-foreground rounded-lg font-medium hover:opacity-90 transition",
-                        onclick: move |e| on_confirm.call(e),
-                        "Remove"
-                    }
                 }
             }
         }
@@ -1163,40 +1118,6 @@ fn LoadingSkeleton() -> Element {
             div { class: "h-10 bg-muted rounded" }
             div { class: "h-24 bg-muted rounded" }
             div { class: "h-10 bg-muted rounded" }
-        }
-    }
-}
-#[component]
-fn NotAuthenticatedState(naddr: String) -> Element {
-    rsx! {
-        div { class: "min-h-screen flex items-center justify-center p-4",
-            div { class: "text-center max-w-md",
-                div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                    svg {
-                        class: "w-10 h-10 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                        circle { cx: "12", cy: "7", r: "4" }
-                    }
-                }
-                h2 { class: "font-semibold text-xl mb-2", "Sign In Required" }
-                p { class: "text-muted-foreground mb-6",
-                    "Connect with your Nostr identity to manage repository settings."
-                }
-                Link {
-                    to: Route::AddressViewer { address: naddr },
-                    class: "text-primary hover:underline",
-                    "Back to Repository"
-                }
-            }
         }
     }
 }

@@ -2,8 +2,12 @@ use crate::stores::cashu;
 use crate::stores::cashu::ConsolidationResult;
 use crate::utils::shorten_url;
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 #[component]
 pub fn CashuOptimizeModal(on_close: EventHandler<()>) -> Element {
+    let open = use_signal(|| true);
     let mut is_optimizing = use_signal(|| false);
     let mut results = use_signal(Vec::<(String, ConsolidationResult)>::new);
     let mut error_message = use_signal(|| Option::<String>::None);
@@ -43,139 +47,136 @@ pub fn CashuOptimizeModal(on_close: EventHandler<()>) -> Element {
     let total_after: usize = results.read().iter().map(|(_, r)| r.proofs_after).sum();
     let total_fees: u64 = results.read().iter().map(|(_, r)| r.fee_paid).sum();
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-            onclick: move |_| {
+        Modal {
+            open: open,
+            size: ModalSize::Md,
+            on_close: Some(EventHandler::new(move |_| {
                 if !*is_optimizing.read() {
-                    on_close.call(());
+                on_close.call(());
                 }
-            },
-            div {
-                class: "bg-card border border-border rounded-lg max-w-md w-full shadow-xl",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                    h3 { class: "text-xl font-bold flex items-center gap-2",
-                        span { "✨" }
-                        "Optimize Wallet"
-                    }
-                    if !*is_optimizing.read() {
-                        button {
-                            class: "text-2xl text-muted-foreground hover:text-foreground transition",
-                            onclick: move |_| on_close.call(()),
-                            "×"
-                        }
+            })),
+            div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
+                DialogTitle { class: "text-xl font-bold flex items-center gap-2",
+                    span { "✨" }
+                    "Optimize Wallet"
+                }
+                if !*is_optimizing.read() {
+                    button {
+                        class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                        onclick: move |_| on_close.call(()),
+                        "×"
                     }
                 }
-                div { class: "p-6 space-y-4",
-                    if let Some(msg) = error_message.read().as_ref() {
-                        div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
-                            div { class: "flex items-start gap-3",
-                                div { class: "text-2xl", "!" }
-                                p { class: "text-sm text-red-800 dark:text-red-200",
-                                    "{msg}"
-                                }
+            }
+            div { class: "p-6 space-y-4",
+                if let Some(msg) = error_message.read().as_ref() {
+                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
+                        div { class: "flex items-start gap-3",
+                            div { class: "text-2xl", "!" }
+                            p { class: "text-sm text-red-800 dark:text-red-200",
+                                "{msg}"
                             }
                         }
                     }
-                    if *is_complete.read() && !results.read().is_empty() {
-                        div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
-                            div { class: "flex items-start gap-3",
-                                div { class: "text-2xl", "✨" }
-                                div {
-                                    p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
-                                        "Optimization complete!"
-                                    }
+                }
+                if *is_complete.read() && !results.read().is_empty() {
+                    div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
+                        div { class: "flex items-start gap-3",
+                            div { class: "text-2xl", "✨" }
+                            div {
+                                p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
+                                    "Optimization complete!"
+                                }
+                                p { class: "text-xs text-green-700 dark:text-green-300 mt-1",
+                                    "Consolidated {total_before} proofs to {total_after} proofs"
+                                }
+                                if total_fees > 0 {
                                     p { class: "text-xs text-green-700 dark:text-green-300 mt-1",
-                                        "Consolidated {total_before} proofs to {total_after} proofs"
-                                    }
-                                    if total_fees > 0 {
-                                        p { class: "text-xs text-green-700 dark:text-green-300 mt-1",
-                                            "Fee paid: {total_fees} sats"
-                                        }
+                                        "Fee paid: {total_fees} sats"
                                     }
                                 }
                             }
                         }
-                        div { class: "space-y-2",
-                            for (mint , result) in results.read().iter() {
+                    }
+                    div { class: "space-y-2",
+                        for (mint , result) in results.read().iter() {
+                            div {
+                                key: "{mint}",
+                                class: "flex flex-col py-2 border-b border-border last:border-0",
+                                div { class: "flex justify-between items-center text-sm",
+                                    span { class: "text-muted-foreground truncate max-w-[200px]",
+                                        "{shorten_url(mint, 30)}"
+                                    }
+                                    span { class: "font-mono",
+                                        "{result.proofs_before} → {result.proofs_after}"
+                                    }
+                                }
+                                if result.fee_paid > 0 {
+                                    div { class: "text-xs text-muted-foreground mt-1",
+                                        "Fee: {result.fee_paid} sats"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !*is_complete.read() {
+                    div { class: "bg-accent/50 rounded-lg p-4 space-y-2",
+                        h4 { class: "text-sm font-semibold mb-3", "Current Proof Distribution" }
+                        div { class: "space-y-2 text-sm",
+                            for (mint , count) in mint_proof_counts().iter() {
                                 div {
                                     key: "{mint}",
-                                    class: "flex flex-col py-2 border-b border-border last:border-0",
-                                    div { class: "flex justify-between items-center text-sm",
-                                        span { class: "text-muted-foreground truncate max-w-[200px]",
-                                            "{shorten_url(mint, 30)}"
-                                        }
-                                        span { class: "font-mono",
-                                            "{result.proofs_before} → {result.proofs_after}"
-                                        }
+                                    class: "flex justify-between",
+                                    span { class: "text-muted-foreground truncate max-w-[200px]",
+                                        "{shorten_url(mint, 30)}"
                                     }
-                                    if result.fee_paid > 0 {
-                                        div { class: "text-xs text-muted-foreground mt-1",
-                                            "Fee: {result.fee_paid} sats"
-                                        }
+                                    span { class: if *count > 8 { "font-mono text-orange-500" } else { "font-mono text-green-500" },
+                                        "{count} proofs"
                                     }
                                 }
+                            }
+                            div { class: "flex justify-between border-t border-border pt-2 mt-2",
+                                span { class: "font-semibold", "Total" }
+                                span { class: "font-mono font-semibold", "{total_proofs} proofs" }
                             }
                         }
                     }
-                    if !*is_complete.read() {
-                        div { class: "bg-accent/50 rounded-lg p-4 space-y-2",
-                            h4 { class: "text-sm font-semibold mb-3", "Current Proof Distribution" }
-                            div { class: "space-y-2 text-sm",
-                                for (mint , count) in mint_proof_counts().iter() {
-                                    div {
-                                        key: "{mint}",
-                                        class: "flex justify-between",
-                                        span { class: "text-muted-foreground truncate max-w-[200px]",
-                                            "{shorten_url(mint, 30)}"
-                                        }
-                                        span { class: if *count > 8 { "font-mono text-orange-500" } else { "font-mono text-green-500" },
-                                            "{count} proofs"
-                                        }
-                                    }
-                                }
-                                div { class: "flex justify-between border-t border-border pt-2 mt-2",
-                                    span { class: "font-semibold", "Total" }
-                                    span { class: "font-mono font-semibold", "{total_proofs} proofs" }
-                                }
-                            }
+                    div { class: "text-sm text-muted-foreground",
+                        p {
+                            "Optimization consolidates many small proofs into fewer larger ones, "
+                            "making your wallet more efficient for future transactions."
                         }
-                        div { class: "text-sm text-muted-foreground",
-                            p {
-                                "Optimization consolidates many small proofs into fewer larger ones, "
-                                "making your wallet more efficient for future transactions."
-                            }
-                        }
-                        if *is_optimizing.read() {
-                            div { class: "flex items-center justify-center py-4",
-                                span { class: "text-sm text-muted-foreground", "Optimizing..." }
-                            }
+                    }
+                    if *is_optimizing.read() {
+                        div { class: "flex items-center justify-center py-4",
+                            span { class: "text-sm text-muted-foreground", "Optimizing..." }
                         }
                     }
                 }
-                div { class: "px-6 py-4 border-t border-border flex gap-3",
-                    button {
-                        class: "flex-1 px-4 py-3 bg-accent hover:bg-accent/80 rounded-lg transition",
-                        disabled: *is_optimizing.read(),
-                        onclick: move |_| on_close.call(()),
-                        if *is_complete.read() {
-                            "Done"
-                        } else {
-                            "Cancel"
-                        }
+            }
+            div { class: "px-6 py-4 border-t border-border flex gap-3",
+                button {
+                    class: "flex-1 px-4 py-3 bg-accent hover:bg-accent/80 rounded-lg transition",
+                    disabled: *is_optimizing.read(),
+                    onclick: move |_| on_close.call(()),
+                    if *is_complete.read() {
+                        "Done"
+                    } else {
+                        "Cancel"
                     }
-                    if !*is_complete.read() {
-                        button {
-                            class: if *is_optimizing.read() || total_proofs <= 8 { "flex-1 px-4 py-3 bg-purple-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-purple-500 hover:bg-purple-600 text-white font-semibold rounded-lg transition" },
-                            disabled: *is_optimizing.read() || total_proofs <= 8,
-                            onclick: on_optimize,
-                            if *is_optimizing.read() {
-                                "Optimizing..."
-                            } else if total_proofs <= 8 {
-                                "Already Optimal"
-                            } else {
-                                "Optimize Now"
-                            }
+                }
+                if !*is_complete.read() {
+                    button {
+                        class: if *is_optimizing.read() || total_proofs <= 8 { "flex-1 px-4 py-3 bg-purple-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-purple-500 hover:bg-purple-600 text-white font-semibold rounded-lg transition" },
+                        disabled: *is_optimizing.read() || total_proofs <= 8,
+                        onclick: on_optimize,
+                        if *is_optimizing.read() {
+                            "Optimizing..."
+                        } else if total_proofs <= 8 {
+                            "Already Optimal"
+                        } else {
+                            "Optimize Now"
                         }
                     }
                 }

@@ -4,8 +4,11 @@ use crate::stores::auth_store;
 use crate::utils::list_kinds::NAMED_PEOPLE;
 use crate::utils::{get_item_count, get_list_icon, get_list_type_name};
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
 #[component]
 pub fn Lists() -> Element {
+    let open = use_signal(|| true);
     let auth = auth_store::AUTH_STATE.read();
     let (lists, loading, error, mut refresh_trigger) = use_user_lists();
     let mut delete_confirm_open = use_signal(|| false);
@@ -145,38 +148,35 @@ pub fn Lists() -> Element {
                 }
             }
             if *delete_confirm_open.read() {
-                div {
-                    class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50",
-                    onclick: move |_| {
+                Modal {
+                    open: open,
+                    class: "bg-background p-6 max-w-md mx-4".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
                         if !*deleting.read() {
-                            delete_confirm_open.set(false);
+                        delete_confirm_open.set(false);
                         }
-                    },
-                    div {
-                        class: "bg-background border border-border rounded-lg p-6 max-w-md mx-4",
-                        onclick: move |e| e.stop_propagation(),
-                        h2 { class: "text-xl font-bold mb-2", "Delete List?" }
-                        p { class: "text-muted-foreground mb-6",
-                            "Are you sure you want to delete \""
-                            {list_to_delete.read().as_ref().map(|l| l.name.as_str()).unwrap_or("")}
-                            "\"? This action cannot be undone."
+                    })),
+                    DialogTitle { class: "text-xl font-bold mb-2", "Delete List?" }
+                    p { class: "text-muted-foreground mb-6",
+                        "Are you sure you want to delete \""
+                        {list_to_delete.read().as_ref().map(|l| l.name.as_str()).unwrap_or("")}
+                        "\"? This action cannot be undone."
+                    }
+                    div { class: "flex gap-2 justify-end",
+                        button {
+                            class: "px-4 py-2 border border-border rounded-lg hover:bg-muted transition-colors",
+                            disabled: *deleting.read(),
+                            onclick: move |_| delete_confirm_open.set(false),
+                            "Cancel"
                         }
-                        div { class: "flex gap-2 justify-end",
-                            button {
-                                class: "px-4 py-2 border border-border rounded-lg hover:bg-muted transition-colors",
-                                disabled: *deleting.read(),
-                                onclick: move |_| delete_confirm_open.set(false),
-                                "Cancel"
+                        button {
+                            class: "px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors disabled:opacity-50",
+                            disabled: *deleting.read(),
+                            onclick: handle_delete,
+                            if *deleting.read() {
+                                span { class: "animate-spin mr-2", "⏳" }
                             }
-                            button {
-                                class: "px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors disabled:opacity-50",
-                                disabled: *deleting.read(),
-                                onclick: handle_delete,
-                                if *deleting.read() {
-                                    span { class: "animate-spin mr-2", "⏳" }
-                                }
-                                "Delete"
-                            }
+                            "Delete"
                         }
                     }
                 }

@@ -10,6 +10,9 @@
 use crate::utils::list_kinds::{NAMED_BOOKMARKS, NAMED_CURATIONS, NAMED_PEOPLE, NAMED_RELAYS};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// List type for creation
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum ListType {
@@ -71,6 +74,7 @@ pub struct CreateListModalProps {
 }
 #[component]
 pub fn CreateListModal(props: CreateListModalProps) -> Element {
+    let open = use_signal(|| true);
     let mut list_type = use_signal(|| ListType::People);
     let mut name = use_signal(String::new);
     let mut description = use_signal(String::new);
@@ -107,152 +111,150 @@ pub fn CreateListModal(props: CreateListModalProps) -> Element {
         });
     };
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50",
-            onclick: move |_| {
+        Modal {
+            open: open,
+            size: ModalSize::Lg,
+            class: "bg-background p-6 mx-4 max-h-[90vh] overflow-y-auto".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
                 if !*loading.peek() {
-                    props.on_close.call(())
+                props.on_close.call(())
                 }
-            },
-            div {
-                class: "bg-background border border-border rounded-lg p-6 max-w-lg mx-4 w-full max-h-[90vh] overflow-y-auto",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex justify-between items-center mb-6",
-                    h2 { class: "text-xl font-bold", "Create New List" }
-                    button {
-                        class: "text-muted-foreground hover:text-foreground disabled:opacity-50",
-                        disabled: *loading.read(),
-                        aria_busy: "{loading}",
-                        onclick: move |_| {
-                            if !*loading.peek() {
-                                props.on_close.call(())
-                            }
-                        },
-                        "✕"
-                    }
+            })),
+            div { class: "flex justify-between items-center mb-6",
+                DialogTitle { class: "text-xl font-bold", "Create New List" }
+                button {
+                    class: "text-muted-foreground hover:text-foreground disabled:opacity-50",
+                    disabled: *loading.read(),
+                    aria_busy: "{loading}",
+                    onclick: move |_| {
+                        if !*loading.peek() {
+                            props.on_close.call(())
+                        }
+                    },
+                    "✕"
                 }
-                div { class: "space-y-6",
-                    div {
-                        label { class: "block text-sm font-medium mb-3", "List Type" }
-                        div { class: "grid grid-cols-2 gap-3",
-                            for lt in [ListType::People, ListType::Relays, ListType::Bookmarks, ListType::Curations] {
-                                {
-                                    let lt_for_check = lt;
-                                    let lt_for_set = lt;
-                                    rsx! {
-                                        button {
-                                            key: "{lt.label()}",
-                                            class: if *list_type.read() == lt_for_check { "p-3 border-2 border-primary rounded-lg text-left bg-primary/5" } else { "p-3 border border-border rounded-lg text-left hover:bg-accent" },
-                                            onclick: move |_| {
-                                                list_type.set(lt_for_set);
-                                                if !lt_for_set.supports_privacy() {
-                                                    is_private_list.set(false);
-                                                }
-                                            },
-                                            div { class: "flex items-center gap-2 mb-1",
-                                                span { class: "text-xl", "{lt.icon()}" }
-                                                span { class: "font-medium", "{lt.label()}" }
+            }
+            div { class: "space-y-6",
+                div {
+                    label { class: "block text-sm font-medium mb-3", "List Type" }
+                    div { class: "grid grid-cols-2 gap-3",
+                        for lt in [ListType::People, ListType::Relays, ListType::Bookmarks, ListType::Curations] {
+                            {
+                                let lt_for_check = lt;
+                                let lt_for_set = lt;
+                                rsx! {
+                                    button {
+                                        key: "{lt.label()}",
+                                        class: if *list_type.read() == lt_for_check { "p-3 border-2 border-primary rounded-lg text-left bg-primary/5" } else { "p-3 border border-border rounded-lg text-left hover:bg-accent" },
+                                        onclick: move |_| {
+                                            list_type.set(lt_for_set);
+                                            if !lt_for_set.supports_privacy() {
+                                                is_private_list.set(false);
                                             }
-                                            div { class: "text-xs text-muted-foreground", "{lt.description()}" }
+                                        },
+                                        div { class: "flex items-center gap-2 mb-1",
+                                            span { class: "text-xl", "{lt.icon()}" }
+                                            span { class: "font-medium", "{lt.label()}" }
                                         }
+                                        div { class: "text-xs text-muted-foreground", "{lt.description()}" }
                                     }
                                 }
                             }
                         }
                     }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Name" }
-                        input {
-                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            r#type: "text",
-                            placeholder: "My Awesome List",
-                            maxlength: "100",
-                            value: "{name}",
-                            oninput: move |e| name.set(e.value().clone()),
-                        }
+                }
+                div {
+                    label { class: "block text-sm font-medium mb-2", "Name" }
+                    input {
+                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                        r#type: "text",
+                        placeholder: "My Awesome List",
+                        maxlength: "100",
+                        value: "{name}",
+                        oninput: move |e| name.set(e.value().clone()),
                     }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Description (optional)" }
-                        textarea {
-                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
-                            rows: "2",
-                            placeholder: "What is this list for?",
-                            maxlength: "500",
-                            value: "{description}",
-                            oninput: move |e| description.set(e.value().clone()),
-                        }
+                }
+                div {
+                    label { class: "block text-sm font-medium mb-2", "Description (optional)" }
+                    textarea {
+                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
+                        rows: "2",
+                        placeholder: "What is this list for?",
+                        maxlength: "500",
+                        value: "{description}",
+                        oninput: move |e| description.set(e.value().clone()),
                     }
-                    if list_type.read().supports_privacy() {
-                        div { class: "p-4 bg-muted/50 rounded-lg",
-                            div { class: "flex items-start gap-3",
-                                input {
-                                    r#type: "checkbox",
-                                    id: "private-list",
-                                    class: "mt-1",
-                                    checked: *is_private_list.read(),
-                                    onchange: move |e| is_private_list.set(e.checked()),
+                }
+                if list_type.read().supports_privacy() {
+                    div { class: "p-4 bg-muted/50 rounded-lg",
+                        div { class: "flex items-start gap-3",
+                            input {
+                                r#type: "checkbox",
+                                id: "private-list",
+                                class: "mt-1",
+                                checked: *is_private_list.read(),
+                                onchange: move |e| is_private_list.set(e.checked()),
+                            }
+                            div {
+                                label {
+                                    r#for: "private-list",
+                                    class: "font-medium cursor-pointer",
+                                    "🔒 Private List"
                                 }
+                                p { class: "text-sm text-muted-foreground mt-1",
+                                    "Members will be encrypted with NIP-44. Only you can see who is in this list. "
+                                    "You can still add individual members as public or private later."
+                                }
+                            }
+                        }
+                        div { class: "mt-3 p-3 bg-blue-500/10 border border-blue-500/20 rounded text-sm",
+                            div { class: "flex items-start gap-2",
+                                span { "ℹ️" }
                                 div {
-                                    label {
-                                        r#for: "private-list",
-                                        class: "font-medium cursor-pointer",
-                                        "🔒 Private List"
+                                    p { class: "font-medium text-blue-600 dark:text-blue-400",
+                                        "How private lists work:"
                                     }
-                                    p { class: "text-sm text-muted-foreground mt-1",
-                                        "Members will be encrypted with NIP-44. Only you can see who is in this list. "
-                                        "You can still add individual members as public or private later."
-                                    }
-                                }
-                            }
-                            div { class: "mt-3 p-3 bg-blue-500/10 border border-blue-500/20 rounded text-sm",
-                                div { class: "flex items-start gap-2",
-                                    span { "ℹ️" }
-                                    div {
-                                        p { class: "font-medium text-blue-600 dark:text-blue-400",
-                                            "How private lists work:"
+                                    ul { class: "mt-1 text-muted-foreground space-y-1",
+                                        li {
+                                            "• Private members are encrypted in the event content"
                                         }
-                                        ul { class: "mt-1 text-muted-foreground space-y-1",
-                                            li {
-                                                "• Private members are encrypted in the event content"
-                                            }
-                                            li {
-                                                "• Public members appear in tags (visible to everyone)"
-                                            }
-                                            li {
-                                                "• You can mix public and private members in one list"
-                                            }
-                                            li {
-                                                "• Other apps that support NIP-51 will decrypt your private members"
-                                            }
+                                        li {
+                                            "• Public members appear in tags (visible to everyone)"
+                                        }
+                                        li {
+                                            "• You can mix public and private members in one list"
+                                        }
+                                        li {
+                                            "• Other apps that support NIP-51 will decrypt your private members"
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    if let Some(err) = error_msg.read().as_ref() {
-                        div { class: "p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-600",
-                            "{err}"
-                        }
+                }
+                if let Some(err) = error_msg.read().as_ref() {
+                    div { class: "p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-600",
+                        "{err}"
                     }
-                    div { class: "flex gap-3 justify-end pt-2",
-                        button {
-                            class: "px-4 py-2 text-muted-foreground hover:text-foreground",
-                            disabled: *loading.read(),
-                            onclick: move |_| on_close.call(()),
-                            "Cancel"
-                        }
-                        button {
-                            class: "px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50 flex items-center gap-2",
-                            disabled: *loading.read(),
-                            onclick: handle_create,
-                            if *loading.read() {
-                                span { class: "animate-spin", "⏳" }
-                                "Creating..."
-                            } else {
-                                span { "{list_type.read().icon()}" }
-                                "Create List"
-                            }
+                }
+                div { class: "flex gap-3 justify-end pt-2",
+                    button {
+                        class: "px-4 py-2 text-muted-foreground hover:text-foreground",
+                        disabled: *loading.read(),
+                        onclick: move |_| on_close.call(()),
+                        "Cancel"
+                    }
+                    button {
+                        class: "px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50 flex items-center gap-2",
+                        disabled: *loading.read(),
+                        onclick: handle_create,
+                        if *loading.read() {
+                            span { class: "animate-spin", "⏳" }
+                            "Creating..."
+                        } else {
+                            span { "{list_type.read().icon()}" }
+                            "Create List"
                         }
                     }
                 }

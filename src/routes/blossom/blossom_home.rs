@@ -1,8 +1,5 @@
 use dioxus::prelude::*;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU32, Ordering};
-/// Counter for generating unique modal IDs for accessibility
-static MODAL_ID_COUNTER: AtomicU32 = AtomicU32::new(0);
 use crate::stores::{
     auth_store,
     blossom_store::{
@@ -11,6 +8,9 @@ use crate::stores::{
     },
     nostr_client::{self, HAS_SIGNER},
 };
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Blossom Media Management Page
 /// Full-page layout for managing media files across Blossom servers
 #[component]
@@ -528,14 +528,13 @@ fn FileDetailModal(
     on_delete: EventHandler<String>,
     on_mirror: EventHandler<MediaItem>,
 ) -> Element {
+    let open = use_signal(|| true);
     let is_image = item.mime_type.starts_with("image/");
     let is_video = item.mime_type.starts_with("video/");
     let is_audio = item.mime_type.starts_with("audio/");
     #[allow(unused_mut)]
     let mut copied = use_signal(|| false);
     let mut confirm_delete = use_signal(|| false);
-    let modal_id = use_signal(|| MODAL_ID_COUNTER.fetch_add(1, Ordering::Relaxed));
-    let title_id = format!("file-detail-title-{}", modal_id());
     #[allow(unused_variables)]
     let handle_copy = {
         let url_for_copy = item.url.clone();
@@ -563,168 +562,155 @@ fn FileDetailModal(
         }
     };
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4",
-            role: "dialog",
-            aria_modal: "true",
-            aria_labelledby: "{title_id}",
-            tabindex: "-1",
-            onmounted: move |evt| async move {
-                let _ = evt.set_focus(true).await;
-            },
-            onclick: move |_| on_close.call(()),
-            onkeydown: move |e| {
-                if e.key() == Key::Escape {
-                    on_close.call(());
-                }
-            },
-            div {
-                class: "bg-card rounded-xl max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex items-center justify-between p-4 border-b border-border",
-                    h3 { id: "{title_id}", class: "font-semibold", "File Details" }
-                    button {
-                        class: "p-2 hover:bg-accent rounded-lg transition",
-                        onclick: move |_| on_close.call(()),
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path { d: "M6 18L18 6M6 6l12 12" }
-                        }
+        Modal {
+            open: open,
+            class: "rounded-xl max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            div { class: "flex items-center justify-between p-4 border-b border-border",
+                DialogTitle { class: "font-semibold", "File Details" }
+                button {
+                    class: "p-2 hover:bg-accent rounded-lg transition",
+                    onclick: move |_| on_close.call(()),
+                    svg {
+                        class: "w-5 h-5",
+                        xmlns: "http://www.w3.org/2000/svg",
+                        fill: "none",
+                        view_box: "0 0 24 24",
+                        stroke: "currentColor",
+                        stroke_width: "2",
+                        path { d: "M6 18L18 6M6 6l12 12" }
                     }
                 }
-                div { class: "flex-1 overflow-y-auto p-4 space-y-4",
-                    div { class: "flex justify-center bg-muted rounded-lg overflow-hidden",
-                        if is_image {
-                            img {
-                                class: "max-h-[400px] object-contain",
+            }
+            div { class: "flex-1 overflow-y-auto p-4 space-y-4",
+                div { class: "flex justify-center bg-muted rounded-lg overflow-hidden",
+                    if is_image {
+                        img {
+                            class: "max-h-[400px] object-contain",
+                            src: "{item.url}",
+                            alt: "Media preview",
+                            referrerpolicy: "no-referrer",
+                        }
+                    } else if is_video {
+                        video {
+                            class: "max-h-[400px]",
+                            src: "{item.url}#t=0.1",
+                            controls: true,
+                            preload: "metadata",
+                        }
+                    } else if is_audio {
+                        div { class: "p-8",
+                            audio {
                                 src: "{item.url}",
-                                alt: "Media preview",
-                                referrerpolicy: "no-referrer",
-                            }
-                        } else if is_video {
-                            video {
-                                class: "max-h-[400px]",
-                                src: "{item.url}#t=0.1",
                                 controls: true,
-                                preload: "metadata",
+                                class: "w-full",
                             }
-                        } else if is_audio {
-                            div { class: "p-8",
-                                audio {
-                                    src: "{item.url}",
-                                    controls: true,
-                                    class: "w-full",
-                                }
-                            }
-                        } else {
-                            div { class: "p-16 flex items-center justify-center",
-                                svg {
-                                    class: "w-24 h-24 text-muted-foreground",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path { d: "M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" }
-                                }
-                            }
-                        }
-                    }
-                    div { class: "grid grid-cols-2 gap-4 text-sm",
-                        div {
-                            p { class: "text-muted-foreground", "Type" }
-                            p { class: "font-medium", "{item.mime_type}" }
-                        }
-                        div {
-                            p { class: "text-muted-foreground", "Size" }
-                            p { class: "font-medium", "{blossom_store::format_bytes(item.size)}" }
-                        }
-                        div { class: "col-span-2",
-                            p { class: "text-muted-foreground", "SHA-256" }
-                            p { class: "font-mono text-xs break-all", "{item.sha256}" }
-                        }
-                    }
-                    div {
-                        p { class: "text-muted-foreground text-sm mb-1", "Primary URL" }
-                        div { class: "flex items-center gap-2",
-                            input {
-                                class: "flex-1 px-3 py-2 bg-muted rounded-lg text-sm font-mono",
-                                readonly: true,
-                                value: "{item.url}",
-                            }
-                            button {
-                                class: "px-3 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition text-sm",
-                                onclick: handle_copy,
-                                if copied() {
-                                    "Copied!"
-                                } else {
-                                    "Copy"
-                                }
-                            }
-                        }
-                    }
-                    if !item.mirrors.is_empty() {
-                        div {
-                            p { class: "text-muted-foreground text-sm mb-2",
-                                "Mirrors ({item.mirrors.len()})"
-                            }
-                            div { class: "space-y-2",
-                                for mirror in item.mirrors.iter() {
-                                    div {
-                                        key: "{mirror}",
-                                        class: "px-3 py-2 bg-muted rounded-lg text-sm font-mono truncate",
-                                        "{mirror}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                div { class: "p-4 border-t border-border flex items-center gap-2",
-                    button {
-                        class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition flex items-center gap-2",
-                        onclick: {
-                            let item_clone = item.clone();
-                            move |_| on_mirror.call(item_clone.clone())
-                        },
-                        svg {
-                            class: "w-4 h-4",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path { d: "M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" }
-                        }
-                        "Mirror to Other Servers"
-                    }
-                    div { class: "flex-1" }
-                    if confirm_delete() {
-                        span { class: "text-red-500 text-sm mr-2", "Confirm delete?" }
-                        button {
-                            class: "px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg transition",
-                            onclick: {
-                                let sha256 = item.sha256.clone();
-                                move |_| on_delete.call(sha256.clone())
-                            },
-                            "Yes, Delete"
-                        }
-                        button {
-                            class: "px-4 py-2 text-muted-foreground hover:text-foreground transition",
-                            onclick: move |_| confirm_delete.set(false),
-                            "Cancel"
                         }
                     } else {
-                        button {
-                            class: "px-4 py-2 text-red-500 hover:bg-red-500/10 rounded-lg transition",
-                            onclick: move |_| confirm_delete.set(true),
-                            "Delete"
+                        div { class: "p-16 flex items-center justify-center",
+                            svg {
+                                class: "w-24 h-24 text-muted-foreground",
+                                xmlns: "http://www.w3.org/2000/svg",
+                                fill: "none",
+                                view_box: "0 0 24 24",
+                                stroke: "currentColor",
+                                stroke_width: "2",
+                                path { d: "M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" }
+                            }
                         }
+                    }
+                }
+                div { class: "grid grid-cols-2 gap-4 text-sm",
+                    div {
+                        p { class: "text-muted-foreground", "Type" }
+                        p { class: "font-medium", "{item.mime_type}" }
+                    }
+                    div {
+                        p { class: "text-muted-foreground", "Size" }
+                        p { class: "font-medium", "{blossom_store::format_bytes(item.size)}" }
+                    }
+                    div { class: "col-span-2",
+                        p { class: "text-muted-foreground", "SHA-256" }
+                        p { class: "font-mono text-xs break-all", "{item.sha256}" }
+                    }
+                }
+                div {
+                    p { class: "text-muted-foreground text-sm mb-1", "Primary URL" }
+                    div { class: "flex items-center gap-2",
+                        input {
+                            class: "flex-1 px-3 py-2 bg-muted rounded-lg text-sm font-mono",
+                            readonly: true,
+                            value: "{item.url}",
+                        }
+                        button {
+                            class: "px-3 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition text-sm",
+                            onclick: handle_copy,
+                            if copied() {
+                                "Copied!"
+                            } else {
+                                "Copy"
+                            }
+                        }
+                    }
+                }
+                if !item.mirrors.is_empty() {
+                    div {
+                        p { class: "text-muted-foreground text-sm mb-2",
+                            "Mirrors ({item.mirrors.len()})"
+                        }
+                        div { class: "space-y-2",
+                            for mirror in item.mirrors.iter() {
+                                div {
+                                    key: "{mirror}",
+                                    class: "px-3 py-2 bg-muted rounded-lg text-sm font-mono truncate",
+                                    "{mirror}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "p-4 border-t border-border flex items-center gap-2",
+                button {
+                    class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition flex items-center gap-2",
+                    onclick: {
+                        let item_clone = item.clone();
+                        move |_| on_mirror.call(item_clone.clone())
+                    },
+                    svg {
+                        class: "w-4 h-4",
+                        xmlns: "http://www.w3.org/2000/svg",
+                        fill: "none",
+                        view_box: "0 0 24 24",
+                        stroke: "currentColor",
+                        stroke_width: "2",
+                        path { d: "M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" }
+                    }
+                    "Mirror to Other Servers"
+                }
+                div { class: "flex-1" }
+                if confirm_delete() {
+                    span { class: "text-red-500 text-sm mr-2", "Confirm delete?" }
+                    button {
+                        class: "px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg transition",
+                        onclick: {
+                            let sha256 = item.sha256.clone();
+                            move |_| on_delete.call(sha256.clone())
+                        },
+                        "Yes, Delete"
+                    }
+                    button {
+                        class: "px-4 py-2 text-muted-foreground hover:text-foreground transition",
+                        onclick: move |_| confirm_delete.set(false),
+                        "Cancel"
+                    }
+                } else {
+                    button {
+                        class: "px-4 py-2 text-red-500 hover:bg-red-500/10 rounded-lg transition",
+                        onclick: move |_| confirm_delete.set(true),
+                        "Delete"
                     }
                 }
             }
@@ -734,8 +720,7 @@ fn FileDetailModal(
 /// Upload modal component
 #[component]
 fn UploadModal(on_close: EventHandler<()>, on_upload_complete: EventHandler<()>) -> Element {
-    let modal_id = use_signal(|| MODAL_ID_COUNTER.fetch_add(1, Ordering::Relaxed));
-    let title_id = format!("upload-modal-title-{}", modal_id());
+    let modal_shown = use_signal(|| true);
     let mut file_data = use_signal(|| None::<(String, Vec<u8>, String)>);
     let mut quality = use_signal(|| 80u8);
     let mut uploading = use_signal(|| false);
@@ -844,170 +829,156 @@ fn UploadModal(on_close: EventHandler<()>, on_upload_complete: EventHandler<()>)
         }
     };
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4",
-            role: "dialog",
-            aria_modal: "true",
-            aria_labelledby: "{title_id}",
-            tabindex: "-1",
-            onmounted: move |mounted| async move {
-                let _ = mounted.data().set_focus(true).await;
-            },
-            onclick: move |_| {
+        Modal {
+            open: modal_shown,
+            size: ModalSize::Lg,
+            class: "rounded-xl".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
                 if !uploading() {
-                    on_close.call(());
+                on_close.call(());
                 }
-            },
-            onkeydown: move |e| {
-                if e.key() == Key::Escape && !uploading() {
-                    on_close.call(());
-                }
-            },
-            div {
-                class: "bg-card rounded-xl max-w-lg w-full",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex items-center justify-between p-4 border-b border-border",
-                    h3 { id: "{title_id}", class: "font-semibold", "Upload Media" }
-                    button {
-                        class: "p-2 hover:bg-accent rounded-lg transition",
-                        disabled: uploading(),
-                        onclick: move |_| on_close.call(()),
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path { d: "M6 18L18 6M6 6l12 12" }
-                        }
+            })),
+            div { class: "flex items-center justify-between p-4 border-b border-border",
+                DialogTitle { class: "font-semibold", "Upload Media" }
+                button {
+                    class: "p-2 hover:bg-accent rounded-lg transition",
+                    disabled: uploading(),
+                    onclick: move |_| on_close.call(()),
+                    svg {
+                        class: "w-5 h-5",
+                        xmlns: "http://www.w3.org/2000/svg",
+                        fill: "none",
+                        view_box: "0 0 24 24",
+                        stroke: "currentColor",
+                        stroke_width: "2",
+                        path { d: "M6 18L18 6M6 6l12 12" }
                     }
                 }
-                div { class: "p-4 space-y-4",
-                    if let Some((name, data, mime_type)) = file_data.read().as_ref() {
-                        div { class: "p-4 bg-muted rounded-lg",
-                            div { class: "flex items-center gap-3",
-                                if mime_type.starts_with("image/") {
-                                    svg {
-                                        class: "w-8 h-8 text-blue-500",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path { d: "M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" }
-                                    }
-                                } else {
-                                    svg {
-                                        class: "w-8 h-8 text-blue-500",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path { d: "M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" }
-                                    }
-                                }
-                                div { class: "flex-1 min-w-0",
-                                    p { class: "font-medium truncate", "{name}" }
-                                    p { class: "text-sm text-muted-foreground",
-                                        "{blossom_store::format_bytes(data.len() as u64)}"
-                                    }
-                                }
-                                button {
-                                    class: "p-2 hover:bg-accent rounded-lg transition",
-                                    disabled: uploading(),
-                                    onclick: move |_| file_data.set(None),
-                                    svg {
-                                        class: "w-4 h-4",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path { d: "M6 18L18 6M6 6l12 12" }
-                                    }
-                                }
-                            }
-                        }
-                        if blossom_store::is_image_compressible(mime_type) {
-                            div {
-                                label { class: "block text-sm font-medium mb-2", "Quality: {quality()}%" }
-                                input {
-                                    r#type: "range",
-                                    class: "w-full",
-                                    min: "10",
-                                    max: "100",
-                                    value: "{quality()}",
-                                    disabled: uploading(),
-                                    oninput: move |e| {
-                                        if let Ok(val) = e.value().parse::<u8>() {
-                                            quality.set(val);
-                                        }
-                                    },
-                                }
-                                p { class: "text-xs text-muted-foreground mt-1",
-                                    "Lower quality = smaller file size"
-                                }
-                            }
-                        }
-                    } else {
-                        button {
-                            class: "w-full p-8 border-2 border-dashed border-border rounded-lg hover:border-blue-500 hover:bg-blue-500/5 transition",
-                            onclick: handle_file_select,
-                            div { class: "flex flex-col items-center gap-2",
+            }
+            div { class: "p-4 space-y-4",
+                if let Some((name, data, mime_type)) = file_data.read().as_ref() {
+                    div { class: "p-4 bg-muted rounded-lg",
+                        div { class: "flex items-center gap-3",
+                            if mime_type.starts_with("image/") {
                                 svg {
-                                    class: "w-10 h-10 text-muted-foreground",
+                                    class: "w-8 h-8 text-blue-500",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     fill: "none",
                                     view_box: "0 0 24 24",
                                     stroke: "currentColor",
                                     stroke_width: "2",
-                                    path { d: "M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" }
+                                    path { d: "M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" }
                                 }
-                                p { class: "font-medium", "Click to select a file" }
+                            } else {
+                                svg {
+                                    class: "w-8 h-8 text-blue-500",
+                                    xmlns: "http://www.w3.org/2000/svg",
+                                    fill: "none",
+                                    view_box: "0 0 24 24",
+                                    stroke: "currentColor",
+                                    stroke_width: "2",
+                                    path { d: "M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" }
+                                }
+                            }
+                            div { class: "flex-1 min-w-0",
+                                p { class: "font-medium truncate", "{name}" }
                                 p { class: "text-sm text-muted-foreground",
-                                    "Any file type"
+                                    "{blossom_store::format_bytes(data.len() as u64)}"
+                                }
+                            }
+                            button {
+                                class: "p-2 hover:bg-accent rounded-lg transition",
+                                disabled: uploading(),
+                                onclick: move |_| file_data.set(None),
+                                svg {
+                                    class: "w-4 h-4",
+                                    xmlns: "http://www.w3.org/2000/svg",
+                                    fill: "none",
+                                    view_box: "0 0 24 24",
+                                    stroke: "currentColor",
+                                    stroke_width: "2",
+                                    path { d: "M6 18L18 6M6 6l12 12" }
                                 }
                             }
                         }
                     }
-                    if uploading() {
+                    if blossom_store::is_image_compressible(mime_type) {
                         div {
-                            div { class: "flex items-center justify-between text-sm mb-2",
-                                span { "Uploading..." }
-                                span { "{upload_progress.unwrap_or(0.0) as u32}%" }
+                            label { class: "block text-sm font-medium mb-2", "Quality: {quality()}%" }
+                            input {
+                                r#type: "range",
+                                class: "w-full",
+                                min: "10",
+                                max: "100",
+                                value: "{quality()}",
+                                disabled: uploading(),
+                                oninput: move |e| {
+                                    if let Ok(val) = e.value().parse::<u8>() {
+                                        quality.set(val);
+                                    }
+                                },
                             }
-                            div { class: "h-2 bg-muted rounded-full overflow-hidden",
-                                div {
-                                    class: "h-full bg-blue-500 transition-all duration-300",
-                                    style: "width: {upload_progress.unwrap_or(0.0)}%",
-                                }
+                            p { class: "text-xs text-muted-foreground mt-1",
+                                "Lower quality = smaller file size"
                             }
                         }
                     }
-                    if let Some(err) = error() {
-                        div { class: "p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-500 text-sm",
-                            "{err}"
+                } else {
+                    button {
+                        class: "w-full p-8 border-2 border-dashed border-border rounded-lg hover:border-blue-500 hover:bg-blue-500/5 transition",
+                        onclick: handle_file_select,
+                        div { class: "flex flex-col items-center gap-2",
+                            svg {
+                                class: "w-10 h-10 text-muted-foreground",
+                                xmlns: "http://www.w3.org/2000/svg",
+                                fill: "none",
+                                view_box: "0 0 24 24",
+                                stroke: "currentColor",
+                                stroke_width: "2",
+                                path { d: "M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" }
+                            }
+                            p { class: "font-medium", "Click to select a file" }
+                            p { class: "text-sm text-muted-foreground",
+                                "Any file type"
+                            }
                         }
                     }
                 }
-                div { class: "p-4 border-t border-border flex justify-end gap-2",
-                    button {
-                        class: "px-4 py-2 text-muted-foreground hover:text-foreground transition",
-                        disabled: uploading(),
-                        onclick: move |_| on_close.call(()),
-                        "Cancel"
-                    }
-                    button {
-                        class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition disabled:opacity-50",
-                        disabled: file_data.read().is_none() || uploading(),
-                        onclick: handle_upload,
-                        if uploading() {
-                            "Uploading..."
-                        } else {
-                            "Upload"
+                if uploading() {
+                    div {
+                        div { class: "flex items-center justify-between text-sm mb-2",
+                            span { "Uploading..." }
+                            span { "{upload_progress.unwrap_or(0.0) as u32}%" }
                         }
+                        div { class: "h-2 bg-muted rounded-full overflow-hidden",
+                            div {
+                                class: "h-full bg-blue-500 transition-all duration-300",
+                                style: "width: {upload_progress.unwrap_or(0.0)}%",
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = error() {
+                    div { class: "p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-500 text-sm",
+                        "{err}"
+                    }
+                }
+            }
+            div { class: "p-4 border-t border-border flex justify-end gap-2",
+                button {
+                    class: "px-4 py-2 text-muted-foreground hover:text-foreground transition",
+                    disabled: uploading(),
+                    onclick: move |_| on_close.call(()),
+                    "Cancel"
+                }
+                button {
+                    class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition disabled:opacity-50",
+                    disabled: file_data.read().is_none() || uploading(),
+                    onclick: handle_upload,
+                    if uploading() {
+                        "Uploading..."
+                    } else {
+                        "Upload"
                     }
                 }
             }

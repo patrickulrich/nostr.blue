@@ -5,7 +5,6 @@ use crate::stores::cashu;
 use crate::stores::{nwc_store, settings_store, signer};
 use crate::utils::nips::dip03::{self, ZapVisibility};
 use dioxus::hooks::use_reactive;
-use dioxus::html::input_data::keyboard_types::Key;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr::prelude::{EventId, PublicKey, RelayUrl};
@@ -17,6 +16,9 @@ use wasm_bindgen::prelude::*;
 use nostr::event::FinalizeEvent;
 #[cfg(feature = "cashu")]
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 #[cfg(feature = "web")]
 #[wasm_bindgen]
 extern "C" {
@@ -126,6 +128,7 @@ pub struct ZapModalProps {
 }
 #[component]
 pub fn ZapModal(props: ZapModalProps) -> Element {
+    let open = use_signal(|| true);
     let initial_amount = props.initial_amount.unwrap_or(21);
     let initial_custom_amount = props
         .initial_amount
@@ -700,278 +703,263 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
         }
     };
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm",
-            onclick: move |_| props.on_close.call(()),
-            div {
-                class: "bg-background border border-border rounded-lg shadow-lg max-w-md w-full mx-4 max-h-[90vh] overflow-y-auto",
-                tabindex: "-1",
-                onmounted: move |_evt| {
-                    #[cfg(feature = "web")]
-                    {
-                        if let Some(html_element) = _evt.data().downcast::<web_sys::HtmlElement>() {
-                            let _ = html_element.focus();
-                        }
-                    }
-                },
-                onkeydown: move |evt: KeyboardEvent| {
-                    if evt.key() == Key::Escape {
-                        evt.stop_propagation();
-                        props.on_close.call(());
-                    }
-                },
-                onclick: move |e: MouseEvent| e.stop_propagation(),
-                div { class: "flex items-center justify-between p-4 border-b border-border",
-                    h2 { class: "text-xl font-bold", "⚡ Zap {props.recipient_name}" }
-                    button {
-                        class: "text-muted-foreground hover:text-foreground",
-                        onclick: move |_| props.on_close.call(()),
-                        "✕"
-                    }
+        Modal {
+            open: open,
+            size: ModalSize::Md,
+            class: "bg-background shadow-lg mx-4 max-h-[90vh] overflow-y-auto".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                props.on_close.call(());
+            })),
+            div { class: "flex items-center justify-between p-4 border-b border-border",
+                DialogTitle { class: "text-xl font-bold", "⚡ Zap {props.recipient_name}" }
+                button {
+                    class: "text-muted-foreground hover:text-foreground",
+                    onclick: move |_| props.on_close.call(()),
+                    "✕"
                 }
-                div { class: "p-4 space-y-4",
-                    if let Some(inv) = invoice.read().as_ref() {
-                        div { class: "space-y-4",
-                            if let Some(qr) = qr_code_svg.read().as_ref() {
-                                div {
-                                    class: "flex justify-center bg-white p-4 rounded-lg",
-                                    dangerous_inner_html: "{qr}",
-                                }
-                            }
-                            div { class: "bg-accent/20 p-4 rounded-lg",
-                                p { class: "text-sm text-muted-foreground mb-2", "Lightning Invoice" }
-                                p { class: "font-mono text-xs break-all", "{inv}" }
-                            }
-                            div { class: "flex gap-2",
-                                button {
-                                    class: "flex-1 bg-primary text-primary-foreground px-4 py-2 rounded hover:bg-primary/90 transition",
-                                    onclick: open_in_wallet,
-                                    "Open in Wallet"
-                                }
-                                button {
-                                    class: "flex-1 bg-secondary text-secondary-foreground px-4 py-2 rounded hover:bg-secondary/90 transition",
-                                    onclick: copy_invoice,
-                                    "Copy Invoice"
-                                }
-                            }
-                            if !webln_available {
-                                p { class: "text-xs text-muted-foreground text-center",
-                                    "💡 Install a WebLN wallet extension (like Alby) for one-click zaps"
-                                }
+            }
+            div { class: "p-4 space-y-4",
+                if let Some(inv) = invoice.read().as_ref() {
+                    div { class: "space-y-4",
+                        if let Some(qr) = qr_code_svg.read().as_ref() {
+                            div {
+                                class: "flex justify-center bg-white p-4 rounded-lg",
+                                dangerous_inner_html: "{qr}",
                             }
                         }
-                    } else {
-                        {
-                            // NIP-A3: method chips offer alternative payment
-                            // targets alongside the Lightning zap flow.
-                            let generic_targets: Vec<crate::utils::nips::nipa3::PayToTarget> =
-                                payto_targets
-                                    .read()
-                                    .iter()
-                                    .filter(|t| crate::utils::nips::nipa3::render_kind_for(t)
-                                        != crate::utils::nips::nipa3::RenderKind::NativeLightning)
-                                    .cloned()
-                                    .collect();
-                            if generic_targets.is_empty() {
-                                rsx! {}
-                            } else {
-                                rsx! {
-                                    div { class: "flex flex-wrap gap-2 mb-2",
-                                        button {
-                                            class: if selected_payto.read().is_none() {
-                                                "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
-                                            } else {
-                                                "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
-                                            },
-                                            r#type: "button",
-                                            onclick: move |_| selected_payto.set(None),
-                                            "⚡ Lightning"
-                                        }
-                                        for target in generic_targets.iter() {
-                                            {
-                                                let target = target.clone();
-                                                let selected = selected_payto
-                                                    .read()
-                                                    .as_ref()
-                                                    .is_some_and(|s| *s == target);
-                                                rsx! {
-                                                    button {
-                                                        class: if selected {
-                                                            "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
-                                                        } else {
-                                                            "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
-                                                        },
-                                                        r#type: "button",
-                                                        onclick: move |_| selected_payto.set(Some(target.clone())),
-                                                        "{crate::utils::nips::nipa3::label_for(&target)}"
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        div { class: "bg-accent/20 p-4 rounded-lg",
+                            p { class: "text-sm text-muted-foreground mb-2", "Lightning Invoice" }
+                            p { class: "font-mono text-xs break-all", "{inv}" }
                         }
-                        if let Some(target) = selected_payto.read().clone() {
-                            crate::components::PayToTargetPanel { target: target.clone() }
-                        } else {
-                        {
-                            #[cfg(feature = "cashu")]
-                            {
-                                rsx! {
-                                    if settings_store::SETTINGS.read().payment_method_preference == "cashu_first" {
-                                        if *checking_nutzap.read() {
-                                            div { class: "bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3 mb-4",
-                                                p { class: "text-sm text-blue-700 dark:text-blue-300",
-                                                    "Checking nutzap availability..."
-                                                }
-                                            }
-                                        } else if let Some(mint) = nutzap_mint.read().as_ref() {
-                                            {
-                                                let normalized_url = cashu::normalize_mint_url(&mint.url);
-                                                if mint.unit != "sat" {
-                                                    rsx! {
-                                                        div { class: "bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg p-3 mb-4",
-                                                            p { class: "text-sm text-amber-700 dark:text-amber-300",
-                                                                "Mint uses '{mint.unit}' unit, not sats. Will use Lightning."
-                                                            }
-                                                        }
-                                                    }
-                                                } else {
-                                                    let balance = cashu::get_mint_unit_spendable_balance(
-                                                        &normalized_url,
-                                                        &mint.unit,
-                                                    );
-                                                    rsx! {
-                                                        div { class: "bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-lg p-3 mb-4",
-                                                            p { class: "text-sm text-green-700 dark:text-green-300",
-                                                                "✓ Nutzap available via {normalized_url} ({balance} sats at mint)"
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            div { class: "bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg p-3 mb-4",
-                                                p { class: "text-sm text-amber-700 dark:text-amber-300",
-                                                    "Recipient doesn't support nutzaps. Will use Lightning."
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                        div { class: "flex gap-2",
+                            button {
+                                class: "flex-1 bg-primary text-primary-foreground px-4 py-2 rounded hover:bg-primary/90 transition",
+                                onclick: open_in_wallet,
+                                "Open in Wallet"
                             }
-                        }
-                        div { class: "space-y-2",
-                            label { class: "block text-sm font-medium mb-2", "Select Amount (sats)" }
-                            div { class: "grid grid-cols-3 gap-2",
-                                for amount in PRESET_AMOUNTS {
-                                    button {
-                                        class: if *zap_amount.read() == amount { "px-4 py-2 rounded bg-primary text-primary-foreground font-medium" } else { "px-4 py-2 rounded bg-secondary text-secondary-foreground hover:bg-secondary/80" },
-                                        onclick: move |_| {
-                                            custom_amount.set(String::new());
-                                            zap_amount.set(amount);
-                                        },
-                                        "{amount}"
-                                    }
-                                }
-                            }
-                            div { class: "flex items-center gap-2 mt-2",
-                                input {
-                                    class: "flex-1 px-3 py-2 bg-background border border-border rounded",
-                                    r#type: "number",
-                                    placeholder: "Custom amount",
-                                    value: "{custom_amount}",
-                                    oninput: move |e| {
-                                        custom_amount.set(e.value());
-                                        if let Ok(amt) = e.value().parse::<u64>() {
-                                            zap_amount.set(amt);
-                                        }
-                                    },
-                                }
-                                span { class: "text-sm text-muted-foreground", "sats" }
-                            }
-                        }
-                        div { class: "space-y-2",
-                            label { class: "block text-sm font-medium", "Visibility" }
-                            div { class: "grid grid-cols-3 gap-2",
-                                for (mode, mode_label) in [
-                                    (ZapVisibility::Public, "Public"),
-                                    (ZapVisibility::Anonymous, "Anonymous"),
-                                    (ZapVisibility::Private, "Private"),
-                                ] {
-                                    button {
-                                        class: if *zap_visibility.read() == mode {
-                                            "px-3 py-1.5 rounded bg-primary text-primary-foreground text-sm font-medium"
-                                        } else {
-                                            "px-3 py-1.5 rounded bg-secondary text-secondary-foreground hover:bg-secondary/80 text-sm"
-                                        },
-                                        onclick: move |_| zap_visibility.set(mode),
-                                        "{mode_label}"
-                                    }
-                                }
-                            }
-                            {
-                                let hint = match *zap_visibility.read() {
-                                    ZapVisibility::Public => {
-                                        "Everyone can see your identity and message".to_string()
-                                    }
-                                    ZapVisibility::Anonymous => {
-                                        "Your identity is hidden from everyone".to_string()
-                                    }
-                                    ZapVisibility::Private => format!(
-                                        "Only {} can see your identity and message",
-                                        props.recipient_name
-                                    ),
-                                };
-                                rsx! {
-                                    p { class: "text-xs text-muted-foreground", "{hint}" }
-                                }
-                            }
-                        }
-                        div { class: "space-y-2",
-                            label { class: "block text-sm font-medium",
-                                if *zap_visibility.read() == ZapVisibility::Private {
-                                    "Private message (optional)"
-                                } else {
-                                    "Message (optional)"
-                                }
-                            }
-                            textarea {
-                                class: "w-full px-3 py-2 bg-background border border-border rounded resize-none",
-                                rows: 3,
-                                placeholder: if *zap_visibility.read() == ZapVisibility::Private {
-                                    "Encrypted message only the recipient can read..."
-                                } else {
-                                    "Add a message with your zap..."
-                                },
-                                value: "{zap_message}",
-                                oninput: move |e| zap_message.set(e.value()),
-                            }
-                        }
-                        if let Some(err) = error_msg.read().as_ref() {
-                            div { class: "bg-red-500/10 border border-red-500/20 text-red-500 p-3 rounded",
-                                "{err}"
-                            }
-                        }
-                        div { class: "flex gap-2 pt-2",
                             button {
                                 class: "flex-1 bg-secondary text-secondary-foreground px-4 py-2 rounded hover:bg-secondary/90 transition",
-                                onclick: move |_| props.on_close.call(()),
-                                "Cancel"
+                                onclick: copy_invoice,
+                                "Copy Invoice"
                             }
-                            button {
-                                class: "flex-1 bg-yellow-500 text-white px-4 py-2 rounded hover:bg-yellow-600 transition font-medium",
-                                disabled: *loading.read(),
-                                onclick: handle_zap,
-                                if *loading.read() {
-                                    "⚡ Creating invoice..."
-                                } else {
-                                    "⚡ Zap {zap_amount} sats"
+                        }
+                        if !webln_available {
+                            p { class: "text-xs text-muted-foreground text-center",
+                                "💡 Install a WebLN wallet extension (like Alby) for one-click zaps"
+                            }
+                        }
+                    }
+                } else {
+                    {
+                        // NIP-A3: method chips offer alternative payment
+                        // targets alongside the Lightning zap flow.
+                        let generic_targets: Vec<crate::utils::nips::nipa3::PayToTarget> =
+                            payto_targets
+                                .read()
+                                .iter()
+                                .filter(|t| crate::utils::nips::nipa3::render_kind_for(t)
+                                    != crate::utils::nips::nipa3::RenderKind::NativeLightning)
+                                .cloned()
+                                .collect();
+                        if generic_targets.is_empty() {
+                            rsx! {}
+                        } else {
+                            rsx! {
+                                div { class: "flex flex-wrap gap-2 mb-2",
+                                    button {
+                                        class: if selected_payto.read().is_none() {
+                                            "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
+                                        } else {
+                                            "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
+                                        },
+                                        r#type: "button",
+                                        onclick: move |_| selected_payto.set(None),
+                                        "⚡ Lightning"
+                                    }
+                                    for target in generic_targets.iter() {
+                                        {
+                                            let target = target.clone();
+                                            let selected = selected_payto
+                                                .read()
+                                                .as_ref()
+                                                .is_some_and(|s| *s == target);
+                                            rsx! {
+                                                button {
+                                                    class: if selected {
+                                                        "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
+                                                    } else {
+                                                        "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
+                                                    },
+                                                    r#type: "button",
+                                                    onclick: move |_| selected_payto.set(Some(target.clone())),
+                                                    "{crate::utils::nips::nipa3::label_for(&target)}"
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
+                    }
+                    if let Some(target) = selected_payto.read().clone() {
+                        crate::components::PayToTargetPanel { target: target.clone() }
+                    } else {
+                    {
+                        #[cfg(feature = "cashu")]
+                        {
+                            rsx! {
+                                if settings_store::SETTINGS.read().payment_method_preference == "cashu_first" {
+                                    if *checking_nutzap.read() {
+                                        div { class: "bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3 mb-4",
+                                            p { class: "text-sm text-blue-700 dark:text-blue-300",
+                                                "Checking nutzap availability..."
+                                            }
+                                        }
+                                    } else if let Some(mint) = nutzap_mint.read().as_ref() {
+                                        {
+                                            let normalized_url = cashu::normalize_mint_url(&mint.url);
+                                            if mint.unit != "sat" {
+                                                rsx! {
+                                                    div { class: "bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg p-3 mb-4",
+                                                        p { class: "text-sm text-amber-700 dark:text-amber-300",
+                                                            "Mint uses '{mint.unit}' unit, not sats. Will use Lightning."
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                let balance = cashu::get_mint_unit_spendable_balance(
+                                                    &normalized_url,
+                                                    &mint.unit,
+                                                );
+                                                rsx! {
+                                                    div { class: "bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-lg p-3 mb-4",
+                                                        p { class: "text-sm text-green-700 dark:text-green-300",
+                                                            "✓ Nutzap available via {normalized_url} ({balance} sats at mint)"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        div { class: "bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg p-3 mb-4",
+                                            p { class: "text-sm text-amber-700 dark:text-amber-300",
+                                                "Recipient doesn't support nutzaps. Will use Lightning."
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
+                    }
+                    div { class: "space-y-2",
+                        label { class: "block text-sm font-medium mb-2", "Select Amount (sats)" }
+                        div { class: "grid grid-cols-3 gap-2",
+                            for amount in PRESET_AMOUNTS {
+                                button {
+                                    class: if *zap_amount.read() == amount { "px-4 py-2 rounded bg-primary text-primary-foreground font-medium" } else { "px-4 py-2 rounded bg-secondary text-secondary-foreground hover:bg-secondary/80" },
+                                    onclick: move |_| {
+                                        custom_amount.set(String::new());
+                                        zap_amount.set(amount);
+                                    },
+                                    "{amount}"
+                                }
+                            }
+                        }
+                        div { class: "flex items-center gap-2 mt-2",
+                            input {
+                                class: "flex-1 px-3 py-2 bg-background border border-border rounded",
+                                r#type: "number",
+                                placeholder: "Custom amount",
+                                value: "{custom_amount}",
+                                oninput: move |e| {
+                                    custom_amount.set(e.value());
+                                    if let Ok(amt) = e.value().parse::<u64>() {
+                                        zap_amount.set(amt);
+                                    }
+                                },
+                            }
+                            span { class: "text-sm text-muted-foreground", "sats" }
+                        }
+                    }
+                    div { class: "space-y-2",
+                        label { class: "block text-sm font-medium", "Visibility" }
+                        div { class: "grid grid-cols-3 gap-2",
+                            for (mode, mode_label) in [
+                                (ZapVisibility::Public, "Public"),
+                                (ZapVisibility::Anonymous, "Anonymous"),
+                                (ZapVisibility::Private, "Private"),
+                            ] {
+                                button {
+                                    class: if *zap_visibility.read() == mode {
+                                        "px-3 py-1.5 rounded bg-primary text-primary-foreground text-sm font-medium"
+                                    } else {
+                                        "px-3 py-1.5 rounded bg-secondary text-secondary-foreground hover:bg-secondary/80 text-sm"
+                                    },
+                                    onclick: move |_| zap_visibility.set(mode),
+                                    "{mode_label}"
+                                }
+                            }
+                        }
+                        {
+                            let hint = match *zap_visibility.read() {
+                                ZapVisibility::Public => {
+                                    "Everyone can see your identity and message".to_string()
+                                }
+                                ZapVisibility::Anonymous => {
+                                    "Your identity is hidden from everyone".to_string()
+                                }
+                                ZapVisibility::Private => format!(
+                                    "Only {} can see your identity and message",
+                                    props.recipient_name
+                                ),
+                            };
+                            rsx! {
+                                p { class: "text-xs text-muted-foreground", "{hint}" }
+                            }
+                        }
+                    }
+                    div { class: "space-y-2",
+                        label { class: "block text-sm font-medium",
+                            if *zap_visibility.read() == ZapVisibility::Private {
+                                "Private message (optional)"
+                            } else {
+                                "Message (optional)"
+                            }
+                        }
+                        textarea {
+                            class: "w-full px-3 py-2 bg-background border border-border rounded resize-none",
+                            rows: 3,
+                            placeholder: if *zap_visibility.read() == ZapVisibility::Private {
+                                "Encrypted message only the recipient can read..."
+                            } else {
+                                "Add a message with your zap..."
+                            },
+                            value: "{zap_message}",
+                            oninput: move |e| zap_message.set(e.value()),
+                        }
+                    }
+                    if let Some(err) = error_msg.read().as_ref() {
+                        div { class: "bg-red-500/10 border border-red-500/20 text-red-500 p-3 rounded",
+                            "{err}"
+                        }
+                    }
+                    div { class: "flex gap-2 pt-2",
+                        button {
+                            class: "flex-1 bg-secondary text-secondary-foreground px-4 py-2 rounded hover:bg-secondary/90 transition",
+                            onclick: move |_| props.on_close.call(()),
+                            "Cancel"
+                        }
+                        button {
+                            class: "flex-1 bg-yellow-500 text-white px-4 py-2 rounded hover:bg-yellow-600 transition font-medium",
+                            disabled: *loading.read(),
+                            onclick: handle_zap,
+                            if *loading.read() {
+                                "⚡ Creating invoice..."
+                            } else {
+                                "⚡ Zap {zap_amount} sats"
+                            }
+                        }
+                    }
                     }
                 }
             }

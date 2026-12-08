@@ -5,6 +5,7 @@ use crate::routes::Route;
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::recipe_store;
 use dioxus::prelude::*;
+use crate::components::ApiAuthRequiredState;
 #[component]
 pub fn RecipeNew() -> Element {
     let navigator = use_navigator();
@@ -72,14 +73,10 @@ pub fn RecipeNew() -> Element {
             if !*nostr_client::CLIENT_INITIALIZED.read() {
                 ClientInitializing {}
             } else if !*HAS_SIGNER.read() {
-                div { class: "p-4",
-                    div { class: "flex flex-col items-center justify-center py-12 text-center",
-                        span { class: "text-5xl mb-4", "🔐" }
-                        h2 { class: "text-xl font-semibold mb-2", "Sign In Required" }
-                        p { class: "text-muted-foreground mb-4",
-                            "You need to sign in to create a recipe"
-                        }
-                    }
+                ApiAuthRequiredState {
+                    description: Some("You need to sign in to create a recipe".to_string()),
+                    back_to: Some(Route::RecipesHome {}),
+                    back_label: "Back to Recipes".to_string(),
                 }
             } else {
                 div { class: "p-4 max-w-2xl mx-auto",

@@ -3,9 +3,13 @@ use crate::stores::social::group_store::{
 };
 use crate::components::groups::card::GroupCard;
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 
 #[component]
 pub fn GroupExplore() -> Element {
+    let open = use_signal(|| true);
     let mut relay_input = use_signal(String::new);
     let mut groups = use_signal(Vec::<crate::stores::social::group_store::Group>::new);
     let mut loading = use_signal(|| false);
@@ -148,55 +152,55 @@ pub fn GroupExplore() -> Element {
             }
 
             if show_create() {
-                div {
-                    class: "fixed inset-0 z-40 bg-black/50 backdrop-blur-sm flex items-center justify-center",
-                    onclick: move |_| show_create.set(false),
-                    div {
-                        class: "bg-card border border-border rounded-lg p-6 w-full max-w-md mx-4 space-y-4",
-                        onclick: move |e| e.stop_propagation(),
-                        h3 { class: "text-lg font-semibold text-foreground", "Create Group" }
-                        p { class: "text-sm text-muted-foreground",
-                            "This will create a new group on the selected relay. The relay may assign you as the group owner (king)."
+                Modal {
+                    open: open,
+                    size: ModalSize::Md,
+                    class: "p-6 mx-4 space-y-4".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
+                        show_create.set(false);
+                    })),
+                    DialogTitle { class: "text-lg font-semibold text-foreground", "Create Group" }
+                    p { class: "text-sm text-muted-foreground",
+                        "This will create a new group on the selected relay. The relay may assign you as the group owner (king)."
+                    }
+                    div { class: "space-y-2",
+                        label { class: "text-sm text-foreground", "Relay" }
+                        input {
+                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg text-foreground text-sm focus:outline-none focus:ring-2 focus:ring-primary",
+                            value: "{create_relay}",
+                            oninput: move |e| create_relay.set(e.value()),
                         }
-                        div { class: "space-y-2",
-                            label { class: "text-sm text-foreground", "Relay" }
-                            input {
-                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg text-foreground text-sm focus:outline-none focus:ring-2 focus:ring-primary",
-                                value: "{create_relay}",
-                                oninput: move |e| create_relay.set(e.value()),
-                            }
+                    }
+                    div { class: "flex gap-2 justify-end",
+                        button {
+                            class: "px-4 py-2 rounded-lg text-sm text-muted-foreground hover:bg-accent transition",
+                            onclick: move |_| show_create.set(false),
+                            "Cancel"
                         }
-                        div { class: "flex gap-2 justify-end",
-                            button {
-                                class: "px-4 py-2 rounded-lg text-sm text-muted-foreground hover:bg-accent transition",
-                                onclick: move |_| show_create.set(false),
-                                "Cancel"
-                            }
-                            button {
-                                class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 text-sm",
-                                disabled: create_relay().is_empty() || *creating.read(),
-                                onclick: {
-                                    move |_| {
-                                        let relay = create_relay();
-                                        if relay.is_empty() { return; }
-                                        creating.set(true);
-                                        spawn(async move {
-                                            match create_group(&relay).await {
-                                                Ok(_id) => {
-                                                    log::info!("Group creation requested on {}", relay);
-                                                }
-                                                Err(e) => {
-                                                    log::error!("Failed to create group: {}", e);
-                                                }
+                        button {
+                            class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 text-sm",
+                            disabled: create_relay().is_empty() || *creating.read(),
+                            onclick: {
+                                move |_| {
+                                    let relay = create_relay();
+                                    if relay.is_empty() { return; }
+                                    creating.set(true);
+                                    spawn(async move {
+                                        match create_group(&relay).await {
+                                            Ok(_id) => {
+                                                log::info!("Group creation requested on {}", relay);
                                             }
-                                            creating.set(false);
-                                            show_create.set(false);
-                                            load_groups(relay);
-                                        });
-                                    }
-                                },
-                                if *creating.read() { "Creating..." } else { "Create" }
-                            }
+                                            Err(e) => {
+                                                log::error!("Failed to create group: {}", e);
+                                            }
+                                        }
+                                        creating.set(false);
+                                        show_create.set(false);
+                                        load_groups(relay);
+                                    });
+                                }
+                            },
+                            if *creating.read() { "Creating..." } else { "Create" }
                         }
                     }
                 }
