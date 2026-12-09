@@ -167,6 +167,41 @@ where
     use_resource_state(resource)
 }
 
+/// Like [`use_nostr_resource_public`], for a fetch that depends on a value
+/// the component receives as a plain prop — a route parameter.
+///
+/// A prop is not a signal: a closure keeps the value of the render that
+/// created it. This reads the dependency on every render and hands its
+/// current value to `fetcher` on every run, so the fetch restarts when it
+/// changes — and the run for the old value is cancelled with it, so its
+/// answer cannot land on the new page.
+pub fn use_nostr_resource_public_for<D, T, F>(
+    dependency: D,
+    fetcher: impl FnMut(D::Out) -> F + 'static,
+) -> UseNostrResource<T>
+where
+    D: Dependency,
+    T: 'static + Clone + PartialEq,
+    F: Future<Output = Result<T, String>> + 'static,
+{
+    use_nostr_resource_public(use_fetcher_for(dependency, fetcher))
+}
+
+/// The future-fn of a resource that follows `dependency`: each run calls
+/// `fetcher` with the dependency's current value, read through a signal the
+/// render updates — which is what makes the resource re-run.
+fn use_fetcher_for<D, F>(
+    dependency: D,
+    mut fetcher: impl FnMut(D::Out) -> F + 'static,
+) -> impl FnMut() -> F + 'static
+where
+    D: Dependency,
+    F: 'static,
+{
+    let mut latest = use_reactive(dependency, |dependency| dependency);
+    move || fetcher(latest())
+}
+
 /// Derive the memoized state from the resource (hook: `use_memo`).
 fn use_resource_state<T: 'static + Clone + PartialEq>(
     resource: Resource<NostrResourceState<T>>,
@@ -180,7 +215,9 @@ fn use_resource_state<T: 'static + Clone + PartialEq>(
 
 #[cfg(test)]
 mod tests {
-    use super::{public_resource_gate, resource_gate, ResourceGate};
+    use super::{public_resource_gate, use_fetcher_for, resource_gate, ResourceGate};
+    use dioxus::prelude::*;
+    use std::cell::{Cell, RefCell};
 
     /// R7 regression: a signed-in user whose relay list is not applied yet
     /// must not fetch — the old hook only gated on the client and signer.
@@ -235,5 +272,55 @@ mod tests {
     fn public_gate_only_needs_the_client() {
         assert_eq!(public_resource_gate(false), ResourceGate::Initializing);
         assert_eq!(public_resource_gate(true), ResourceGate::Fetch);
+    }
+
+    thread_local! {
+        /// What value each run of the probe's fetch saw, in order.
+        static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static ID: Cell<Option<Signal<String>>> = const { Cell::new(None) };
+    }
+
+    /// A page that fetches for its `id` prop — a plain `String`, as a route
+    /// parameter arrives.
+    #[component]
+    fn Probe(id: String) -> Element {
+        let fetched = use_resource(use_fetcher_for(&id, |id: String| async move {
+            SEEN.with_borrow_mut(|seen| seen.push(id));
+        }));
+        rsx! {
+            div { "{fetched.state():?} {id}" }
+        }
+    }
+
+    fn App() -> Element {
+        let id = use_signal(|| "a".to_string());
+        ID.with(|slot| slot.set(Some(id)));
+        rsx! {
+            Probe { id: id() }
+        }
+    }
+
+    /// A prop is not a signal: a closure keeps the value of the render that
+    /// created it. `use_fetcher_for` hands the fetch the current one — and only a
+    /// change restarts it.
+    #[test]
+    fn a_fetch_follows_its_dependency() {
+        SEEN.with_borrow_mut(|seen| seen.clear());
+        let mut vdom = VirtualDom::new(App);
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert_eq!(SEEN.with_borrow(|seen| seen.clone()), ["a"]);
+
+        // The same prop again: nothing to do.
+        ID.with(|slot| slot.get().unwrap().set("a".to_string()));
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert_eq!(SEEN.with_borrow(|seen| seen.clone()), ["a"], "an unchanged prop does not fetch again");
+
+        ID.with(|slot| slot.get().unwrap().set("b".to_string()));
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert_eq!(SEEN.with_borrow(|seen| seen.clone()), ["a", "b"], "a changed prop is fetched for");
     }
 }

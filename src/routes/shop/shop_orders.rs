@@ -1,214 +1,89 @@
-//! Shop Orders - Buyer's order history
-use crate::components::shop::{OrderStatusBadge, ReviewForm};
+//! Shop Orders — the buyer's order history.
+use crate::components::shop::ReviewForm;
+use crate::components::{OrderCard, OrderDetailsModal, OrdersPage};
+use crate::components::icons::ShoppingCartIcon;
 use crate::routes::Route;
-use crate::stores::shop_store::{ensure_orders_loaded, fetch_my_orders, listen_for_order_updates};
-use crate::utils::nip99::{
-    extract_product_name_from_coordinate, OrderStatus, ShippingStatus, ShopOrder,
-};
+use crate::components::{CopyButton, OrderSide, order_date, use_shop_orders};
+use crate::utils::nip99::{extract_product_name_from_coordinate, OrderStatus, ShippingStatus, ShopOrder};
 use dioxus::prelude::*;
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
-use crate::components::modal::ModalSize;
+
 /// Buyer orders page
 #[component]
 pub fn ShopOrders() -> Element {
-    let open = use_signal(|| true);
-    let mut orders = use_signal(Vec::<ShopOrder>::new);
-    let mut loading = use_signal(|| true);
-    let mut error = use_signal(|| None::<String>);
+    let shop_orders = use_shop_orders(OrderSide::Buyer);
     let mut selected_order = use_signal(|| None::<ShopOrder>);
-    use_effect(move || {
-        let is_authenticated = crate::stores::auth_store::is_authenticated();
-        if !is_authenticated {
-            orders.set(Vec::new());
+    // Signing out clears the list (`use_shop_orders`), and the open details
+    // with it.
+    let signed_in = crate::stores::auth_store::is_authenticated();
+    use_effect(use_reactive(&signed_in, move |signed_in| {
+        if !signed_in {
             selected_order.set(None);
-            error.set(None);
-            loading.set(false);
-            return;
         }
-        let auth_snapshot = crate::stores::auth_store::get_pubkey();
-        spawn(async move {
-            loading.set(true);
-            error.set(None);
-            if let Err(e) = ensure_orders_loaded().await {
-                log::warn!("Failed to ensure orders loaded: {}", e);
-            }
-            if let Err(e) = listen_for_order_updates().await {
-                log::warn!("Failed to fetch order updates: {}", e);
-            }
-            if crate::stores::auth_store::get_pubkey() != auth_snapshot {
-                log::debug!("Auth changed during order fetch, discarding results");
-                loading.set(false);
-                return;
-            }
-            match fetch_my_orders().await {
-                Ok(o) => {
-                    if crate::stores::auth_store::get_pubkey() == auth_snapshot {
-                        orders.set(o);
-                    }
-                }
-                Err(e) => {
-                    log::error!("Failed to fetch my orders: {}", e);
-                    if crate::stores::auth_store::get_pubkey() == auth_snapshot {
-                        error.set(Some(e));
-                    }
-                }
-            }
-            loading.set(false);
-        });
-    });
-    let sorted_orders = {
-        let mut o = orders.read().clone();
-        o.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-        o
-    };
+    }));
+
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-10 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "flex items-center gap-4 p-4",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-full transition",
-                        onclick: move |_| {
-                            let nav = navigator();
-                            nav.go_back();
-                        },
-                        crate::components::icons::ArrowLeftIcon { class: "w-5 h-5" }
-                    }
-                    h1 { class: "text-xl font-bold flex-1", "My Orders" }
-                    button {
-                        class: "p-2 hover:bg-accent rounded-full transition",
-                        disabled: *loading.read(),
-                        onclick: move |_| {
-                            spawn(async move {
-                                loading.set(true);
-                                let _ = listen_for_order_updates().await;
-                                if let Ok(o) = fetch_my_orders().await {
-                                    orders.set(o);
-                                }
-                                loading.set(false);
-                            });
-                        },
-                        if *loading.read() {
-                            div { class: "w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" }
-                        } else {
-                            crate::components::icons::RefreshIcon { class: "w-5 h-5" }
-                        }
+        OrdersPage {
+            title: "My Orders".to_string(),
+            header_extra: rsx! {
+                Link {
+                    to: Route::ShopCart {},
+                    class: "p-2 hover:bg-accent rounded-full transition",
+                    aria_label: "Cart",
+                    ShoppingCartIcon { class: "w-5 h-5" }
+                }
+            },
+            below_header: rsx! {},
+            loading: *shop_orders.loading.read(),
+            error: shop_orders.error.read().clone(),
+            on_retry: shop_orders.reload,
+            on_refresh: shop_orders.reload,
+            count: shop_orders.orders.read().len(),
+            empty: rsx! {
+                div { class: "text-center py-12",
+                    div { class: "text-6xl mb-4", "📋" }
+                    h2 { class: "text-xl font-semibold mb-2", "No Orders Yet" }
+                    p { class: "text-muted-foreground mb-4",
+                        "Your purchase history will appear here"
                     }
                     Link {
-                        to: Route::ShopCart {},
-                        class: "p-2 hover:bg-accent rounded-full transition",
-                        crate::components::icons::ShoppingCartIcon { class: "w-5 h-5" }
+                        to: Route::ShopHome {},
+                        class: "inline-block px-6 py-3 bg-blue-500 hover:bg-blue-600 text-white rounded-full transition font-medium",
+                        "Browse Products"
                     }
                 }
-            }
-            div { class: "p-4",
-                if *loading.read() {
-                    div { class: "space-y-4",
-                        for i in 0..4 {
-                            div {
-                                key: "{i}",
-                                class: "h-32 bg-muted rounded-lg animate-pulse",
-                            }
-                        }
-                    }
-                } else if let Some(err) = error.read().as_ref() {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "😢" }
-                        h2 { class: "text-xl font-semibold mb-2", "Failed to load orders" }
-                        p { class: "text-muted-foreground mb-4", "{err}" }
-                        button {
-                            class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition",
-                            onclick: move |_| {
-                                spawn(async move {
-                                    loading.set(true);
-                                    error.set(None);
-                                    match fetch_my_orders().await {
-                                        Ok(o) => orders.set(o),
-                                        Err(e) => error.set(Some(e)),
+            },
+            div { class: "space-y-4",
+                for order in shop_orders.orders.read().iter() {
+                    {
+                        // The first two items by name; how many more there are.
+                        let items: Vec<String> = order
+                            .items
+                            .iter()
+                            .take(2)
+                            .map(|item| {
+                                format!(
+                                    "{} x{}",
+                                    extract_product_name_from_coordinate(&item.product_coordinate),
+                                    item.quantity
+                                )
+                            })
+                            .collect();
+                        let remaining = order.items.len().saturating_sub(items.len());
+                        rsx! {
+                            OrderCard {
+                                order: order.clone(),
+                                on_select: move |order| selected_order.set(Some(order)),
+                                beside_total: order.shipping_status.map(|shipping| rsx! {
+                                    span { class: "text-xs px-2 py-1 bg-muted rounded-full",
+                                        {shipping_label(shipping)}
                                     }
-                                    loading.set(false);
-                                });
-                            },
-                            "Try Again"
-                        }
-                    }
-                } else if sorted_orders.is_empty() {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "📋" }
-                        h2 { class: "text-xl font-semibold mb-2", "No Orders Yet" }
-                        p { class: "text-muted-foreground mb-4",
-                            "Your purchase history will appear here"
-                        }
-                        Link {
-                            to: Route::ShopHome {},
-                            class: "inline-block px-6 py-3 bg-blue-500 hover:bg-blue-600 text-white rounded-full transition font-medium",
-                            "Browse Products"
-                        }
-                    }
-                } else {
-                    div { class: "space-y-4",
-                        for order in sorted_orders.iter() {
-                            div {
-                                key: "{order.order_id}",
-                                class: "bg-card border border-border rounded-lg p-4 cursor-pointer hover:border-ring transition",
-                                onclick: {
-                                    let order = order.clone();
-                                    move |_| selected_order.set(Some(order.clone()))
-                                },
-                                div { class: "flex items-start justify-between mb-3",
-                                    {
-                                        let order_id_short = if order.order_id.len() > 8 {
-                                            format!("{}...", crate::utils::format::safe_slice(&order.order_id, 8))
-                                        } else {
-                                            order.order_id.clone()
-                                        };
-                                        let created_date = chrono::DateTime::from_timestamp(order.created_at as i64, 0)
-                                            .map(|d| d.format("%b %d, %Y at %H:%M").to_string())
-                                            .unwrap_or_else(|| "Unknown".to_string());
-                                        rsx! {
-                                            div {
-                                                p { class: "font-medium text-sm font-mono", "Order #{order_id_short}" }
-                                                p { class: "text-xs text-muted-foreground", "{created_date}" }
-                                            }
-                                        }
-                                    }
-                                    OrderStatusBadge { status: order.status }
-                                }
+                                }),
                                 div { class: "space-y-1 mb-3",
-                                    for (i , item) in order.items.iter().take(2).enumerate() {
-                                        {
-                                            let product_name = extract_product_name_from_coordinate(
-                                                &item.product_coordinate,
-                                            );
-                                            rsx! {
-                                                p { key: "{i}", class: "text-sm text-muted-foreground truncate", "{product_name} x{item.quantity}" }
-                                            }
-                                        }
+                                    for (i, item) in items.iter().enumerate() {
+                                        p { key: "{i}", class: "text-sm text-muted-foreground truncate", "{item}" }
                                     }
-                                    {
-                                        let remaining = order.items.len().saturating_sub(2);
-                                        if remaining > 0 {
-                                            rsx! {
-                                                p { class: "text-sm text-muted-foreground", "...and {remaining} more item(s)" }
-                                            }
-                                        } else {
-                                            rsx! {}
-                                        }
-                                    }
-                                }
-                                div { class: "flex items-center justify-between",
-                                    span { class: "text-amber-500 font-medium",
-                                        "⚡{order.amount_sats} sats"
-                                    }
-                                    if let Some(ref ship_status) = order.shipping_status {
-                                        span { class: "text-xs px-2 py-1 bg-muted rounded-full",
-                                            match ship_status {
-                                                ShippingStatus::Processing => "Preparing",
-                                                ShippingStatus::Shipped => "Shipped",
-                                                ShippingStatus::Delivered => "Delivered",
-                                                ShippingStatus::Exception => "Issue",
-                                            }
-                                        }
+                                    if remaining > 0 {
+                                        p { class: "text-sm text-muted-foreground", "...and {remaining} more item(s)" }
                                     }
                                 }
                             }
@@ -216,105 +91,31 @@ pub fn ShopOrders() -> Element {
                     }
                 }
             }
-            if let Some(order) = selected_order.read().as_ref() {
-                Modal {
-                    open: open,
-                    size: ModalSize::Lg,
-                    class: "bg-background max-h-[90vh] overflow-y-auto".to_string(),
-                    on_close: Some(EventHandler::new(move |_| {
-                        selected_order.set(None);
-                    })),
-                    div { class: "sticky top-0 bg-background border-b border-border p-4 flex items-center justify-between",
-                        DialogTitle { class: "text-lg font-semibold", "Order Details" }
-                        button {
-                            class: "p-2 hover:bg-accent rounded-full transition",
-                            onclick: move |_| selected_order.set(None),
-                            crate::components::icons::XIcon { class: "w-5 h-5" }
-                        }
-                    }
-                    div { class: "p-4 space-y-4",
-                        div { class: "space-y-2",
-                            div { class: "flex items-center justify-between",
-                                span { class: "text-sm text-muted-foreground", "Order ID" }
-                                span { class: "font-mono text-sm", "{order.order_id}" }
-                            }
-                            div { class: "flex items-center justify-between",
-                                span { class: "text-sm text-muted-foreground", "Date" }
-                                span { class: "text-sm",
-                                    {
-                                        let secs = order.created_at as i64;
-                                        chrono::DateTime::from_timestamp(secs, 0)
-                                            .map(|d| d.format("%b %d, %Y at %H:%M").to_string())
-                                            .unwrap_or_else(|| "Unknown".to_string())
-                                    }
-                                }
-                            }
-                            div { class: "flex items-center justify-between",
-                                span { class: "text-sm text-muted-foreground", "Status" }
-                                OrderStatusBadge { status: order.status }
-                            }
-                            div { class: "flex items-center justify-between",
-                                span { class: "text-sm text-muted-foreground", "Total" }
-                                span { class: "text-amber-500 font-medium",
-                                    "⚡{order.amount_sats} sats"
-                                }
-                            }
-                        }
-                        div { class: "border-t border-border pt-4",
-                            h3 { class: "font-medium mb-3", "Items" }
-                            div { class: "space-y-3",
-                                for item in order.items.iter() {
-                                    {
-                                        let product_name = extract_product_name_from_coordinate(
-                                            &item.product_coordinate,
-                                        );
-                                        rsx! {
-                                            div { class: "flex items-center gap-3",
-                                                div { class: "w-12 h-12 bg-muted rounded-lg flex items-center justify-center text-lg",
-                                                    "📦"
-                                                }
-                                                div { class: "flex-1",
-                                                    p { class: "font-medium text-sm", "{product_name}" }
-                                                    p { class: "text-xs text-muted-foreground", "Qty: {item.quantity}" }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if order.shipping_status.is_some() || order.tracking_number.is_some() {
+        }
+        if let Some(order) = selected_order.read().clone() {
+            {
+                let on_close = move |_| selected_order.set(None);
+                rsx! {
+                    OrderDetailsModal { order: order.clone(), on_close,
+                        if order.shipping_status.is_some() || order.tracking_number.is_some() || order.carrier.is_some() {
                             div { class: "border-t border-border pt-4",
                                 h3 { class: "font-medium mb-3", "Shipping" }
                                 div { class: "space-y-2",
-                                    if let Some(ref status) = order.shipping_status {
+                                    if let Some(shipping) = order.shipping_status {
                                         div { class: "flex items-center justify-between",
-                                            span { class: "text-sm text-muted-foreground",
-                                                "Status"
-                                            }
-                                            span { class: "text-sm",
-                                                match status {
-                                                    ShippingStatus::Processing => "Processing",
-                                                    ShippingStatus::Shipped => "Shipped",
-                                                    ShippingStatus::Delivered => "Delivered",
-                                                    ShippingStatus::Exception => "Exception",
-                                                }
-                                            }
+                                            span { class: "text-sm text-muted-foreground", "Status" }
+                                            span { class: "text-sm", {shipping_label(shipping)} }
                                         }
                                     }
-                                    if let Some(ref tracking) = order.tracking_number {
+                                    if let Some(tracking) = order.tracking_number.as_ref() {
                                         div { class: "flex items-center justify-between",
-                                            span { class: "text-sm text-muted-foreground",
-                                                "Tracking"
-                                            }
+                                            span { class: "text-sm text-muted-foreground", "Tracking" }
                                             span { class: "text-sm font-mono", "{tracking}" }
                                         }
                                     }
-                                    if let Some(ref carrier) = order.carrier {
+                                    if let Some(carrier) = order.carrier.as_ref() {
                                         div { class: "flex items-center justify-between",
-                                            span { class: "text-sm text-muted-foreground",
-                                                "Carrier"
-                                            }
+                                            span { class: "text-sm text-muted-foreground", "Carrier" }
                                             span { class: "text-sm", "{carrier}" }
                                         }
                                     }
@@ -328,11 +129,9 @@ pub fn ShopOrders() -> Element {
                                     "Digital Delivery"
                                 }
                                 div { class: "space-y-3",
-                                    if let Some(ref url) = order.download_url {
+                                    if let Some(url) = order.download_url.as_ref() {
                                         div { class: "bg-muted/50 rounded-lg p-3",
-                                            p { class: "text-xs text-muted-foreground mb-1",
-                                                "Download Link"
-                                            }
+                                            p { class: "text-xs text-muted-foreground mb-1", "Download Link" }
                                             if let Some(href) = crate::utils::validation::safe_external_href(url) {
                                                 a {
                                                     href: "{href}",
@@ -346,28 +145,20 @@ pub fn ShopOrders() -> Element {
                                             }
                                         }
                                     }
-                                    if let Some(ref key) = order.license_key {
+                                    if let Some(key) = order.license_key.as_ref() {
                                         div { class: "bg-muted/50 rounded-lg p-3",
-                                            p { class: "text-xs text-muted-foreground mb-1",
-                                                "License Key"
-                                            }
+                                            p { class: "text-xs text-muted-foreground mb-1", "License Key" }
                                             div { class: "flex items-center gap-2",
                                                 code { class: "text-sm font-mono bg-background px-2 py-1 rounded border border-border flex-1 break-all",
                                                     "{key}"
                                                 }
-                                                button {
-                                                    class: "p-2 hover:bg-accent rounded transition shrink-0",
-                                                    title: "Copy license key",
-                                                    onclick: {
-                                                        let key_clone = key.clone();
-                                                        move |_| {
-                                                            let key_to_copy = key_clone.clone();
-                                                            spawn(async move {
-                                                                let _ = crate::utils::clipboard::copy_to_clipboard(&key_to_copy).await;
-                                                            });
-                                                        }
-                                                    },
-                                                    crate::components::icons::CopyIcon { class: "w-4 h-4" }
+                                                CopyButton {
+                                                    value: key.clone(),
+                                                    icon: true,
+                                                    label: String::new(),
+                                                    copied_label: String::new(),
+                                                    title: "Copy license key".to_string(),
+                                                    class: "p-2 hover:bg-accent rounded transition shrink-0".to_string(),
                                                 }
                                             }
                                         }
@@ -377,23 +168,14 @@ pub fn ShopOrders() -> Element {
                         }
                         div { class: "border-t border-border pt-4",
                             h3 { class: "font-medium mb-2", "Seller" }
-                            p { class: "text-sm font-mono text-muted-foreground",
-                                "{order.merchant_pubkey}"
-                            }
+                            p { class: "text-sm font-mono text-muted-foreground", "{order.merchant_pubkey}" }
                         }
                         if let Some(paid_at) = order.paid_at {
                             div { class: "border-t border-border pt-4",
                                 h3 { class: "font-medium mb-2", "Payment" }
                                 div { class: "flex items-center gap-2",
                                     span { class: "text-green-500", "✓" }
-                                    span { class: "text-sm text-muted-foreground",
-                                        "Paid on "
-                                        {
-                                            chrono::DateTime::from_timestamp(paid_at as i64, 0)
-                                                .map(|d| d.format("%b %d, %Y at %H:%M").to_string())
-                                                .unwrap_or_else(|| "Unknown".to_string())
-                                        }
-                                    }
+                                    span { class: "text-sm text-muted-foreground", "Paid on {order_date(paid_at)}" }
                                 }
                             }
                         }
@@ -409,17 +191,17 @@ pub fn ShopOrders() -> Element {
                                 div { class: "space-y-4",
                                     for item in order.items.iter() {
                                         {
-                                            let coord = item.product_coordinate.clone();
-                                            let parts: Vec<&str> = coord.splitn(3, ':').collect();
-                                            let product_name = if parts.len() >= 3 {
-                                                parts[2].to_string()
-                                            } else {
-                                                coord.clone()
-                                            };
+                                            // The name is the identifier in the coordinate's `d` tag.
+                                            let product_name = item
+                                                .product_coordinate
+                                                .splitn(3, ':')
+                                                .nth(2)
+                                                .unwrap_or(&item.product_coordinate)
+                                                .to_string();
                                             rsx! {
                                                 div { class: "border border-border rounded-lg p-4",
                                                     p { class: "font-medium text-sm mb-3", "{product_name}" }
-                                                    ReviewForm { product_coordinate: coord.clone() }
+                                                    ReviewForm { product_coordinate: item.product_coordinate.clone() }
                                                 }
                                             }
                                         }
@@ -438,5 +220,16 @@ pub fn ShopOrders() -> Element {
                 }
             }
         }
+    }
+}
+
+/// How a shipment's state reads on a card: the short form on the list, the
+/// long one in the details.
+fn shipping_label(shipping: ShippingStatus) -> &'static str {
+    match shipping {
+        ShippingStatus::Processing => "Processing",
+        ShippingStatus::Shipped => "Shipped",
+        ShippingStatus::Delivered => "Delivered",
+        ShippingStatus::Exception => "Exception",
     }
 }

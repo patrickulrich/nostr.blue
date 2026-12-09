@@ -2,6 +2,7 @@
 
 use crate::components::MediaUploader;
 use crate::components::icons::ArrowLeftIcon;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::auth_store;
 use dioxus::prelude::*;
 
@@ -88,6 +89,18 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
     let mut show_video_uploader = use_signal(|| true);
     let mut show_thumbnail_uploader = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
+    // Leaving with a composer that has something in it asks first (on the web).
+    let content_hash = use_memo(move || {
+        let video = video_url.read().clone().unwrap_or_default();
+        calculate_multi_hash(&[
+            &title.read(),
+            &description.read(),
+            &video,
+            &thumbnail_url.read(),
+            &hashtags.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
     let can_publish =
         title.read().chars().count() > 0 && video_url.read().is_some() && !*is_publishing.read();
@@ -133,6 +146,7 @@ pub fn VideoComposerForm(portrait: bool) -> Element {
             {
                 Ok(event_id) => {
                     log::info!("Video published successfully: {}", event_id);
+                    unsaved.mark_saved(*content_hash.read());
                     is_publishing.set(false);
                     navigator.push(crate::routes::Route::Videos {});
                 }

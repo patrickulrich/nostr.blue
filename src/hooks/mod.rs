@@ -40,7 +40,9 @@ pub use use_relay_subscription::{use_relay_subscription, use_relay_subscription_
 pub use use_unsaved_changes::{
     calculate_hash, calculate_multi_hash, use_unsaved_changes, UseUnsavedChanges,
 };
-pub use use_nostr_resource::{use_nostr_resource, use_nostr_resource_public, NostrResourceState};
+pub use use_nostr_resource::{
+    use_nostr_resource, use_nostr_resource_public, use_nostr_resource_public_for, NostrResourceState,
+};
 pub use use_file_picker::{use_file_picker, FilePicked, FileSpec, PickedFile};
 pub use use_mostro_chat_channel::use_mostro_chat_channel;
 pub use use_provider_state_sync::{use_provider_state_sync, ProviderStateSync};

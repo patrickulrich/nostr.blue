@@ -111,6 +111,9 @@ redirect! {
         }
     }
 
+    // `/id/<address>`: the address at the root, where everything is read.
+    fn Nip19Handler(identifier: String) -> Route { Route::AddressViewer { address: identifier } }
+
     // Profiles.
     fn Profile(pubkey: String) -> Route { Route::AddressViewer { address: pubkey } }
     fn CodeUserProfile(pubkey: String) -> Route { Route::AddressViewer { address: profile_address(&pubkey) } }

@@ -106,7 +106,7 @@ use music::{
     MusicAlbum, MusicAlbums, MusicArtist, MusicArtists, MusicHome, MusicLeaderboard, MusicPlaylistNew, MusicPlaylists, MusicRadio, MusicRssAlbum, MusicRssArtist, MusicSearch, MusicTrackDetail, MusicTrackNew, MusicTracks,
 };
 use nests::{NestCreate, NestServers, NestsHome};
-use nips::{Nip19Handler, NipDetail, NipNew, NipsHome};
+use nips::{NipDetail, NipNew, NipsHome};
 use note_new::NoteNew;
 use notifications::Notifications;
 use mostro::{

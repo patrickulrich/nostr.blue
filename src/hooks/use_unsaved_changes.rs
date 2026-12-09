@@ -2,12 +2,16 @@
 //!
 //! Provides dirty state tracking and browser navigation warnings
 //! for forms with important content (articles, drafts, etc.)
+//!
+//! The `beforeunload` handler is gated on the target, not on the `web`
+//! feature: a native host built with that feature (`cargo test`) has no
+//! window to register it on.
 use dioxus::prelude::*;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-#[cfg(feature = "web")]
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
-#[cfg(feature = "web")]
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
 /// Result of the unsaved changes hook
 ///
@@ -21,17 +25,16 @@ pub struct UseUnsavedChanges {
     pub last_saved_hash: Signal<Option<u64>>,
 }
 impl UseUnsavedChanges {
-    /// Mark current state as saved (updates hash, clears dirty flag)
-    /// Kept for future manual save control integration
-    #[allow(dead_code)]
-    pub fn mark_saved(&mut self, current_hash: u64) {
+    /// `current_hash` is saved: from here on, only a change away from it is
+    /// an unsaved one. Called when a form's own save succeeds, and when an
+    /// edit form has filled its fields with what is stored.
+    pub fn mark_saved(mut self, current_hash: u64) {
         self.last_saved_hash.set(Some(current_hash));
         self.is_dirty.set(false);
     }
-    /// Reset to clean state (no saved hash)
-    /// Kept for future "New Article" button that resets dirty state
-    #[allow(dead_code)]
-    pub fn reset(&mut self) {
+    /// Forget the saved state: the content as it is next seen becomes the
+    /// baseline. Called when a form is emptied for a new entry.
+    pub fn reset(mut self) {
         self.last_saved_hash.set(None);
         self.is_dirty.set(false);
     }
@@ -40,6 +43,11 @@ impl UseUnsavedChanges {
 ///
 /// Tracks whether content has changed and registers a `beforeunload`
 /// handler to warn users before leaving with unsaved changes.
+///
+/// The first content the hook sees is the saved state. A form that fills
+/// its fields after mounting (an edit form, loading what is stored) calls
+/// [`UseUnsavedChanges::mark_saved`] once they are filled, or the loaded
+/// content reads as an edit.
 ///
 /// # Arguments
 /// * `content_hash` - A memoized signal containing the hash of current content
@@ -82,7 +90,7 @@ pub fn use_unsaved_changes(content_hash: Memo<u64>) -> UseUnsavedChanges {
         }
         is_dirty.set(dirty);
     });
-    #[cfg(feature = "web")]
+    #[cfg(target_arch = "wasm32")]
     {
         let mut closure_id = use_signal(|| 0u32);
         use_effect(move || {
@@ -142,7 +150,7 @@ pub fn calculate_multi_hash(fields: &[&str]) -> u64 {
     }
     hasher.finish()
 }
-#[cfg(feature = "web")]
+#[cfg(target_arch = "wasm32")]
 thread_local! {
     #[allow(clippy::type_complexity)]
     static BEFOREUNLOAD_CLOSURES: std::cell::RefCell<
@@ -150,7 +158,7 @@ thread_local! {
     > = const { std::cell::RefCell::new(Vec::new()) };
     static NEXT_CLOSURE_ID: std::cell::RefCell<u32> = const { std::cell::RefCell::new(1) };
 }
-#[cfg(feature = "web")]
+#[cfg(target_arch = "wasm32")]
 fn register_beforeunload(is_dirty: Signal<bool>) -> u32 {
     use web_sys::BeforeUnloadEvent;
     let window = match web_sys::window() {
@@ -186,7 +194,7 @@ fn register_beforeunload(is_dirty: Signal<bool>) -> u32 {
 }
 /// Unregister a specific beforeunload handler by its ID
 #[allow(dead_code)]
-#[cfg(feature = "web")]
+#[cfg(target_arch = "wasm32")]
 pub fn unregister_beforeunload_id(closure_id: u32) {
     let window = match web_sys::window() {
         Some(w) => w,
@@ -206,7 +214,7 @@ pub fn unregister_beforeunload_id(closure_id: u32) {
 /// Unregister the beforeunload handler (call on component unmount if needed)
 /// Kept for backward compatibility - unregisters all handlers
 #[allow(dead_code)]
-#[cfg(feature = "web")]
+#[cfg(target_arch = "wasm32")]
 pub fn unregister_beforeunload() {
     let window = match web_sys::window() {
         Some(w) => w,
@@ -223,7 +231,7 @@ pub fn unregister_beforeunload() {
     });
 }
 #[allow(dead_code)]
-#[cfg(not(feature = "web"))]
+#[cfg(not(target_arch = "wasm32"))]
 pub fn unregister_beforeunload() {}
 /// State for showing a leave confirmation dialog
 /// Kept for future in-app navigation warning implementation
@@ -279,5 +287,75 @@ mod tests {
         assert_eq!(dirty_transition(43, Some(42)), (Some(42), true));
         // Editing back to the saved content is clean again.
         assert_eq!(dirty_transition(42, Some(42)), (Some(42), false));
+    }
+
+    thread_local! {
+        static TITLE: std::cell::Cell<Option<Signal<String>>> = const { std::cell::Cell::new(None) };
+        static UNSAVED: std::cell::Cell<Option<UseUnsavedChanges>> = const { std::cell::Cell::new(None) };
+        static HASH: std::cell::Cell<Option<Memo<u64>>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// A form with one field, as the edit forms use the hook.
+    fn EditForm() -> Element {
+        let title = use_signal(String::new);
+        let content_hash = use_memo(move || calculate_multi_hash(&[&title.read()]));
+        let unsaved = use_unsaved_changes(content_hash);
+        TITLE.with(|slot| slot.set(Some(title)));
+        UNSAVED.with(|slot| slot.set(Some(unsaved)));
+        HASH.with(|slot| slot.set(Some(content_hash)));
+        rsx! {
+            div { "{title}" }
+        }
+    }
+
+    fn is_dirty() -> bool {
+        UNSAVED.with(|slot| slot.get().unwrap().is_dirty).with(|dirty| *dirty)
+    }
+
+    fn current_hash() -> u64 {
+        HASH.with(|slot| slot.get().unwrap()).with(|hash| *hash)
+    }
+
+    /// An edit form mounts empty and fills its fields with what is stored.
+    /// Filling them is not an edit — the form says so with `mark_saved` —
+    /// and a change after that is.
+    #[test]
+    fn a_form_filled_after_mounting_is_clean_once_marked_saved() {
+        let mut vdom = VirtualDom::new(EditForm);
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert!(!is_dirty(), "an empty form has nothing unsaved");
+
+        // What is stored arrives. To the form alone that is a change like
+        // any other...
+        TITLE.with(|slot| slot.get().unwrap().set("Loaded".to_string()));
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert!(is_dirty(), "filled fields differ from the empty form the hook first saw");
+
+        // ...so the form marks them saved as it fills them in.
+        UNSAVED.with(|slot| slot.get().unwrap().mark_saved(current_hash()));
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert!(!is_dirty(), "what was loaded is the saved state");
+
+        TITLE.with(|slot| slot.get().unwrap().set("Edited".to_string()));
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert!(is_dirty(), "a change after the load is an unsaved one");
+
+        // Saved...
+        UNSAVED.with(|slot| slot.get().unwrap().mark_saved(current_hash()));
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert!(!is_dirty(), "saved is clean");
+
+        // ...and emptied for the next entry.
+        TITLE.with(|slot| slot.get().unwrap().set(String::new()));
+        UNSAVED.with(|slot| slot.get().unwrap().reset());
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        vdom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert!(!is_dirty(), "an emptied form is a new baseline, not an edit of the saved one");
     }
 }
