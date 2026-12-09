@@ -2,7 +2,7 @@
 //!
 //! Uses the Al Quran Cloud API (https://api.alquran.cloud/v1).
 //! Free, no authentication required, MIT licensed.
-use crate::platform::http::http_client;
+use crate::platform::http::get_with_timeout;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -222,35 +222,7 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
     url: &str,
     error_context: &str,
 ) -> Result<T, String> {
-    #[cfg(feature = "web")]
-    let response = {
-        use futures::FutureExt;
-        let request = http_client()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?
-            .get(url)
-            .send()
-            .fuse();
-        let timeout = crate::platform::timer::sleep(std::time::Duration::from_secs(15))
-            .fuse();
-        futures::pin_mut!(request, timeout);
-        futures::select! {
-            resp = request => resp,
-            _ = timeout => return Err("Request timeout".to_string()),
-        }
-    };
-    #[cfg(not(feature = "web"))]
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(url)
-        .send()
-        .await;
-    let response = response.map_err(|e| {
-        if e.is_timeout() {
-            "Request timeout".to_string()
-        } else {
-            format!("Failed to {}: {}", error_context, e)
-        }
-    })?;
+    let response = get_with_timeout(url, error_context).await?;
     if !response.status().is_success() {
         return Err(format!("API error: {}", response.status()));
     }

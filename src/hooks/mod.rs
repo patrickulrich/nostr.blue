@@ -7,6 +7,7 @@ pub mod use_lists;
 pub mod use_long_press;
 pub mod payto_targets;
 pub mod use_mute_block_cache;
+pub mod use_passage_actions;
 pub mod use_profile_typeahead;
 pub mod use_reaction;
 #[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
@@ -46,5 +47,6 @@ pub use use_nostr_resource::{
 pub use use_file_picker::{use_file_picker, FilePicked, FileSpec, PickedFile};
 pub use use_mostro_chat_channel::use_mostro_chat_channel;
 pub use use_provider_state_sync::{use_provider_state_sync, ProviderStateSync};
+pub use use_passage_actions::{use_passage_actions, PassageActions};
 pub use use_stale_guard::use_stale_guard;
 

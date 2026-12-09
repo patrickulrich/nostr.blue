@@ -62,6 +62,9 @@ pub static DOWNLOADED_EDITIONS: GlobalSignal<Vec<String>> = GlobalSignal::new(Ve
 pub static DOWNLOAD_IN_PROGRESS: GlobalSignal<Option<String>> = GlobalSignal::new(|| None);
 pub static LAST_POSITION: GlobalSignal<Option<(u32, String)>> = GlobalSignal::new(|| None);
 static LATEST_REQUESTED_SURAH: GlobalSignal<String> = GlobalSignal::new(String::new);
+/// Latest surah whose highlights were asked for (race guard: a slow fetch for
+/// the previous surah must not land on this one).
+static LATEST_REQUESTED_HIGHLIGHT_SURAH: GlobalSignal<u32> = GlobalSignal::new(|| 0);
 
 fn surah_cache_key(surah: u32, translation: &str) -> String {
     format!("{}:{}", surah, translation)
@@ -262,10 +265,13 @@ pub async fn fetch_surah_highlights(
     surah: u32,
 ) -> StdResult<Vec<QuranHighlight>, String> {
     let quran_url = format!("https://nostr.blue/quran/{}/", surah);
+    *LATEST_REQUESTED_HIGHLIGHT_SURAH.write() = surah;
     CURRENT_SURAH_HIGHLIGHTS.write().clear();
     match nip84::fetch_highlights_by_url(&quran_url).await {
         Ok(highlights) => {
-            *CURRENT_SURAH_HIGHLIGHTS.write() = highlights.clone();
+            if *LATEST_REQUESTED_HIGHLIGHT_SURAH.read() == surah {
+                *CURRENT_SURAH_HIGHLIGHTS.write() = highlights.clone();
+            }
             Ok(highlights)
         }
         Err(e) => Err(format!("Failed to fetch surah highlights: {}", e)),
@@ -484,5 +490,6 @@ pub fn clear_store() {
     *LOADING_SURAH.write() = false;
     *LOADING_HIGHLIGHTS.write() = false;
     *LATEST_REQUESTED_SURAH.write() = String::new();
+    *LATEST_REQUESTED_HIGHLIGHT_SURAH.write() = 0;
     *QURAN_STORE_INITIALIZED.write() = false;
 }

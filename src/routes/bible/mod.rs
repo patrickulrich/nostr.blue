@@ -2,6 +2,7 @@
 //! Routes for the Bible reading app
 mod chapter;
 mod search;
+use crate::components::scripture::{ChipStanding, TranslationChip, TranslationChipGroup};
 use crate::components::translation_picker_modal::TranslationPickerModal;
 use crate::stores::bible_store::{
     self, split_books_by_testament, Book, BIBLE_STORE_INITIALIZED, CURRENT_BOOKS,
@@ -47,26 +48,12 @@ pub fn BibleHome() -> Element {
         });
     });
 
-    let translations = ALL_TRANSLATIONS.read();
+    let total_count = ALL_TRANSLATIONS.read().len();
+    let chips = translation_chips();
     let books = CURRENT_BOOKS.read();
     let loading_translations = *LOADING_TRANSLATIONS.read();
     let loading_books = *LOADING_BOOKS.read();
     let testaments = split_books_by_testament(&books);
-    let favorites = FAVORITE_TRANSLATIONS.read();
-    let downloaded = DOWNLOADED_TRANSLATIONS.read();
-    let downloaded_translations: Vec<_> = translations
-        .iter()
-        .filter(|t| downloaded.contains(&t.id))
-        .collect();
-    let fav_not_downloaded: Vec<_> = translations
-        .iter()
-        .filter(|t| !downloaded.contains(&t.id) && favorites.contains(&t.id))
-        .collect();
-    let recommended: Vec<_> = translations
-        .iter()
-        .filter(|t| RECOMMENDED_TRANSLATIONS.contains(&t.id.as_str()))
-        .collect();
-    let total_count = translations.len();
 
     rsx! {
         div { class: "max-w-5xl mx-auto p-4 space-y-6",
@@ -97,31 +84,17 @@ pub fn BibleHome() -> Element {
                 if loading_translations {
                     div { class: "h-10 bg-muted animate-pulse rounded-lg" }
                 } else {
-                    div { class: "space-y-2",
-                        if !downloaded_translations.is_empty() {
-                            div { class: "flex flex-wrap gap-2",
-                                for t in &downloaded_translations {
-                                    { translation_chip((*t).clone(), selected_translation, true, true) }
-                                }
-                            }
-                        }
-                        if !fav_not_downloaded.is_empty() {
-                            div { class: "flex flex-wrap gap-2",
-                                for t in &fav_not_downloaded {
-                                    { translation_chip((*t).clone(), selected_translation, true, false) }
-                                }
-                            }
-                        }
-                        div { class: "flex flex-wrap gap-2",
-                            for t in &recommended {
-                                { translation_chip((*t).clone(), selected_translation, false, false) }
-                            }
+                    TranslationChipGroup {
+                        chips,
+                        selected: selected_translation.read().clone(),
+                        on_select: move |id: String| selected_translation.set(id),
+                        trailing: rsx! {
                             button {
                                 class: "px-3 py-2 rounded-lg text-sm font-medium transition bg-muted/30 hover:bg-muted text-muted-foreground border border-dashed border-border",
                                 onclick: move |_| show_picker.set(true),
                                 "Browse all {total_count} translations..."
                             }
-                        }
+                        },
                     }
                 }
             }
@@ -217,43 +190,42 @@ pub fn BibleHome() -> Element {
     }
 }
 
-fn translation_chip(
-    t: crate::stores::bible_store::Translation,
-    mut selected: Signal<String>,
-    is_favorite: bool,
-    is_downloaded: bool,
-) -> Element {
-    let current_selection = selected.read().clone();
-    let is_selected = current_selection == t.id;
-    let tid = t.id.clone();
-    let lang_code = if t.language != "eng" {
-        format!(" ({})", t.language)
+/// The Bible's translation chips: its translations that are downloaded,
+/// favorited or recommended, each once, where it stands.
+fn translation_chips() -> Vec<TranslationChip> {
+    let favorites = FAVORITE_TRANSLATIONS.read();
+    let downloaded = DOWNLOADED_TRANSLATIONS.read();
+    ALL_TRANSLATIONS
+        .read()
+        .iter()
+        .filter_map(|translation| {
+            let standing = if downloaded.contains(&translation.id) {
+                ChipStanding::Downloaded
+            } else if favorites.contains(&translation.id) {
+                ChipStanding::Favorite
+            } else if RECOMMENDED_TRANSLATIONS.contains(&translation.id.as_str()) {
+                ChipStanding::Plain
+            } else {
+                return None;
+            };
+            Some(TranslationChip {
+                id: translation.id.clone(),
+                label: chip_label(translation),
+                standing,
+            })
+        })
+        .collect()
+}
+
+/// A translation as a chip has room for it: its short name, six bytes at
+/// most, and its language where that is not English.
+fn chip_label(translation: &bible_store::Translation) -> String {
+    let language = if translation.language != "eng" {
+        format!(" ({})", translation.language)
     } else {
         String::new()
     };
-    let display_name = if t.short_name.len() <= 6 {
-        format!("{}{}", t.short_name, lang_code)
-    } else {
-        format!("{}{}", safe_slice(&t.short_name, 6), lang_code)
-    };
-    rsx! {
-        button {
-            key: "{t.id}",
-            class: if is_selected {
-                "px-3 py-2 rounded-lg text-sm font-medium transition bg-primary text-primary-foreground"
-            } else if is_downloaded {
-                "px-3 py-2 rounded-lg text-sm font-medium transition bg-green-500/10 text-green-600 dark:text-green-400 hover:bg-green-500/20 border border-green-500/30"
-            } else if is_favorite {
-                "px-3 py-2 rounded-lg text-sm font-medium transition bg-yellow-500/10 text-yellow-600 dark:text-yellow-400 hover:bg-yellow-500/20 border border-yellow-500/30"
-            } else {
-                "px-3 py-2 rounded-lg text-sm font-medium transition bg-muted/50 hover:bg-muted text-muted-foreground"
-            },
-            onclick: move |_| selected.set(tid.clone()),
-            if is_downloaded { span { class: "mr-1", "✓" } }
-            if is_favorite && !is_downloaded { span { class: "mr-1", "★" } }
-            "{display_name}"
-        }
-    }
+    format!("{}{}", safe_slice(&translation.short_name, 6), language)
 }
 
 #[component]

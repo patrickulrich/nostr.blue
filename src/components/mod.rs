@@ -76,6 +76,7 @@ pub mod report_modal;
 pub mod routstr_settings_panel;
 pub mod rich_content;
 pub mod right_discovery_sidebar;
+pub mod scripture;
 pub mod search_input;
 pub mod share_modal;
 pub mod sensitive_content;

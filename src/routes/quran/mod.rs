@@ -3,19 +3,54 @@
 mod surah;
 mod search;
 
+use crate::components::scripture::{ChipStanding, TranslationChip, TranslationChipGroup};
 use crate::stores::quran_store::{
-    self, split_surahs_by_revelation, FAVORITE_EDITIONS, TRANSLATION_EDITIONS,
-    DOWNLOADED_EDITIONS, QURAN_STORE_INITIALIZED, LOADING_EDITIONS,
+    self, split_surahs_by_revelation, CURRENT_TRANSLATION, FAVORITE_EDITIONS,
+    TRANSLATION_EDITIONS, DOWNLOADED_EDITIONS, QURAN_STORE_INITIALIZED, LOADING_EDITIONS,
     RECOMMENDED_TRANSLATIONS,
 };
 pub use surah::QuranSurah;
 pub use search::QuranSearch;
 use dioxus::prelude::*;
 
+/// The translation chips of the Quran: its translation editions that are
+/// downloaded, favorited or recommended, each once, where it stands.
+fn translation_chips() -> Vec<TranslationChip> {
+    let favorites = FAVORITE_EDITIONS.read();
+    let downloaded = DOWNLOADED_EDITIONS.read();
+    TRANSLATION_EDITIONS
+        .read()
+        .iter()
+        .filter_map(|edition| {
+            let standing = if downloaded.contains(&edition.identifier) {
+                ChipStanding::Downloaded
+            } else if favorites.contains(&edition.identifier) {
+                ChipStanding::Favorite
+            } else if RECOMMENDED_TRANSLATIONS.contains(&edition.identifier.as_str()) {
+                ChipStanding::Plain
+            } else {
+                return None;
+            };
+            Some(TranslationChip {
+                id: edition.identifier.clone(),
+                label: chip_label(&edition.english_name),
+                standing,
+            })
+        })
+        .collect()
+}
+
+/// A name as a chip has room for it: seventeen characters, and an ellipsis
+/// where the rest was.
+fn chip_label(name: &str) -> String {
+    match name.char_indices().nth(17) {
+        Some((cut, _)) => format!("{}...", &name[..cut]),
+        None => name.to_string(),
+    }
+}
+
 #[component]
 pub fn QuranHome() -> Element {
-    let selected_translation =
-        use_signal(|| quran_store::DEFAULT_TRANSLATION_EDITION.to_string());
     let mut active_tab = use_signal(|| "all");
     let surah_list = quran_store::SURAH_LIST.read().clone();
 
@@ -29,23 +64,10 @@ pub fn QuranHome() -> Element {
         }
     });
 
-    let translations = TRANSLATION_EDITIONS.read();
+    // The chip chosen is the reader's translation, the one a surah opens in.
+    let selected_translation = CURRENT_TRANSLATION.read().clone();
+    let chips = translation_chips();
     let loading_editions = *LOADING_EDITIONS.read();
-    let favorites = FAVORITE_EDITIONS.read();
-    let downloaded = DOWNLOADED_EDITIONS.read();
-    let downloaded_translations: Vec<_> = translations
-        .iter()
-        .filter(|t| downloaded.contains(&t.identifier))
-        .collect();
-    let fav_not_downloaded: Vec<_> = translations
-        .iter()
-        .filter(|t| !downloaded.contains(&t.identifier) && favorites.contains(&t.identifier))
-        .collect();
-    let recommended: Vec<_> = translations
-        .iter()
-        .filter(|t| RECOMMENDED_TRANSLATIONS.contains(&t.identifier.as_str()))
-        .collect();
-    let _total_count = translations.len();
 
     let (meccan, medinan) = split_surahs_by_revelation(&surah_list);
 
@@ -78,26 +100,10 @@ pub fn QuranHome() -> Element {
                 if loading_editions {
                     div { class: "h-10 bg-muted animate-pulse rounded-lg" }
                 } else {
-                    div { class: "space-y-2",
-                        if !downloaded_translations.is_empty() {
-                            div { class: "flex flex-wrap gap-2",
-                                for t in &downloaded_translations {
-                                    { translation_chip((*t).clone(), selected_translation, true, true) }
-                                }
-                            }
-                        }
-                        if !fav_not_downloaded.is_empty() {
-                            div { class: "flex flex-wrap gap-2",
-                                for t in &fav_not_downloaded {
-                                    { translation_chip((*t).clone(), selected_translation, true, false) }
-                                }
-                            }
-                        }
-                        div { class: "flex flex-wrap gap-2",
-                            for t in &recommended {
-                                { translation_chip((*t).clone(), selected_translation, false, false) }
-                            }
-                        }
+                    TranslationChipGroup {
+                        chips,
+                        selected: selected_translation,
+                        on_select: move |id: String| *CURRENT_TRANSLATION.write() = id,
                     }
                 }
             }
@@ -141,13 +147,12 @@ pub fn QuranHome() -> Element {
                         } else {
                             surah_list.clone()
                         };
-                        let current_translation = selected_translation.read().clone();
                         rsx! {
                             for surah in surahs_to_show.iter() {
+                                // A surah opens in the translation chosen above.
                                 SurahCard {
                                     key: "{surah.number}",
                                     surah: surah.clone(),
-                                    translation: current_translation.clone(),
                                 }
                             }
                         }
@@ -162,7 +167,7 @@ pub fn QuranHome() -> Element {
                             div {
                                 p { class: "text-sm text-muted-foreground", "Continue Reading" }
                                 p { class: "font-medium",
-                                    {format!("{} ({})", surah_ref.english_name, last_edition)}
+                                    "{surah_ref.english_name} ({last_edition})"
                                 }
                             }
                             Link {
@@ -178,46 +183,8 @@ pub fn QuranHome() -> Element {
     }
 }
 
-fn translation_chip(
-    t: crate::services::quran_api::Edition,
-    mut selected: Signal<String>,
-    is_favorite: bool,
-    is_downloaded: bool,
-) -> Element {
-    let current_selection = selected.read().clone();
-    let is_selected = current_selection == t.identifier;
-    let tid = t.identifier.clone();
-    let truncated: String = t.english_name.chars().take(17).collect();
-    let display_name = if t.english_name.len() > truncated.len() {
-        format!("{truncated}...")
-    } else {
-        t.english_name.clone()
-    };
-    rsx! {
-        button {
-            key: "{t.identifier}",
-            class: if is_selected {
-                "px-3 py-2 rounded-lg text-sm font-medium transition bg-primary text-primary-foreground"
-            } else if is_downloaded {
-                "px-3 py-2 rounded-lg text-sm font-medium transition bg-green-500/10 text-green-600 dark:text-green-400 hover:bg-green-500/20 border border-green-500/30"
-            } else if is_favorite {
-                "px-3 py-2 rounded-lg text-sm font-medium transition bg-yellow-500/10 text-yellow-600 dark:text-yellow-400 hover:bg-yellow-500/20 border border-yellow-500/30"
-            } else {
-                "px-3 py-2 rounded-lg text-sm font-medium transition bg-muted/50 hover:bg-muted text-muted-foreground"
-            },
-            onclick: move |_| selected.set(tid.clone()),
-            if is_downloaded { span { class: "mr-1", "✓" } }
-            if is_favorite && !is_downloaded { span { class: "mr-1", "★" } }
-            "{display_name}"
-        }
-    }
-}
-
 #[component]
-fn SurahCard(
-    surah: crate::services::quran_api::SurahRef,
-    translation: String,
-) -> Element {
+fn SurahCard(surah: crate::services::quran_api::SurahRef) -> Element {
     rsx! {
         Link {
             to: crate::routes::Route::QuranSurah { surah: surah.number },
@@ -259,5 +226,20 @@ fn JuzCard(juz: u32) -> Element {
             div { class: "text-sm text-muted-foreground font-medium", "Juz {juz}" }
             div { class: "font-medium text-sm mt-1 truncate", "{label}" }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A long name is cut at a character, with an ellipsis; a short one is
+    /// whole.
+    #[test]
+    fn a_chip_label_is_cut_at_a_character() {
+        assert_eq!(chip_label("Short"), "Short");
+        assert_eq!(chip_label("Sahih International"), "Sahih Internation...");
+        let accented = "é".repeat(20);
+        assert_eq!(chip_label(&accented), format!("{}...", "é".repeat(17)));
     }
 }
