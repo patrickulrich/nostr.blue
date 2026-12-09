@@ -16,6 +16,7 @@ pub mod use_viewport_engagement;
 pub mod use_nostr_resource;
 pub mod use_file_picker;
 pub mod use_mostro_chat_channel;
+pub mod use_provider_state_sync;
 pub mod use_stale_guard;
 pub mod use_mostro_session;
 pub use use_author_metadata::use_author_metadata;
@@ -42,5 +43,6 @@ pub use use_unsaved_changes::{
 pub use use_nostr_resource::{use_nostr_resource, use_nostr_resource_public, NostrResourceState};
 pub use use_file_picker::{use_file_picker, FilePicked, FileSpec, PickedFile};
 pub use use_mostro_chat_channel::use_mostro_chat_channel;
+pub use use_provider_state_sync::{use_provider_state_sync, ProviderStateSync};
 pub use use_stale_guard::use_stale_guard;
 

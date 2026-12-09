@@ -2,19 +2,15 @@ use crate::platform;
 use crate::services::routstr::{
     self, RoutstrBalance, RoutstrLightningInvoice, RoutstrRefundResult,
 };
-use crate::stores::ai_provider_store::{self, AiProviderState, PROVIDER_STATE_SAVE_EVENT};
+use crate::hooks::ProviderStateSync;
 use dioxus::prelude::*;
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::use_stale_guard::StaleGuard;
-use crate::components::QrCodeSvg;
+use crate::components::LightningInvoicePanel;
 
 #[component]
-pub fn RoutstrSettingsPanel(
-    state: Signal<AiProviderState>,
-    is_saving: Signal<bool>,
-    save_error: Signal<Option<String>>,
-    provider_state_ready: bool,
-) -> Element {
+pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> Element {
+    let ProviderStateSync { state, save, .. } = sync;
     let mut api_key_input = use_signal(String::new);
     let mut key_saving = use_signal(|| false);
     let mut key_error = use_signal(|| None::<String>);
@@ -34,8 +30,6 @@ pub fn RoutstrSettingsPanel(
     let mut refund_error = use_signal(|| None::<String>);
     let mut last_loaded_key = use_signal(|| None::<String>);
     let request_generation = use_stale_guard();
-    let mut pending_save_snapshot = use_signal(|| None::<AiProviderState>);
-    let mut pending_save_min_event_id = use_signal(|| 0u64);
 
     let current_api_key = state.read().routstr_api_key.clone();
 
@@ -63,29 +57,6 @@ pub fn RoutstrSettingsPanel(
             key,
             Some((request_generation, generation)),
         );
-    });
-
-    // Save-completion listener (mirrors PPQ panel Effect B)
-    use_effect(move || {
-        let pending_snapshot = pending_save_snapshot.read().clone();
-        let Some(pending_snapshot) = pending_snapshot else {
-            return;
-        };
-        let Some(event) = PROVIDER_STATE_SAVE_EVENT.read().clone() else {
-            return;
-        };
-        if event.event_id <= *pending_save_min_event_id.read()
-            || event.snapshot != pending_snapshot
-        {
-            return;
-        }
-        pending_save_snapshot.set(None);
-        pending_save_min_event_id.set(event.event_id);
-        is_saving.set(false);
-        match event.result {
-            Ok(()) => save_error.set(None),
-            Err(err) => save_error.set(Some(err)),
-        }
     });
 
     // Invoice payment polling loop (auto-cancels on unmount)
@@ -201,14 +172,7 @@ pub fn RoutstrSettingsPanel(
                                 };
                                 let mut next_state = state.read().clone();
                                 next_state.routstr_api_key = Some(final_key);
-                                persist_routstr_state(
-                                    next_state,
-                                    state,
-                                    is_saving,
-                                    save_error,
-                                    pending_save_snapshot,
-                                    pending_save_min_event_id,
-                                );
+                                save.call((next_state, None));
                                 api_key_input.set(String::new());
                                 key_saving.set(false);
                             });
@@ -309,42 +273,11 @@ pub fn RoutstrSettingsPanel(
                             p { class: "text-xs text-red-600 dark:text-red-400", "{err}" }
                         }
                         if let Some(invoice) = topup_invoice_display.as_ref() {
-                            if invoice.bolt11.is_some() {
-                                div { class: "flex flex-col items-center gap-2 pt-2",
-                                    div {
-                                        class: "flex justify-center rounded-lg bg-white p-4",
-                                        QrCodeSvg {
-                                            value: invoice.bolt11.clone().unwrap_or_default().trim().to_uppercase(),
-                                            label: "A QR code with the invoice to pay".to_string(),
-                                            class: "w-[220px] h-[220px]".to_string(),
-                                        }
-                                    }
-                                    p { class: "text-xs text-muted-foreground", "Pay the invoice to add funds" }
-                                    div { class: "flex gap-2",
-                                        button {
-                                            r#type: "button",
-                                            class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent",
-                                            onclick: move |_| {
-                                                let bolt11 = topup_invoice.read().as_ref().and_then(|inv| inv.bolt11.clone()).unwrap_or_default();
-                                                spawn(async move {
-                                                    let _ = platform::clipboard::copy_to_clipboard(&bolt11).await;
-                                                });
-                                            },
-                                            "Copy"
-                                        }
-                                        button {
-                                            r#type: "button",
-                                            class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent",
-                                            onclick: move |_| {
-                                                let bolt11 = topup_invoice.read().as_ref().and_then(|inv| inv.bolt11.clone()).unwrap_or_default();
-                                                spawn(async move {
-                                                    let _ = platform::open_lightning_invoice(&bolt11).await;
-                                                });
-                                            },
-                                            "Open Wallet"
-                                        }
-                                    }
+                            if let Some(bolt11) = invoice.bolt11.as_deref() {
+                                LightningInvoicePanel {
+                                    invoice: bolt11.trim().to_uppercase(),
                                 }
+                                p { class: "text-xs text-muted-foreground", "Pay the invoice to add funds" }
                             }
                         }
                     }
@@ -482,14 +415,7 @@ pub fn RoutstrSettingsPanel(
                             onclick: move |_| {
                                 let mut next_state = state.read().clone();
                                 next_state.routstr_api_key = None;
-                                persist_routstr_state(
-                                    next_state,
-                                    state,
-                                    is_saving,
-                                    save_error,
-                                    pending_save_snapshot,
-                                    pending_save_min_event_id,
-                                );
+                                save.call((next_state, None));
                                 balance.set(None);
                                 balance_error.set(None);
                                 topup_invoice.set(None);
@@ -540,29 +466,3 @@ fn load_routstr_balance(
     });
 }
 
-fn persist_routstr_state(
-    next_state: AiProviderState,
-    mut state: Signal<AiProviderState>,
-    mut is_saving: Signal<bool>,
-    mut save_error: Signal<Option<String>>,
-    mut pending_save_snapshot: Signal<Option<AiProviderState>>,
-    mut pending_save_min_event_id: Signal<u64>,
-) {
-    is_saving.set(true);
-    save_error.set(None);
-    if let Err(err) = ai_provider_store::cache_provider_state(&next_state) {
-        save_error.set(Some(err));
-        is_saving.set(false);
-        return;
-    }
-    state.set(next_state.clone());
-    pending_save_snapshot.set(Some(next_state.clone()));
-    pending_save_min_event_id.set(
-        PROVIDER_STATE_SAVE_EVENT
-            .read()
-            .as_ref()
-            .map(|event| event.event_id)
-            .unwrap_or(0),
-    );
-    ai_provider_store::schedule_provider_state_save(next_state);
-}
