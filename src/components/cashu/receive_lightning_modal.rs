@@ -2,10 +2,10 @@ use crate::stores::cashu;
 use crate::stores::cashu::ws as cashu_ws;
 use crate::utils::shorten_url;
 use dioxus::prelude::*;
-use qrcode::{render::svg, QrCode};
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
+use crate::components::QrCodeSvg;
 
 /// Pre-mint delay for WebSocket path in milliseconds. WebSocket uses shorter delay
 /// because payment confirmation is real-time. HTTP fallback loop uses 2000ms
@@ -439,7 +439,11 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                     div { class: "space-y-4",
                         div {
                             class: "flex justify-center p-4 bg-white dark:bg-gray-900 rounded-lg",
-                            dangerous_inner_html: "{generate_qr_svg(&q.invoice)}",
+                            QrCodeSvg {
+                                value: q.invoice.clone(),
+                                label: "A QR code with the invoice".to_string(),
+                                class: "w-[200px] h-[200px]".to_string(),
+                            }
                         }
                         div {
                             label { class: "block text-xs font-semibold mb-1", "Lightning Invoice:" }
@@ -558,20 +562,5 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                 }
             }
         }
-    }
-}
-/// Generate QR code SVG
-fn generate_qr_svg(data: &str) -> String {
-    match QrCode::new(data) {
-        Ok(code) => {
-            let svg = code
-                .render::<svg::Color>()
-                .min_dimensions(200, 200)
-                .dark_color(svg::Color("#000000"))
-                .light_color(svg::Color("#ffffff"))
-                .build();
-            svg
-        }
-        Err(_) => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"200\" viewBox=\"0 0 200 200\"><rect width=\"200\" height=\"200\" fill=\"#ffffff\"/><text x=\"100\" y=\"100\" text-anchor=\"middle\" fill=\"#666666\" font-size=\"14\">QR Error</text></svg>".to_string(),
     }
 }

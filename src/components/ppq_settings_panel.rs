@@ -7,9 +7,9 @@ use crate::stores::ai_provider_store::{
 };
 use crate::stores::nwc_store;
 use dioxus::prelude::*;
-use qrcode::{render::svg, QrCode};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::use_stale_guard::StaleGuard;
+use crate::components::QrCodeSvg;
 
 #[component]
 pub fn PpqSettingsPanel(
@@ -910,7 +910,6 @@ fn InvoiceCard(invoice: PpqTopupInvoice) -> Element {
         .map(str::trim)
         .filter(|payment_request| !payment_request.is_empty())
         .map(str::to_string);
-    let qr_svg = payment_request.as_deref().map(generate_invoice_qr_svg);
     let mut action_status = use_signal(|| None::<String>);
     let mut action_error = use_signal(|| None::<String>);
     let mut action_loading = use_signal(|| false);
@@ -923,10 +922,12 @@ fn InvoiceCard(invoice: PpqTopupInvoice) -> Element {
                 p { "Status: {status}" }
             }
             if let Some(payment_request) = payment_request.as_ref() {
-                if let Some(svg) = qr_svg.as_ref() {
-                    div {
-                        class: "flex justify-center rounded-lg bg-white p-4",
-                        dangerous_inner_html: "{svg}",
+                div {
+                    class: "flex justify-center rounded-lg bg-white p-4",
+                    QrCodeSvg {
+                        value: payment_request.trim().to_uppercase(),
+                        label: "A QR code with the payment request".to_string(),
+                        class: "w-[220px] h-[220px]".to_string(),
                     }
                 }
                 p { class: "break-all", "Payment request: {payment_request}" }
@@ -998,18 +999,6 @@ fn InvoiceCard(invoice: PpqTopupInvoice) -> Element {
                 pre { class: "mt-2 overflow-x-auto rounded-lg bg-background p-3 text-xs text-muted-foreground", "{invoice.raw_json}" }
             }
         }
-    }
-}
-
-fn generate_invoice_qr_svg(invoice: &str) -> String {
-    match QrCode::new(invoice.trim().to_uppercase()) {
-        Ok(code) => code
-            .render::<svg::Color>()
-            .min_dimensions(220, 220)
-            .dark_color(svg::Color("#000000"))
-            .light_color(svg::Color("#ffffff"))
-            .build(),
-        Err(_) => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"220\" height=\"220\" viewBox=\"0 0 220 220\"><rect width=\"220\" height=\"220\" fill=\"#ffffff\"/><text x=\"110\" y=\"110\" text-anchor=\"middle\" fill=\"#666666\" font-size=\"14\">QR Error</text></svg>".to_string(),
     }
 }
 

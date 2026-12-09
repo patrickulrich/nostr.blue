@@ -1,20 +1,7 @@
 use crate::utils::clipboard::copy_to_clipboard;
 use dioxus::prelude::*;
-use qrcode::render::svg;
-use qrcode::QrCode;
 use std::time::Duration;
-
-fn generate_qr_svg(data: &str) -> String {
-    match QrCode::new(data) {
-        Ok(code) => code
-            .render::<svg::Color>()
-            .min_dimensions(200, 200)
-            .dark_color(svg::Color("#000000"))
-            .light_color(svg::Color("#ffffff"))
-            .build(),
-        Err(_) => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"200\" viewBox=\"0 0 200 200\"><rect width=\"200\" height=\"200\" fill=\"#ffffff\"/><text x=\"100\" y=\"100\" text-anchor=\"middle\" fill=\"#666666\" font-size=\"14\">QR Error</text></svg>".to_string(),
-    }
-}
+use crate::components::QrCodeSvg;
 
 #[derive(Props, Clone, PartialEq)]
 pub struct HoldInvoicePanelProps {
@@ -31,7 +18,6 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
     let mut copied = use_signal(|| false);
     let mut nwc_paying = use_signal(|| false);
     let mut nwc_error = use_signal(|| Option::<String>::None);
-    let qr = generate_qr_svg(&props.invoice);
 
     let header = if props.is_bond {
         "Bond Invoice"
@@ -123,7 +109,11 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
             div { class: "flex flex-col items-center gap-3",
                 div {
                     class: "bg-white rounded-lg p-2",
-                    dangerous_inner_html: "{qr}",
+                    QrCodeSvg {
+                        value: props.invoice.clone(),
+                        label: "A QR code with the invoice".to_string(),
+                        class: "w-[200px] h-[200px]".to_string(),
+                    }
                 }
                 div { class: "flex gap-2 w-full",
                     {

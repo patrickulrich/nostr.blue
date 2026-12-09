@@ -5,21 +5,9 @@ use crate::stores::zap_goals_store::{
 };
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
-use qrcode::render::svg;
-use qrcode::QrCode;
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::use_stale_guard::StaleGuard;
-
-fn donation_qr_svg() -> Result<String, String> {
-    let code = QrCode::new(format!("lightning:{PROJECT_DONATION_LUD16}"))
-        .map_err(|e| format!("Failed to generate QR code: {e}"))?;
-    Ok(code
-        .render::<svg::Color<'_>>()
-        .min_dimensions(220, 220)
-        .dark_color(svg::Color("#0f172a"))
-        .light_color(svg::Color("#ffffff"))
-        .build())
-}
+use crate::components::QrCodeSvg;
 
 fn load_project_goals(
     mut goals: Signal<Vec<zap_goals_store::ZapGoalProgress>>,
@@ -63,7 +51,6 @@ pub fn AboutDonate() -> Element {
     let request_generation = use_stale_guard();
     let mut selected_goal_event_id = use_signal(|| None::<String>);
     let mut selected_goal_relays = use_signal(|| None::<Vec<String>>);
-    let qr_svg = donation_qr_svg().ok();
 
     use_effect(move || {
         let initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
@@ -102,14 +89,16 @@ pub fn AboutDonate() -> Element {
                     p { class: "mt-2 break-all font-mono text-lg font-semibold text-foreground",
                         "{PROJECT_DONATION_LUD16}"
                     }
-                    if let Some(svg) = qr_svg.clone() {
-                        div {
-                            class: "mt-5 inline-block overflow-hidden rounded-2xl border border-border bg-white p-4",
-                            dangerous_inner_html: "{svg}",
+                    div {
+                        class: "mt-5 inline-block overflow-hidden rounded-2xl border border-border bg-white p-4",
+                        QrCodeSvg {
+                            value: "lightning:{PROJECT_DONATION_LUD16}",
+                            label: "A QR code with the project's Lightning address".to_string(),
+                            class: "block w-[220px] h-[220px]".to_string(),
                         }
-                        p { class: "mt-3 text-xs text-muted-foreground",
-                            "QR payload: lightning:{PROJECT_DONATION_LUD16}"
-                        }
+                    }
+                    p { class: "mt-3 text-xs text-muted-foreground",
+                        "QR payload: lightning:{PROJECT_DONATION_LUD16}"
                     }
                     div { class: "mt-4 flex flex-wrap gap-2",
                         button {

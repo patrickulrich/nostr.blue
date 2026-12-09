@@ -23,14 +23,13 @@ use dioxus_primitives::toast::{consume_toast, ToastOptions, Toasts};
 use nostr::nips::nip19::ToBech32;
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
-use qrcode::render::svg;
-use qrcode::QrCode;
 use std::time::Duration;
 
 use crate::routes::profile::loader::{load_tab_events_db, load_tab_events, prefetch_author_metadata, build_tab_filter, process_tab_events, load_likes_relays};
 use crate::routes::profile::types::{TabData, default_tab_data_map, dedupe_articles_by_address, get_display_name, get_username, get_avatar_initial, strip_https, get_empty_state_message, get_empty_state_icon, format_timestamp};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::modal::ModalSize;
+use crate::components::QrCodeSvg;
 
 /// Resolved originals for e-tag-only NIP-18 reposts (empty `content`; the
 /// `e` tag is the authoritative reference) on the visited profile — filled
@@ -2025,22 +2024,6 @@ fn ProfileInfoDialog(
     // straight into Nostr apps; the relay hints embedded in the nprofile
     // improve fetch reliability when scanned. Fall back to the raw npub if
     // bech32 encoding failed (route_id doesn't start with 'n').
-    let qr_svg = if *open.read() {
-        let qr_payload = if route_id.starts_with('n') {
-            format!("nostr:{route_id}")
-        } else {
-            npub.clone()
-        };
-        QrCode::new(qr_payload.as_bytes()).ok().map(|code| {
-            code.render::<svg::Color>()
-                .min_dimensions(200, 200)
-                .dark_color(svg::Color("#000000"))
-                .light_color(svg::Color("#ffffff"))
-                .build()
-        })
-    } else {
-        None
-    };
 
     rsx! {
         Modal {
@@ -2054,10 +2037,20 @@ fn ProfileInfoDialog(
             }
             div { class: "space-y-4",
                 div { class: "flex justify-center",
-                    if let Some(ref svg_str) = qr_svg {
+                    // Drawn only while the dialog is open.
+                    if *open.read() {
                         div {
                             class: "p-4 bg-black rounded-lg",
-                            dangerous_inner_html: "{svg_str}",
+                            QrCodeSvg {
+                                // A NIP-21 URI, so that a phone's camera opens it in a Nostr app.
+                                value: if route_id.starts_with('n') {
+                                    format!("nostr:{route_id}")
+                                } else {
+                                    npub.clone()
+                                },
+                                label: "A QR code with the profile's Nostr address".to_string(),
+                                class: "block w-[200px] h-[200px]".to_string(),
+                            }
                         }
                     } else {
                         div { class: "w-[200px] h-[200px] bg-muted rounded-lg flex items-center justify-center",

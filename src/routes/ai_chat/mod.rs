@@ -31,6 +31,7 @@ use dioxus::prelude::*;
 use types::*;
 use logic::*;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::QrCodeSvg;
 
 pub const DEFAULT_CONVERSATION_TITLE: &str = "New Chat";
 const AI_CHAT_HISTORY_LOAD_ENABLED: bool = true;
@@ -1261,26 +1262,11 @@ fn PpqSetupGate(
 fn RoutstrSetupGate(on_key_received: EventHandler<String>) -> Element {
     use crate::services::routstr::RoutstrLightningInvoice;
     use crate::platform;
-    use qrcode::{render::svg, QrCode};
 
     let mut amount_input = use_signal(|| "1000".to_string());
     let mut invoice = use_signal(|| None::<RoutstrLightningInvoice>);
     let mut creating = use_signal(|| false);
     let mut gate_error = use_signal(|| None::<String>);
-    let qr_svg = invoice
-        .read()
-        .as_ref()
-        .and_then(|inv| inv.bolt11.as_ref())
-        .map(|b| match QrCode::new(b.trim().to_uppercase()) {
-            Ok(code) => code
-                .render::<svg::Color>()
-                .min_dimensions(220, 220)
-                .dark_color(svg::Color("#000000"))
-                .light_color(svg::Color("#ffffff"))
-                .build(),
-            Err(_) => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"220\" height=\"220\" viewBox=\"0 0 220 220\"><rect width=\"220\" height=\"220\" fill=\"#ffffff\"/><text x=\"110\" y=\"110\" text-anchor=\"middle\" fill=\"#666666\" font-size=\"14\">QR Error</text></svg>".to_string(),
-        })
-        .unwrap_or_default();
 
     // Auto-poll for payment
     {
@@ -1375,12 +1361,16 @@ fn RoutstrSetupGate(on_key_received: EventHandler<String>) -> Element {
                     p { class: "mt-3 text-xs text-red-600 dark:text-red-400", "{err}" }
                 }
                 if invoice_display.is_some() {
-                    if !qr_svg.is_empty() {
+                    if let Some(bolt11) = invoice.read().as_ref().and_then(|inv| inv.bolt11.as_ref()) {
                         div { class: "mt-5 space-y-3",
                             p { class: "text-sm font-medium text-foreground", "Pay to Activate" }
                             div {
                                 class: "flex justify-center rounded-lg bg-white p-4",
-                                dangerous_inner_html: "{qr_svg}",
+                                QrCodeSvg {
+                                    value: bolt11.trim().to_uppercase(),
+                                    label: "A QR code with the invoice to pay".to_string(),
+                                    class: "w-[220px] h-[220px]".to_string(),
+                                }
                             }
                             div { class: "flex justify-center gap-2",
                                 button {

@@ -3,12 +3,10 @@ use dioxus::prelude::*;
 use nostr::nips::nip19::Nip19Coordinate;
 use nostr_sdk::prelude::*;
 
-#[cfg(feature = "web")]
-#[allow(unused_imports)]
-use wasm_bindgen::JsCast;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
+use crate::components::CopyButton;
 
 pub fn encode_group_share(group: &Group) -> Option<String> {
     let relay_pk = group.event.as_ref().map(|e| e.pubkey)?;
@@ -26,7 +24,6 @@ pub fn GroupShareModal(
 ) -> Element {
     let open = use_signal(|| true);
     let share_uri = encode_group_share(&group).unwrap_or_default();
-    let mut copied = use_signal(|| false);
 
     let group_name = group.name.clone().unwrap_or_else(|| group.id.clone());
 
@@ -60,29 +57,9 @@ pub fn GroupShareModal(
                         readonly: true,
                         value: "{share_uri}",
                     }
-                    button {
-                        class: "px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm shrink-0",
-                        onclick: {
-                            let uri = share_uri.clone();
-                            move |_| {
-                                let uri = uri.clone();
-                                spawn(async move {
-                                    #[cfg(all(feature = "web", target_arch = "wasm32"))]
-                                    {
-                                        let window = web_sys::window().unwrap();
-                                        let navigator = window.navigator();
-                                        let clipboard = navigator.clipboard();
-                                        let _ = clipboard.write_text(&uri);
-                                    }
-                                    #[cfg(not(all(feature = "web", target_arch = "wasm32")))]
-                                    {
-                                        let _ = uri;
-                                    }
-                                });
-                                copied.set(true);
-                            }
-                        },
-                        if *copied.read() { "Copied!" } else { "Copy" }
+                    CopyButton {
+                        value: share_uri.clone(),
+                        class: "px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm shrink-0".to_string(),
                     }
                 }
             }

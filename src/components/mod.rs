@@ -1,4 +1,5 @@
 pub mod ai_settings_panel;
+#[cfg(feature = "cashu")]
 pub mod animated_qr;
 pub mod article_card;
 pub mod article_content;
@@ -15,6 +16,8 @@ pub mod client_initializing;
 pub mod code;
 pub mod composer_body;
 pub mod confirm_modal;
+pub mod copy_button;
+pub mod qr_code;
 pub mod terms_acceptance_modal;
 pub mod content_menu;
 pub mod dvm_selector_modal;
@@ -114,7 +117,9 @@ pub use shared_states::{
     PodcastIndexInitializingState,
 };
 pub use composer_body::ComposerBody;
+pub use copy_button::CopyButton;
 pub use confirm_modal::ConfirmModal;
+pub use qr_code::QrCodeSvg;
 pub use terms_acceptance_modal::{Terms, TermsAcceptanceModal};
 #[allow(unused_imports)]
 pub use live::{

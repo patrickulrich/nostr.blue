@@ -14,6 +14,7 @@ use crate::stores::media::blossom_payment::{
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
+use crate::components::QrCodeSvg;
 
 /// Which payment method the modal can actually execute for this challenge.
 enum PaymentUi {
@@ -166,7 +167,11 @@ fn LightningPaymentSection(
             }
             div {
                 class: "flex justify-center bg-white rounded-lg p-2",
-                dangerous_inner_html: "{generate_invoice_qr_svg(&invoice_for_qr)}",
+                QrCodeSvg {
+                    value: invoice_for_qr.trim().to_uppercase(),
+                    label: "A QR code with the invoice to pay".to_string(),
+                    class: "w-[200px] h-[200px]".to_string(),
+                }
             }
             if let Some(err) = error.read().as_ref() {
                 p { class: "text-sm text-red-500", "{err}" }
@@ -288,14 +293,3 @@ fn amount_label(sats: u64) -> String {
     format!("{sats} sats")
 }
 
-fn generate_invoice_qr_svg(invoice: &str) -> String {
-    match qrcode::QrCode::new(invoice.trim().to_uppercase()) {
-        Ok(code) => code
-            .render::<qrcode::render::svg::Color>()
-            .min_dimensions(200, 200)
-            .dark_color(qrcode::render::svg::Color("#000000"))
-            .light_color(qrcode::render::svg::Color("#ffffff"))
-            .build(),
-        Err(_) => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"200\" viewBox=\"0 0 200 200\"><rect width=\"200\" height=\"200\" fill=\"#ffffff\"/></svg>".to_string(),
-    }
-}

@@ -4,9 +4,9 @@ use crate::services::routstr::{
 };
 use crate::stores::ai_provider_store::{self, AiProviderState, PROVIDER_STATE_SAVE_EVENT};
 use dioxus::prelude::*;
-use qrcode::{render::svg, QrCode};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::use_stale_guard::StaleGuard;
+use crate::components::QrCodeSvg;
 
 #[component]
 pub fn RoutstrSettingsPanel(
@@ -145,11 +145,6 @@ pub fn RoutstrSettingsPanel(
         .unwrap_or(0);
 
     let topup_invoice_display = topup_invoice.read().clone();
-    let topup_qr_svg = topup_invoice_display
-        .as_ref()
-        .and_then(|inv| inv.bolt11.as_ref())
-        .map(|b| generate_invoice_qr_svg(b))
-        .unwrap_or_default();
     let refund_display = refund_result.read().clone();
 
     rsx! {
@@ -318,7 +313,11 @@ pub fn RoutstrSettingsPanel(
                                 div { class: "flex flex-col items-center gap-2 pt-2",
                                     div {
                                         class: "flex justify-center rounded-lg bg-white p-4",
-                                        dangerous_inner_html: "{topup_qr_svg}",
+                                        QrCodeSvg {
+                                            value: invoice.bolt11.clone().unwrap_or_default().trim().to_uppercase(),
+                                            label: "A QR code with the invoice to pay".to_string(),
+                                            class: "w-[220px] h-[220px]".to_string(),
+                                        }
                                     }
                                     p { class: "text-xs text-muted-foreground", "Pay the invoice to add funds" }
                                     div { class: "flex gap-2",
@@ -505,18 +504,6 @@ pub fn RoutstrSettingsPanel(
                 }
             }
         }
-    }
-}
-
-fn generate_invoice_qr_svg(invoice: &str) -> String {
-    match QrCode::new(invoice.trim().to_uppercase()) {
-        Ok(code) => code
-            .render::<svg::Color>()
-            .min_dimensions(220, 220)
-            .dark_color(svg::Color("#000000"))
-            .light_color(svg::Color("#ffffff"))
-            .build(),
-        Err(_) => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"220\" height=\"220\" viewBox=\"0 0 220 220\"><rect width=\"220\" height=\"220\" fill=\"#ffffff\"/><text x=\"110\" y=\"110\" text-anchor=\"middle\" fill=\"#666666\" font-size=\"14\">QR Error</text></svg>".to_string(),
     }
 }
 

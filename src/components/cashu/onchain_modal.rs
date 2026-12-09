@@ -11,6 +11,7 @@ use dioxus::prelude::*;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
+use crate::components::QrCodeSvg;
 
 #[derive(Clone, Copy, PartialEq)]
 enum OnchainTab {
@@ -38,14 +39,6 @@ pub fn CashuOnchainModal(on_close: EventHandler<()>) -> Element {
     let mut fee_options = use_signal(Vec::<onchain::OnchainFeeOption>::new);
     let mut selected_fee = use_signal(|| Option::<usize>::None);
     let mut withdraw_result = use_signal(|| Option::<(bool, Option<String>, u64)>::None);
-
-    let deposit_qr_svg = use_memo(move || {
-        deposit_quote()
-            .map(|q| {
-                crate::components::animated_qr::generate_qr_svg(&format!("bitcoin:{}", q.address))
-            })
-            .unwrap_or_default()
-    });
 
     let create_deposit = move |_| {
         let mint = selected_mint.read().clone();
@@ -227,7 +220,11 @@ pub fn CashuOnchainModal(on_close: EventHandler<()>) -> Element {
                                     p { class: "font-mono text-sm break-all", "{q.address}" }
                                     div {
                                         class: "bg-white rounded-lg p-3 border border-border flex justify-center",
-                                        dangerous_inner_html: "{deposit_qr_svg}",
+                                        QrCodeSvg {
+                                            value: format!("bitcoin:{}", q.address),
+                                            label: "A QR code with the Bitcoin address to send to".to_string(),
+                                            class: "w-[220px] h-[220px]".to_string(),
+                                        }
                                     }
                                     if let Some(s) = deposit_status.read().as_ref() {
                                         div { class: "text-xs text-muted-foreground space-y-1",
