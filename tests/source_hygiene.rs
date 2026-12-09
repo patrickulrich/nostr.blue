@@ -475,7 +475,6 @@ const INNER_HTML_SANCTIONED: &[&str] = &[
     "components/viewers/podcast_episode_viewer.rs",
     "components/viewers/podcast_nostr_viewer.rs",
     "components/viewers/radio_viewer.rs",
-    "components/zap_modal.rs",
     "routes/ai_chat/mod.rs",
     "routes/code/code_bounties.rs",
     "routes/code/code_discussion_new.rs",

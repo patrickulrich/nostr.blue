@@ -1,0 +1,86 @@
+//! Who a zap is from, as far as anyone but the recipient can tell.
+
+use crate::utils::nips::dip03::ZapVisibility;
+use dioxus::prelude::*;
+
+impl ZapVisibility {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Public => "Public",
+            Self::Anonymous => "Anonymous",
+            Self::Private => "Private",
+        }
+    }
+
+    /// What the chosen visibility means for the zap about to be sent.
+    fn meaning(self, recipient: Option<&str>) -> String {
+        match self {
+            Self::Public => "Everyone can see your identity and message".to_string(),
+            Self::Anonymous => "Your identity is hidden from everyone".to_string(),
+            Self::Private => match recipient {
+                Some(recipient) => format!("Only {recipient} can see your identity and message"),
+                None => "Only the recipient can see your identity and message".to_string(),
+            },
+        }
+    }
+}
+
+/// The three visibilities a zap can have, one button each, and a line saying
+/// what the chosen one means. `recipient` names who a private zap is for
+/// ("Alby", "the artist").
+#[component]
+pub fn ZapVisibilitySelector(
+    visibility: Signal<ZapVisibility>,
+    #[props(default)]
+    recipient: Option<String>,
+) -> Element {
+    rsx! {
+        div {
+            label { class: "block text-sm font-medium", "Visibility" }
+            div { class: "grid grid-cols-3 gap-2",
+                for (mode, name) in [
+                    (ZapVisibility::Public, ZapVisibility::Public.label()),
+                    (ZapVisibility::Anonymous, ZapVisibility::Anonymous.label()),
+                    (ZapVisibility::Private, ZapVisibility::Private.label()),
+                ] {
+                    button {
+                        key: "{name}",
+                        r#type: "button",
+                        class: if *visibility.read() == mode {
+                            "px-3 py-1.5 rounded bg-primary text-primary-foreground text-sm font-medium"
+                        } else {
+                            "px-3 py-1.5 rounded bg-secondary text-secondary-foreground hover:bg-secondary/80 text-sm"
+                        },
+                        onclick: move |_| visibility.set(mode),
+                        "{name}"
+                    }
+                }
+            }
+            p { class: "text-xs text-muted-foreground",
+                "{visibility.read().meaning(recipient.as_deref())}"
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A private zap's meaning names the one it is for when the caller knows.
+    #[test]
+    fn a_private_zap_says_who_sees_it() {
+        assert_eq!(
+            ZapVisibility::Private.meaning(Some("Alby")),
+            "Only Alby can see your identity and message"
+        );
+        assert_eq!(
+            ZapVisibility::Private.meaning(None),
+            "Only the recipient can see your identity and message"
+        );
+        assert_eq!(
+            ZapVisibility::Public.meaning(Some("Alby")),
+            "Everyone can see your identity and message"
+        );
+    }
+}

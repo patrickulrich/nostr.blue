@@ -18,6 +18,8 @@ pub mod composer_body;
 pub mod confirm_modal;
 pub mod copy_button;
 pub mod qr_code;
+pub mod zap_visibility_selector;
+pub mod lightning_invoice_panel;
 pub mod terms_acceptance_modal;
 pub mod content_menu;
 pub mod dvm_selector_modal;
@@ -120,6 +122,8 @@ pub use composer_body::ComposerBody;
 pub use copy_button::CopyButton;
 pub use confirm_modal::ConfirmModal;
 pub use qr_code::QrCodeSvg;
+pub use zap_visibility_selector::ZapVisibilitySelector;
+pub use lightning_invoice_panel::LightningInvoicePanel;
 pub use terms_acceptance_modal::{Terms, TermsAcceptanceModal};
 #[allow(unused_imports)]
 pub use live::{

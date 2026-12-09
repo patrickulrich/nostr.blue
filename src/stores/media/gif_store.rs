@@ -387,26 +387,11 @@ pub async fn publish_gif_event(
         Tag::custom("summary", vec![caption.clone()]),
     ];
     let builder = builder.tags(tags);
-    let event = match signer {
-        crate::stores::signer::SignerType::Keys(keys) => builder
-            .finalize_async(&keys)
-            .await
-            .map_err(|e| format!("Failed to sign event: {}", e))?,
-        #[cfg(target_family = "wasm")]
-        crate::stores::signer::SignerType::BrowserExtension(browser_signer) => builder
-            .finalize_async(browser_signer.as_ref())
-            .await
-            .map_err(|e| format!("Failed to sign event: {}", e))?,
-        crate::stores::signer::SignerType::NostrConnect(nostr_connect) => builder
-            .finalize_async(nostr_connect.as_ref())
-            .await
-            .map_err(|e| format!("Failed to sign event: {}", e))?,
-        #[cfg(feature = "mobile_platform")]
-        crate::stores::signer::SignerType::AndroidSigner(android_signer) => builder
-            .finalize_async(android_signer.as_ref())
-            .await
-            .map_err(|e| format!("Failed to sign event: {}", e))?,
-    };
+    // Signed as every event is, which adds the NIP-89 client tag.
+    let event = crate::stores::publish_queue::signing::sign_event_builder_with_signer(
+        builder, signer,
+    )
+    .await?;
     let event_id = event.id.to_string();
     log::info!("Created GIF event: {}", event_id);
     crate::stores::nostr_client::ensure_relays_ready(&client).await;
