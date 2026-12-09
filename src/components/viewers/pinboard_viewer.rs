@@ -2,10 +2,7 @@
 //! View a pin board with its pins, engagement, and actions
 //! Uses two-stage loading: board metadata first, then pins
 use crate::components::board::item_selector::PinToBoardModal;
-use crate::components::{
-    ConfirmModal, HashtagBadge, PinCardMosaicSkeleton, PinMosaicGrid, PinToBoardRequest,
-    ShareModal, ZapModal,
-};
+use crate::components::{ConfirmModal, HashtagBadge, PinCardMosaicSkeleton, PinMosaicGrid, PinToBoardRequest, ZapModal};
 use crate::routes::Route;
 use crate::stores::auth_store;
 use crate::stores::nostr_client::{self, HAS_SIGNER};
@@ -17,6 +14,7 @@ use crate::stores::pin_boards_store::{
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use std::collections::HashMap;
+use crate::components::{ShareModal, ShareTarget};
 #[component]
 pub fn PinboardViewer(naddr: String) -> Element {
     let naddr_for_effect = naddr.clone();
@@ -400,7 +398,7 @@ pub fn PinboardViewer(naddr: String) -> Element {
         if *show_share_modal.read() {
             if let Some(ref b) = *board.read() {
                 ShareModal {
-                    event: b.event.clone(),
+                    target: ShareTarget::event(&b.event.clone(), None),
                     on_close: move |_| show_share_modal.set(false),
                 }
             }

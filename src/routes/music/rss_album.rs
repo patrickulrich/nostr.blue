@@ -1,5 +1,5 @@
 use crate::components::icons::*;
-use crate::components::{ContentShareModal, ContentType, UnifiedTrackCard, UnifiedTrackCardSkeleton};
+use crate::components::{UnifiedTrackCard, UnifiedTrackCardSkeleton};
 use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::podcast_index::{self, Episode, PodcastFeed};
@@ -7,6 +7,7 @@ use crate::stores::music_player::{self, MusicTrack};
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
 use std::sync::Arc;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 
 enum RssAlbumState {
     Initializing,
@@ -177,11 +178,14 @@ pub fn MusicRssAlbum(feed_id: u64) -> Element {
                                 }
                             }
                             if *show_share_modal.read() {
-                                ContentShareModal {
-                                    title: feed.title.clone(),
-                                    url: format!("https://nostr.blue/music/rss/album/{}", feed_id),
-                                    content_type: ContentType::MusicAlbum,
-                                    image_url: feed.get_image().map(String::from),
+                                ShareModal {
+                                    target: ShareTarget::content(
+                                        feed.title.clone(),
+                                        format!("https://nostr.blue/music/rss/album/{}", feed_id),
+                                        ShareKind::MusicAlbum,
+                                        feed.get_image().map(String::from),
+                                        None,
+                                    ),
                                     on_close: move |_| show_share_modal.set(false),
                                 }
                             }

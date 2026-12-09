@@ -2,7 +2,6 @@
 //! Displays a chapter with verse selection and highlighting
 use crate::components::bible_commentary_panel::BibleCommentaryPanel;
 use crate::components::bible_cross_ref_panel::BibleCrossRefPanel;
-use crate::components::content_share_modal::{ContentShareModal, ContentType};
 use crate::components::icons::{SparklesIcon, VolumeIcon};
 use crate::components::{ConfirmModal, HighlightModal};
 use crate::routes::Route;
@@ -739,12 +738,14 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                 }
             }
             if *show_share_modal.read() {
-                ContentShareModal {
-                    title: share_title.read().clone(),
-                    url: share_url.read().clone(),
-                    content_type: ContentType::BibleVerse,
-                    image_url: None,
-                    content: Some(share_content.read().clone()),
+                ShareModal {
+                    target: ShareTarget::content(
+                        share_title.read().clone(),
+                        share_url.read().clone(),
+                        ShareKind::BibleVerse,
+                        None,
+                        Some(share_content.read().clone()),
+                    ),
                     on_close: move |_| show_share_modal.set(false),
                 }
             }
@@ -827,6 +828,7 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
 
 use crate::stores::audio::music_player::{self, MusicTrack};
 use crate::stores::audio::nostr_music::TrackSource;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 
 fn build_bible_track(
     translation: &str,

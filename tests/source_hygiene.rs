@@ -436,7 +436,6 @@ fn zap_receipt_matching_outside_verifier(root: &Path) -> Vec<Violation> {
 
 const INNER_HTML_SANCTIONED: &[&str] = &[
     "components/article_content.rs",
-    "components/code/qr_share_modal.rs",
     "components/code/readme_viewer.rs",
     "components/code/repo_action_bar.rs",
     "components/code/repo_tab_nav.rs",

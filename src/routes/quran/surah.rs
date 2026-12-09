@@ -1,4 +1,3 @@
-use crate::components::content_share_modal::{ContentShareModal, ContentType};
 use crate::components::icons::{SparklesIcon, VolumeIcon};
 use crate::components::{ConfirmModal, HighlightModal};
 use crate::routes::Route;
@@ -11,6 +10,7 @@ use crate::stores::{ai_chat_store, auth_store};
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use std::collections::HashSet;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 
 fn build_quran_track(
     surah: u32,
@@ -665,12 +665,14 @@ pub fn QuranSurah(surah: u32) -> Element {
 
             // Share modal
             if *show_share_modal.read() {
-                ContentShareModal {
-                    title: share_title.read().clone(),
-                    url: share_url.read().clone(),
-                    content_type: ContentType::QuranAyah,
-                    image_url: None,
-                    content: Some(share_content.read().clone()),
+                ShareModal {
+                    target: ShareTarget::content(
+                        share_title.read().clone(),
+                        share_url.read().clone(),
+                        ShareKind::QuranAyah,
+                        None,
+                        Some(share_content.read().clone()),
+                    ),
                     on_close: move |_| show_share_modal.set(false),
                 }
             }

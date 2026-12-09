@@ -61,6 +61,20 @@ pub struct Group {
     pub event: Option<NostrEvent>,
 }
 
+
+/// The link that opens this group in a Nostr app: a NIP-19 coordinate of its
+/// kind-39000 create event, with the relay. `None` without the event or a
+/// parsable relay URL.
+pub fn share_uri(group: &Group) -> Option<String> {
+    let relay_pk = group.event.as_ref().map(|event| event.pubkey)?;
+    let coordinate = Coordinate::new(Kind::Custom(39000), relay_pk).identifier(&group.id);
+    let relay_url = RelayUrl::parse(&group.relay_url).ok()?;
+    let naddr = nostr::nips::nip19::Nip19Coordinate::new(coordinate, vec![relay_url])
+        .to_bech32()
+        .ok()?;
+    Some(format!("nostr:{naddr}"))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[allow(dead_code)]
 pub enum SystemMessageType {

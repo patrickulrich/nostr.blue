@@ -1,12 +1,13 @@
 use crate::components::icons::{ArrowLeftIcon, ShareIcon, ZapIcon};
 use crate::components::live::stream_card::{parse_live_stream_event, LiveStreamMeta};
-use crate::components::{LiveChat, LiveStreamPlayer, ShareModal, StreamStatus, ZapModal};
+use crate::components::{LiveChat, LiveStreamPlayer, StreamStatus, ZapModal};
 use crate::routes::Route;
 use crate::stores::nostr_client::{fetch_event_by_coordinate_with_relays, CLIENT_INITIALIZED, HAS_SIGNER};
 use crate::stores::profiles;
 use crate::utils::nip19::ParsedNaddr;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
+use crate::components::{ShareModal, ShareTarget};
 #[component]
 pub fn LiveStreamViewer(note_id: String) -> Element {
     let parsed_naddr = use_memo(move || {
@@ -352,7 +353,7 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
             if *show_share_modal.read() {
                 if let Some(event) = stream_event.read().as_ref() {
                     ShareModal {
-                        event: event.clone(),
+                        target: ShareTarget::event(&event.clone(), None),
                         on_close: move |_| show_share_modal.set(false),
                     }
                 }

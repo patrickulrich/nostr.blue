@@ -2,7 +2,6 @@ use crate::components::groups::chat::{GroupChatComposer, GroupChatView};
 use crate::components::groups::members::GroupMembersList;
 use crate::components::groups::posts::GroupPostsView;
 use crate::components::groups::settings::GroupSettings;
-use crate::components::groups::share::GroupShareModal;
 use crate::hooks::use_relay_subscription_to;
 use crate::hooks::use_infinite_scroll_with_generation;
 use crate::stores::auth_store;
@@ -18,6 +17,7 @@ use crate::stores::social::group_store::{
 };
 use dioxus::prelude::*;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::{ShareModal, ShareTarget};
 
 #[component]
 pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
@@ -746,8 +746,8 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
 
         if show_share() {
             if let Some(g) = group() {
-                GroupShareModal {
-                    group: g,
+                ShareModal {
+                    target: ShareTarget::group(&g),
                     on_close: move |_| show_share.set(false),
                 }
             }

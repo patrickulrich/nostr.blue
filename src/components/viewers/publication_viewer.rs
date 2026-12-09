@@ -4,11 +4,7 @@ use crate::components::icons::{
     AlertTriangleIcon, ArrowLeftIcon, BookOpenIcon, BookmarkIcon, CheckIcon, CopyIcon, Link2Icon,
     RefreshIcon, ShareIcon,
 };
-use crate::components::{
-    CitationMetadata, PublicationProgress, PublicationSectionContent, PublicationSectionSkeleton,
-    PublicationTocDynamic, PublicationTocHorizontal, PublicationTocSkeleton, SectionMetadata,
-    SectionNavigation, SectionOutline, ShareModal,
-};
+use crate::components::{CitationMetadata, PublicationProgress, PublicationSectionContent, PublicationSectionSkeleton, PublicationTocDynamic, PublicationTocHorizontal, PublicationTocSkeleton, SectionMetadata, SectionNavigation, SectionOutline};
 use crate::routes::Route;
 use crate::stores::publication_store::{self, PublicationSection, PublicationTree};
 use crate::stores::{auth_store, nostr_client};
@@ -17,6 +13,7 @@ use crate::utils::nkbip08::extract_book_wikilinks;
 use dioxus::prelude::*;
 use lru::LruCache;
 use std::num::NonZeroUsize;
+use crate::components::{ShareModal, ShareTarget};
 /// Maximum number of dynamically loaded sections to cache
 const DYNAMIC_SECTIONS_CACHE_SIZE: usize = 100;
 /// Publication detail view with TOC navigation
@@ -664,7 +661,7 @@ pub fn PublicationViewer(naddr: String) -> Element {
             if *show_share_modal.read() {
                 if let Some(ref pub_tree) = *tree.read() {
                     ShareModal {
-                        event: pub_tree.root.event.clone(),
+                        target: ShareTarget::event(&pub_tree.root.event.clone(), None),
                         on_close: move |_| show_share_modal.set(false),
                     }
                 }

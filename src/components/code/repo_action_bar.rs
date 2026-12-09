@@ -3,7 +3,6 @@
 //! Displays action buttons for a repository: Watch, Star, Fork, Zap, Share.
 //! Desktop: horizontal button row. Mobile: dropdown menu.
 //! Styled to match gittr's layout-client.tsx action bar pattern.
-use crate::components::code::qr_share_modal::QrShareModal;
 use crate::components::code::zap_distribution::ZapDistribution;
 use crate::components::icons;
 use crate::components::ZapModal;
@@ -21,6 +20,7 @@ use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
+use crate::components::{ShareModal, ShareTarget};
 
 fn fork_error_message(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
@@ -650,9 +650,12 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                 }
             }
             if *show_share_modal.read() {
-                QrShareModal {
-                    naddr: naddr.clone(),
-                    repo_name: repo.name.clone().unwrap_or_else(|| repo.id.clone()),
+                ShareModal {
+                    target: ShareTarget::repository(
+                        repo.name.clone().unwrap_or_else(|| repo.id.clone()),
+                        naddr.clone(),
+                    ),
+                    show_qr: true,
                     on_close: move |_| show_share_modal.set(false),
                 }
             }

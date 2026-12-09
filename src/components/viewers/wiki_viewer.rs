@@ -4,10 +4,7 @@ use crate::components::icons::{
     ArrowLeftIcon, BookOpenIcon, CheckIcon, ChevronDownIcon, GitMergeIcon, Link2Icon,
     PenSquareIcon, ShareIcon, UserIcon, XIcon,
 };
-use crate::components::{
-    ShareModal, WikiBacklinks, WikiDownloadMenu, WikiForwardLinks, WikiMetadataCard, WikiOutline,
-    WikiPageContent, WikiPageNotFound, WikiPageSkeleton,
-};
+use crate::components::{WikiBacklinks, WikiDownloadMenu, WikiForwardLinks, WikiMetadataCard, WikiOutline, WikiPageContent, WikiPageNotFound, WikiPageSkeleton};
 use crate::routes::Route;
 use crate::stores::wiki_store::{self, CachedWikiPage, WikiMetadata};
 use crate::stores::{auth_store, nostr_client, profiles};
@@ -16,6 +13,7 @@ use crate::utils::time::format_relative_time_ex;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use nostr::nips::nip19::ToBech32;
+use crate::components::{ShareModal, ShareTarget};
 /// Wiki page detail view
 #[component]
 pub fn WikiViewer(npub: String, identifier: String) -> Element {
@@ -99,7 +97,7 @@ pub fn WikiViewer(npub: String, identifier: String) -> Element {
             if *show_share_modal.read() {
                 if let Some(ref wiki_page) = *page.read() {
                     ShareModal {
-                        event: wiki_page.event.clone(),
+                        target: ShareTarget::event(&wiki_page.event.clone(), None),
                         on_close: move |_| show_share_modal.set(false),
                     }
                 }

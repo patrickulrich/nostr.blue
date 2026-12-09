@@ -1,12 +1,11 @@
-use crate::components::{
-    ClientInitializing, RecipeDetailView, RecipeDetailViewSkeleton, ShareModal, ZapModal,
-};
+use crate::components::{ClientInitializing, RecipeDetailView, RecipeDetailViewSkeleton, ZapModal};
 use crate::hooks::{use_nostr_resource_public, NostrResourceState};
 use crate::routes::Route;
 use crate::stores::auth_store;
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::recipe_store;
 use dioxus::prelude::*;
+use crate::components::{ShareModal, ShareTarget};
 
 #[component]
 pub fn RecipeViewer(naddr: String) -> Element {
@@ -163,7 +162,7 @@ pub fn RecipeViewer(naddr: String) -> Element {
                     }
                     if *show_share_modal.read() {
                         ShareModal {
-                            event: r.event.clone(),
+                            target: ShareTarget::event(&r.event.clone(), None),
                             on_close: move |_| show_share_modal.set(false),
                         }
                     }

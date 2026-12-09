@@ -1,5 +1,4 @@
 use crate::components::icons;
-use crate::components::{ContentShareModal, ContentType};
 use crate::routes::Route;
 use crate::stores::music_player::{self, MusicPlayerStateStoreExt, MUSIC_PLAYER, PlayerViewMode};
 use dioxus::prelude::*;
@@ -7,6 +6,7 @@ use dioxus::prelude::*;
 use super::format_time;
 use super::super::FALLBACK_ART_URL;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 
 #[component]
 pub fn PlayerBar() -> Element {
@@ -50,10 +50,10 @@ pub fn PlayerBar() -> Element {
     let share_url = track.share_url();
     let share_content_type = match &track.source {
         crate::stores::nostr_music::TrackSource::NostrPodcast { .. }
-        | crate::stores::nostr_music::TrackSource::RssPodcast { .. } => ContentType::PodcastEpisode,
-        crate::stores::nostr_music::TrackSource::Radio { .. } => ContentType::RadioStation,
-        crate::stores::nostr_music::TrackSource::Bible { .. } => ContentType::BibleVerse,
-        _ => ContentType::MusicTrack,
+        | crate::stores::nostr_music::TrackSource::RssPodcast { .. } => ShareKind::PodcastEpisode,
+        crate::stores::nostr_music::TrackSource::Radio { .. } => ShareKind::RadioStation,
+        crate::stores::nostr_music::TrackSource::Bible { .. } => ShareKind::BibleVerse,
+        _ => ShareKind::MusicTrack,
     };
 
     let on_seek_click = {
@@ -471,11 +471,14 @@ pub fn PlayerBar() -> Element {
             }
         }
         if *show_share_modal.read() {
-            ContentShareModal {
-                title: format!("{} - {}", track.title, track.artist),
-                url: share_url.clone(),
-                content_type: share_content_type,
-                image_url: track.album_art_url.clone(),
+            ShareModal {
+                target: ShareTarget::content(
+                    format!("{} - {}", track.title, track.artist),
+                    share_url.clone(),
+                    share_content_type,
+                    track.album_art_url.clone(),
+                    None,
+                ),
                 on_close: move |_| show_share_modal.set(false),
             }
         }

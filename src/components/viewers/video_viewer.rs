@@ -1,6 +1,4 @@
-use crate::components::{
-    icons::MessageCircleIcon, ClientInitializing, ReplyComposer, ShareModal, ThreadedComment,
-};
+use crate::components::{icons::MessageCircleIcon, ClientInitializing, ReplyComposer, ThreadedComment};
 use crate::error::NostrBlueError;
 use crate::hooks::{use_mute_block_cache, use_relay_subscription};
 use crate::routes::home::types::login_method_requires_signer;
@@ -22,6 +20,7 @@ use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::Modal;
 use crate::components::modal::DialogTitle;
 use crate::components::modal::ModalSize;
+use crate::components::{ShareModal, ShareTarget};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum FeedType {
     Following,
@@ -1305,7 +1304,7 @@ fn VideoInfo(
             }
             if *show_share_modal.read() {
                 ShareModal {
-                    event: event.clone(),
+                    target: ShareTarget::event(&event.clone(), None),
                     on_close: move |_| show_share_modal.set(false),
                 }
             }

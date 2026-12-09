@@ -7,10 +7,7 @@
 //! - Chapters list with images and links
 //! - Zap/reaction buttons (Nostr episodes)
 //! - Share functionality
-use crate::components::{
-    icons, ContentShareModal, ContentType, DisplayEpisode, FeaturedSoundbite, InlineCredits,
-    PodcastChapters, PodcastPersons, PodcastSoundbites, PodcastTranscript, V4VBoostButton, V4VInfo,
-};
+use crate::components::{icons, DisplayEpisode, FeaturedSoundbite, InlineCredits, PodcastChapters, PodcastPersons, PodcastSoundbites, PodcastTranscript, V4VBoostButton, V4VInfo};
 use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::podcast_rss::{self, format_duration};
@@ -20,6 +17,7 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::{Filter, FromBech32, Kind, PublicKey};
 use std::time::Duration;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 
 enum RssEpisodeDetailState {
     Initializing,
@@ -359,11 +357,14 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                 };
                 rsx! {
                     if *show_share_modal.read() {
-                        ContentShareModal {
-                            title: format!("{} - {}", episode.title, episode.podcast_title),
-                            url: share_url,
-                            content_type: ContentType::PodcastEpisode,
-                            image_url: episode.image.clone().or(episode.podcast_image.clone()),
+                        ShareModal {
+                            target: ShareTarget::content(
+                                format!("{} - {}", episode.title, episode.podcast_title),
+                                share_url,
+                                ShareKind::PodcastEpisode,
+                                episode.image.clone().or(episode.podcast_image.clone()),
+                                None,
+                            ),
                             on_close: move |_| show_share_modal.set(false),
                         }
                     }

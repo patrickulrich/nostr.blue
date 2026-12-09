@@ -1,7 +1,7 @@
 use crate::components::board::item_selector::PinToBoardModal;
 use crate::components::edit_post::EditPostView;
 use crate::components::icons::MoreHorizontalIcon;
-use crate::components::{AddToListModal, ConfirmModal, ReportModal, ShareModal};
+use crate::components::{AddToListModal, ConfirmModal, ReportModal};
 use crate::routes::Route;
 use crate::stores::ai_chat_seed_store::{queue_ai_chat_seed, AiChatSeedPayload};
 use crate::stores::nostr_client::HAS_SIGNER;
@@ -15,6 +15,7 @@ use nostr::nips::nip19::{FromBech32, ToBech32};
 use nostr_sdk::prelude::*;
 use std::time::Duration;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::{ShareModal, ShareTarget};
 
 const NOTE_AI_CONTENT_CHAR_LIMIT: usize = 2_000;
 
@@ -614,7 +615,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
         }
         if *show_share_modal.read() {
             ShareModal {
-                event: event_share.clone(),
+                target: ShareTarget::event(&event_share.clone(), None),
                 on_close: move |_| show_share_modal.set(false),
             }
         }

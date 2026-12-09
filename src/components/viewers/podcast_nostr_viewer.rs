@@ -5,9 +5,7 @@
 //! - Episode list with infinite scroll
 //! - V4V payment support
 //! - Follow/subscribe functionality
-use crate::components::{
-    icons, ContentShareModal, ContentType, DisplayEpisode, PodcastEpisodeList,
-};
+use crate::components::{icons, DisplayEpisode, PodcastEpisodeList};
 use crate::hooks::use_infinite_scroll;
 use crate::routes::Route;
 use crate::stores::{auth_store, nostr_client, podcast_subscription};
@@ -17,6 +15,7 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::{Filter, Kind, PublicKey, Timestamp};
 use std::collections::HashSet;
 use std::time::Duration;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 #[derive(Props, Clone, PartialEq)]
 pub struct PodcastNostrDetailProps {
     pub naddr: String,
@@ -350,11 +349,14 @@ fn PodcastDetailContent(props: PodcastDetailContentProps) -> Element {
                 }
             }
             if *show_share_modal.read() {
-                ContentShareModal {
-                    title: metadata.title.clone(),
-                    url: format!("https://nostr.blue/podcast/nostr/{}", coordinate),
-                    content_type: ContentType::Podcast,
-                    image_url: metadata.image.clone(),
+                ShareModal {
+                    target: ShareTarget::content(
+                        metadata.title.clone(),
+                        format!("https://nostr.blue/podcast/nostr/{}", coordinate),
+                        ShareKind::Podcast,
+                        metadata.image.clone(),
+                        None,
+                    ),
                     on_close: move |_| show_share_modal.set(false),
                 }
             }

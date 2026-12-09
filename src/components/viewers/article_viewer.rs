@@ -1,6 +1,4 @@
-use crate::components::{
-    icons::*, ArticleContent, ClientInitializing, ReplyComposer, ShareModal, ThreadedComment,
-};
+use crate::components::{icons::*, ArticleContent, ClientInitializing, ReplyComposer, ThreadedComment};
 use crate::hooks::{use_mute_block_cache, use_relay_subscription};
 use crate::routes::Route;
 use crate::stores::bookmarks;
@@ -14,6 +12,7 @@ use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
 use std::time::Duration;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::{ShareModal, ShareTarget};
 #[component]
 pub fn ArticleViewer(naddr: String) -> Element {
     let mut article = use_signal(|| None::<NostrEvent>);
@@ -490,7 +489,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                 }
                                 if *show_share_modal.read() {
                                     ShareModal {
-                                        event: event.clone(),
+                                        target: ShareTarget::event(&event.clone(), None),
                                         on_close: move |_| show_share_modal.set(false),
                                     }
                                 }

@@ -5,9 +5,7 @@
 //! - Episode list with Podcasting 2.0 features
 //! - V4V payment support (if available)
 //! - Chapters, transcripts, soundbites
-use crate::components::{
-    icons, ContentShareModal, ContentType, DisplayEpisode, PodcastEpisodeList,
-};
+use crate::components::{icons, DisplayEpisode, PodcastEpisodeList};
 use crate::hooks::use_infinite_scroll;
 use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
@@ -15,6 +13,7 @@ use crate::services::podcast_index::{self, PodcastFeed};
 use crate::stores::{auth_store, nostr_client, podcast_subscription};
 use crate::utils::markdown::sanitize_html;
 use dioxus::prelude::*;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 
 enum RssPodcastDetailState {
     Initializing,
@@ -372,11 +371,14 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                 }
             }
             if *show_share_modal.read() {
-                ContentShareModal {
-                    title: feed.title.clone(),
-                    url: format!("https://nostr.blue/podcast/rss/{}", podcast_id),
-                    content_type: ContentType::Podcast,
-                    image_url: feed.get_image().map(String::from),
+                ShareModal {
+                    target: ShareTarget::content(
+                        feed.title.clone(),
+                        format!("https://nostr.blue/podcast/rss/{}", podcast_id),
+                        ShareKind::Podcast,
+                        feed.get_image().map(String::from),
+                        None,
+                    ),
                     on_close: move |_| show_share_modal.set(false),
                 }
             }

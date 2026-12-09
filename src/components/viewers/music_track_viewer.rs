@@ -11,12 +11,13 @@
 //! - Nostr tracks (naddr1... format, kind 36787)
 //! - RSS Music tracks (rss:{feed_id}:{episode_id} format)
 
-use crate::components::{icons, ContentShareModal, ContentType};
+use crate::components::{icons};
 use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::{podcast_index, wavlake::WavlakeAPI};
 use crate::stores::{music_player, music_player::MusicPlayerStateStoreExt, nostr_client, nostr_music, profiles};
 use dioxus::prelude::*;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 
 const AUTH_REQUIRED_SENTINEL: &str = "__auth_required__";
 const INITIALIZING_SENTINEL: &str = "__initializing__";
@@ -275,11 +276,14 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
 
             // Share modal
             if *show_share_modal.read() {
-                ContentShareModal {
-                    title: format!("{} - {}", track.title, track.artist),
-                    url: share_url.clone(),
-                    content_type: ContentType::MusicTrack,
-                    image_url: track.album_art_url.clone(),
+                ShareModal {
+                    target: ShareTarget::content(
+                        format!("{} - {}", track.title, track.artist),
+                        share_url.clone(),
+                        ShareKind::MusicTrack,
+                        track.album_art_url.clone(),
+                        None,
+                    ),
                     on_close: move |_| show_share_modal.set(false),
                 }
             }

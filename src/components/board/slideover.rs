@@ -6,7 +6,7 @@ use super::item_card::PinCard;
 use super::item_selector::PinToBoardModal;
 use super::pin_menu::PinToBoardRequest;
 use crate::components::icons::PinIcon;
-use crate::components::{ConfirmModal, ShareModal, ZapModal};
+use crate::components::{ConfirmModal, ZapModal};
 use crate::hooks::use_author_metadata;
 use crate::routes::Route;
 use crate::stores::auth_store;
@@ -19,6 +19,7 @@ use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
 use dioxus_core::Task;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::{ShareModal, ShareTarget};
 /// Right-side sliding panel for viewing board details
 /// Opens over the current page, can be closed to return
 #[component]
@@ -455,7 +456,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
         }
         if *show_share_modal.read() {
             ShareModal {
-                event: board.event.clone(),
+                target: ShareTarget::event(&board.event.clone(), None),
                 on_close: move |_| show_share_modal.set(false),
             }
         }

@@ -176,16 +176,14 @@ pub use profile_editor_modal::ProfileEditorModal;
 pub mod sidebar_customizer_modal;
 pub use gif_picker::GifPicker;
 pub use mention_autocomplete::MentionAutocomplete;
-pub use share_modal::ShareModal;
+pub use share_modal::{ShareKind, ShareModal, ShareTarget};
 pub use sidebar_customizer_modal::SidebarCustomizerModal;
-pub mod content_share_modal;
 #[cfg(feature = "cashu")]
 pub use cashu::{
     CashuAddMintModal, CashuCreateRequestModal, CashuMintDiscoveryModal, CashuOptimizeModal,
     CashuPayRequestModal, CashuReceiveLightningModal, CashuReceiveModal, CashuSendLightningModal,
     CashuSendModal, CashuSetupWizard, CashuTokenCard, CashuTransferModal,
 };
-pub use content_share_modal::{ContentShareModal, ContentType};
 pub use dvm_selector_modal::DvmSelectorModal;
 #[allow(unused_imports)]
 pub use edit_post::EditPostView;
