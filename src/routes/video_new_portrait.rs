@@ -134,7 +134,7 @@ pub fn VideoNewPortrait() -> Element {
                             }
                         } else if *show_video_uploader.read() {
                             MediaUploader {
-                                accept: "video/*".to_string(),
+                                accept: "video/*",
                                 on_upload: handle_video_uploaded
                             }
                         }
@@ -161,7 +161,7 @@ pub fn VideoNewPortrait() -> Element {
                             }
                         } else if *show_thumbnail_uploader.read() {
                             MediaUploader {
-                                accept: "image/*".to_string(),
+                                accept: "image/*",
                                 on_upload: handle_thumbnail_uploaded
                             }
                         } else {

@@ -6,10 +6,9 @@
 //! 3. Renders dispute info + two chat panels (buyer, seller).
 //! 4. Action buttons: Settle / Cancel with optional bond slash.
 
-use crate::components::mostro::DisputeChat;
-use crate::components::mostro::dispute_chat::{DisputeChatMsg, is_dup_dispute_msg};
+use crate::components::{ChatFlavor, EncryptedChat};
+use crate::stores::mostro::chat_log::{DisputeChatMsg, encode_chat_content, is_dup_dispute_msg};
 use crate::components::mostro::admin::bond_slash_picker::BondSlashPicker;
-use crate::components::mostro::trade_chat::encode_chat_content;
 use crate::components::ClientInitializing;
 use crate::routes::Route;
 use crate::stores::mostro::encrypted_attachment::{
@@ -675,7 +674,6 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
     };
 
     let info = solver_info.read().clone();
-    let admin_pk_hex = admin.keys.public_key().to_hex();
 
     rsx! {
         div { class: "min-h-screen p-4 max-w-3xl mx-auto space-y-4",
@@ -743,20 +741,20 @@ pub fn MostroAdminDisputeDetail(dispute_id: String) -> Element {
                 }
 
                 if buyer_shared.is_some() {
-                    DisputeChat {
-                        messages: buyer_chat.read().clone(),
+                    EncryptedChat {
+                        flavor: ChatFlavor::Dispute,
+                        messages: buyer_chat.read().iter().cloned().map(DisputeChatMsg::into_chat_msg).collect(),
                         locked: false,
-                        my_pubkey_hex: admin_pk_hex.clone(),
                         on_send: on_buyer_chat_send,
                         on_upload_file: on_buyer_chat_upload,
                     }
                 }
                 if seller_shared.is_some() {
                     div { class: "mt-4",
-                        DisputeChat {
-                            messages: seller_chat.read().clone(),
+                        EncryptedChat {
+                            flavor: ChatFlavor::Dispute,
+                            messages: seller_chat.read().iter().cloned().map(DisputeChatMsg::into_chat_msg).collect(),
                             locked: false,
-                            my_pubkey_hex: admin_pk_hex.clone(),
                             on_send: on_seller_chat_send,
                             on_upload_file: on_seller_chat_upload,
                         }

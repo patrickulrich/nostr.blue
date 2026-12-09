@@ -634,7 +634,7 @@ pub fn AddToCookbookModal(
                                     }
                                 }
                                 MediaUploader {
-                                    accept: "image/*".to_string(),
+                                    accept: "image/*",
                                     on_upload: move |url: String| {
                                         if is_valid_http_url(&url) {
                                             new_image_url.set(Some(url));

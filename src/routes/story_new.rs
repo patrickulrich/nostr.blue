@@ -96,6 +96,7 @@ pub fn StoryNew() -> Element {
     let caption_value = caption.read().clone();
     let mode_now = *mode.read();
     let video_mode = mode_now == PickMode::Video;
+    let accept = if video_mode { "video/*" } else { "image/*" };
     let preview_src = media_url.read().clone();
     let stickers: Vec<(usize, String, wire::StoryText)> = overlays
         .read()
@@ -223,7 +224,7 @@ pub fn StoryNew() -> Element {
                     } else {
                         div { class: "flex flex-col items-center gap-4 py-8",
                             MediaUploader {
-                                accept: if video_mode { "video/*".to_string() } else { "image/*".to_string() },
+                                accept,
                                 button_label: if video_mode { "Upload video".to_string() } else { "Upload photo".to_string() },
                                 max_bytes: if video_mode { 100 * 1024 * 1024 } else { 10 * 1024 * 1024 },
                                 on_upload: move |url: String| {

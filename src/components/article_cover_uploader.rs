@@ -20,7 +20,6 @@ pub struct ArticleCoverUploaderProps {
 pub fn ArticleCoverUploader(props: ArticleCoverUploaderProps) -> Element {
     let mut show_upload_modal = use_signal(|| false);
     let mut failed_url: Signal<Option<String>> = use_signal(|| None);
-    let input_id = use_signal(|| format!("cover-upload-{}", uuid::Uuid::new_v4()));
     let cover_input_id = use_signal(|| format!("cover-url-{}", uuid::Uuid::new_v4()));
     let has_cover = !props.cover_url.read().is_empty();
     let handle_upload = {
@@ -153,10 +152,9 @@ pub fn ArticleCoverUploader(props: ArticleCoverUploaderProps) -> Element {
                                 "Upload an image to use as your article cover. The URL will be filled in automatically."
                             }
                             MediaUploader {
-                                accept: "image/*".to_string(),
+                                accept: "image/*",
                                 on_upload: handle_upload,
                                 button_label: props.label.clone(),
-                                input_id: input_id.read().clone(),
                                 show_server_selector: true,
                             }
                         }

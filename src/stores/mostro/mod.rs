@@ -45,6 +45,7 @@ pub fn drain_background_toasts() -> Vec<(String, String)> {
 
 pub mod admin_keys;
 pub mod chat;
+pub mod chat_log;
 pub mod chat_read_state;
 pub mod client;
 pub mod cleanup;

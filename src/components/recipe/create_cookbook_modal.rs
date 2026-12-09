@@ -161,7 +161,7 @@ pub fn CreateCookbookModal(on_close: EventHandler<()>) -> Element {
                         }
                     }
                     MediaUploader {
-                        accept: "image/*".to_string(),
+                        accept: "image/*",
                         on_upload: move |url: String| {
                             let trimmed = url.trim();
                             if is_valid_http_url(trimmed) {
@@ -172,7 +172,6 @@ pub fn CreateCookbookModal(on_close: EventHandler<()>) -> Element {
                             }
                         },
                         button_label: "Upload cover image".to_string(),
-                        input_id: "create-cookbook-modal-cover-image".to_string(),
                     }
                 }
                 div {

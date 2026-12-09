@@ -920,12 +920,11 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                     div { class: "mb-4",
                         label { class: "block text-sm font-medium mb-2", "Cover Image" }
                         MediaUploader {
-                            accept: "image/*".to_string(),
+                            accept: "image/*",
                             on_upload: move |url: String| {
                                 image_url.set(url);
                             },
                             button_label: "Upload Event Image".to_string(),
-                            input_id: "event-image-upload".to_string(),
                             show_server_selector: true,
                         }
                         if !image_url.read().is_empty() {

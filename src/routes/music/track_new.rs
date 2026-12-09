@@ -129,7 +129,7 @@ pub fn MusicTrackNew() -> Element {
                 div {
                     label { class: "block text-sm font-medium mb-2", "Audio File *" }
                     MediaUploader {
-                        accept: "audio/*".to_string(),
+                        accept: "audio/*",
                         max_bytes: 100 * 1024 * 1024,
                         button_label: "Upload Audio".to_string(),
                         on_upload: move |url: String| audio_url.set(url),
@@ -147,7 +147,7 @@ pub fn MusicTrackNew() -> Element {
                 div {
                     label { class: "block text-sm font-medium mb-2", "Cover Image" }
                     MediaUploader {
-                        accept: "image/*".to_string(),
+                        accept: "image/*",
                         button_label: "Upload Cover".to_string(),
                         on_upload: move |url: String| image_url.set(url),
                     }

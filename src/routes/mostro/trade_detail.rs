@@ -8,13 +8,11 @@
 
 use crate::components::mostro::hold_invoice_panel::HoldInvoicePanel;
 use crate::components::mostro::trade_action_panel::{TradeAction, TradeActionPanel};
-use crate::components::mostro::trade_chat::{
-    ChatMsg, TradeChat, load_chat_messages, save_chat_messages,
-    decode_chat_content, encode_chat_content, is_dup_chat_msg,
-};
-use crate::components::mostro::dispute_chat::{
-    DisputeChat, DisputeChatMsg, load_dispute_chat_messages, save_dispute_chat_messages,
-    is_dup_dispute_msg,
+use crate::components::{ChatFlavor, EncryptedChat};
+use crate::stores::mostro::chat_log::{
+    ChatMsg, DisputeChatMsg, decode_chat_content, encode_chat_content, is_dup_chat_msg,
+    is_dup_dispute_msg, load_chat_messages, load_dispute_chat_messages, save_chat_messages,
+    save_dispute_chat_messages,
 };
 use crate::components::mostro::trade_status_badge::TradeStatusBadge;
 use crate::components::mostro::trade_timeline::TradeTimeline;
@@ -1866,13 +1864,12 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
 
                         // Chat (only when counterparty known)
                         {let chat_locked = t.counterparty_pubkey.is_none();
-                        let my_pk = trade_pubkey.map(|p| p.to_hex()).unwrap_or_default();
                         let shared_key_hex = shared_key_for_chat.as_ref().map(|sk| sk.to_hex());
                         rsx! {
-                            TradeChat {
+                            EncryptedChat {
+                                flavor: ChatFlavor::Trade,
                                 messages: chat_messages.read().clone(),
                                 locked: chat_locked,
-                                my_pubkey_hex: my_pk,
                                 on_send: on_chat_send,
                                 on_upload_file: on_upload_chat_file,
                                 shared_key_hex: shared_key_hex,
@@ -1889,14 +1886,13 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                         {
                             {let dispute_locked = admin_shared_key.is_none()
                                 || !matches!(t.status, TradeStatus::Dispute);
-                            let my_pk = trade_pubkey.map(|p| p.to_hex()).unwrap_or_default();
                             let admin_sk_hex = admin_shared_key_for_dispute.as_ref().map(|sk| sk.to_hex());
                             rsx! {
                                 div { class: "mt-4",
-                                    DisputeChat {
-                                        messages: dispute_chat_messages.read().clone(),
+                                    EncryptedChat {
+                                        flavor: ChatFlavor::Dispute,
+                                        messages: dispute_chat_messages.read().iter().cloned().map(DisputeChatMsg::into_chat_msg).collect(),
                                         locked: dispute_locked,
-                                        my_pubkey_hex: my_pk,
                                         on_send: on_dispute_chat_send,
                                         on_upload_file: on_upload_dispute_file,
                                         shared_key_hex: admin_sk_hex,
