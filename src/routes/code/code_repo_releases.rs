@@ -2,6 +2,7 @@
 //!
 //! View and create releases for a repository.
 //! Follows patterns from code_repo_issues.rs.
+use crate::components::code::RepoTabNav;
 use crate::components::icons;
 use crate::routes::Route;
 use crate::services::git_hosting::fetch_repository;
@@ -165,6 +166,10 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
                         }
                     }
                 }
+            }
+            RepoTabNav {
+                naddr: naddr.clone(),
+                active_tab: "releases".to_string(),
             }
             div { class: "p-4 space-y-6",
                 if let Some(err) = repo_error.read().as_ref() {

@@ -1,6 +1,7 @@
 //! Code Repository Tree Page
 //!
 //! Displays the file tree for a repository at a specific path and ref.
+use crate::components::code::RepoTabNav;
 use crate::components::code::FuzzyFinder;
 use crate::components::{BranchSelector, CodeFileTree, FilePathBreadcrumb, FileTreeSkeleton};
 use crate::routes::Route;
@@ -248,6 +249,10 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                         }
                     }
                 }
+            }
+            RepoTabNav {
+                naddr: naddr.clone(),
+                active_tab: "code".to_string(),
             }
             div { class: "p-4",
                 if loading() {

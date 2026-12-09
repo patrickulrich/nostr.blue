@@ -2,6 +2,7 @@
 //!
 //! View commit history for a repository.
 //! Tries isomorphic-git (universal) first, falls back to GitHub API.
+use crate::components::code::RepoTabNav;
 use crate::components::icons;
 use crate::routes::Route;
 use crate::services::git_hosting::{
@@ -178,6 +179,10 @@ pub fn CodeRepoCommits(naddr: String) -> Element {
                         p { class: "text-sm text-muted-foreground", "{repo_name}" }
                     }
                 }
+            }
+            RepoTabNav {
+                naddr: naddr.clone(),
+                active_tab: "commits".to_string(),
             }
             div { class: "p-4",
                 match &*commits_result.read() {

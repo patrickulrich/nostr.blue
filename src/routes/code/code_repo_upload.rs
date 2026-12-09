@@ -4,11 +4,9 @@
 //! Supports drag-and-drop, multiple files, and any file type.
 use crate::components::icons;
 use crate::routes::Route;
-use crate::services::git_hosting::fetch_repository;
-use crate::stores::{auth_store, blossom_store, nostr_client};
+use crate::stores::{auth_store, blossom_store};
 use crate::utils::clipboard::copy_to_clipboard;
 use crate::utils::format::display_server_url;
-use crate::utils::nip34::Repository;
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
@@ -19,7 +17,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 #[cfg(feature = "web")]
 use web_sys::{HtmlElement, HtmlInputElement};
-use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_code_repo;
 use crate::components::ApiAuthRequiredState;
 
 /// Maximum file size: 50 MB
@@ -56,30 +54,13 @@ pub fn CodeRepoUpload(naddr: String) -> Element {
     let mut is_dragging = use_signal(|| false);
     let mut selected_server = use_signal(blossom_store::get_primary_server);
     let upload_progress = blossom_store::UPLOAD_PROGRESS.read();
-    let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
+    let repo = use_code_repo(&naddr, false);
     let mut copied_index = use_signal(|| None::<usize>);
     let mut next_file_id = use_signal(|| 0u64);
 
     let input_id = "code-repo-upload-file-input";
 
-    // Fetch repository data
-    let request_gen = use_stale_guard();
-    use_effect(use_reactive(&naddr, move |naddr| {
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            return;
-        }
-        let gen = request_gen.bump();
-        repo_result.set(None);
-        let n = naddr.clone();
-        spawn(async move {
-            let result = fetch_repository(&n).await;
-            if request_gen.current() != gen {
-                return;
-            }
-            repo_result.set(Some(result));
-        });
-    }));
+    let repo_result = repo.loaded;
 
     // Auth gate
     if !auth.is_authenticated {

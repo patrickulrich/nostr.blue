@@ -1,13 +1,12 @@
 //! New Pull Request Page
 //!
 //! Create a new NIP-34 Git patch/PR (Kind 1617) for a repository.
-use crate::components::icons;
+use crate::components::code::page_header::{CodeIcon, CodePageHeader, PublishButton};
 use crate::routes::Route;
-use crate::services::git_hosting::{fetch_repository, publish_patch_by_naddr};
-use crate::stores::{auth_store, nostr_client};
-use crate::utils::nip34::Repository;
+use crate::services::git_hosting::publish_patch_by_naddr;
+use crate::stores::auth_store;
 use dioxus::prelude::*;
-use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_code_repo;
 use crate::components::ApiAuthRequiredState;
 /// Validate a git branch name per git-check-ref-format rules.
 /// Rejects `HEAD`, leading `-`, and other invalid ref characters.
@@ -133,25 +132,9 @@ pub fn CodePullNew(naddr: String) -> Element {
     let mut is_cover_letter = use_signal(|| true);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
-    let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
+    let repo = use_code_repo(&naddr, false);
     let nav = use_navigator();
-    let naddr_for_effect = naddr.clone();
-    let repo_gen = use_stale_guard();
-    use_effect(move || {
-        let n = naddr_for_effect.clone();
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            return;
-        }
-        let gen = repo_gen.bump();
-        repo_result.set(None);
-        spawn(async move {
-            let result = fetch_repository(&n).await;
-            if repo_gen.current() == gen {
-                repo_result.set(Some(result));
-            }
-        });
-    });
+    let repo_result = repo.loaded;
     if !auth.is_authenticated {
         return rsx! {
 ApiAuthRequiredState {
@@ -278,71 +261,18 @@ ApiAuthRequiredState {
     };
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center justify-between",
-                    div { class: "flex items-center gap-3",
-                        Link {
-                            to: Route::AddressViewer {
-                                address: naddr.clone(),
-                            },
-                            class: "text-muted-foreground hover:text-foreground",
-                            dangerous_inner_html: icons::ARROW_LEFT,
-                        }
-                        h1 { class: "text-xl font-bold flex items-center gap-2",
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "18", cy: "18", r: "3" }
-                                circle { cx: "6", cy: "6", r: "3" }
-                                path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
-                                line {
-                                    x1: "6",
-                                    y1: "9",
-                                    x2: "6",
-                                    y2: "21",
-                                }
-                            }
-                            "New Pull Request"
-                        }
-                    }
-                    button {
-                        class: "px-4 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2",
-                        disabled: *is_publishing.read(),
+            CodePageHeader {
+                back_to: Route::AddressViewer { address: naddr.clone() },
+                back_label: "Back to repository".to_string(),
+                title: "New Pull Request".to_string(),
+                icon: CodeIcon::PullRequest,
+                trailing: rsx! {
+                    PublishButton {
+                        busy: is_publishing,
+                        label: "New Pull Request",
                         onclick: handle_submit,
-                        if *is_publishing.read() {
-                            svg {
-                                class: "w-4 h-4 animate-spin",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                circle {
-                                    class: "opacity-25",
-                                    cx: "12",
-                                    cy: "12",
-                                    r: "10",
-                                    stroke: "currentColor",
-                                    stroke_width: "4",
-                                }
-                                path {
-                                    class: "opacity-75",
-                                    fill: "currentColor",
-                                    d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z",
-                                }
-                            }
-                            "Publishing..."
-                        } else {
-                            "Submit PR"
-                        }
                     }
-                }
+                },
             }
             div { class: "p-4 space-y-6",
                 if let Some(error) = error_message.read().as_ref() {

@@ -1,7 +1,7 @@
 //! What a reader offers a selection of verses or ayahs: the toolbar that
 //! floats up with it, and the dialogs its buttons open.
 
-use crate::components::icons::{CopyIcon, HighlightIcon, ShareIcon, SparklesIcon, XIcon};
+use crate::components::icons::{CopyIcon, HighlighterIcon, ShareIcon, SparklesIcon, XIcon};
 use crate::components::{ConfirmModal, HighlightModal, ShareModal};
 use crate::hooks::PassageActions;
 use dioxus::prelude::*;
@@ -43,7 +43,7 @@ pub fn PassageSelectionToolbar(
                         class: "p-2 hover:bg-muted rounded-lg transition",
                         title: "Highlight {unit}",
                         onclick: move |_| on_highlight.call(()),
-                        HighlightIcon { class: "w-5 h-5 text-yellow-500".to_string() }
+                        HighlighterIcon { class: "w-5 h-5 text-yellow-500".to_string() }
                     }
                 }
                 if let Some(on_share) = on_share {

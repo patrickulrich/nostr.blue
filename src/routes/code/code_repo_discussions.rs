@@ -2,6 +2,7 @@
 //!
 //! View discussions for a repository.
 //! Follows patterns from code_repo_issues.rs.
+use crate::components::code::RepoTabNav;
 use crate::components::icons;
 use crate::routes::Route;
 use crate::services::git_hosting::discussions::fetch_repo_discussions;
@@ -145,6 +146,10 @@ pub fn CodeRepoDiscussions(naddr: String) -> Element {
                         }
                     }
                 }
+            }
+            RepoTabNav {
+                naddr: naddr.clone(),
+                active_tab: "discussions".to_string(),
             }
             div { class: "p-4",
                 if let Some(err) = error.read().as_ref() {
