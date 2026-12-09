@@ -96,10 +96,96 @@ pub fn save_chat_messages(order_id: &str, messages: &[ChatMsg]) {
     }
 }
 
-pub fn is_dup_chat_msg(messages: &[ChatMsg], msg: &ChatMsg) -> bool {
-    messages.iter().any(|m| {
-        m.sender_hex == msg.sender_hex && m.timestamp == msg.timestamp && m.content == msg.content
-    })
+impl ChatMsg {
+    /// A message sent from here, now.
+    pub fn mine(sender_hex: String, content: String, attachments: Vec<AttachmentMeta>) -> Self {
+        Self {
+            content,
+            sender_hex,
+            is_me: true,
+            timestamp: crate::platform::timestamp::now_secs() as i64,
+            attachments,
+        }
+    }
+
+    /// Whether `msg` is already in `messages`: the same sender, time and
+    /// content. A message arrives through two envelopes, and one sent here
+    /// comes back as received.
+    pub fn is_in(messages: &[ChatMsg], msg: &ChatMsg) -> bool {
+        messages.iter().any(|m| {
+            m.sender_hex == msg.sender_hex && m.timestamp == msg.timestamp && m.content == msg.content
+        })
+    }
+}
+
+/// Where a chat's history is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatHistory {
+    /// With the counterparty of a trade, by the order id.
+    Trade(String),
+    /// With the solver of a dispute, by the dispute id — known once a
+    /// solver is assigned.
+    Dispute(Option<String>),
+    /// Kept only for as long as the page is open (the solver's side).
+    NotSaved,
+}
+
+impl ChatHistory {
+    /// What identifies this history, once it has one.
+    pub fn key(&self) -> Option<String> {
+        match self {
+            Self::Trade(order_id) => Some(order_id.clone()),
+            Self::Dispute(dispute_id) => dispute_id.clone(),
+            Self::NotSaved => None,
+        }
+    }
+
+    /// The saved history. A dispute's keeps its own shape on disk; here it is
+    /// the same message as a trade's.
+    pub fn load(&self) -> Vec<ChatMsg> {
+        match self {
+            Self::Trade(order_id) => load_chat_messages(order_id),
+            Self::Dispute(Some(dispute_id)) => load_dispute_chat_messages(dispute_id)
+                .into_iter()
+                .map(DisputeChatMsg::into_chat_msg)
+                .collect(),
+            Self::Dispute(None) | Self::NotSaved => Vec::new(),
+        }
+    }
+
+    /// Save the history.
+    pub fn save(&self, messages: &[ChatMsg]) {
+        match self {
+            Self::Trade(order_id) => save_chat_messages(order_id, messages),
+            Self::Dispute(Some(dispute_id)) => {
+                let kept: Vec<DisputeChatMsg> =
+                    messages.iter().cloned().map(DisputeChatMsg::from).collect();
+                save_dispute_chat_messages(dispute_id, &kept);
+            }
+            Self::Dispute(None) | Self::NotSaved => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    /// A trade's history is read at once and kept by its order id; a dispute's
+    /// is not there until a solver is assigned; the solver's own copy of a
+    /// chat is not kept at all.
+    #[test]
+    fn a_history_is_read_and_kept_by_its_key() {
+        let trade = ChatHistory::Trade("order-1".to_string());
+        assert_eq!(trade.key().as_deref(), Some("order-1"));
+        let dispute = ChatHistory::Dispute(None);
+        assert_eq!(dispute.key(), None);
+        assert!(dispute.load().is_empty());
+        let unsaved = ChatHistory::NotSaved;
+        assert_eq!(unsaved.key(), None);
+        assert!(unsaved.load().is_empty());
+        unsaved.save(&[]);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -131,10 +217,24 @@ pub fn save_dispute_chat_messages(dispute_id: &str, messages: &[DisputeChatMsg])
     }
 }
 
-pub fn is_dup_dispute_msg(messages: &[DisputeChatMsg], msg: &DisputeChatMsg) -> bool {
-    messages.iter().any(|m| {
-        m.sender_hex == msg.sender_hex && m.timestamp == msg.timestamp && m.content == msg.content
-    })
+impl From<ChatMsg> for DisputeChatMsg {
+    /// The other way: a dispute message keeps its first attachment.
+    fn from(message: ChatMsg) -> Self {
+        let ChatMsg {
+            content,
+            sender_hex,
+            is_me,
+            timestamp,
+            mut attachments,
+        } = message;
+        Self {
+            content,
+            sender_hex,
+            is_me,
+            timestamp,
+            attachment: if attachments.is_empty() { None } else { Some(attachments.swap_remove(0)) },
+        }
+    }
 }
 
 impl DisputeChatMsg {
