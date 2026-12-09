@@ -17,6 +17,7 @@ pub mod logging;
 pub mod perf;
 pub mod editor_dom;
 pub mod future;
+pub mod indexeddb;
 pub(crate) mod http;
 pub mod lightning;
 pub mod media_session;

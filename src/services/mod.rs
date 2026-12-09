@@ -27,11 +27,6 @@ pub mod aggregation;
 pub mod ai_chat;
 pub mod ai_tools;
 pub mod bible_api;
-pub mod bible_offline;
-#[cfg(feature = "native")]
-pub mod bible_offline_sqlite;
-#[cfg(feature = "web")]
-pub mod bible_offline_indexeddb;
 pub mod geocoding;
 pub mod git_hosting;
 #[cfg(any(feature = "desktop", feature = "mobile_platform"))]
@@ -46,14 +41,10 @@ pub mod nip05;
 pub mod profile_stats;
 pub mod social_graph;
 pub mod scheduler;
+pub mod scripture_offline;
 pub mod sync;
 pub mod wavlake;
 pub mod quran_api;
-pub mod quran_offline;
-#[cfg(feature = "native")]
-pub mod quran_offline_sqlite;
-#[cfg(feature = "web")]
-pub mod quran_offline_indexeddb;
 pub mod weather;
 pub mod places;
 pub mod deflock;

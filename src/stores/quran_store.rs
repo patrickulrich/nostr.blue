@@ -10,6 +10,8 @@ pub use crate::services::quran_api::{
     SurahData, SurahRef, DEFAULT_ARABIC_EDITION,
     DEFAULT_TRANSLATION_EDITION, RECOMMENDED_TRANSLATIONS,
 };
+use crate::services::scripture_offline::QuranOffline;
+
 pub use crate::utils::nip84::Highlight as QuranHighlight;
 use crate::utils::nip84::{self, HighlightSource};
 use dioxus::prelude::*;
@@ -115,8 +117,15 @@ pub async fn initialize() -> StdResult<(), String> {
         *TRANSLATION_EDITIONS.write() = sorted;
         *GROUPED_EDITIONS.write() = grouped;
         *AUDIO_EDITIONS.write() = audio;
-        let storage = crate::services::quran_offline::offline_storage();
-        *DOWNLOADED_EDITIONS.write() = storage.list_downloaded().await;
+        // A store that cannot be opened is logged and reads as empty: it
+        // must not keep the reader from starting.
+        *DOWNLOADED_EDITIONS.write() = match QuranOffline::open().await {
+            Ok(store) => store.downloaded().await.unwrap_or_default(),
+            Err(e) => {
+                log::warn!("The offline Quran is not available: {e}");
+                Vec::new()
+            }
+        };
         Ok(())
     }
     .await;
@@ -136,28 +145,36 @@ pub async fn load_surah(
         return Ok(cached);
     }
     if is_offline_available(translation) || is_offline_available(DEFAULT_ARABIC_EDITION) {
-        let storage = crate::services::quran_offline::offline_storage();
-        let arabic_edition = if is_offline_available(DEFAULT_ARABIC_EDITION) {
-            DEFAULT_ARABIC_EDITION
-        } else {
-            translation
-        };
-        if let Some(arabic) = storage.load_surah(arabic_edition, surah).await {
-            let translation_data = if translation != DEFAULT_ARABIC_EDITION
-                && is_offline_available(translation)
-            {
-                storage.load_surah(translation, surah).await
-            } else {
+        let store = match QuranOffline::open().await {
+            Ok(store) => Some(store),
+            Err(e) => {
+                log::warn!("The offline Quran is not available: {e}");
                 None
+            }
+        };
+        if let Some(store) = store {
+            let arabic_edition = if is_offline_available(DEFAULT_ARABIC_EDITION) {
+                DEFAULT_ARABIC_EDITION
+            } else {
+                translation
             };
-            let cached = CachedSurah {
-                arabic,
-                translation: translation_data,
-                fetched_at: crate::platform::timestamp::now_secs(),
-            };
-            cache_surah(surah, translation, cached.clone());
-            *LAST_POSITION.write() = Some((surah, translation.to_string()));
-            return Ok(cached);
+            if let Some(arabic) = store.load_surah(arabic_edition, surah).await {
+                let translation_data = if translation != DEFAULT_ARABIC_EDITION
+                    && is_offline_available(translation)
+                {
+                    store.load_surah(translation, surah).await
+                } else {
+                    None
+                };
+                let cached = CachedSurah {
+                    arabic,
+                    translation: translation_data,
+                    fetched_at: crate::platform::timestamp::now_secs(),
+                };
+                cache_surah(surah, translation, cached.clone());
+                *LAST_POSITION.write() = Some((surah, translation.to_string()));
+                return Ok(cached);
+            }
         }
     }
     let surah_key = surah_cache_key(surah, translation);
@@ -382,8 +399,10 @@ pub async fn download_edition(id: &str) -> StdResult<(), String> {
     *DOWNLOAD_IN_PROGRESS.write() = Some(id.to_string());
     let result = async {
         let complete = crate::services::quran_api::fetch_complete_quran(id).await?;
-        let storage = crate::services::quran_offline::offline_storage();
-        storage.save_complete_quran(id, &complete).await?;
+        QuranOffline::open()
+            .await?
+            .save_edition(id, &complete)
+            .await?;
         Ok(())
     }
     .await;
@@ -398,8 +417,10 @@ pub async fn download_edition(id: &str) -> StdResult<(), String> {
 }
 
 pub async fn remove_offline_edition(id: &str) -> StdResult<(), String> {
-    let storage = crate::services::quran_offline::offline_storage();
-    storage.delete_edition(id).await?;
+    QuranOffline::open()
+        .await?
+        .remove_edition(id)
+        .await?;
     DOWNLOADED_EDITIONS.write().retain(|d| d != id);
     Ok(())
 }

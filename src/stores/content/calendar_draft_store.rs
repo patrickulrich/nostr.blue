@@ -1,3 +1,6 @@
+//! The calendar event form's draft: one per account, kept for seven days.
+
+use super::local_draft_store::{Draft, LocalDraftStore};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -19,21 +22,22 @@ pub struct CalendarEventDraft {
     pub saved_at: u64,
 }
 
-fn storage_key(pubkey: &str) -> String {
-    format!("calendar_event_draft_{}", pubkey)
+impl Draft for CalendarEventDraft {
+    fn saved_at(&self) -> u64 {
+        self.saved_at
+    }
 }
 
+static DRAFTS: LocalDraftStore<CalendarEventDraft> = LocalDraftStore::new("calendar_event_draft");
+
 pub fn save_calendar_draft(pubkey: &str, draft: &CalendarEventDraft) {
-    let key = storage_key(pubkey);
-    let _ = crate::platform::storage::set(&key, draft);
+    DRAFTS.save(&[pubkey], draft);
 }
 
 pub fn read_calendar_draft(pubkey: &str) -> Option<CalendarEventDraft> {
-    let key = storage_key(pubkey);
-    crate::platform::storage::get::<CalendarEventDraft>(&key).ok()
+    DRAFTS.read(&[pubkey])
 }
 
 pub fn clear_calendar_draft(pubkey: &str) {
-    let key = storage_key(pubkey);
-    let _ = crate::platform::storage::delete(&key);
+    DRAFTS.clear(&[pubkey]);
 }

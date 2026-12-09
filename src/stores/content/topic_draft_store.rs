@@ -1,3 +1,6 @@
+//! The topic post composer's draft: one per account, kept for seven days.
+
+use super::local_draft_store::{Draft, LocalDraftStore};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -7,29 +10,22 @@ pub struct TopicPostDraft {
     pub saved_at: u64,
 }
 
-const EXPIRY_SECS: u64 = 7 * 24 * 60 * 60;
-
-fn storage_key(pubkey: &str) -> String {
-    format!("topic_draft_{}", pubkey)
+impl Draft for TopicPostDraft {
+    fn saved_at(&self) -> u64 {
+        self.saved_at
+    }
 }
 
+static DRAFTS: LocalDraftStore<TopicPostDraft> = LocalDraftStore::new("topic_draft");
+
 pub fn save_topic_draft(pubkey: &str, draft: &TopicPostDraft) {
-    let key = storage_key(pubkey);
-    let _ = crate::platform::storage::set(&key, draft);
+    DRAFTS.save(&[pubkey], draft);
 }
 
 pub fn read_topic_draft(pubkey: &str) -> Option<TopicPostDraft> {
-    let key = storage_key(pubkey);
-    let draft: TopicPostDraft = crate::platform::storage::get(&key).ok()?;
-    let now = crate::platform::timestamp::now_secs();
-    if now.saturating_sub(draft.saved_at) > EXPIRY_SECS {
-        let _ = crate::platform::storage::delete(&key);
-        return None;
-    }
-    Some(draft)
+    DRAFTS.read(&[pubkey])
 }
 
 pub fn clear_topic_draft(pubkey: &str) {
-    let key = storage_key(pubkey);
-    let _ = crate::platform::storage::delete(&key);
+    DRAFTS.clear(&[pubkey]);
 }

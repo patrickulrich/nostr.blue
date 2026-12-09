@@ -1,0 +1,374 @@
+//! What the scripture readers keep for reading offline: whole books, each
+//! stored as its API gave it — one JSON document per translation.
+//!
+//! Both read through [`OfflineBlobs`], on the device's own database: a
+//! SQLite file on native, IndexedDB on the web. The names are the ones the
+//! two readers always used, so a translation downloaded before is still
+//! there.
+
+use crate::services::bible_api::{self, ChapterResponse, TranslationComplete};
+use crate::services::quran_api::{self, CompleteQuranData, SurahData};
+
+/// A store of JSON documents, each under its own id.
+pub struct OfflineBlobs {
+    #[cfg(feature = "web")]
+    db: crate::platform::indexeddb::IdbKvDb,
+    #[cfg(feature = "native")]
+    path: std::path::PathBuf,
+    /// The object store (web) or the table (native) the documents are in.
+    store: &'static str,
+}
+
+#[cfg(feature = "web")]
+impl OfflineBlobs {
+    /// The store `store` of the database `nostr_blue_<name>`, at `version`.
+    /// A store named in `obsolete` — one an earlier schema kept — is
+    /// dropped, with what it held.
+    pub async fn open(
+        name: &str,
+        version: u32,
+        store: &'static str,
+        obsolete: &[&'static str],
+    ) -> Result<Self, String> {
+        let db = crate::platform::indexeddb::IdbKvDb::open(
+            &format!("nostr_blue_{name}"),
+            version,
+            &[store],
+            obsolete,
+        )
+        .await?;
+        Ok(Self { db, store })
+    }
+
+    /// Store `value` under `id`, replacing what was there.
+    pub async fn put<T: serde::Serialize + ?Sized>(&self, id: &str, value: &T) -> Result<(), String> {
+        self.db.put_json(self.store, id, value).await
+    }
+
+    /// The document under `id`.
+    pub async fn get<T: serde::de::DeserializeOwned>(&self, id: &str) -> Result<Option<T>, String> {
+        self.db.get_json(self.store, id).await
+    }
+
+    /// Remove the document under `id`.
+    pub async fn remove(&self, id: &str) -> Result<(), String> {
+        self.db.delete(self.store, id).await
+    }
+
+    /// The ids of the stored documents — read from the keys alone: a
+    /// document here is a whole book, too large to read for its id.
+    pub async fn ids(&self) -> Result<Vec<String>, String> {
+        self.db.get_all_keys(self.store).await
+    }
+}
+
+#[cfg(feature = "native")]
+impl OfflineBlobs {
+    /// The store `store` of `<name>.db`, in the app's data directory. The
+    /// schema is created on opening, and a table named in `obsolete` — one
+    /// an earlier schema kept — is dropped, with what it held. (`version`
+    /// is the web's; a file is its own schema.)
+    pub async fn open(
+        name: &str,
+        version: u32,
+        store: &'static str,
+        obsolete: &[&'static str],
+    ) -> Result<Self, String> {
+        Self::open_in(
+            crate::platform::storage::data_dir().join("nostr-blue"),
+            name,
+            version,
+            store,
+            obsolete,
+        )
+        .await
+    }
+
+    /// [`Self::open`], in `dir`.
+    ///
+    /// `store` and `obsolete` go into the SQL as they are: they are the
+    /// names the callers of this module hold as constants.
+    pub async fn open_in(
+        dir: impl Into<std::path::PathBuf>,
+        name: &str,
+        _version: u32,
+        store: &'static str,
+        obsolete: &[&'static str],
+    ) -> Result<Self, String> {
+        let path = dir.into().join(format!("{name}.db"));
+        let table = store;
+        let dropped: Vec<&'static str> = obsolete.to_vec();
+        let set_up = path.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = set_up.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create the data directory {}: {e}", parent.display()))?;
+            }
+            let conn = rusqlite::Connection::open(&set_up).map_err(|e| {
+                format!("Failed to open the offline database {}: {e}", set_up.display())
+            })?;
+            conn.execute_batch("PRAGMA journal_mode=WAL;")
+                .map_err(|e| format!("Failed to set SQLite pragmas: {e}"))?;
+            conn.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY, data TEXT NOT NULL);"
+            ))
+            .map_err(|e| format!("Failed to create the `{table}` table: {e}"))?;
+            for old in dropped {
+                conn.execute_batch(&format!("DROP TABLE IF EXISTS {old};"))
+                    .map_err(|e| format!("Failed to drop the `{old}` table: {e}"))?;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| format!("Failed to set up the offline database: {e}"))??;
+        Ok(Self { path, store })
+    }
+
+    /// Run `work` on the database, off the async runtime.
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&rusqlite::Connection, &'static str) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let path = self.path.clone();
+        let table = self.store;
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(&path).map_err(|e| {
+                format!("Failed to open the offline database {}: {e}", path.display())
+            })?;
+            work(&conn, table)
+        })
+        .await
+        .map_err(|e| format!("Failed to reach the offline database: {e}"))?
+    }
+
+    pub async fn put<T: serde::Serialize + Send + 'static>(&self, id: &str, value: &T) -> Result<(), String> {
+        let json = serde_json::to_string(value).map_err(|e| format!("Failed to serialize `{id}`: {e}"))?;
+        let id = id.to_string();
+        self.run(move |conn, table| {
+            conn.execute(
+                &format!("INSERT OR REPLACE INTO {table} (id, data) VALUES (?1, ?2)"),
+                rusqlite::params![id, json],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("Failed to save `{id}`: {e}"))
+        })
+        .await
+    }
+
+    pub async fn get<T: serde::de::DeserializeOwned + Send + 'static>(&self, id: &str) -> Result<Option<T>, String> {
+        use rusqlite::OptionalExtension;
+        let id = id.to_string();
+        self.run(move |conn, table| {
+            let json: Option<String> = conn
+                .query_row(
+                    &format!("SELECT data FROM {table} WHERE id = ?1"),
+                    rusqlite::params![id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("Failed to read `{id}`: {e}"))?;
+            json.map(|json| {
+                serde_json::from_str(&json).map_err(|e| format!("`{id}` is not the JSON it should be: {e}"))
+            })
+            .transpose()
+        })
+        .await
+    }
+
+    pub async fn remove(&self, id: &str) -> Result<(), String> {
+        let id = id.to_string();
+        self.run(move |conn, table| {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE id = ?1"),
+                rusqlite::params![id],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("Failed to delete `{id}`: {e}"))
+        })
+        .await
+    }
+
+    pub async fn ids(&self) -> Result<Vec<String>, String> {
+        self.run(|conn, table| {
+            let mut statement = conn
+                .prepare(&format!("SELECT id FROM {table}"))
+                .map_err(|e| format!("Failed to list the ids in `{table}`: {e}"))?;
+            let ids = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("Failed to list the ids in `{table}`: {e}"))?
+                .filter_map(|row| row.ok())
+                .collect();
+            Ok(ids)
+        })
+        .await
+    }
+}
+
+/// The Bible's translations that are stored for offline reading.
+pub struct BibleOffline(OfflineBlobs);
+
+impl BibleOffline {
+    /// The store, under the names the Bible reader always used.
+    pub async fn open() -> Result<Self, String> {
+        OfflineBlobs::open(
+            "bible_offline",
+            2,
+            "complete_translations",
+            // The per-chapter cache of an earlier schema.
+            &["translations", "chapters"],
+        )
+        .await
+        .map(Self)
+    }
+
+    /// Store a whole translation, replacing the copy that was there.
+    pub async fn save_translation(&self, id: &str, translation: &TranslationComplete) -> Result<(), String> {
+        self.0.put(id, translation).await
+    }
+
+    /// A chapter of a stored translation: `None` when the translation is
+    /// not stored, or cannot be read.
+    pub async fn load_chapter(&self, translation: &str, book: &str, chapter: u32) -> Option<ChapterResponse> {
+        let complete: TranslationComplete = self.0.get(translation).await.ok()??;
+        bible_api::build_chapter_response_from_offline(&complete, book, chapter)
+    }
+
+    /// Remove a stored translation.
+    pub async fn remove_translation(&self, id: &str) -> Result<(), String> {
+        self.0.remove(id).await
+    }
+
+    /// The ids of the stored translations.
+    pub async fn downloaded(&self) -> Result<Vec<String>, String> {
+        self.0.ids().await
+    }
+}
+
+/// The Quran's editions that are stored for offline reading.
+pub struct QuranOffline(OfflineBlobs);
+
+impl QuranOffline {
+    /// The store, under the names the Quran reader always used.
+    pub async fn open() -> Result<Self, String> {
+        OfflineBlobs::open("quran_offline", 1, "complete_qurans", &[])
+            .await
+            .map(Self)
+    }
+
+    /// Store a whole edition, replacing the copy that was there.
+    pub async fn save_edition(&self, id: &str, edition: &CompleteQuranData) -> Result<(), String> {
+        self.0.put(id, edition).await
+    }
+
+    /// A surah of a stored edition: `None` when the edition is not stored,
+    /// or cannot be read.
+    pub async fn load_surah(&self, edition: &str, surah: u32) -> Option<SurahData> {
+        let complete: CompleteQuranData = self.0.get(edition).await.ok()??;
+        quran_api::build_surah_from_offline(&complete, surah)
+    }
+
+    /// Remove a stored edition.
+    pub async fn remove_edition(&self, id: &str) -> Result<(), String> {
+        self.0.remove(id).await
+    }
+
+    /// The ids of the stored editions.
+    pub async fn downloaded(&self) -> Result<Vec<String>, String> {
+        self.0.ids().await
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::*;
+
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct Document {
+        text: String,
+    }
+
+    /// Fresh, unique directory per test; removed on drop.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("nostrblue-offline-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A document comes back by its id, is replaced under the same id, and
+    /// leaves when removed; the ids are the keys; an earlier schema's table
+    /// goes on opening; what is stored before is there after.
+    #[tokio::test]
+    async fn a_document_comes_back_by_id_and_leaves_when_removed() {
+        let dir = TempDir::new();
+        let name = "scripture_test";
+        // What an earlier build left: its own table, in the same file.
+        let file = dir.0.join(format!("{name}.db"));
+        let earlier = rusqlite::Connection::open(&file).expect("open the file");
+        earlier
+            .execute_batch("CREATE TABLE IF NOT EXISTS old_schema (id TEXT PRIMARY KEY);")
+            .expect("the earlier schema");
+
+        let blobs = OfflineBlobs::open_in(dir.0.clone(), name, 1, "documents", &["old_schema"])
+            .await
+            .expect("open the store");
+        assert!(blobs.get::<Document>("missing").await.expect("a read").is_none());
+        assert!(blobs.ids().await.expect("the ids").is_empty());
+
+        blobs
+            .put("one", &Document { text: "first".to_string() })
+            .await
+            .expect("put");
+        blobs
+            .put("two", &Document { text: "second".to_string() })
+            .await
+            .expect("put");
+        assert_eq!(blobs.ids().await.expect("the ids"), ["one", "two"]);
+        assert_eq!(
+            blobs.get::<Document>("one").await.expect("a read"),
+            Some(Document { text: "first".to_string() })
+        );
+
+        // Same id, new content: replaced, not doubled.
+        blobs
+            .put("one", &Document { text: "replaced".to_string() })
+            .await
+            .expect("put again");
+        assert_eq!(blobs.ids().await.expect("the ids"), ["one", "two"]);
+        assert_eq!(
+            blobs.get::<Document>("one").await.expect("a read"),
+            Some(Document { text: "replaced".to_string() })
+        );
+
+        blobs.remove("one").await.expect("remove");
+        assert_eq!(blobs.ids().await.expect("the ids"), ["two"]);
+        assert!(blobs.get::<Document>("one").await.expect("a read").is_none());
+
+        // Opened again: what was stored is still there, and the old table is gone.
+        let again = OfflineBlobs::open_in(dir.0.clone(), name, 1, "documents", &["old_schema"])
+            .await
+            .expect("open again");
+        assert_eq!(again.ids().await.expect("the ids"), ["two"]);
+        let tables: Vec<String> = {
+            let conn = rusqlite::Connection::open(&file).expect("open the file");
+            let mut statement = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+                .expect("list tables");
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .expect("list tables")
+                .filter_map(|row| row.ok())
+                .collect()
+        };
+        assert_eq!(tables, ["documents"], "the earlier schema's table was dropped");
+    }
+}
