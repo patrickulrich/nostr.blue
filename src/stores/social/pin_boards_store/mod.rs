@@ -362,11 +362,6 @@ pub static PINS_CACHE: GlobalSignal<LruCache<String, Pin>> =
 pub static LOADING_PINBOARDS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Store initialization state
 pub static PINBOARDS_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Alias for old global signals
-pub static PIN_BOARDS_CACHE: GlobalSignal<LruCache<String, Pinboard>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PINBOARD_CACHE_SIZE).unwrap()));
-pub static LOADING_PIN_BOARDS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-pub static PIN_BOARDS_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Get a pinboard from cache by a_tag
 pub fn get_cached_pinboard(a_tag: &str) -> Option<Pinboard> {
     PINBOARDS_CACHE.read().peek(a_tag).cloned()

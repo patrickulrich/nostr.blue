@@ -116,42 +116,6 @@ mod native_stub {
                 "IndexedDB is only available on wasm32 targets".to_string(),
             ))
         }
-        pub async fn save_order(
-            &self,
-            _order: &crate::utils::nip99::ShopOrder,
-        ) -> Result<(), database::Error> {
-            Err(Self::make_error(
-                "IndexedDB is only available on wasm32 targets".to_string(),
-            ))
-        }
-        pub async fn get_order(
-            &self,
-            _order_id: &str,
-        ) -> Result<Option<crate::utils::nip99::ShopOrder>, database::Error> {
-            Err(Self::make_error(
-                "IndexedDB is only available on wasm32 targets".to_string(),
-            ))
-        }
-        pub async fn get_all_orders(
-            &self,
-        ) -> Result<Vec<crate::utils::nip99::ShopOrder>, database::Error> {
-            Err(Self::make_error(
-                "IndexedDB is only available on wasm32 targets".to_string(),
-            ))
-        }
-        pub async fn update_order(
-            &self,
-            _order: &crate::utils::nip99::ShopOrder,
-        ) -> Result<(), database::Error> {
-            Err(Self::make_error(
-                "IndexedDB is only available on wasm32 targets".to_string(),
-            ))
-        }
-        pub async fn delete_order(&self, _order_id: &str) -> Result<(), database::Error> {
-            Err(Self::make_error(
-                "IndexedDB is only available on wasm32 targets".to_string(),
-            ))
-        }
         pub async fn save_pending_mint_secrets(
             &self,
             _secrets: &std::collections::HashMap<String, u64>,
@@ -669,6 +633,13 @@ const DB_NAME: &str = "cashu_wallet_db";
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 const DB_VERSION: u32 = 9;
 /// Every object store of the wallet database, in creation order.
+///
+/// Version 9 (cdk 0.18) added namespaced derivation counters for P2PK
+/// signing keys and NUT-20 quote keys. Purely additive — existing stores
+/// are untouched, and a wallet that somehow never sees this store only
+/// loses P2PK index monotonicity (self-healing via
+/// `reserve_derivation_index`'s catch-up past the P2PK floor); ecash
+/// secrets use the keyset counters above (schema since v8).
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 const ALL_STORES: &[&str] = &[
     STORE_MINTS,
@@ -966,86 +937,10 @@ impl IndexedDbDatabase {
         db_req.set_on_upgrade_needed(Some(|evt: &IdbVersionChangeEvent| {
             log::info!("IndexedDB upgrade needed, creating object stores");
             let db = evt.db();
-            if !db.object_store_names().any(|n| n == STORE_MINTS) {
-                db.create_object_store(STORE_MINTS)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_KEYSETS) {
-                db.create_object_store(STORE_KEYSETS)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_KEYSET_BY_ID) {
-                db.create_object_store(STORE_KEYSET_BY_ID)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_KEYS) {
-                db.create_object_store(STORE_KEYS)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_MINT_QUOTES) {
-                db.create_object_store(STORE_MINT_QUOTES)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_MELT_QUOTES) {
-                db.create_object_store(STORE_MELT_QUOTES)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_PROOFS) {
-                db.create_object_store(STORE_PROOFS)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_TRANSACTIONS) {
-                db.create_object_store(STORE_TRANSACTIONS)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_KEYSET_COUNTERS) {
-                db.create_object_store(STORE_KEYSET_COUNTERS)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_PENDING_EVENTS) {
-                db.create_object_store(STORE_PENDING_EVENTS)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_SYNC_STATE) {
-                db.create_object_store(STORE_SYNC_STATE)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_PENDING_SECRETS) {
-                db.create_object_store(STORE_PENDING_SECRETS)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_IN_FLIGHT_MELTS) {
-                db.create_object_store(STORE_IN_FLIGHT_MELTS)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_NUTZAP_SETTINGS) {
-                db.create_object_store(STORE_NUTZAP_SETTINGS)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_PENDING_NUTZAPS) {
-                db.create_object_store(STORE_PENDING_NUTZAPS)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_PUBLISH_QUEUE) {
-                db.create_object_store(STORE_PUBLISH_QUEUE)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_SAGAS) {
-                db.create_object_store(STORE_SAGAS)?;
-            }
-            if !db
-                .object_store_names()
-                .any(|n| n == STORE_PROOF_RESERVATIONS)
-            {
-                db.create_object_store(STORE_PROOF_RESERVATIONS)?;
-            }
-            if !db
-                .object_store_names()
-                .any(|n| n == STORE_QUOTE_RESERVATIONS)
-            {
-                db.create_object_store(STORE_QUOTE_RESERVATIONS)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_KV) {
-                db.create_object_store(STORE_KV)?;
-            }
-            if !db.object_store_names().any(|n| n == STORE_P2PK_KEYS) {
-                db.create_object_store(STORE_P2PK_KEYS)?;
-            }
-            // v9 (cdk 0.18): namespaced derivation counters for P2PK signing
-            // keys and NUT-20 quote keys. Purely additive — existing stores
-            // are untouched, and a wallet that somehow never sees this store
-            // only loses P2PK index monotonicity (self-healing via
-            // `reserve_derivation_index`'s catch-up past the P2PK floor);
-            // ecash secrets use the keyset counters above (schema since v8).
-            if !db
-                .object_store_names()
-                .any(|n| n == STORE_DERIVATION_COUNTERS)
-            {
-                db.create_object_store(STORE_DERIVATION_COUNTERS)?;
+            for store in ALL_STORES {
+                if !db.object_store_names().any(|name| name == *store) {
+                    db.create_object_store(store)?;
+                }
             }
             Ok(())
         }));

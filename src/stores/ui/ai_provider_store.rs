@@ -319,13 +319,8 @@ pub async fn clear_local_credentials() {
     }
     #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
     {
-        match web_db::AiProviderDb::new().await {
-            Ok(db) => {
-                if let Err(e) = db.clear_state().await {
-                    log::warn!("clear_local_credentials: failed to clear IndexedDB record: {e}");
-                }
-            }
-            Err(e) => log::warn!("clear_local_credentials: failed to open IndexedDB: {e}"),
+        if let Err(e) = web_db::clear_state().await {
+            log::warn!("clear_local_credentials: failed to clear IndexedDB record: {e}");
         }
     }
     *pending_relay_state().lock().expect("relay state lock poisoned") = None;
@@ -496,89 +491,32 @@ fn emit_provider_state_save_event(snapshot: AiProviderState, result: Result<(), 
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 mod web_db {
     use super::{migrate_legacy_state, AiProviderState};
-    use crate::stores::ui::ai_web_db::{open_ai_db_with_schema, STORE_SETTINGS};
-    use indexed_db_futures::prelude::*;
-    use std::rc::Rc;
-    use wasm_bindgen::JsValue;
-    use web_sys::IdbTransactionMode;
+    use crate::stores::ui::ai_web_db;
 
     const STATE_KEY: &str = "state";
 
-    #[derive(Clone, Debug)]
-    pub struct AiProviderDb {
-        db: Rc<IdbDatabase>,
+    /// The provider state as stored, in the shape an earlier version may
+    /// have left it.
+    pub(super) async fn load_state() -> Result<AiProviderState, String> {
+        let stored = ai_web_db::open("AI provider")
+            .await?
+            .get_json::<AiProviderState>(ai_web_db::STORE_SETTINGS, STATE_KEY)
+            .await?;
+        Ok(migrate_legacy_state(stored.unwrap_or_default()))
     }
 
-    unsafe impl Send for AiProviderDb {}
-    unsafe impl Sync for AiProviderDb {}
+    pub(super) async fn save_state(state: &AiProviderState) -> Result<(), String> {
+        ai_web_db::open("AI provider")
+            .await?
+            .put_json(ai_web_db::STORE_SETTINGS, STATE_KEY, state)
+            .await
+    }
 
-    impl AiProviderDb {
-        pub async fn new() -> Result<Self, String> {
-            let db = open_ai_db_with_schema("AI provider")
-                .await
-                .map_err(|e| format!("Failed to open AI provider database: {}", e))?;
-            Ok(Self { db: Rc::new(db) })
-        }
-
-        pub async fn load_state(&self) -> Result<AiProviderState, String> {
-            let tx = self
-                .db
-                .transaction_on_one_with_mode(STORE_SETTINGS, IdbTransactionMode::Readonly)
-                .map_err(|e| format!("Transaction error: {:?}", e))?;
-            let store = tx
-                .object_store(STORE_SETTINGS)
-                .map_err(|e| format!("Store error: {:?}", e))?;
-            let value = store
-                .get(&JsValue::from_str(STATE_KEY))
-                .map_err(|e| format!("Get error: {:?}", e))?
-                .await
-                .map_err(|e| format!("Get await error: {:?}", e))?;
-            let Some(value) = value else {
-                return Ok(AiProviderState::default());
-            };
-            let json = value
-                .as_string()
-                .ok_or_else(|| "Stored AI provider state was not a string".to_string())?;
-            let state: AiProviderState = serde_json::from_str(&json)
-                .map_err(|e| format!("Failed to parse AI provider state: {}", e))?;
-            Ok(migrate_legacy_state(state))
-        }
-
-        pub async fn save_state(&self, state: &AiProviderState) -> Result<(), String> {
-            let tx = self
-                .db
-                .transaction_on_one_with_mode(STORE_SETTINGS, IdbTransactionMode::Readwrite)
-                .map_err(|e| format!("Transaction error: {:?}", e))?;
-            let store = tx
-                .object_store(STORE_SETTINGS)
-                .map_err(|e| format!("Store error: {:?}", e))?;
-            let json = serde_json::to_string(state)
-                .map_err(|e| format!("Failed to serialize AI provider state: {}", e))?;
-            store
-                .put_key_val(&JsValue::from_str(STATE_KEY), &JsValue::from_str(&json))
-                .map_err(|e| format!("Put error: {:?}", e))?;
-            tx.await
-                .into_result()
-                .map_err(|e| format!("Transaction commit error: {:?}", e))?;
-            Ok(())
-        }
-
-        pub async fn clear_state(&self) -> Result<(), String> {
-            let tx = self
-                .db
-                .transaction_on_one_with_mode(STORE_SETTINGS, IdbTransactionMode::Readwrite)
-                .map_err(|e| format!("Transaction error: {:?}", e))?;
-            let store = tx
-                .object_store(STORE_SETTINGS)
-                .map_err(|e| format!("Store error: {:?}", e))?;
-            store
-                .delete(&JsValue::from_str(STATE_KEY))
-                .map_err(|e| format!("Delete error: {:?}", e))?;
-            tx.await
-                .into_result()
-                .map_err(|e| format!("Transaction commit error: {:?}", e))?;
-            Ok(())
-        }
+    pub(super) async fn clear_state() -> Result<(), String> {
+        ai_web_db::open("AI provider")
+            .await?
+            .delete(ai_web_db::STORE_SETTINGS, STATE_KEY)
+            .await
     }
 }
 
@@ -589,7 +527,7 @@ pub async fn load_provider_state() -> Result<AiProviderState, String> {
             if let Ok(cached_state) = storage::get(STORAGE_KEY) {
                 migrate_legacy_state(cached_state)
             } else {
-                web_db::AiProviderDb::new().await?.load_state().await?
+                web_db::load_state().await?
             }
         }
 
@@ -615,7 +553,7 @@ pub async fn load_provider_state() -> Result<AiProviderState, String> {
 pub async fn save_provider_state(state: &AiProviderState) -> Result<(), String> {
     #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
     {
-        return web_db::AiProviderDb::new().await?.save_state(state).await;
+        return web_db::save_state(state).await;
     }
 
     #[cfg(not(all(target_arch = "wasm32", feature = "web", not(feature = "native"))))]
