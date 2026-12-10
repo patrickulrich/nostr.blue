@@ -1093,8 +1093,9 @@ pub async fn fetch_quick_global_posts(
     Ok(feed_items)
 }
 
-pub async fn prefetch_author_metadata(feed_items: &[FeedItem]) {
-    use crate::utils::profile_prefetch;
+/// The authors a page puts on screen — a post's, and a repost's both the
+/// original author's and the reposter's — sorted and deduplicated.
+pub fn author_pubkeys(feed_items: &[FeedItem]) -> Vec<PublicKey> {
     let mut pubkeys = Vec::new();
     for item in feed_items {
         match item {
@@ -1123,6 +1124,13 @@ pub async fn prefetch_author_metadata(feed_items: &[FeedItem]) {
     }
     pubkeys.sort();
     pubkeys.dedup();
+    pubkeys
+}
+
+/// Prefetch the metadata of a page's authors.
+pub async fn prefetch_author_metadata(feed_items: &[FeedItem]) {
+    use crate::utils::profile_prefetch;
+    let pubkeys = author_pubkeys(feed_items);
     // Update the global feed-pubkey set for the periodic sweep safety net.
     {
         let pk_set: HashSet<String> = pubkeys.iter().map(|pk| pk.to_hex()).collect();
@@ -1131,46 +1139,18 @@ pub async fn prefetch_author_metadata(feed_items: &[FeedItem]) {
     profile_prefetch::prefetch_pubkeys(pubkeys).await;
 }
 
+/// [`prefetch_author_metadata`], then each author's write relays resolved
+/// into the outbox coverage map — for a feed that routes by author.
 pub async fn prefetch_author_metadata_with_relays(feed_items: &[FeedItem]) {
     use crate::stores::relay::coverage;
-    use crate::utils::profile_prefetch;
-    let mut pubkeys = Vec::new();
-    for item in feed_items {
-        match item {
-            FeedItem::OriginalPost(event) => {
-                pubkeys.push(event.pubkey);
-            }
-            FeedItem::Repost {
-                original,
-                reposted_by,
-                ..
-            } => {
-                pubkeys.push(original.pubkey);
-                pubkeys.push(*reposted_by);
-            }
-            FeedItem::Composite {
-                underlying,
-                reposts,
-                ..
-            } => {
-                pubkeys.push(underlying.pubkey);
-                for r in reposts {
-                    pubkeys.push(r.by);
-                }
-            }
-        }
-    }
-    pubkeys.sort();
-    pubkeys.dedup();
-    profile_prefetch::prefetch_pubkeys(pubkeys.clone()).await;
-    let pk_hexes: Vec<String> = pubkeys.iter().map(|pk| pk.to_hex()).collect();
+    prefetch_author_metadata(feed_items).await;
+    let pk_hexes: Vec<String> = author_pubkeys(feed_items)
+        .iter()
+        .map(|pk| pk.to_hex())
+        .collect();
     dioxus::prelude::spawn(async move {
         for pk_hex in pk_hexes {
-            let _ = coverage::resolve_user_relays(
-                &pk_hex,
-                coverage::RelayPurpose::Write,
-            )
-            .await;
+            let _ = coverage::resolve_user_relays(&pk_hex, coverage::RelayPurpose::Write).await;
         }
     });
 }

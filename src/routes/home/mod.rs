@@ -8,7 +8,7 @@ use crate::components::{ClientInitializing, NoteCardSkeleton, NoteComposer};
 use crate::components::note_composer::NoteMode;
 use crate::error::NostrBlueError;
 use crate::feeds::classify::classify_event;
-use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard, use_user_lists};
+use crate::hooks::{use_infinite_scroll_with_generation, use_mute_block_cache, use_stale_guard, use_user_lists};
 use crate::routes::home::feed_list::FeedListBody;
 use crate::services::aggregation::{InteractionCounts, InteractionStreamHandle};
 use crate::stores::feed_cache::{self, FeedCacheKey};
@@ -18,7 +18,6 @@ use crate::stores::{auth_store, nostr_client, subscription_manager};
 use crate::stores::ui::scroll_restore;
 use crate::utils::list_kinds::NAMED_RELAYS;
 use crate::utils::debounced_collector::DebouncedCollector;
-use crate::utils::format::safe_slice;
 use crate::utils::pagination::{BackwardPageCursor, RelayCursorSet};
 use crate::utils::{get_item_count, DataState, FeedItem};
 use dioxus::prelude::*;
@@ -330,62 +329,129 @@ fn enqueue_count_anchors(
     }
 }
 
-fn set_loaded_with_probe(
-    feed_state: &mut Signal<DataState<Rc<Vec<FeedItem>>>>,
-    feed_reset_generation: StaleGuard,
-    items: Vec<FeedItem>,
-) {
-    // Progressive first paint: only when transitioning INTO Loaded (refresh
-    // epochs keep the previous list Loaded and skip this) with a batch big
-    // enough to blow the frame budget in a single render turn.
-    let already_loaded = matches!(&*feed_state.peek(), DataState::Loaded(_));
-    if !already_loaded && items.len() >= PROGRESSIVE_MIN_BATCH {
-        let count = items.len();
-        let mut head = items;
-        let tail = head.split_off(PROGRESSIVE_FIRST_PAINT_CARDS);
-        {
-            let _span = crate::platform::perf::begin("feed_flush");
-            feed_state.set(DataState::Loaded(Rc::new(head)));
-        }
-        // Epoch captured before the head write: if the feed-load effect
-        // resets the feed during the paint split (feed switch / refresh
-        // writes `Loading` and bumps the generation), the old epoch's tail
-        // must not surface as the new feed's content — neither directly nor
-        // merged into the new list.
-        let generation_at_write = feed_reset_generation.current();
-        let generation_signal = feed_reset_generation;
-        let mut fs = *feed_state;
-        spawn(async move {
-            // One task turn between the two writes: the browser gets a
-            // paint opportunity between the render turns.
-            crate::platform::timer::sleep_ms(0).await;
-            if generation_signal.current() != generation_at_write {
-                log::debug!("Progressive paint tail skipped: feed epoch changed");
-                return;
-            }
-            // Merge the tail into whatever arrived meanwhile (the collector
-            // may have flushed newer items between the turns) instead of
-            // clobbering them with a stale list.
-            let merged = match &*fs.peek() {
-                DataState::Loaded(current) => {
-                    feed_cache::merge_feed_items(current.to_vec(), tail)
-                }
-                _ => tail,
-            };
-            {
-                let _span = crate::platform::perf::begin("feed_flush");
-                fs.set(DataState::Loaded(Rc::new(merged)));
-            }
-        });
-        probe_render_turn(count);
-        return;
-    }
+/// Write `items` as the feed, then measure the render turn the write
+/// costs ([`probe_render_turn`]).
+fn paint_feed(feed_state: &mut Signal<DataState<Rc<Vec<FeedItem>>>>, items: Vec<FeedItem>) {
     let count = items.len();
     {
         let _span = crate::platform::perf::begin("feed_flush");
         feed_state.set(DataState::Loaded(Rc::new(items)));
     }
     probe_render_turn(count);
+}
+
+/// How a chunk of a batch joins the list that is live when it lands.
+type Join = fn(Vec<FeedItem>, Vec<FeedItem>) -> Vec<FeedItem>;
+
+/// A chunk merged into whatever is live (realtime items may have landed
+/// between the writes). Uncapped: pagination never drops the tail.
+fn merge_onto_feed(live: Vec<FeedItem>, chunk: Vec<FeedItem>) -> Vec<FeedItem> {
+    feed_cache::merge_feed_items(live, chunk)
+}
+
+/// A chunk of accepted banner posts inserted, and the list capped: the
+/// oldest tail is dropped only here (the user is at the top by definition
+/// of accepting the pill), never during pagination.
+fn accept_into_feed(live: Vec<FeedItem>, chunk: Vec<FeedItem>) -> Vec<FeedItem> {
+    let mut list = crate::feeds::list::FeedList::from_sorted_items(live);
+    list.insert_batch(chunk);
+    list.trim_oldest(crate::feeds::list::DEFAULT_FEED_CAP);
+    list.into_items()
+}
+
+/// Land the rest of a batch across task turns, `chunk_size` at a time and
+/// a paint opportunity between the writes (dioxus renders synchronously on
+/// the wasm thread). Each chunk is `join`ed into whatever is live when it
+/// lands, so realtime items that arrive mid-paint are never clobbered.
+/// `generation_at_write` is the feed epoch captured before the batch's
+/// first write: a feed switch or refresh during the paint changes the
+/// epoch, and what is left is another feed's content — it is dropped.
+fn paint_chunks_later(
+    mut feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
+    feed_reset_generation: StaleGuard,
+    generation_at_write: u64,
+    mut remaining: Vec<FeedItem>,
+    chunk_size: usize,
+    join: Join,
+    aborted: &'static str,
+) {
+    spawn(async move {
+        while !remaining.is_empty() {
+            crate::platform::timer::sleep_ms(0).await;
+            if feed_reset_generation.current() != generation_at_write {
+                log::debug!("{aborted}");
+                return;
+            }
+            let take = chunk_size.min(remaining.len());
+            let chunk: Vec<FeedItem> = remaining.drain(..take).collect();
+            let live = rendered_feed_snapshot(feed_state);
+            paint_feed(&mut feed_state, join(live, chunk));
+        }
+    });
+}
+
+/// Show `items` as the feed. On the transition into `Loaded` with a batch
+/// big enough to blow the frame budget in one render turn (refresh epochs
+/// keep the previous list `Loaded` and skip this), only the first screen
+/// lands now and the rest one task turn later, merged into whatever
+/// arrived meanwhile.
+fn set_loaded_with_probe(
+    feed_state: &mut Signal<DataState<Rc<Vec<FeedItem>>>>,
+    feed_reset_generation: StaleGuard,
+    items: Vec<FeedItem>,
+) {
+    let already_loaded = matches!(&*feed_state.peek(), DataState::Loaded(_));
+    if !already_loaded && items.len() >= PROGRESSIVE_MIN_BATCH {
+        let mut head = items;
+        let tail = head.split_off(PROGRESSIVE_FIRST_PAINT_CARDS);
+        let generation_at_write = feed_reset_generation.current();
+        paint_feed(feed_state, head);
+        paint_chunks_later(
+            *feed_state,
+            feed_reset_generation,
+            generation_at_write,
+            tail,
+            usize::MAX,
+            merge_onto_feed,
+            "Progressive paint tail skipped: feed epoch changed",
+        );
+        return;
+    }
+    paint_feed(feed_state, items);
+}
+
+/// Paint a batch of new items onto the live list. A pagination page can
+/// land ~60 new cards at once and a stale-cache reopen can buffer hundreds
+/// in the banner; one signal write with all of them is a multi-second
+/// render turn (a main-thread stall). The first
+/// [`PROGRESSIVE_FIRST_PAINT_CARDS`] land now — the user is at the
+/// sentinel, or just accepted the banner — and the rest through
+/// [`paint_chunks_later`]. Only the paint is chunked: the caller prefetches
+/// metadata and counts for the whole batch at once. A batch smaller than
+/// [`PROGRESSIVE_MIN_BATCH`] is the caller's single write.
+fn paint_items_progressively(
+    feed_state: &mut Signal<DataState<Rc<Vec<FeedItem>>>>,
+    feed_reset_generation: StaleGuard,
+    mut batch: Vec<FeedItem>,
+    join: Join,
+) {
+    let take = PROGRESSIVE_FIRST_PAINT_CARDS.min(batch.len());
+    let first: Vec<FeedItem> = batch.drain(..take).collect();
+    let generation_at_write = feed_reset_generation.current();
+    let live = rendered_feed_snapshot(*feed_state);
+    paint_feed(feed_state, join(live, first));
+    if batch.is_empty() {
+        return;
+    }
+    paint_chunks_later(
+        *feed_state,
+        feed_reset_generation,
+        generation_at_write,
+        batch,
+        PROGRESSIVE_FIRST_PAINT_CARDS,
+        join,
+        "Chunked paint aborted: feed epoch changed",
+    );
 }
 
 /// Measure the render turn triggered by the signal write that just ran:
@@ -446,6 +512,128 @@ fn probe_render_turn(cards: usize) {
 /// on outbox-map warm-up the same way.
 const SETTLE_PASS_DELAY_MS: u32 = 15_000;
 
+/// The home route's live subscriptions, each through the signal that
+/// holds it.
+#[derive(Clone, Copy)]
+struct Live {
+    /// REQ ids the route closes itself: the follows batches, and the relay
+    /// feed's and the global feed's subscriptions.
+    ids: Signal<Vec<nostr::message::SubscriptionId>>,
+    /// Dispatcher-backed subscriptions: relay feed + global. The follows
+    /// path keeps raw batch sub ids in `ids` instead, because ONE listener
+    /// watches N batch subs.
+    guards: Signal<Vec<subscription_manager::SpawnedSubscription>>,
+    /// The interaction-count stream.
+    counts: Signal<Option<InteractionStreamHandle>>,
+    /// The relay feed's subscription, and the GOSSIP-only relays the route
+    /// added to the pool to reach it (only the URLs it inserted).
+    relay_feed_sub: Signal<Option<nostr::message::SubscriptionId>>,
+    relay_feed_relays: Signal<Vec<String>>,
+}
+
+/// What a teardown leaves running.
+#[derive(Clone, Copy)]
+struct Keep {
+    /// The interaction-count stream: the list on screen stays, and so do
+    /// its counts.
+    counts: bool,
+    /// The GOSSIP-only relays the relay feed added. They stay only where
+    /// the same feed's realtime session is rebuilt at once: removing them
+    /// would race that rebuild's pool snapshot, and the relay feed would
+    /// subscribe to relays about to leave.
+    relay_feed_relays: bool,
+}
+
+impl Keep {
+    /// A new epoch reloads the same feed: its counts are fetched again,
+    /// and its realtime session is rebuilt for it.
+    const EPOCH: Keep = Keep {
+        counts: false,
+        relay_feed_relays: true,
+    };
+    /// A re-key for a new follow set.
+    const REKEY: Keep = Keep {
+        counts: true,
+        relay_feed_relays: true,
+    };
+    /// Another feed takes over, or the route goes away.
+    const NOTHING: Keep = Keep {
+        counts: false,
+        relay_feed_relays: false,
+    };
+}
+
+impl Live {
+    /// Whether any subscription work exists.
+    fn is_live(&self) -> bool {
+        !self.ids.peek().is_empty() || !self.guards.read().is_empty()
+    }
+
+    /// Take everything off the signals, except what `keep` leaves — so
+    /// that nothing closes the same subscription twice, and a session
+    /// rebuilt in the meantime starts from empty signals.
+    fn take(mut self, keep: Keep) -> TakenLive {
+        // Closed with the ids: the relay feed's subscription is one of them.
+        self.relay_feed_sub.set(None);
+        TakenLive {
+            guards: self.guards.write().drain(..).collect(),
+            ids: std::mem::take(&mut *self.ids.write()),
+            counts: if keep.counts {
+                None
+            } else {
+                self.counts.write().take()
+            },
+            relay_feed_relays: if keep.relay_feed_relays {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *self.relay_feed_relays.write())
+            },
+        }
+    }
+}
+
+/// What was live, taken off its signals.
+struct TakenLive {
+    ids: Vec<nostr::message::SubscriptionId>,
+    guards: Vec<subscription_manager::SpawnedSubscription>,
+    /// The interaction-count stream, when this teardown ends it.
+    counts: Option<InteractionStreamHandle>,
+    /// The GOSSIP-only relays this teardown removes from the pool.
+    relay_feed_relays: Vec<String>,
+}
+
+impl TakenLive {
+    /// Close it all: the guards (dispatcher entry and REQ), the REQ ids,
+    /// the relay feed's relays, the nostrdb subscription and the count
+    /// stream. Run it where it can finish — a scope-bound `spawn` from an
+    /// effect, `spawn_forever_catch_unwind` from `use_drop`.
+    async fn close(self, reason: &'static str) {
+        for guard in self.guards {
+            guard.shutdown().await;
+        }
+        if let Some(client) = nostr_client::get_client() {
+            if !self.ids.is_empty() {
+                log::info!(
+                    "Cleaning up {} real-time subscriptions due to {reason}",
+                    self.ids.len()
+                );
+                subscription_manager::unsubscribe_all(&client, &self.ids).await;
+            }
+            for url in &self.relay_feed_relays {
+                let _ = client.remove_relay(url).force().await;
+            }
+        }
+        #[cfg(feature = "native")]
+        let _ = crate::stores::ndb::subscriptions::unsubscribe(
+            crate::stores::ndb::subscriptions::SubKey::FollowingFeed,
+        )
+        .await;
+        if let Some(handle) = self.counts {
+            log::info!("Cleaning up interaction stream due to {reason}");
+            handle.unsubscribe().await;
+        }
+    }
+}
 /// Everything the shared feed network phase needs. `Copy` so the initial
 /// load and its settle pass can each hold one; `token` is the epoch's
 /// stale token so a superseded epoch's phase (and settle pass) discards
@@ -479,6 +667,84 @@ struct FeedPhaseCtx {
     count_flush_nonce: StaleGuard,
 }
 
+/// Whether an item is already on screen or already waiting in the banner.
+fn already_shown(
+    pending_posts: Signal<Vec<FeedItem>>,
+    feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
+    id: EventId,
+) -> bool {
+    let buffered = pending_posts
+        .read()
+        .iter()
+        .any(|item| item.event().id == id);
+    let rendered = match &*feed_state.peek() {
+        DataState::Loaded(current) => current.iter().any(|item| item.event().id == id),
+        _ => false,
+    };
+    buffered || rendered
+}
+
+/// The profiles a card shows: its author's, and for a repost the
+/// reposter's too.
+fn shown_profiles(item: &FeedItem) -> Vec<String> {
+    let mut pubkeys = vec![item.event().pubkey.to_hex()];
+    if let FeedItem::Repost { reposted_by, .. } = item {
+        pubkeys.push(reposted_by.to_hex());
+    }
+    pubkeys
+}
+
+/// Put a feed item in the pending-posts banner — unless the banner or the
+/// rendered list already holds it — and prefetch the profiles its card
+/// shows. This is the one way a live item reaches the banner, so every
+/// live path dedups and prefetches the same.
+fn buffer_new_item(
+    feed_item: FeedItem,
+    mut pending_posts: Signal<Vec<FeedItem>>,
+    feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
+) {
+    if already_shown(pending_posts, feed_state, feed_item.event().id) {
+        return;
+    }
+    for pubkey in shown_profiles(&feed_item) {
+        spawn(async move {
+            let _ = crate::stores::profiles::fetch_profile(pubkey).await;
+        });
+    }
+    pending_posts.write().push(feed_item);
+    log::info!(
+        "Buffered new post, total pending: {}",
+        pending_posts.read().len()
+    );
+}
+
+/// What a live event means for the feed on screen, under the feed's rules:
+/// a feed item goes to the banner ([`buffer_new_item`]); a NIP-18 repost
+/// that names only its original is hydrated to get there
+/// ([`spawn_repost_hydration_buffer`]); anything else is not this feed's.
+fn buffer_live_event(
+    event: &nostr::event::Event,
+    rules: crate::feeds::classify::FeedRules,
+    pending_posts: Signal<Vec<FeedItem>>,
+    feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
+    stale: StaleGuard,
+    token: u64,
+) {
+    if let Some(feed_item) = classify_event(event, rules) {
+        buffer_new_item(feed_item, pending_posts, feed_state);
+    } else if let Some(original_ref) = crate::utils::repost::repost_original_ref(event) {
+        if crate::feeds::repost_hydration::hydration_eligible(&original_ref) {
+            spawn_repost_hydration_buffer(
+                event.clone(),
+                original_ref,
+                pending_posts,
+                feed_state,
+                stale,
+                token,
+            );
+        }
+    }
+}
 /// Buffer items into the pending-posts banner ("Show N new posts"),
 /// deduplicating against what is already buffered and what is already
 /// rendered — the same rule the realtime subscription callbacks use, so
@@ -607,8 +873,52 @@ fn merge_and_cap_with(
     list.into_items()
 }
 
-/// Paint an epoch's disk-cache load and return the fetch partition
-/// threshold.
+/// An epoch's disk cache: its newest page, the cursor the next page
+/// resumes from, and how much it holds in all.
+struct CachedFeed {
+    items: Vec<FeedItem>,
+    cursor: Option<u64>,
+    count: usize,
+}
+
+/// Read the feed's disk cache. A store that cannot be read is no cache.
+async fn read_cached_feed(cache_key: &FeedCacheKey) -> CachedFeed {
+    CachedFeed {
+        items: feed_cache::load_cached_feed(cache_key, FEED_LIMIT)
+            .await
+            .unwrap_or_default(),
+        cursor: feed_cache::load_feed_cursor(cache_key).await,
+        count: feed_cache::get_cached_item_count(cache_key).await,
+    }
+}
+
+/// What an epoch knows about the feed it loads into.
+#[derive(Clone, Copy)]
+struct Epoch {
+    /// Another feed's list is rendered.
+    feed_type_changed: bool,
+    /// Another account's list is rendered.
+    pubkey_changed: bool,
+    /// Something is rendered.
+    has_data: bool,
+    /// Fetched items newer than the painted cache wait in the banner
+    /// instead of shifting the viewport (every epoch but the refresh
+    /// button's, which inserts directly).
+    buffer_new_items: bool,
+}
+
+/// Whether an epoch that waits for its signer stops at the cache. The
+/// author-scoped feeds load a list only the signer can read (the follow
+/// set, a people list); the broadcast feeds — Global, a relay's or a relay
+/// set's timeline — load without one.
+fn waits_for_signer(feed_type: &FeedType) -> bool {
+    matches!(
+        feed_type,
+        FeedType::Following | FeedType::FollowingWithReplies | FeedType::PeopleList(_)
+    )
+}
+
+/// Paint an epoch's disk cache and return the fetch partition threshold.
 ///
 /// Merge-paint (the vanish-and-rebuffer fix): when the rendered feed
 /// belongs to the same feed+user ([`should_merge_paint`]), the paint is
@@ -624,33 +934,44 @@ fn merge_and_cap_with(
 /// re-delivery instead of re-buffering. `None` when the epoch was
 /// user-initiated via the refresh button (direct insert) or nothing was
 /// painted (first-ever load renders whatever arrives).
-fn paint_cached_items(
-    mut feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
-    feed_reset_generation: StaleGuard,
-    cached_items: &[FeedItem],
-    feed_type_changed: bool,
-    pubkey_changed: bool,
-    has_data: bool,
-    buffer_new_items: bool,
+fn paint_cached_feed(
+    feed_type: &FeedType,
+    ctx: &FeedPhaseCtx,
+    epoch: &Epoch,
+    cached: &CachedFeed,
 ) -> Option<u64> {
-    // Snapshot BEFORE the paint replaces/merges the list: this is both
-    // the merge source and the rendered-top lift source.
-    let rendered_before = rendered_feed_snapshot(feed_state);
-    let cache_top = if buffer_new_items {
+    if !cached.items.is_empty() {
+        log::info!(
+            "Loaded {} items from cache for {} feed (cursor: {:?}, count: {})",
+            cached.items.len(),
+            feed_type.label(),
+            cached.cursor,
+            cached.count
+        );
+    }
+    // Snapshot BEFORE the paint replaces/merges the list: this is both the
+    // merge source and the rendered-top lift source.
+    let rendered_before = rendered_feed_snapshot(ctx.feed_state);
+    let cache_top = if epoch.buffer_new_items {
         effective_cache_top(
-            cached_items.first().map(|i| i.sort_timestamp().as_secs()),
+            cached.items.first().map(|i| i.sort_timestamp().as_secs()),
             rendered_before.first().map(|i| i.sort_timestamp().as_secs()),
         )
     } else {
         None
     };
-    if !cached_items.is_empty() {
-        let items = if should_merge_paint(feed_type_changed, pubkey_changed, has_data) {
-            merge_and_cap(cached_items.to_vec(), rendered_before)
+    if !cached.items.is_empty() {
+        let items = if should_merge_paint(
+            epoch.feed_type_changed,
+            epoch.pubkey_changed,
+            epoch.has_data,
+        ) {
+            merge_and_cap(cached.items.to_vec(), rendered_before)
         } else {
-            cached_items.to_vec()
+            cached.items.to_vec()
         };
-        set_loaded_with_probe(&mut feed_state, feed_reset_generation, items);
+        let mut feed_state = ctx.feed_state;
+        set_loaded_with_probe(&mut feed_state, ctx.feed_reset_generation, items);
     }
     cache_top
 }
@@ -662,14 +983,14 @@ fn paint_cached_items(
 /// every subsequent load re-fetches and re-drops them.
 ///
 /// Hydrates the original by id (store-first ladder, `Fast` budget) on a
-/// detached task, then re-runs the same dedup + profile-prefetch + buffer
-/// sequence as an embedded repost would get. The stale guard is re-checked
-/// after the await so a superseded feed type never buffers. Shared by the
-/// Following and Global realtime handlers.
+/// detached task, then goes through the same dedup + profile-prefetch +
+/// buffer step as an embedded repost ([`buffer_new_item`]). The stale
+/// guard is re-checked after the await so a superseded feed type never
+/// buffers.
 fn spawn_repost_hydration_buffer(
     repost: nostr::event::Event,
     original_ref: EventId,
-    mut pending: Signal<Vec<FeedItem>>,
+    pending: Signal<Vec<FeedItem>>,
     feed_state: Signal<DataState<Rc<Vec<FeedItem>>>>,
     rt_stale: crate::hooks::use_stale_guard::StaleGuard,
     rt_token: u64,
@@ -680,109 +1001,64 @@ fn spawn_repost_hydration_buffer(
                 if rt_stale.is_stale(rt_token) {
                     return;
                 }
-                let feed_item = FeedItem::Repost {
-                    original,
-                    reposted_by: repost.pubkey,
-                    repost_timestamp: repost.created_at,
-                };
-                // Same dedup as the embedded path: an embedded repost of the
-                // same original may have been buffered meanwhile (the
-                // FeedItem dedup key is the *original's* event id).
-                let event_id = feed_item.event().id;
-                let already_buffered = pending
-                    .read()
-                    .iter()
-                    .any(|item| item.event().id == event_id);
-                let already_in_feed = match &*feed_state.peek() {
-                    DataState::Loaded(ref current_items) => current_items
-                        .iter()
-                        .any(|item| item.event().id == event_id),
-                    _ => false,
-                };
-                if !already_buffered && !already_in_feed {
-                    // Prefetch both profiles (original author + reposter),
-                    // mirroring the embedded-repost path.
-                    let original_author_pk = feed_item.event().pubkey.to_hex();
-                    let reposter_pk = repost.pubkey.to_hex();
-                    spawn(async move {
-                        let _ = crate::stores::profiles::fetch_profile(
-                            original_author_pk,
-                        )
-                        .await;
-                    });
-                    spawn(async move {
-                        let _ = crate::stores::profiles::fetch_profile(
-                            reposter_pk,
-                        )
-                        .await;
-                    });
-                    pending.write().push(feed_item);
-                    log::info!(
-                        "Buffered hydrated e-tag repost, total pending: {}",
-                        pending.read().len()
-                    );
-                }
+                buffer_new_item(
+                    FeedItem::Repost {
+                        original,
+                        reposted_by: repost.pubkey,
+                        repost_timestamp: repost.created_at,
+                    },
+                    pending,
+                    feed_state,
+                );
             }
             None => {
-                crate::feeds::repost_hydration::record_hydration_failure(
-                    original_ref,
-                );
+                crate::feeds::repost_hydration::record_hydration_failure(original_ref);
             }
         }
     });
 }
 
-/// The shared feed network phase: fetch, partition around the cache top
-/// (newer items buffer into the pending-posts banner), merge the rest
-/// into the rendered feed, store the full set to the disk cache, and fan
-/// out the metadata/interaction/sync prefetches.
-///
-/// Runs once per load epoch from the main effect and — when a stale cache
-/// was painted — a second time [`SETTLE_PASS_DELAY_MS`] later via
-/// [`phase_with_settle`], with semantics identical to a manual refresh so
-/// the initial load converges to what a refresh would show.
-async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx) {
-    let stale = ctx.stale;
-    let token = ctx.token;
-    let is_stale = || stale.is_stale(token);
-    let cache_top = ctx.cache_top;
-    // `Signal::set` takes `&mut self`: copy the write-heavy signals into
-    // mutable locals once (`Signal` is `Copy`).
-    let FeedPhaseCtx {
-        feed_type: mut feed_type_sig,
-        feed_state: mut feed_state_sig,
-        // `has_more` is deliberately not bound here: this phase must not
-        // write it (see the note in the Following branch) — it starts
-        // true, is reset true on epoch bumps, and only pagination may
-        // settle it false.
-        oldest_timestamp: mut oldest_timestamp_sig,
-        ..
-    } = *ctx;
+/// What a feed's fetch came back with.
+struct FetchedFeed {
+    /// The page, as the feed's loader returned it.
+    items: Vec<FeedItem>,
+    /// What the fetch streamed to the screen while it ran. Only the
+    /// Following loader streams (its relays answer one by one); every
+    /// other feed answers once.
+    streamed: Vec<FeedItem>,
+    /// Where the epoch's items are stored.
+    cache_key: FeedCacheKey,
+    /// The feed has no contacts and switched to the Global timeline.
+    fell_back: bool,
+}
 
-    match current_feed_type {
+/// Fetch the feed's first page.
+async fn fetch_feed_page(
+    feed_type: &FeedType,
+    ctx: &FeedPhaseCtx,
+) -> Result<FetchedFeed, NostrBlueError> {
+    // The same mapping the epoch paint and the accept-time store use.
+    let pubkey = auth_store::get_pubkey().unwrap_or_default();
+    let cache_key = cache_key_for_feed(feed_type, &pubkey);
+    let streamed = Vec::new();
+    match feed_type {
         FeedType::Following => {
-            let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
-            let cache_key = FeedCacheKey::Following {
-                pubkey: pubkey_str.clone(),
-            };
-            let mut fs = ctx.feed_state;
             // Seed the accumulator from whatever is live: the effect just
             // painted the cache (or the previous render survives a
             // refresh epoch) — identical to the old cached-items seed.
-            let mut accumulated_items: Vec<FeedItem> = rendered_feed_snapshot(ctx.feed_state);
-            let stream_stale = stale;
-            let stream_token = token;
-            let pending_signal = ctx.pending_posts;
+            let accumulated: Rc<RefCell<Vec<FeedItem>>> =
+                Rc::new(RefCell::new(rendered_feed_snapshot(ctx.feed_state)));
             let collector = DebouncedCollector::<FeedItem>::new(50);
-            let accumulated_clone: Rc<RefCell<Vec<FeedItem>>> =
-                Rc::new(RefCell::new(accumulated_items.clone()));
-            let feed_state_clone = ctx.feed_state;
-            let result = load_following_feed_streaming(
+            let cache_top = ctx.cache_top;
+            let pending = ctx.pending_posts;
+            let stale = ctx.stale;
+            let token = ctx.token;
+            let (page, fell_back) = load_following_feed_streaming(
                 None,
                 ctx.cached_cursor,
                 ctx.cached_count,
                 |batch_items| {
-                    if stream_stale.is_stale(stream_token) {
+                    if stale.is_stale(token) {
                         log::debug!("Discarding stale streaming batch");
                         return;
                     }
@@ -793,762 +1069,295 @@ async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx
                     let (newer, rest) =
                         crate::feeds::list::partition_by_cache_top(batch_items, cache_top);
                     if !newer.is_empty() {
-                        buffer_pending_items(pending_signal, feed_state_clone, newer);
+                        buffer_pending_items(pending, ctx.feed_state, newer);
                     }
                     collector.extend(rest, {
-                        let acc = accumulated_clone.clone();
-                        let mut fs_inner = feed_state_clone;
+                        let accumulated = accumulated.clone();
+                        let mut feed_state = ctx.feed_state;
                         move |items| {
-                            let mut acc_guard = acc.borrow_mut();
-                            *acc_guard =
-                                feed_cache::merge_feed_items(acc_guard.clone(), items);
+                            let mut accumulated = accumulated.borrow_mut();
+                            *accumulated =
+                                feed_cache::merge_feed_items(accumulated.clone(), items);
                             // Merge into whatever is live: accepting the
                             // banner between flushes moves buffered items
                             // into the rendered list — replacing wholesale
                             // would clobber them (same lesson as the
                             // progressive-paint tail).
-                            let rendered = match &*fs_inner.peek() {
+                            let rendered = match &*feed_state.peek() {
                                 DataState::Loaded(current) => feed_cache::merge_feed_items(
                                     current.to_vec(),
-                                    acc_guard.clone(),
+                                    accumulated.clone(),
                                 ),
-                                _ => acc_guard.clone(),
+                                _ => accumulated.clone(),
                             };
-                            fs_inner.set(DataState::Loaded(Rc::new(rendered)));
+                            feed_state.set(DataState::Loaded(Rc::new(rendered)));
                         }
                     });
                 },
             )
-            .await;
-            accumulated_items = accumulated_clone.borrow().clone();
+            .await?;
+            let mut streamed = accumulated.borrow().clone();
             let tail = collector.drain();
             if !tail.is_empty() {
-                accumulated_items =
-                    feed_cache::merge_feed_items(accumulated_items.clone(), tail);
+                streamed = feed_cache::merge_feed_items(streamed, tail);
             }
-            if is_stale() {
-                return;
-            }
-            match result {
-                Ok((page, did_fallback)) => {
-                    // The completion page repeats everything already
-                    // streamed through `on_batch` (dedup no-op) EXCEPT
-                    // fallback pages, which never flowed through it —
-                    // partition those the same way before merging.
-                    let (newer, rest) =
-                        crate::feeds::list::partition_by_cache_top(page.items, cache_top);
-                    if !newer.is_empty() {
-                        buffer_pending_items(ctx.pending_posts, ctx.feed_state, newer);
-                    }
-                    let effective_cache_key = if did_fallback {
-                        log::info!("No contacts, switched to Global feed");
-                        feed_type_sig.set(FeedType::Global);
-                        FeedCacheKey::Global
-                    } else {
-                        cache_key
-                    };
-                    // NOTE: `has_more` is intentionally NOT re-armed here.
-                    // It starts true and is reset true on every epoch bump
-                    // (feed switch / refresh — see the reset block). Within
-                    // an epoch, `false` means pagination settled the window
-                    // (exhausted union page / all relays done) — the settle
-                    // pass re-runs this phase under the SAME epoch token
-                    // and must not resurrect it (R2 review: re-arming made
-                    // `load_more` re-fetch a settled window, and for
-                    // per-relay feeds re-armed after every relay retired).
-                    accumulated_items = feed_cache::merge_feed_items(accumulated_items, rest);
-                    // Settle-pass counts delta: everything this pass
-                    // streamed/merged at or below the cache top (the
-                    // completion page repeats streamed items dedup-no-op,
-                    // so this is the full new-this-pass rendered set). The
-                    // initial pass's live interaction stream covers it;
-                    // the settle pass enqueues it into the deferred count
-                    // queue instead.
-                    let delta_ids: Vec<EventId> =
-                        accumulated_items.iter().map(|i| i.event().id).collect();
-                    let rendered_final = feed_cache::merge_feed_items(
-                        rendered_feed_snapshot(ctx.feed_state),
-                        accumulated_items.clone(),
-                    );
-                    {
-                        let timestamps: Vec<u64> = rendered_final
-                            .iter()
-                            .map(|i| i.sort_timestamp().as_secs())
-                            .collect();
-                        // Monotonic-deepest cursor (R2 review): pagination
-                        // deepens `oldest_timestamp` as pages land (union
-                        // `next_until` / per-relay `deepest`); the settle
-                        // pass re-runs this phase under the SAME epoch
-                        // token and its display-gap cursor can sit ABOVE
-                        // the paginated floor — a rewound bound re-serves
-                        // the already-paged window, folds
-                        // `advanced=false`, and kills `has_more`
-                        // permanently. The cursor may only move deeper.
-                        let display_cursor =
-                            crate::utils::pagination::safe_cursor_from_timestamps(&timestamps);
-                        let existing = *oldest_timestamp_sig.read();
-                        let next = match (existing, display_cursor) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (Some(a), None) => Some(a),
-                            (None, b) => b,
-                        };
-                        if next != existing {
-                            oldest_timestamp_sig.set(next);
-                        }
-                    }
-                    // Metadata for what is on screen AND what sits in the
-                    // banner (it renders on accept).
-                    let with_pending = feed_cache::merge_feed_items(
-                        rendered_final.clone(),
-                        ctx.pending_posts.read().clone(),
-                    );
-                    prefetch_author_metadata(&with_pending).await;
-                    set_loaded_with_probe(&mut fs, ctx.feed_reset_generation, rendered_final.clone());
-                    if !is_stale() {
-                        let cache_key_for_store = effective_cache_key;
-                        let store_fs = ctx.feed_state;
-                        let store_pending = ctx.pending_posts;
-                        let items_for_cache = accumulated_items;
-                        let store_stale = stale;
-                        let store_token = token;
-                        spawn(async move {
-                            // v3 render deferral: keep the cache_store
-                            // serialization (per-item serde + IndexedDB
-                            // puts) off the render-adjacent turn. One idle
-                            // beat is harmless: the cache only serves the
-                            // NEXT boot.
-                            crate::platform::timer::sleep_ms(1500).await;
-                            if store_stale.is_stale(store_token) {
-                                return;
-                            }
-                            let snapshot =
-                                cache_store_snapshot(store_fs, store_pending, items_for_cache);
-                            if let Err(e) =
-                                feed_cache::store_feed_items(&cache_key_for_store, &snapshot)
-                                    .await
-                            {
-                                log::warn!("Failed to store feed to cache: {}", e);
-                            }
-                            if let Err(e) = feed_cache::run_eviction_if_needed().await {
-                                log::warn!("Failed to run cache eviction: {}", e);
-                            }
-                        });
-                    }
-                    if !is_stale() {
-                        if ctx.interaction_stream_handle.peek().is_none() {
-                            // Counts cover the rendered set only
-                            // (the composition-driven model):
-                            // banner items load their counts lazily on
-                            // accept.
-                            let items_for_counts = rendered_final.clone();
-                            let ic = ctx.interaction_counts;
-                            let il = ctx.interactions_loaded;
-                            let ish = ctx.interaction_stream_handle;
-                            spawn(async move {
-                                fetch_and_stream_interactions(
-                                    &items_for_counts,
-                                    ic,
-                                    stale,
-                                    token,
-                                    il,
-                                    ish,
-                                )
-                                .await
-                            });
-                        } else if !ctx.is_first_load {
-                            // Settle pass: the initial load's live
-                            // interaction stream already covers the
-                            // rendered set — only start a fallback stream
-                            // above if that subscription never landed.
-                            // Enqueue just this pass's rendered delta into
-                            // the idle-deferred count queue (pagination's
-                            // direct-extend pattern — NOT
-                            // enqueue_counts_for_visible, whose >=30 skip
-                            // gate would drop large deltas) instead of
-                            // re-running the counts pipeline.
-                            let mut flush_queue = ctx.pending_count_flush;
-                            let flush_nonce = ctx.count_flush_nonce;
-                            enqueue_count_anchors(&mut flush_queue, delta_ids);
-                            flush_nonce.bump();
-                        }
-                    }
-                    // Coverage resolution is an initial-load concern: the
-                    // settle re-fetches mostly-known authors, and its few
-                    // new ones resolve lazily (the initial pass's relay
-                    // coverage discovery already ran).
-                    if !is_stale() && ctx.is_first_load {
-                        let items_for_relays = with_pending;
-                        spawn(async move {
-                            prefetch_author_metadata_with_relays(&items_for_relays).await;
-                        });
-                    }
-                    if !is_stale() && !did_fallback {
-                        let pk_for_sync = pubkey_str;
-                        spawn(async move {
-                            if let Ok(contacts) =
-                                nostr_client::fetch_contacts(pk_for_sync).await
-                            {
-                                let authors: Vec<PublicKey> = contacts
-                                    .iter()
-                                    .filter_map(|c| PublicKey::parse(c).ok())
-                                    .collect();
-                                if !authors.is_empty() {
-                                    sync_following_feed_page(authors, None).await;
-                                }
-                            }
-                        });
-                    }
-                }
-                Err(e) => {
-                    if rendered_feed_snapshot(ctx.feed_state).is_empty() {
-                        feed_state_sig.set(DataState::Error(e.to_string()));
-                    } else {
-                        log::warn!("Network error but showing cached data: {}", e);
-                    }
-                }
-            }
+            Ok(FetchedFeed {
+                items: page.items,
+                streamed,
+                cache_key,
+                fell_back,
+            })
         }
         FeedType::FollowingWithReplies => {
-            let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
-            let pk_for_sync = pubkey_str.clone();
-            let cache_key = FeedCacheKey::FollowingWithReplies {
-                pubkey: pubkey_str,
-            };
-            let mut fs = ctx.feed_state;
-            let result =
-                load_following_with_replies(None, ctx.cached_cursor, ctx.cached_count).await;
-            if is_stale() {
-                return;
-            }
-            match result {
-                Ok((page, did_fallback)) => {
-                    let (newer, rest) =
-                        crate::feeds::list::partition_by_cache_top(page.items, cache_top);
-                    if !newer.is_empty() {
-                        buffer_pending_items(ctx.pending_posts, ctx.feed_state, newer);
-                    }
-                    let effective_cache_key = if did_fallback {
-                        log::info!("No contacts, switched to Global feed");
-                        feed_type_sig.set(FeedType::Global);
-                        FeedCacheKey::Global
-                    } else {
-                        cache_key
-                    };
-                    // `has_more` intentionally NOT re-armed (see the
-                    // Following branch note): a settled pagination window
-                    // must survive the settle pass's same-epoch re-run.
-                    // Settle-pass counts delta: the at-or-below-top items
-                    // that merged into the rendered set this pass. The
-                    // initial pass's live interaction stream covers them;
-                    // the settle pass enqueues them into the deferred
-                    // count queue instead.
-                    let delta_ids: Vec<EventId> = rest.iter().map(|i| i.event().id).collect();
-                    let rendered_final = feed_cache::merge_feed_items(
-                        rendered_feed_snapshot(ctx.feed_state),
-                        rest,
-                    );
-                    {
-                        let timestamps: Vec<u64> = rendered_final
-                            .iter()
-                            .map(|i| i.sort_timestamp().as_secs())
-                            .collect();
-                        // Monotonic-deepest cursor (R2 review): pagination
-                        // deepens `oldest_timestamp` as pages land (union
-                        // `next_until` / per-relay `deepest`); the settle
-                        // pass re-runs this phase under the SAME epoch
-                        // token and its display-gap cursor can sit ABOVE
-                        // the paginated floor — a rewound bound re-serves
-                        // the already-paged window, folds
-                        // `advanced=false`, and kills `has_more`
-                        // permanently. The cursor may only move deeper.
-                        let display_cursor =
-                            crate::utils::pagination::safe_cursor_from_timestamps(&timestamps);
-                        let existing = *oldest_timestamp_sig.read();
-                        let next = match (existing, display_cursor) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (Some(a), None) => Some(a),
-                            (None, b) => b,
-                        };
-                        if next != existing {
-                            oldest_timestamp_sig.set(next);
-                        }
-                    }
-                    let with_pending = feed_cache::merge_feed_items(
-                        rendered_final.clone(),
-                        ctx.pending_posts.read().clone(),
-                    );
-                    prefetch_author_metadata(&with_pending).await;
-                    set_loaded_with_probe(&mut fs, ctx.feed_reset_generation, rendered_final.clone());
-                    if !is_stale() {
-                        let cache_key_for_store = effective_cache_key;
-                        let store_fs = ctx.feed_state;
-                        let store_pending = ctx.pending_posts;
-                        let items_for_cache = with_pending.clone();
-                        spawn(async move {
-                            let snapshot =
-                                cache_store_snapshot(store_fs, store_pending, items_for_cache);
-                            let _ = feed_cache::store_feed_items(
-                                &cache_key_for_store,
-                                &snapshot,
-                            )
-                            .await;
-                            let _ = feed_cache::run_eviction_if_needed().await;
-                        });
-                    }
-                    if !is_stale() {
-                        if ctx.interaction_stream_handle.peek().is_none() {
-                            // Counts cover the rendered set only
-                            // (the composition-driven model):
-                            // banner items load their counts lazily on
-                            // accept.
-                            let items_for_counts = rendered_final.clone();
-                            let ic = ctx.interaction_counts;
-                            let il = ctx.interactions_loaded;
-                            let ish = ctx.interaction_stream_handle;
-                            spawn(async move {
-                                fetch_and_stream_interactions(
-                                    &items_for_counts,
-                                    ic,
-                                    stale,
-                                    token,
-                                    il,
-                                    ish,
-                                )
-                                .await
-                            });
-                        } else if !ctx.is_first_load {
-                            // Settle pass: the initial load's live
-                            // interaction stream already covers the
-                            // rendered set — only start a fallback stream
-                            // above if that subscription never landed.
-                            // Enqueue just this pass's rendered delta into
-                            // the idle-deferred count queue (pagination's
-                            // direct-extend pattern — NOT
-                            // enqueue_counts_for_visible, whose >=30 skip
-                            // gate would drop large deltas) instead of
-                            // re-running the counts pipeline.
-                            let mut flush_queue = ctx.pending_count_flush;
-                            let flush_nonce = ctx.count_flush_nonce;
-                            enqueue_count_anchors(&mut flush_queue, delta_ids);
-                            flush_nonce.bump();
-                        }
-                    }
-                    if !is_stale() {
-                        spawn(async move {
-                            prefetch_author_metadata(&with_pending).await;
-                        });
-                    }
-                    if !is_stale() && !did_fallback {
-                        spawn(async move {
-                            if let Ok(contacts) = nostr_client::fetch_contacts(pk_for_sync).await {
-                                let authors: Vec<PublicKey> = contacts
-                                    .iter()
-                                    .filter_map(|c| PublicKey::parse(c).ok())
-                                    .collect();
-                                if !authors.is_empty() {
-                                    sync_following_feed_page(authors, None).await;
-                                }
-                            }
-                        });
-                    }
-                }
-                Err(e) => {
-                    if rendered_feed_snapshot(ctx.feed_state).is_empty() {
-                        feed_state_sig.set(DataState::Error(e.to_string()));
-                    } else {
-                        log::warn!("Network error but showing cached data: {}", e);
-                    }
-                }
-            }
+            let (page, fell_back) =
+                load_following_with_replies(None, ctx.cached_cursor, ctx.cached_count).await?;
+            Ok(FetchedFeed {
+                items: page.items,
+                streamed,
+                cache_key,
+                fell_back,
+            })
         }
         FeedType::Global => {
-            let mut fs = ctx.feed_state;
-            let result = load_global_feed(None, ctx.cached_cursor, ctx.cached_count).await;
-            if is_stale() {
-                return;
-            }
-            match result {
-                Ok(page) => {
-                    let (newer, rest) =
-                        crate::feeds::list::partition_by_cache_top(page.items, cache_top);
-                    if !newer.is_empty() {
-                        buffer_pending_items(ctx.pending_posts, ctx.feed_state, newer);
-                    }
-                    // Settle-pass counts delta: the at-or-below-top items
-                    // that merged into the rendered set this pass. The
-                    // initial pass's live interaction stream covers them;
-                    // the settle pass enqueues them into the deferred
-                    // count queue instead.
-                    let delta_ids: Vec<EventId> = rest.iter().map(|i| i.event().id).collect();
-                    let rendered_final = feed_cache::merge_feed_items(
-                        rendered_feed_snapshot(ctx.feed_state),
-                        rest,
-                    );
-                    {
-                        let timestamps: Vec<u64> = rendered_final
-                            .iter()
-                            .map(|i| i.sort_timestamp().as_secs())
-                            .collect();
-                        // Monotonic-deepest cursor (R2 review): pagination
-                        // deepens `oldest_timestamp` as pages land (union
-                        // `next_until` / per-relay `deepest`); the settle
-                        // pass re-runs this phase under the SAME epoch
-                        // token and its display-gap cursor can sit ABOVE
-                        // the paginated floor — a rewound bound re-serves
-                        // the already-paged window, folds
-                        // `advanced=false`, and kills `has_more`
-                        // permanently. The cursor may only move deeper.
-                        let display_cursor =
-                            crate::utils::pagination::safe_cursor_from_timestamps(&timestamps);
-                        let existing = *oldest_timestamp_sig.read();
-                        let next = match (existing, display_cursor) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (Some(a), None) => Some(a),
-                            (None, b) => b,
-                        };
-                        if next != existing {
-                            oldest_timestamp_sig.set(next);
-                        }
-                    }
-                    // `has_more` intentionally NOT re-armed (see the
-                    // Following branch note: settled pagination windows
-                    // must survive the settle pass's same-epoch re-run).
-                    let with_pending = feed_cache::merge_feed_items(
-                        rendered_final.clone(),
-                        ctx.pending_posts.read().clone(),
-                    );
-                    set_loaded_with_probe(&mut fs, ctx.feed_reset_generation, rendered_final.clone());
-                    if !is_stale() {
-                        let store_fs = ctx.feed_state;
-                        let store_pending = ctx.pending_posts;
-                        let items_for_cache = with_pending.clone();
-                        spawn(async move {
-                            let snapshot =
-                                cache_store_snapshot(store_fs, store_pending, items_for_cache);
-                            let _ = feed_cache::store_feed_items(
-                                &FeedCacheKey::Global,
-                                &snapshot,
-                            )
-                            .await;
-                            let _ = feed_cache::run_eviction_if_needed().await;
-                        });
-                    }
-                    if !is_stale() {
-                        if ctx.interaction_stream_handle.peek().is_none() {
-                            // Counts cover the rendered set only
-                            // (the composition-driven model):
-                            // banner items load their counts lazily on
-                            // accept.
-                            let items_for_counts = rendered_final.clone();
-                            let ic = ctx.interaction_counts;
-                            let il = ctx.interactions_loaded;
-                            let ish = ctx.interaction_stream_handle;
-                            spawn(async move {
-                                fetch_and_stream_interactions(
-                                    &items_for_counts,
-                                    ic,
-                                    stale,
-                                    token,
-                                    il,
-                                    ish,
-                                )
-                                .await
-                            });
-                        } else if !ctx.is_first_load {
-                            // Settle pass: the initial load's live
-                            // interaction stream already covers the
-                            // rendered set — only start a fallback stream
-                            // above if that subscription never landed.
-                            // Enqueue just this pass's rendered delta into
-                            // the idle-deferred count queue (pagination's
-                            // direct-extend pattern — NOT
-                            // enqueue_counts_for_visible, whose >=30 skip
-                            // gate would drop large deltas) instead of
-                            // re-running the counts pipeline.
-                            let mut flush_queue = ctx.pending_count_flush;
-                            let flush_nonce = ctx.count_flush_nonce;
-                            enqueue_count_anchors(&mut flush_queue, delta_ids);
-                            flush_nonce.bump();
-                        }
-                    }
-                    if !is_stale() {
-                        spawn(async move {
-                            prefetch_author_metadata(&with_pending).await;
-                        });
-                    }
-                }
-                Err(e) => {
-                    if rendered_feed_snapshot(ctx.feed_state).is_empty() {
-                        feed_state_sig.set(DataState::Error(e.to_string()));
-                    } else {
-                        log::warn!("Network error but showing cached data: {}", e);
-                    }
-                }
-            }
+            let page = load_global_feed(None, ctx.cached_cursor, ctx.cached_count).await?;
+            Ok(FetchedFeed {
+                items: page.items,
+                streamed,
+                cache_key,
+                fell_back: false,
+            })
         }
         FeedType::PeopleList(list) => {
-            let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
-            let cache_key = FeedCacheKey::PeopleList {
-                pubkey: pubkey_str,
-                list_id: list.identifier.clone(),
-            };
-            let mut fs = ctx.feed_state;
-            let result =
-                load_people_list_feed(list, None, ctx.cached_cursor, ctx.cached_count).await;
-            if is_stale() {
-                return;
-            }
-            match result {
-                Ok(page) => {
-                    let (newer, rest) =
-                        crate::feeds::list::partition_by_cache_top(page.items, cache_top);
-                    if !newer.is_empty() {
-                        buffer_pending_items(ctx.pending_posts, ctx.feed_state, newer);
-                    }
-                    // Settle-pass counts delta: the at-or-below-top items
-                    // that merged into the rendered set this pass. The
-                    // initial pass's live interaction stream covers them;
-                    // the settle pass enqueues them into the deferred
-                    // count queue instead.
-                    let delta_ids: Vec<EventId> = rest.iter().map(|i| i.event().id).collect();
-                    let rendered_final = feed_cache::merge_feed_items(
-                        rendered_feed_snapshot(ctx.feed_state),
-                        rest,
-                    );
-                    {
-                        let timestamps: Vec<u64> = rendered_final
-                            .iter()
-                            .map(|i| i.sort_timestamp().as_secs())
-                            .collect();
-                        // Monotonic-deepest cursor (R2 review): pagination
-                        // deepens `oldest_timestamp` as pages land (union
-                        // `next_until` / per-relay `deepest`); the settle
-                        // pass re-runs this phase under the SAME epoch
-                        // token and its display-gap cursor can sit ABOVE
-                        // the paginated floor — a rewound bound re-serves
-                        // the already-paged window, folds
-                        // `advanced=false`, and kills `has_more`
-                        // permanently. The cursor may only move deeper.
-                        let display_cursor =
-                            crate::utils::pagination::safe_cursor_from_timestamps(&timestamps);
-                        let existing = *oldest_timestamp_sig.read();
-                        let next = match (existing, display_cursor) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (Some(a), None) => Some(a),
-                            (None, b) => b,
-                        };
-                        if next != existing {
-                            oldest_timestamp_sig.set(next);
-                        }
-                    }
-                    // `has_more` intentionally NOT re-armed (see the
-                    // Following branch note: settled pagination windows
-                    // must survive the settle pass's same-epoch re-run).
-                    let with_pending = feed_cache::merge_feed_items(
-                        rendered_final.clone(),
-                        ctx.pending_posts.read().clone(),
-                    );
-                    set_loaded_with_probe(&mut fs, ctx.feed_reset_generation, rendered_final.clone());
-                    if !is_stale() {
-                        let cache_key_for_store = cache_key;
-                        let store_fs = ctx.feed_state;
-                        let store_pending = ctx.pending_posts;
-                        let items_for_cache = with_pending.clone();
-                        spawn(async move {
-                            let snapshot =
-                                cache_store_snapshot(store_fs, store_pending, items_for_cache);
-                            let _ = feed_cache::store_feed_items(
-                                &cache_key_for_store,
-                                &snapshot,
-                            )
-                            .await;
-                            let _ = feed_cache::run_eviction_if_needed().await;
-                        });
-                    }
-                    if !is_stale() {
-                        if ctx.interaction_stream_handle.peek().is_none() {
-                            // Counts cover the rendered set only
-                            // (the composition-driven model):
-                            // banner items load their counts lazily on
-                            // accept.
-                            let items_for_counts = rendered_final.clone();
-                            let ic = ctx.interaction_counts;
-                            let il = ctx.interactions_loaded;
-                            let ish = ctx.interaction_stream_handle;
-                            spawn(async move {
-                                fetch_and_stream_interactions(
-                                    &items_for_counts,
-                                    ic,
-                                    stale,
-                                    token,
-                                    il,
-                                    ish,
-                                )
-                                .await
-                            });
-                        } else if !ctx.is_first_load {
-                            // Settle pass: the initial load's live
-                            // interaction stream already covers the
-                            // rendered set — only start a fallback stream
-                            // above if that subscription never landed.
-                            // Enqueue just this pass's rendered delta into
-                            // the idle-deferred count queue (pagination's
-                            // direct-extend pattern — NOT
-                            // enqueue_counts_for_visible, whose >=30 skip
-                            // gate would drop large deltas) instead of
-                            // re-running the counts pipeline.
-                            let mut flush_queue = ctx.pending_count_flush;
-                            let flush_nonce = ctx.count_flush_nonce;
-                            enqueue_count_anchors(&mut flush_queue, delta_ids);
-                            flush_nonce.bump();
-                        }
-                    }
-                    if !is_stale() {
-                        spawn(async move {
-                            prefetch_author_metadata(&with_pending).await;
-                        });
-                    }
-                }
-                Err(e) => {
-                    if rendered_feed_snapshot(ctx.feed_state).is_empty() {
-                        feed_state_sig.set(DataState::Error(e.to_string()));
-                    } else {
-                        log::warn!("Network error but showing cached data: {}", e);
-                    }
-                }
-            }
+            let page =
+                load_people_list_feed(list, None, ctx.cached_cursor, ctx.cached_count).await?;
+            Ok(FetchedFeed {
+                items: page.items,
+                streamed,
+                cache_key,
+                fell_back: false,
+            })
         }
         FeedType::RelayFeed { .. } | FeedType::RelaySetFeed { .. } => {
-            let urls = current_feed_type.relay_urls();
-            let cache_key = FeedCacheKey::RelayFeed {
-                urls: urls.join(","),
-            };
-            let mut fs = ctx.feed_state;
-            let result =
-                load_relay_feed(urls, None, ctx.cached_cursor, ctx.cached_count).await;
-            if is_stale() {
-                return;
-            }
-            match result {
-                Ok(page) => {
-                    let (newer, rest) =
-                        crate::feeds::list::partition_by_cache_top(page.items, cache_top);
-                    if !newer.is_empty() {
-                        buffer_pending_items(ctx.pending_posts, ctx.feed_state, newer);
-                    }
-                    // Settle-pass counts delta: the at-or-below-top items
-                    // that merged into the rendered set this pass. The
-                    // initial pass's live interaction stream covers them;
-                    // the settle pass enqueues them into the deferred
-                    // count queue instead.
-                    let delta_ids: Vec<EventId> = rest.iter().map(|i| i.event().id).collect();
-                    let rendered_final = feed_cache::merge_feed_items(
-                        rendered_feed_snapshot(ctx.feed_state),
-                        rest,
-                    );
-                    {
-                        let timestamps: Vec<u64> = rendered_final
-                            .iter()
-                            .map(|i| i.sort_timestamp().as_secs())
-                            .collect();
-                        // Monotonic-deepest cursor (R2 review): pagination
-                        // deepens `oldest_timestamp` as pages land (union
-                        // `next_until` / per-relay `deepest`); the settle
-                        // pass re-runs this phase under the SAME epoch
-                        // token and its display-gap cursor can sit ABOVE
-                        // the paginated floor — a rewound bound re-serves
-                        // the already-paged window, folds
-                        // `advanced=false`, and kills `has_more`
-                        // permanently. The cursor may only move deeper.
-                        let display_cursor =
-                            crate::utils::pagination::safe_cursor_from_timestamps(&timestamps);
-                        let existing = *oldest_timestamp_sig.read();
-                        let next = match (existing, display_cursor) {
-                            (Some(a), Some(b)) => Some(a.min(b)),
-                            (Some(a), None) => Some(a),
-                            (None, b) => b,
-                        };
-                        if next != existing {
-                            oldest_timestamp_sig.set(next);
-                        }
-                    }
-                    // `has_more` intentionally NOT re-armed (see the
-                    // Following branch note: settled pagination windows
-                    // must survive the settle pass's same-epoch re-run).
-                    let with_pending = feed_cache::merge_feed_items(
-                        rendered_final.clone(),
-                        ctx.pending_posts.read().clone(),
-                    );
-                    set_loaded_with_probe(&mut fs, ctx.feed_reset_generation, rendered_final.clone());
-                    if !is_stale() {
-                        let cache_key_for_store = cache_key;
-                        let store_fs = ctx.feed_state;
-                        let store_pending = ctx.pending_posts;
-                        let items_for_cache = with_pending.clone();
-                        spawn(async move {
-                            let snapshot =
-                                cache_store_snapshot(store_fs, store_pending, items_for_cache);
-                            let _ = feed_cache::store_feed_items(
-                                &cache_key_for_store,
-                                &snapshot,
-                            )
-                            .await;
-                            let _ = feed_cache::run_eviction_if_needed().await;
-                        });
-                    }
-                    if !is_stale() {
-                        if ctx.interaction_stream_handle.peek().is_none() {
-                            // Counts cover the rendered set only
-                            // (the composition-driven model):
-                            // banner items load their counts lazily on
-                            // accept.
-                            let items_for_counts = rendered_final.clone();
-                            let ic = ctx.interaction_counts;
-                            let il = ctx.interactions_loaded;
-                            let ish = ctx.interaction_stream_handle;
-                            spawn(async move {
-                                fetch_and_stream_interactions(
-                                    &items_for_counts,
-                                    ic,
-                                    stale,
-                                    token,
-                                    il,
-                                    ish,
-                                )
-                                .await
-                            });
-                        } else if !ctx.is_first_load {
-                            // Settle pass: the initial load's live
-                            // interaction stream already covers the
-                            // rendered set — only start a fallback stream
-                            // above if that subscription never landed.
-                            // Enqueue just this pass's rendered delta into
-                            // the idle-deferred count queue (pagination's
-                            // direct-extend pattern — NOT
-                            // enqueue_counts_for_visible, whose >=30 skip
-                            // gate would drop large deltas) instead of
-                            // re-running the counts pipeline.
-                            let mut flush_queue = ctx.pending_count_flush;
-                            let flush_nonce = ctx.count_flush_nonce;
-                            enqueue_count_anchors(&mut flush_queue, delta_ids);
-                            flush_nonce.bump();
-                        }
-                    }
-                    if !is_stale() {
-                        spawn(async move {
-                            prefetch_author_metadata(&with_pending).await;
-                        });
-                    }
-                }
-                Err(e) => {
-                    if rendered_feed_snapshot(ctx.feed_state).is_empty() {
-                        feed_state_sig.set(DataState::Error(e.to_string()));
-                    } else {
-                        log::warn!("Network error but showing cached data: {}", e);
-                    }
-                }
+            let page = load_relay_feed(
+                feed_type.relay_urls(),
+                None,
+                ctx.cached_cursor,
+                ctx.cached_count,
+            )
+            .await?;
+            Ok(FetchedFeed {
+                items: page.items,
+                streamed,
+                cache_key,
+                fell_back: false,
+            })
+        }
+    }
+}
+
+/// Split a fetched page around the painted cache top: what is newer than
+/// the cache on screen waits in the banner (the feed stays stable until
+/// accepted); the rest merges into the rendered feed, and is returned.
+fn park_newer(ctx: &FeedPhaseCtx, items: Vec<FeedItem>) -> Vec<FeedItem> {
+    let (newer, rest) = crate::feeds::list::partition_by_cache_top(items, ctx.cache_top);
+    if !newer.is_empty() {
+        buffer_pending_items(ctx.pending_posts, ctx.feed_state, newer);
+    }
+    rest
+}
+
+/// The pagination bound for what is on screen. It may only move deeper (R2
+/// review): pagination deepens `oldest_timestamp` as pages land (union
+/// `next_until` / per-relay `deepest`); the settle pass re-runs the phase
+/// under the SAME epoch token and its display-gap cursor can sit ABOVE the
+/// paginated floor — a rewound bound re-serves the already-paged window,
+/// folds `advanced=false`, and kills `has_more` permanently.
+fn deepest_cursor(existing: Option<u64>, rendered: &[FeedItem]) -> Option<u64> {
+    let timestamps: Vec<u64> = rendered
+        .iter()
+        .map(|i| i.sort_timestamp().as_secs())
+        .collect();
+    match (
+        existing,
+        crate::utils::pagination::safe_cursor_from_timestamps(&timestamps),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(only), None) | (None, Some(only)) => Some(only),
+        (None, None) => None,
+    }
+}
+
+/// The shared network phase, as every feed runs it: fetch the first page,
+/// split it around the painted cache top (newer items wait in the banner),
+/// merge the rest into the rendered feed, and do the follow-up work
+/// ([`finalize_feed_network_phase`]).
+///
+/// Runs once per load epoch from the main effect and — when a stale cache
+/// was painted — a second time [`SETTLE_PASS_DELAY_MS`] later via
+/// [`phase_with_settle`], with semantics identical to a manual refresh so
+/// the initial load converges to what a refresh would show.
+async fn run_feed_network_phase(current_feed_type: &FeedType, ctx: &FeedPhaseCtx) {
+    let fetched = fetch_feed_page(current_feed_type, ctx).await;
+    if ctx.stale.is_stale(ctx.token) {
+        return;
+    }
+    match fetched {
+        Ok(fetched) => {
+            let rest = park_newer(ctx, fetched.items);
+            let merged = feed_cache::merge_feed_items(fetched.streamed, rest);
+            finalize_feed_network_phase(
+                current_feed_type,
+                ctx,
+                merged,
+                fetched.cache_key,
+                fetched.fell_back,
+            )
+            .await;
+        }
+        Err(e) => {
+            // A network error over a rendered feed keeps it: the cache on
+            // screen beats an error page.
+            if rendered_feed_snapshot(ctx.feed_state).is_empty() {
+                let mut feed_state = ctx.feed_state;
+                feed_state.set(DataState::Error(e.to_string()));
+            } else {
+                log::warn!("Network error but showing cached data: {}", e);
             }
         }
+    }
+}
+
+/// The follow-up work once a feed's page is in hand — the same for every
+/// feed, so a rule in it holds for all five:
+///
+/// * the authors' metadata is prefetched for what is on screen and what
+///   waits in the banner (it renders on accept), then the list is painted;
+/// * the epoch's items are stored to the disk cache one idle beat later —
+///   the serialization is per-item serde plus IndexedDB puts, kept off the
+///   render-adjacent turn; the cache only serves the next boot — and only
+///   if the epoch is still current then;
+/// * the counts are covered: by the live interaction stream when none is
+///   running (it covers the rendered set; banner items load their counts
+///   lazily on accept), or, on a settle pass that the initial load's
+///   stream already covers, by enqueuing what this pass merged into the
+///   idle-deferred count queue (pagination's direct-extend pattern — not
+///   `enqueue_counts_for_visible`, whose >=30 skip gate would drop large
+///   deltas);
+/// * the first load of the Following feed resolves its authors' write
+///   relays — coverage is an initial-load concern: the settle re-fetches
+///   mostly-known authors, and its few new ones resolve lazily;
+/// * a follow-set feed that did not fall back re-syncs its page.
+///
+/// `merged` is what this pass adds at or below the painted cache top, and
+/// `cache_key` where the epoch is stored — the Global key when the feed
+/// `fell_back` (it had no contacts, and switches to the Global timeline).
+///
+/// `has_more` is deliberately not written here. It starts true and is
+/// reset true on every epoch bump (feed switch / refresh — see the reset
+/// block). Within an epoch, `false` means pagination settled the window
+/// (exhausted union page / all relays done) — the settle pass re-runs this
+/// phase under the SAME epoch token and must not resurrect it (R2 review:
+/// re-arming made `load_more` re-fetch a settled window, and for per-relay
+/// feeds re-armed after every relay retired).
+async fn finalize_feed_network_phase(
+    current_feed_type: &FeedType,
+    ctx: &FeedPhaseCtx,
+    merged: Vec<FeedItem>,
+    mut cache_key: FeedCacheKey,
+    fell_back: bool,
+) {
+    let stale = ctx.stale;
+    let token = ctx.token;
+    let is_stale = || stale.is_stale(token);
+    let FeedPhaseCtx {
+        feed_type: mut feed_type_sig,
+        feed_state: mut feed_state_sig,
+        oldest_timestamp: mut oldest_timestamp_sig,
+        ..
+    } = *ctx;
+
+    if fell_back {
+        log::info!("No contacts, switched to Global feed");
+        feed_type_sig.set(FeedType::Global);
+        cache_key = FeedCacheKey::Global;
+    }
+    // Settle-pass counts delta: everything this pass merged at or below
+    // the cache top.
+    let delta_ids: Vec<EventId> = merged.iter().map(|i| i.event().id).collect();
+    let rendered_final =
+        feed_cache::merge_feed_items(rendered_feed_snapshot(ctx.feed_state), merged.clone());
+    let next = deepest_cursor(*oldest_timestamp_sig.read(), &rendered_final);
+    if next != *oldest_timestamp_sig.read() {
+        oldest_timestamp_sig.set(next);
+    }
+    // Metadata for what is on screen AND what sits in the banner (it
+    // renders on accept).
+    let with_pending = feed_cache::merge_feed_items(
+        rendered_final.clone(),
+        ctx.pending_posts.read().clone(),
+    );
+    prefetch_author_metadata(&with_pending).await;
+    set_loaded_with_probe(&mut feed_state_sig, ctx.feed_reset_generation, rendered_final.clone());
+    if is_stale() {
+        let store_fs = ctx.feed_state;
+        let store_pending = ctx.pending_posts;
+        let store_stale = stale;
+        let store_token = token;
+        spawn(async move {
+            // v3 render deferral: one idle beat is harmless (see the doc
+            // comment); a superseded epoch stores its own page.
+            crate::platform::timer::sleep_ms(1500).await;
+            if store_stale.is_stale(store_token) {
+                return;
+            }
+            let snapshot = cache_store_snapshot(store_fs, store_pending, merged);
+            if let Err(e) = feed_cache::store_feed_items(&cache_key, &snapshot).await {
+                log::warn!("Failed to store feed to cache: {}", e);
+            }
+            if let Err(e) = feed_cache::run_eviction_if_needed().await {
+                log::warn!("Failed to run cache eviction: {}", e);
+            }
+        });
+    }
+    if is_stale() {
+        if ctx.interaction_stream_handle.peek().is_none() {
+            let items_for_counts = rendered_final.clone();
+            let ic = ctx.interaction_counts;
+            let il = ctx.interactions_loaded;
+            let ish = ctx.interaction_stream_handle;
+            spawn(async move {
+                fetch_and_stream_interactions(&items_for_counts, ic, stale, token, il, ish).await
+            });
+        } else if !ctx.is_first_load {
+            let mut flush_queue = ctx.pending_count_flush;
+            let flush_nonce = ctx.count_flush_nonce;
+            enqueue_count_anchors(&mut flush_queue, delta_ids);
+            flush_nonce.bump();
+        }
+    }
+    if is_stale() && ctx.is_first_load && matches!(current_feed_type, FeedType::Following) {
+        let items_for_relays = with_pending;
+        spawn(async move {
+            prefetch_author_metadata_with_relays(&items_for_relays).await;
+        });
+    }
+    let follows_authors = matches!(
+        current_feed_type,
+        FeedType::Following | FeedType::FollowingWithReplies
+    );
+    if is_stale() && !fell_back && follows_authors {
+        let pk_for_sync = auth_store::get_pubkey().unwrap_or_default();
+        spawn(async move {
+            if let Ok(contacts) = nostr_client::fetch_contacts(pk_for_sync).await {
+                let authors: Vec<PublicKey> = contacts
+                    .iter()
+                    .filter_map(|c| PublicKey::parse(c).ok())
+                    .collect();
+                if !authors.is_empty() {
+                    sync_following_feed_page(authors, None).await;
+                }
+            }
+        });
     }
 }
 
@@ -1618,8 +1427,7 @@ pub fn Home(list: String) -> Element {
     let mut pagination_loading = use_signal(|| false);
     let interaction_counts = use_signal(HashMap::<String, InteractionCounts>::new);
     let mut interactions_loaded = use_signal(|| false);
-    let mut cached_muted_posts: Signal<Option<Rc<HashSet<String>>>> = use_signal(|| None);
-    let mut cached_blocked_users: Signal<Option<Rc<HashSet<String>>>> = use_signal(|| None);
+    let (cached_muted_posts, cached_blocked_users, _cached_muted_words) = use_mute_block_cache();
     let mut pending_posts = use_signal(Vec::<FeedItem>::new);
     let pending_count = use_memo(move || pending_posts.read().len());
     // Page-wake staleness epoch: bumped by the web visibility/focus/online
@@ -1654,7 +1462,7 @@ pub fn Home(list: String) -> Element {
     // because ONE listener watches N batch subs.
     let mut realtime_guards =
         use_signal(Vec::<subscription_manager::SpawnedSubscription>::new);
-    let mut interaction_stream_handle: Signal<Option<InteractionStreamHandle>> =
+    let interaction_stream_handle: Signal<Option<InteractionStreamHandle>> =
         use_signal(|| None);
     let stale = use_stale_guard();
     let realtime_stale = use_stale_guard();
@@ -1678,6 +1486,13 @@ pub fn Home(list: String) -> Element {
     let mut relay_feed_sub_id: Signal<Option<nostr::message::SubscriptionId>> =
         use_signal(|| None);
     let mut relay_feed_ephemeral_urls = use_signal(Vec::<String>::new);
+    let live = Live {
+        ids: subscription_ids,
+        guards: realtime_guards,
+        counts: interaction_stream_handle,
+        relay_feed_sub: relay_feed_sub_id,
+        relay_feed_relays: relay_feed_ephemeral_urls,
+    };
     let relay_url_input = use_signal(String::new);
     let (all_lists, _lists_loading, _lists_error, _) = use_user_lists();
     let people_lists = use_memo(move || {
@@ -1715,82 +1530,6 @@ pub fn Home(list: String) -> Element {
                 log::warn!("Deep link: List with identifier '{}' not found", list_param);
             }
         }
-    });
-
-    // Mute/block cache management
-    let mut last_mute_pubkey: Signal<Option<String>> = use_signal(|| None);
-    let mut last_invalidate_token = use_signal(|| 0);
-    use_effect(move || {
-        let is_authenticated = auth_store::AUTH_STATE.read().is_authenticated;
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        let current_pubkey = auth_store::AUTH_STATE.read().pubkey.clone();
-        let current_token = *nostr_client::MUTE_BLOCK_INVALIDATE.read();
-        if current_token != *last_invalidate_token.peek() {
-            log::debug!("Mute/block invalidation detected in home feed, clearing caches");
-            cached_muted_posts.set(None);
-            cached_blocked_users.set(None);
-            last_invalidate_token.set(current_token);
-        }
-        if !is_authenticated {
-            cached_muted_posts.set(None);
-            cached_blocked_users.set(None);
-            last_mute_pubkey.set(None);
-            return;
-        }
-        if let (Some(ref last), Some(ref current)) =
-            (last_mute_pubkey.peek().as_ref(), current_pubkey.as_ref())
-        {
-            if last != current {
-                log::debug!("Account switch detected in home feed, clearing mute/block cache");
-                cached_muted_posts.set(None);
-                cached_blocked_users.set(None);
-            }
-        }
-        last_mute_pubkey.set(current_pubkey.clone());
-        if !client_initialized {
-            return;
-        }
-        if current_pubkey.is_none() {
-            log::debug!("Skipping mute list fetch - pubkey not yet available");
-            return;
-        }
-        if cached_muted_posts.peek().is_some() && cached_blocked_users.peek().is_some() {
-            return;
-        }
-        let auth_pubkey_snapshot = current_pubkey.clone();
-        let invalidate_token_snapshot = current_token;
-        spawn(async move {
-            match nostr_client::get_mute_list_data().await {
-                Ok(data) => {
-                    let current_pubkey = auth_store::AUTH_STATE.peek().pubkey.clone();
-                    let current_invalidate = *nostr_client::MUTE_BLOCK_INVALIDATE.peek();
-                    if current_pubkey == auth_pubkey_snapshot
-                        && auth_pubkey_snapshot.is_some()
-                        && current_invalidate == invalidate_token_snapshot
-                    {
-                        cached_muted_posts.set(Some(Rc::new(data.muted_posts)));
-                        cached_blocked_users.set(Some(Rc::new(data.blocked_users)));
-                    } else {
-                        log::debug!("Discarding stale mute list fetch (pubkey or token changed)");
-                    }
-                }
-                Err(e) => {
-                    let snapshot_short =
-                        auth_pubkey_snapshot.as_ref().map(|s| safe_slice(s, 8));
-                    let current_short = auth_store::AUTH_STATE
-                        .peek()
-                        .pubkey
-                        .as_ref()
-                        .map(|s| s[..8.min(s.len())].to_string());
-                    log::error!(
-                        "Failed to fetch mute list: {} (snapshot={:?}, current={:?})",
-                        e,
-                        snapshot_short,
-                        current_short
-                    );
-                }
-            }
-        });
     });
 
     // Page-wake listeners (web): returning to a long-idle page must
@@ -2050,55 +1789,15 @@ pub fn Home(list: String) -> Element {
         // killing it via the second effect run's stale bump and rebuilding
         // from scratch — observed as two "Starting batched real-time
         // subscription" lines in the run-3 smoke).
-        let ids = subscription_ids.peek().clone();
-        let had_ids = !ids.is_empty();
-        let had_guards = !realtime_guards.read().is_empty();
-        {
-            let guards: Vec<_> = realtime_guards.write().drain(..).collect();
-            if !guards.is_empty() {
-                spawn(async move {
-                    for g in guards {
-                        g.shutdown().await;
-                    }
-                });
-            }
-        }
-        if !ids.is_empty() {
-            let reason = reload_reason;
-            spawn(async move {
-                if let Some(client) = nostr_client::get_client() {
-                    log::info!(
-                        "Cleaning up {} real-time subscriptions due to {reason}",
-                        ids.len()
-                    );
-                    subscription_manager::unsubscribe_all(&client, &ids).await;
-                }
-            });
-        }
-        let had_realtime = had_ids || had_guards;
-        subscription_ids.write().clear();
-        #[cfg(feature = "native")]
-        {
-            spawn(async move {
-                let _ = crate::stores::ndb::subscriptions::unsubscribe(
-                    crate::stores::ndb::subscriptions::SubKey::FollowingFeed,
-                ).await;
-            });
-        }
-        if let Some(handle) = interaction_stream_handle.write().take() {
-            let reason = reload_reason;
-            spawn(async move {
-                log::info!("Cleaning up interaction stream due to {reason}");
-                handle.unsubscribe().await;
-            });
-        }
+        let had_realtime = live.is_live();
+        spawn(live.take(Keep::EPOCH).close(reload_reason));
         pending_posts.set(Vec::new());
         crate::hooks::use_viewport_engagement::clear_engaged();
         // Only reset the realtime flag when this cleanup actually tore
         // something down (see the v3 double-start note above). Feed-type
         // switches and manual refresh always have live subscriptions, so they
         // still reset + rebuild; logout/user-change resets are handled by the
-        // separate unmount effect (see ~line 960). Wake epochs reset
+        // separate unmount teardown (`use_drop`, below). Wake epochs reset
         // unconditionally: the whole point is rebuilding realtime against
         // the revived pool — including the case where the previous session
         // half-started (contacts fetch failed, flag true, zero subs).
@@ -2163,314 +1862,57 @@ pub fn Home(list: String) -> Element {
                 count_flush_nonce,
             };
 
-            match current_feed_type {
-                FeedType::Following => {
-                    let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
-                    let cache_key = cache_key_for_feed(&current_feed_type, &pubkey_str);
-                    let (cached_items, cached_cursor, cached_count) = {
-                        let items = feed_cache::load_cached_feed(&cache_key, FEED_LIMIT)
-                            .await
-                            .unwrap_or_default();
-                        let cursor = feed_cache::load_feed_cursor(&cache_key).await;
-                        let count = feed_cache::get_cached_item_count(&cache_key).await;
-                        (items, cursor, count)
-                    };
-                    if is_stale() {
-                        return;
-                    }
-                    // Paint the cache + derive the partition threshold
-                    // (issue 1): fetched items strictly newer than the
-                    // painted newest item buffer into the banner; `None`
-                    // when the epoch was user-initiated via the refresh
-                    // button (direct insert) or no cache was painted
-                    // (first-ever load renders whatever arrives).
-                    // Same-feed/same-account epochs MERGE with the
-                    // rendered feed so accepted-but-unpersisted banner
-                    // posts can never be replaced off the screen — see
-                    // `paint_cached_items`.
-                    if !cached_items.is_empty() {
-                        log::info!(
-                            "Loaded {} items from cache for Following feed (cursor: {:?}, count: {})",
-                            cached_items.len(),
-                            cached_cursor,
-                            cached_count
-                        );
-                    } else {
-                        log::info!("No cache, loading Following feed...");
-                    }
-                    let cache_top = paint_cached_items(
-                        feed_state,
-                        feed_reset_generation,
-                        &cached_items,
-                        feed_type_changed,
-                        pubkey_changed,
-                        has_data,
-                        buffer_new_items,
-                    );
-                    if cache_only {
-                        if cached_items.is_empty() {
-                            log::info!("Phase 1 cache-only: no cached items for Following, waiting for signer restore");
-                        } else {
-                            log::info!(
-                                "Phase 1 cache-only: showing {} cached items for Following while signer restores",
-                                cached_items.len()
-                            );
-                        }
-                        has_more.set(false);
-                        return;
-                    }
-                    let phase_ctx = FeedPhaseCtx {
-                        cache_top,
-                        cached_cursor,
-                        cached_count,
-                        ..base_ctx
-                    };
-                    phase_with_settle(&current_feed_type, &phase_ctx).await;
-                }
-                FeedType::FollowingWithReplies => {
-                    let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
-                    let cache_key = cache_key_for_feed(&current_feed_type, &pubkey_str);
-                    let (cached_items, cached_cursor, cached_count) = {
-                        let items = feed_cache::load_cached_feed(&cache_key, FEED_LIMIT)
-                            .await
-                            .unwrap_or_default();
-                        let cursor = feed_cache::load_feed_cursor(&cache_key).await;
-                        let count = feed_cache::get_cached_item_count(&cache_key).await;
-                        (items, cursor, count)
-                    };
-                    if is_stale() {
-                        return;
-                    }
-                    // Paint + partition threshold — see `paint_cached_items`
-                    // (merge-paint on same-feed/same-account epochs).
-                    if !cached_items.is_empty() {
-                        log::info!(
-                            "Loaded {} items from cache for FollowingWithReplies feed (cursor: {:?}, count: {})",
-                            cached_items.len(),
-                            cached_cursor,
-                            cached_count
-                        );
-                    }
-                    let cache_top = paint_cached_items(
-                        feed_state,
-                        feed_reset_generation,
-                        &cached_items,
-                        feed_type_changed,
-                        pubkey_changed,
-                        has_data,
-                        buffer_new_items,
-                    );
-                    if cache_only {
-                        if cached_items.is_empty() {
-                            log::info!("Phase 1 cache-only: no cached items for FollowingWithReplies, waiting for signer restore");
-                        } else {
-                            log::info!(
-                                "Phase 1 cache-only: showing {} cached items for FollowingWithReplies while signer restores",
-                                cached_items.len()
-                            );
-                        }
-                        has_more.set(false);
-                        return;
-                    }
-                    let phase_ctx = FeedPhaseCtx {
-                        cache_top,
-                        cached_cursor,
-                        cached_count,
-                        ..base_ctx
-                    };
-                    phase_with_settle(&current_feed_type, &phase_ctx).await;
-                }
-                FeedType::Global => {
-                    let cache_key = cache_key_for_feed(&current_feed_type, "");
-                    let (cached_items, cached_cursor, cached_count) = {
-                        let items = feed_cache::load_cached_feed(&cache_key, FEED_LIMIT)
-                            .await
-                            .unwrap_or_default();
-                        let cursor = feed_cache::load_feed_cursor(&cache_key).await;
-                        let count = feed_cache::get_cached_item_count(&cache_key).await;
-                        (items, cursor, count)
-                    };
-                    if is_stale() {
-                        return;
-                    }
-                    // Paint + partition threshold — see `paint_cached_items`
-                    // (merge-paint on same-feed/same-account epochs).
-                    if !cached_items.is_empty() {
-                        log::info!(
-                            "Loaded {} items from cache for Global feed (cursor: {:?}, count: {})",
-                            cached_items.len(),
-                            cached_cursor,
-                            cached_count
-                        );
-                    }
-                    let cache_top = paint_cached_items(
-                        feed_state,
-                        feed_reset_generation,
-                        &cached_items,
-                        feed_type_changed,
-                        pubkey_changed,
-                        has_data,
-                        buffer_new_items,
-                    );
-                    let phase_ctx = FeedPhaseCtx {
-                        cache_top,
-                        cached_cursor,
-                        cached_count,
-                        ..base_ctx
-                    };
-                    phase_with_settle(&current_feed_type, &phase_ctx).await;
-                }
-                FeedType::PeopleList(_) => {
-                    let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
-                    let cache_key = cache_key_for_feed(&current_feed_type, &pubkey_str);
-                    let (cached_items, cached_cursor, cached_count) = {
-                        let items = feed_cache::load_cached_feed(&cache_key, FEED_LIMIT)
-                            .await
-                            .unwrap_or_default();
-                        let cursor = feed_cache::load_feed_cursor(&cache_key).await;
-                        let count = feed_cache::get_cached_item_count(&cache_key).await;
-                        (items, cursor, count)
-                    };
-                    if is_stale() {
-                        return;
-                    }
-                    // Paint + partition threshold — see `paint_cached_items`
-                    // (merge-paint on same-feed/same-account epochs).
-                    if !cached_items.is_empty() {
-                        log::info!(
-                            "Loaded {} items from cache for PeopleList feed (cursor: {:?}, count: {})",
-                            cached_items.len(),
-                            cached_cursor,
-                            cached_count
-                        );
-                    }
-                    let cache_top = paint_cached_items(
-                        feed_state,
-                        feed_reset_generation,
-                        &cached_items,
-                        feed_type_changed,
-                        pubkey_changed,
-                        has_data,
-                        buffer_new_items,
-                    );
-                    if cache_only {
-                        if cached_items.is_empty() {
-                            log::info!("Phase 1 cache-only: no cached items for PeopleList, waiting for signer restore");
-                        } else {
-                            log::info!(
-                                "Phase 1 cache-only: showing {} cached items for PeopleList while signer restores",
-                                cached_items.len()
-                            );
-                        }
-                        has_more.set(false);
-                        return;
-                    }
-                    let phase_ctx = FeedPhaseCtx {
-                        cache_top,
-                        cached_cursor,
-                        cached_count,
-                        ..base_ctx
-                    };
-                    phase_with_settle(&current_feed_type, &phase_ctx).await;
-                }
-                FeedType::RelayFeed { .. } | FeedType::RelaySetFeed { .. } => {
-                    let cache_key = cache_key_for_feed(&current_feed_type, "");
-                    let (cached_items, cached_cursor, cached_count) = {
-                        let items = feed_cache::load_cached_feed(&cache_key, FEED_LIMIT)
-                            .await
-                            .unwrap_or_default();
-                        let cursor = feed_cache::load_feed_cursor(&cache_key).await;
-                        let count = feed_cache::get_cached_item_count(&cache_key).await;
-                        (items, cursor, count)
-                    };
-                    if is_stale() {
-                        return;
-                    }
-                    // Paint + partition threshold — see `paint_cached_items`
-                    // (merge-paint on same-feed/same-account epochs).
-                    if !cached_items.is_empty() {
-                        log::info!(
-                            "Loaded {} items from cache for RelayFeed (cursor: {:?}, count: {})",
-                            cached_items.len(),
-                            cached_cursor,
-                            cached_count
-                        );
-                    }
-                    let cache_top = paint_cached_items(
-                        feed_state,
-                        feed_reset_generation,
-                        &cached_items,
-                        feed_type_changed,
-                        pubkey_changed,
-                        has_data,
-                        buffer_new_items,
-                    );
-                    let phase_ctx = FeedPhaseCtx {
-                        cache_top,
-                        cached_cursor,
-                        cached_count,
-                        ..base_ctx
-                    };
-                    phase_with_settle(&current_feed_type, &phase_ctx).await;
-                }
+            // Every feed opens the same way (`paint_cached_feed`): its disk
+            // cache is painted and sets the partition threshold, then the
+            // network phase runs against it. The feed's own parts — the
+            // loader, the cache key, the follow-up work — are inside.
+            let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
+            let cached = read_cached_feed(&cache_key_for_feed(&current_feed_type, &pubkey_str)).await;
+            if is_stale() {
+                return;
             }
+            let epoch = Epoch {
+                feed_type_changed,
+                pubkey_changed,
+                has_data,
+                buffer_new_items,
+            };
+            let cache_top = paint_cached_feed(&current_feed_type, &base_ctx, &epoch, &cached);
+            // Phase 1 of a signer restore: the author-scoped feeds wait for
+            // it — their contact list is the signer's to read — and show
+            // the cache meanwhile; the broadcast feeds load without one.
+            if cache_only && waits_for_signer(&current_feed_type) {
+                if cached.items.is_empty() {
+                    log::info!(
+                        "Phase 1 cache-only: no cached items for {}, waiting for signer restore",
+                        current_feed_type.label()
+                    );
+                } else {
+                    log::info!(
+                        "Phase 1 cache-only: showing {} cached items for {} while signer restores",
+                        cached.items.len(),
+                        current_feed_type.label()
+                    );
+                }
+                has_more.set(false);
+                return;
+            }
+            let phase_ctx = FeedPhaseCtx {
+                cache_top,
+                cached_cursor: cached.cursor,
+                cached_count: cached.count,
+                ..base_ctx
+            };
+            phase_with_settle(&current_feed_type, &phase_ctx).await;
         });
     });
 
-    // Cleanup subscriptions on feed type change
+    // Cleanup subscriptions on feed type change: the effect below builds
+    // the next feed's realtime session.
     use_effect(move || {
         let _ = feed_type.read();
-        let ids = subscription_ids.peek().clone();
-        {
-            let guards: Vec<_> = realtime_guards.write().drain(..).collect();
-            if !guards.is_empty() {
-                spawn(async move {
-                    for g in guards {
-                        g.shutdown().await;
-                    }
-                });
-            }
-        }
-        if !ids.is_empty() {
-            spawn(async move {
-                if let Some(client) = nostr_client::get_client() {
-                    log::info!(
-                        "Cleaning up {} real-time subscriptions due to feed type change",
-                        ids.len()
-                    );
-                    subscription_manager::unsubscribe_all(&client, &ids).await;
-                }
-            });
-        }
-        subscription_ids.write().clear();
+        spawn(live.take(Keep::NOTHING).close("feed type change"));
         realtime_started.set(false);
-        #[cfg(feature = "native")]
-        {
-            spawn(async move {
-                let _ = crate::stores::ndb::subscriptions::unsubscribe(
-                    crate::stores::ndb::subscriptions::SubKey::FollowingFeed,
-                ).await;
-            });
-        }
-        if let Some(handle) = interaction_stream_handle.write().take() {
-            spawn(async move {
-                log::info!("Cleaning up interaction stream due to feed type change");
-                handle.unsubscribe().await;
-            });
-        }
-        if let Some(sub_id) = relay_feed_sub_id.peek().clone() {
-            let ephemeral_urls = relay_feed_ephemeral_urls.peek().clone();
-            spawn(async move {
-                if let Some(client) = nostr_client::get_client() {
-                    let _ = client.unsubscribe(&sub_id).await;
-                    for url in &ephemeral_urls {
-                        let _ = client.remove_relay(url).force().await;
-                    }
-                }
-            });
-        }
-        relay_feed_sub_id.set(None);
-        relay_feed_ephemeral_urls.write().clear();
     });
 
     // Real-time subscriptions
@@ -2507,9 +1949,9 @@ pub fn Home(list: String) -> Element {
         }
         if *realtime_started.read() {
             // Re-key on follow-set changes: same session, new authors. The
-            // teardown below mirrors the feed-type-change effect; the
-            // effect then falls through and rebuilds against the fresh
-            // contact list.
+            // shared teardown below keeps the count stream (the list on
+            // screen is the same); the effect then falls through and
+            // rebuilds against the fresh contact list.
             let contacts_version = *nostr_client::CONTACTS_VERSION.read();
             if *realtime_contacts_version.read() == Some(contacts_version) {
                 return;
@@ -2518,40 +1960,8 @@ pub fn Home(list: String) -> Element {
                 "Contacts version changed ({}); re-keying realtime subscriptions",
                 contacts_version
             );
-            let rt_rekey_stale = realtime_stale;
-            let _ = rt_rekey_stale.bump();
-            {
-                let guards: Vec<_> = realtime_guards.write().drain(..).collect();
-                if !guards.is_empty() {
-                    spawn(async move {
-                        for g in guards {
-                            g.shutdown().await;
-                        }
-                    });
-                }
-            }
-            let ids = subscription_ids.peek().clone();
-            if !ids.is_empty() {
-                spawn(async move {
-                    if let Some(client) = nostr_client::get_client() {
-                        log::info!(
-                            "Re-keying: closing {} real-time subscriptions for the new follow set",
-                            ids.len()
-                        );
-                        subscription_manager::unsubscribe_all(&client, &ids).await;
-                    }
-                });
-            }
-            subscription_ids.write().clear();
-            #[cfg(feature = "native")]
-            {
-                spawn(async move {
-                    let _ = crate::stores::ndb::subscriptions::unsubscribe(
-                        crate::stores::ndb::subscriptions::SubKey::FollowingFeed,
-                    )
-                    .await;
-                });
-            }
+            let _ = realtime_stale.bump();
+            spawn(live.take(Keep::REKEY).close("a new follow set"));
             realtime_started.set(false);
         }
         let since_timestamp = match &*feed_state.peek() {
@@ -2617,7 +2027,7 @@ pub fn Home(list: String) -> Element {
                     .into_iter()
                     .map(|u| (u, vec![filter.clone()]))
                     .collect();
-                let mut pending = pending_posts;
+                let pending = pending_posts;
                 let fstate = feed_state;
                 let stale_check = rt_stale;
                 let stale_token = rt_token;
@@ -2633,49 +2043,19 @@ pub fn Home(list: String) -> Element {
                     #[allow(clippy::arc_with_non_send_sync)]
                     std::sync::Arc::new(std::sync::Mutex::new(Box::new(
                         move |event: &nostr::event::Event| {
-                            // Unified classifier, broadcast rules — identical
-                            // to `load_relay_feed`'s classification (the
+                            // Broadcast rules — identical to
+                            // `load_relay_feed`'s classification (the
                             // pre-unification code here accepted ALL kind-1111
                             // comments, drifting from the loader's topic
                             // gate).
-                            let feed_item_opt = classify_event(
+                            buffer_live_event(
                                 event,
                                 crate::feeds::classify::FeedRules::BROADCAST,
-                            );
-                            if let Some(feed_item) = feed_item_opt {
-                                let event_id = feed_item.event().id;
-                                let already_buffered = pending
-                                    .read()
-                                    .iter()
-                                    .any(|item| item.event().id == event_id);
-                                let already_in_feed = match &*fstate.peek() {
-                                    DataState::Loaded(ref current_items) => current_items
-                                        .iter()
-                                        .any(|item| item.event().id == event_id),
-                                    _ => false,
-                                };
-                                if !already_buffered && !already_in_feed {
-                                    pending.write().push(feed_item);
-                                }
-                            } else if let Some(original_ref) =
-                                crate::utils::repost::repost_original_ref(event)
-                            {
-                                // Same NIP-18 empty-content fallback as the
-                                // other realtime handlers: hydrate by `e`
-                                // tag and buffer when the original resolves.
-                                if crate::feeds::repost_hydration::hydration_eligible(
-                                    &original_ref,
-                                ) {
-                                    spawn_repost_hydration_buffer(
-                                        event.clone(),
-                                        original_ref,
-                                        pending,
-                                        fstate,
-                                        stale_check,
-                                        stale_token,
-                                    );
-                                }
-                            }
+                                pending,
+                                fstate,
+                                stale_check,
+                                stale_token,
+                            )
                         },
                     ))),
                 )
@@ -2727,7 +2107,7 @@ pub fn Home(list: String) -> Element {
                     .kinds(feed_kinds())
                     .since(Timestamp::from(since_secs))
                     .limit(0);
-                let mut pending = pending_posts;
+                let pending = pending_posts;
                 let fstate = feed_state;
                 let stale_check = rt_stale;
                 let stale_token = rt_token;
@@ -2742,67 +2122,17 @@ pub fn Home(list: String) -> Element {
                     #[allow(clippy::arc_with_non_send_sync)]
                     std::sync::Arc::new(std::sync::Mutex::new(Box::new(
                         move |event: &nostr::event::Event| {
-                            // Unified classifier, broadcast rules — mirrors
-                            // `load_global_feed`: all text notes (replies
-                            // included); comments only as topic posts.
-                            let feed_item_opt = classify_event(
+                            // Broadcast rules — mirrors `load_global_feed`:
+                            // all text notes (replies included); comments
+                            // only as topic posts.
+                            buffer_live_event(
                                 event,
                                 crate::feeds::classify::FeedRules::BROADCAST,
-                            );
-                            if let Some(feed_item) = feed_item_opt {
-                                let event_id = feed_item.event().id;
-                                let already_buffered = pending
-                                    .read()
-                                    .iter()
-                                    .any(|item| item.event().id == event_id);
-                                let already_in_feed = match &*fstate.peek() {
-                                    DataState::Loaded(ref current_items) => current_items
-                                        .iter()
-                                        .any(|item| item.event().id == event_id),
-                                    _ => false,
-                                };
-                                if !already_buffered && !already_in_feed {
-                                    let author_pk = feed_item.event().pubkey.to_hex();
-                                    spawn(async move {
-                                        let _ = crate::stores::profiles::fetch_profile(
-                                            author_pk,
-                                        )
-                                        .await;
-                                    });
-                                    if let FeedItem::Repost { ref original, .. } = feed_item {
-                                        let original_author_pk = original.pubkey.to_hex();
-                                        spawn(async move {
-                                            let _ = crate::stores::profiles::fetch_profile(
-                                                original_author_pk,
-                                            )
-                                            .await;
-                                        });
-                                    }
-                                    pending.write().push(feed_item);
-                                    log::info!(
-                                        "Buffered new global post, total pending: {}",
-                                        pending.read().len()
-                                    );
-                                }
-                            } else if let Some(original_ref) =
-                                crate::utils::repost::repost_original_ref(event)
-                            {
-                                // Same NIP-18 empty-content fallback as the
-                                // Following handler: hydrate by `e` tag and
-                                // buffer when the original resolves.
-                                if crate::feeds::repost_hydration::hydration_eligible(
-                                    &original_ref,
-                                ) {
-                                    spawn_repost_hydration_buffer(
-                                        event.clone(),
-                                        original_ref,
-                                        pending,
-                                        fstate,
-                                        stale_check,
-                                        stale_token,
-                                    );
-                                }
-                            }
+                                pending,
+                                fstate,
+                                stale_check,
+                                stale_token,
+                            )
                         },
                     ))),
                 )
@@ -2908,69 +2238,16 @@ pub fn Home(list: String) -> Element {
                     subscription_ids.read().contains(sub_id)
                 }),
                 on_event(move |event: &nostr::event::Event| {
-                    // Unified classifier with this feed type's rules:
-                    // the same predicate as the feed's initial load
-                    // and pagination paths.
-                    let feed_item_opt =
-                        classify_event(event, ftype.feed_rules());
-                    if let Some(feed_item) = feed_item_opt {
-                        log::info!("New post received in real-time");
-                        let event_id = feed_item.event().id;
-                        let already_buffered = pending_posts
-                            .read()
-                            .iter()
-                            .any(|item| item.event().id == event_id);
-                        let already_in_feed = match &*feed_state.peek() {
-                            DataState::Loaded(ref current_items) => current_items
-                                .iter()
-                                .any(|item| item.event().id == event_id),
-                            _ => false,
-                        };
-                        if !already_buffered && !already_in_feed {
-                            let author_pk = feed_item.event().pubkey.to_hex();
-                            spawn(async move {
-                                let _ = crate::stores::profiles::fetch_profile(
-                                    author_pk,
-                                )
-                                .await;
-                            });
-                            if let FeedItem::Repost { ref original, .. } = feed_item {
-                                let original_author_pk = original.pubkey.to_hex();
-                                spawn(async move {
-                                    let _ = crate::stores::profiles::fetch_profile(
-                                        original_author_pk,
-                                    )
-                                    .await;
-                                });
-                            }
-                            pending_posts.write().push(feed_item);
-                            log::info!(
-                                "Buffered new post, total pending: {}",
-                                pending_posts.read().len()
-                            );
-                        }
-                    } else if let Some(original_ref) =
-                        crate::utils::repost::repost_original_ref(event)
-                    {
-                        // NIP-18 empty-content repost (original
-                        // referenced only by the required `e` tag):
-                        // the classifier dropped it above, so the
-                        // banner would never see it. Hydrate the
-                        // original and buffer the reconstructed
-                        // repost when it resolves.
-                        if crate::feeds::repost_hydration::hydration_eligible(
-                            &original_ref,
-                        ) {
-                            spawn_repost_hydration_buffer(
-                                event.clone(),
-                                original_ref,
-                                pending_posts,
-                                feed_state,
-                                rt_stale,
-                                rt_token,
-                            );
-                        }
-                    }
+                    // The same predicate as the feed's initial load and
+                    // pagination paths.
+                    buffer_live_event(
+                        event,
+                        ftype.feed_rules(),
+                        pending_posts,
+                        feed_state,
+                        rt_stale,
+                        rt_token,
+                    )
                 }),
             );
 
@@ -3159,7 +2436,7 @@ pub fn Home(list: String) -> Element {
     // subscriptions and adds matching new posts to pending_posts
     #[cfg(feature = "native")]
     {
-        let mut ndb_pending = pending_posts;
+        let ndb_pending = pending_posts;
         let fstate = feed_state;
         let ftype = feed_type;
         use_future(move || async move {
@@ -3170,26 +2447,11 @@ pub fn Home(list: String) -> Element {
                     continue;
                 }
                 log::debug!("NDB live: {} new events", events.len());
-                let existing_ids: HashSet<nostr::event::EventId> = match &*fstate.peek() {
-                    DataState::Loaded(items) => items.iter().map(|i| i.event().id).collect(),
-                    _ => HashSet::new(),
-                };
-                let buffered_ids: HashSet<nostr::event::EventId> = ndb_pending
-                    .read()
-                    .iter()
-                    .map(|i| i.event().id)
-                    .collect();
-                for event in events {
-                    if existing_ids.contains(&event.id) || buffered_ids.contains(&event.id) {
-                        continue;
-                    }
-                    // Unified classifier with the live feed type's rules —
-                    // same predicate as the loaders and relay-path realtime.
-                    let feed_item =
-                        classify_event(&event, ftype.read().feed_rules());
-                    if let Some(item) = feed_item {
-                        ndb_pending.write().push(item);
-                    }
+                // The live feed type's rules — the same predicate as the
+                // loaders and the relay-path realtime handlers.
+                let rules = ftype.read().feed_rules();
+                for item in events.iter().filter_map(|event| classify_event(event, rules)) {
+                    buffer_new_item(item, ndb_pending, fstate);
                 }
             }
         });
@@ -3224,44 +2486,13 @@ pub fn Home(list: String) -> Element {
             log::debug!("Saved scroll position (sync): y={}", scroll_y);
         }
 
-        let ids = subscription_ids.peek().clone();
-        if !ids.is_empty() {
-            crate::platform::spawn::spawn_forever_catch_unwind("home_unmount", async move {
-                if let Some(client) = nostr_client::get_client() {
-                    log::info!(
-                        "Cleaning up {} real-time subscriptions on unmount",
-                        ids.len()
-                    );
-                    subscription_manager::unsubscribe_all(&client, &ids).await;
-                }
-            });
-        }
-        #[cfg(feature = "native")]
-        {
-            crate::platform::spawn::spawn_forever_catch_unwind("home_unmount", async move {
-                let _ = crate::stores::ndb::subscriptions::unsubscribe(
-                    crate::stores::ndb::subscriptions::SubKey::FollowingFeed,
-                )
-                .await;
-            });
-        }
-        if let Some(handle) = interaction_stream_handle.write().take() {
-            crate::platform::spawn::spawn_forever_catch_unwind("home_unmount", async move {
-                log::info!("Cleaning up interaction stream on unmount");
-                handle.unsubscribe().await;
-            });
-        }
-        if let Some(sub_id) = relay_feed_sub_id.peek().clone() {
-            let ephemeral_urls = relay_feed_ephemeral_urls.peek().clone();
-            crate::platform::spawn::spawn_forever_catch_unwind("home_unmount", async move {
-                if let Some(client) = nostr_client::get_client() {
-                    let _ = client.unsubscribe(&sub_id).await;
-                    for url in &ephemeral_urls {
-                        let _ = client.remove_relay(url).force().await;
-                    }
-                }
-            });
-        }
+        // The route is going away: a task bound to its scope would be
+        // dropped before it ran, and a guard's own `Drop` spawns exactly
+        // that — so the whole teardown runs detached.
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "home_unmount",
+            live.take(Keep::NOTHING).close("unmount"),
+        );
     });
 
     // Restore scroll position after feed content loads (only for popstate/back navigation)
@@ -3526,61 +2757,10 @@ pub fn Home(list: String) -> Element {
                         set_loaded_with_probe(&mut feed_state, feed_reset_generation,updated);
                         return;
                     }
-                    // Chunked paint: first chunk synchronously (the user is
-                    // staring at the sentinel), the rest across task turns
-                    // with a paint opportunity between each write.
-                    let mut remaining = unique_items;
-                    let first_chunk: Vec<FeedItem> = {
-                        let take = PROGRESSIVE_FIRST_PAINT_CARDS.min(remaining.len());
-                        remaining.drain(..take).collect()
-                    };
-                    let merged_first = match &*feed_state.peek() {
-                        DataState::Loaded(current) => {
-                            feed_cache::merge_feed_items(current.to_vec(), first_chunk)
-                        }
-                        _ => first_chunk,
-                    };
-                    let first_count = merged_first.len();
-                    {
-                        let _span = crate::platform::perf::begin("feed_flush");
-                        feed_state.set(DataState::Loaded(std::rc::Rc::new(merged_first)));
-                    }
-                    probe_render_turn(first_count);
-                    if remaining.is_empty() {
-                        return;
-                    }
-                    // Epoch captured before the head write: a feed switch /
-                    // reset during the paint aborts the remaining chunks
-                    // (same guard as the progressive-paint tail).
-                    let generation_at_write = feed_reset_generation.current();
-                    let generation_signal = feed_reset_generation;
-                    // Signals are Copy: hand the chunk task its own handle.
-                    let mut fs = feed_state;
-                    spawn(async move {
-                        while !remaining.is_empty() {
-                            crate::platform::timer::sleep_ms(0).await;
-                            if generation_signal.current() != generation_at_write {
-                                log::debug!("Chunked paint aborted: feed epoch changed");
-                                return;
-                            }
-                            let take = PROGRESSIVE_FIRST_PAINT_CARDS.min(remaining.len());
-                            let chunk: Vec<FeedItem> = remaining.drain(..take).collect();
-                            // Merge into whatever is live: realtime items may
-                            // have landed between the turns.
-                            let merged = match &*fs.peek() {
-                                DataState::Loaded(current) => {
-                                    feed_cache::merge_feed_items(current.to_vec(), chunk)
-                                }
-                                _ => chunk,
-                            };
-                            let count = merged.len();
-                            {
-                                let _span = crate::platform::perf::begin("feed_flush");
-                                fs.set(DataState::Loaded(std::rc::Rc::new(merged)));
-                            }
-                            probe_render_turn(count);
-                        }
-                    });
+                    // Chunked paint (see `paint_items_progressively`); the
+                    // metadata and count prefetches above already covered
+                    // the whole batch at once.
+                    paint_items_progressively(&mut feed_state, feed_reset_generation, unique_items, merge_onto_feed);
                 }
             };
             // Phase-1 union-page completion (also the per-relay fallback):
@@ -4055,65 +3235,16 @@ pub fn Home(list: String) -> Element {
         }
         // Chunked paint: a stale-cache reopen can buffer hundreds of items
         // in the banner, and one signal write = one synchronous render
-        // turn (the multi-second stall pattern documented on
-        // PROGRESSIVE_FIRST_PAINT_CARDS). Small batches render in one
-        // write; large ones paint the first chunk immediately and land the
-        // rest across task turns, each merging into whatever is live.
+        // turn. Small batches render in one write; large ones go through
+        // `paint_items_progressively`, which drops the oldest tail only
+        // here (the user is at the top by definition of accepting the
+        // pill), never during pagination.
         if landed_items.len() < PROGRESSIVE_MIN_BATCH {
             list.trim_oldest(crate::feeds::list::DEFAULT_FEED_CAP);
             set_loaded_with_probe(&mut feed_state, feed_reset_generation, list.into_items());
             return;
         }
-        let mut remaining = landed_items;
-        let first_take = PROGRESSIVE_FIRST_PAINT_CARDS.min(remaining.len());
-        let first_chunk: Vec<FeedItem> = remaining.drain(..first_take).collect();
-        let mut first_list = crate::feeds::list::FeedList::from_sorted_items(current);
-        first_list.insert_batch(first_chunk);
-        first_list.trim_oldest(crate::feeds::list::DEFAULT_FEED_CAP);
-        let first_count = first_list.len();
-        set_loaded_with_probe(
-            &mut feed_state,
-            feed_reset_generation,
-            first_list.into_items(),
-        );
-        probe_render_turn(first_count);
-        if remaining.is_empty() {
-            return;
-        }
-        // Epoch captured before the first write: a feed switch / refresh
-        // during the paint aborts the remaining chunks (same guard as the
-        // pagination chunked paint).
-        let generation_at_write = feed_reset_generation.current();
-        let generation_signal = feed_reset_generation;
-        let mut fs = feed_state;
-        spawn(async move {
-            while !remaining.is_empty() {
-                crate::platform::timer::sleep_ms(0).await;
-                if generation_signal.current() != generation_at_write {
-                    log::debug!("Accept-paint aborted: feed epoch changed");
-                    return;
-                }
-                let take = PROGRESSIVE_FIRST_PAINT_CARDS.min(remaining.len());
-                let chunk: Vec<FeedItem> = remaining.drain(..take).collect();
-                let merged = match &*fs.peek() {
-                    DataState::Loaded(current) => {
-                        let mut list = crate::feeds::list::FeedList::from_sorted_items(
-                            current.to_vec(),
-                        );
-                        list.insert_batch(chunk);
-                        list.trim_oldest(crate::feeds::list::DEFAULT_FEED_CAP);
-                        list.into_items()
-                    }
-                    _ => chunk,
-                };
-                let count = merged.len();
-                {
-                    let _span = crate::platform::perf::begin("feed_flush");
-                    fs.set(DataState::Loaded(Rc::new(merged)));
-                }
-                probe_render_turn(count);
-            }
-        });
+        paint_items_progressively(&mut feed_state, feed_reset_generation, landed_items, accept_into_feed);
     };
 
     let auth = auth_store::AUTH_STATE.read();
@@ -4655,6 +3786,35 @@ mod tests {
         assert!(!should_merge_paint(false, true, true), "account switch replaces");
         assert!(!should_merge_paint(false, false, false), "nothing rendered");
     }
+
+    /// The pagination bound only ever moves deeper: the settle pass
+    /// re-runs the phase under the same epoch, and its display-gap cursor
+    /// can sit above the floor pagination already reached.
+    #[test]
+    fn deepest_cursor_never_rewinds() {
+        let rendered = vec![post_at(5000, "a"), post_at(4900, "b")];
+        assert_eq!(deepest_cursor(None, &rendered), Some(4899));
+        // Deeper than what is rendered: kept.
+        assert_eq!(deepest_cursor(Some(4000), &rendered), Some(4000));
+        // Above the rendered floor: the floor wins.
+        assert_eq!(deepest_cursor(Some(6000), &rendered), Some(4899));
+        assert_eq!(deepest_cursor(Some(7), &[]), Some(7));
+        assert_eq!(deepest_cursor(None, &[]), None);
+    }
+
+    /// Only the feeds whose list the signer reads wait for it; the
+    /// broadcast timelines load without one.
+    #[test]
+    fn only_author_scoped_feeds_wait_for_the_signer() {
+        assert!(waits_for_signer(&FeedType::Following));
+        assert!(waits_for_signer(&FeedType::FollowingWithReplies));
+        assert!(!waits_for_signer(&FeedType::Global));
+        assert!(!waits_for_signer(&FeedType::RelayFeed {
+            url: "wss://r.example".to_string(),
+            name: "r".to_string(),
+        }));
+    }
+
 
     /// Accepted-but-unpersisted posts (the rendered set) survive the
     /// epoch paint: the union keeps everything, newest-first.

@@ -646,11 +646,6 @@ const KEPT_COUNTERS: &[(&str, &str, &str)] = &[
         "remembers the last MUTE_BLOCK_INVALIDATE value it saw",
     ),
     (
-        "routes/home/mod.rs",
-        "last_invalidate_token",
-        "remembers the last MUTE_BLOCK_INVALIDATE value it saw",
-    ),
-    (
         "routes/mod.rs",
         "android_back_nonce",
         "is the back-button nonce the platform publishes",
