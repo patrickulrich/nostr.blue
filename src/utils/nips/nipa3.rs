@@ -16,7 +16,6 @@
 //! target is kept — deduplication only removes exact duplicates.
 use crate::stores::nostr_client;
 use nostr_sdk::prelude::*;
-use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -334,20 +333,15 @@ pub async fn publish_payment_targets(targets: Vec<PayToTarget>) -> Result<String
     let prev = fetch_own_payment_targets_event().await;
     let builder = build_payto_event(&targets, prev.as_ref());
 
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign payment targets: {e}"))?;
-    let event_id = event.id.to_hex();
-
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other(
-            "payment_targets".to_string(),
+        "payment_targets".to_string(),
         ),
-        None,
-        HashMap::new(),
     )
-    .await;
+    .await
+    .map_err(|e| format!("Failed to sign payment targets: {e}"))?;
+    let event_id = event.id.to_hex();
 
     Ok(event_id)
 }

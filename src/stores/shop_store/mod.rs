@@ -659,15 +659,12 @@ pub async fn publish_product(data: ProductFormData) -> Result<String> {
     let tags = build_product_tags(&data, &d_tag);
     let content = data.description.clone();
     let event_builder = EventBuilder::new(Kind::Custom(KIND_PRODUCT), content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(event_builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        event_builder,
         crate::stores::publish_queue::types::QueueEventType::Shop,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     // Advertise nostr.blue as a marketplace handler (NIP-89) on first listing.
     spawn(async {
         let _ = publish_marketplace_handler_recs_if_needed().await;
@@ -732,15 +729,12 @@ pub async fn publish_review(
         ));
     }
     let event_builder = EventBuilder::new(Kind::Custom(KIND_REVIEW), content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(event_builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        event_builder,
         crate::stores::publish_queue::types::QueueEventType::Shop,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     Ok(d_tag)
 }
 
@@ -899,18 +893,12 @@ pub async fn publish_shipping_option(data: ShippingOptionFormData) -> Result<Str
             tags.push(Tag::custom("g", vec![g.clone()]));
         }
     }
-    let event = crate::stores::publish_queue::signing::sign_event_builder(
+    crate::stores::publish_queue::enqueue_builder(
         EventBuilder::new(Kind::Custom(KIND_SHIPPING), data.description.clone()).tags(tags),
+        crate::stores::publish_queue::types::QueueEventType::Shop,
     )
     .await
     .map_err(|e| format!("Failed to sign shipping option: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Shop,
-        None,
-        HashMap::new(),
-    )
-    .await;
     Ok(d_tag)
 }
 
@@ -990,15 +978,12 @@ pub async fn publish_collection(
         ));
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_COLLECTION), &data.description).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Shop,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     let _ = fetch_my_collections().await;
     Ok(d_tag)
 }
@@ -1024,15 +1009,12 @@ pub async fn delete_collection(d_tag: &str) -> Result<()> {
         use nostr::event::IntoEventBuilder;
         deletion_request.into_event_builder()
     };
-    let event = crate::stores::publish_queue::signing::sign_event_builder(delete_builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        delete_builder,
         crate::stores::publish_queue::types::QueueEventType::Shop,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     MY_COLLECTIONS.write().retain(|c| c.d_tag != d_tag);
     Ok(())
 }
@@ -1141,17 +1123,12 @@ pub async fn delete_product(product_naddr: &str, d_tag: &str) -> Result<()> {
         Tag::custom("a", vec![coordinate]),
         Tag::custom("k", vec![KIND_PRODUCT.to_string()]),
     ];
-    let event = crate::stores::publish_queue::signing::sign_event_builder(
+    crate::stores::publish_queue::enqueue_builder(
         EventBuilder::new(Kind::EventDeletion, "Product deleted").tags(tags),
+        crate::stores::publish_queue::types::QueueEventType::Shop,
     )
     .await
     .map_err(|e| format!("Failed to sign deletion event: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Shop,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
     MY_PRODUCTS.write().retain(|p| p.naddr != product_naddr);
     PRODUCTS_CACHE.write().pop(&product_naddr.to_string());
     Ok(())
@@ -1174,17 +1151,12 @@ pub async fn update_product(d_tag: &str, data: ProductFormData) -> Result<String
         return Err("Price must be greater than 0".to_string());
     }
     let tags = build_product_tags(&data, d_tag);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(
+    crate::stores::publish_queue::enqueue_builder(
         EventBuilder::new(Kind::Custom(KIND_PRODUCT), data.description.clone()).tags(tags),
+        crate::stores::publish_queue::types::QueueEventType::Shop,
     )
     .await
     .map_err(|e| format!("Failed to sign product event: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Shop,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
     Ok(d_tag.to_string())
 }
 
@@ -1272,18 +1244,11 @@ pub async fn publish_marketplace_handler_recs_if_needed() -> Result<()> {
             ],
         ),
     ];
-    let handler_event =
-        crate::stores::publish_queue::signing::sign_event_builder(
-            EventBuilder::new(Kind::Custom(31990), "").tags(handler_tags),
-        )
-        .await?;
-    crate::stores::publish_queue::enqueue(
-        handler_event,
+    crate::stores::publish_queue::enqueue_builder(
+        EventBuilder::new(Kind::Custom(31990), "").tags(handler_tags),
         crate::stores::publish_queue::types::QueueEventType::Shop,
-        None,
-        HashMap::new(),
     )
-    .await;
+    .await?;
     // Kind 31989: the recommendation pointing to our handler (replaceable, d = handled kind).
     let handler_coord = format!(
         "31990:{}:{}",
@@ -1294,18 +1259,11 @@ pub async fn publish_marketplace_handler_recs_if_needed() -> Result<()> {
         Tag::identifier(KIND_PRODUCT.to_string()),
         Tag::custom("a", vec![handler_coord]),
     ];
-    let rec_event =
-        crate::stores::publish_queue::signing::sign_event_builder(
-            EventBuilder::new(Kind::Custom(31989), "").tags(rec_tags),
-        )
-        .await?;
-    crate::stores::publish_queue::enqueue(
-        rec_event,
+    crate::stores::publish_queue::enqueue_builder(
+        EventBuilder::new(Kind::Custom(31989), "").tags(rec_tags),
         crate::stores::publish_queue::types::QueueEventType::Shop,
-        None,
-        HashMap::new(),
     )
-    .await;
+    .await?;
     HANDLER_RECS_PUBLISHED.store(true, AtomicOrdering::SeqCst);
     log::info!("Published NIP-89 marketplace handler recommendations");
     Ok(())

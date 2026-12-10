@@ -1,3 +1,4 @@
+use crate::utils::event::parse_dimensions;
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use dioxus_stores::Store;
@@ -188,17 +189,6 @@ fn parse_gif_event(event: &nostr::event::Event) -> Option<GifMetadata> {
         description,
         created_at: event.created_at,
     })
-}
-/// Parse dimensions string like "480x360" into (width, height)
-fn parse_dimensions(dim_str: &str) -> Option<(u64, u64)> {
-    let parts: Vec<&str> = dim_str.split('x').collect();
-    if parts.len() == 2 {
-        let width = parts[0].parse::<u64>().ok()?;
-        let height = parts[1].parse::<u64>().ok()?;
-        Some((width, height))
-    } else {
-        None
-    }
 }
 /// Load initial GIFs (from cache and network)
 pub async fn load_initial_gifs() {

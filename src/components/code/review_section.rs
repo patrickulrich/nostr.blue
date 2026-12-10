@@ -37,16 +37,13 @@ pub async fn publish_review_event(
         .tag(Tag::custom("state",
             [state.as_str()],
         ));
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("code_review".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 

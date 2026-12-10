@@ -20,6 +20,7 @@ mod publish;
 pub use fetch::*;
 pub use publish::*;
 
+use crate::utils::event::{first_tag_value};
 use crate::utils::format::truncate_pubkey;
 use dioxus::prelude::*;
 use lru::LruCache;
@@ -274,11 +275,11 @@ pub fn parse_community_event(event: &NostrEvent) -> Option<Community> {
         .find(|t| t.kind() == "d")
         .and_then(|t| t.content())
         .map(|s| s.to_string())?;
-    let name = extract_tag_value(&event.tags, "name");
-    let description = extract_tag_value(&event.tags, "description");
-    let image = extract_tag_value(&event.tags, "image");
-    let banner = extract_tag_value(&event.tags, "banner");
-    let rules = extract_tag_value(&event.tags, "rules");
+    let name = first_tag_value(&event.tags, "name");
+    let description = first_tag_value(&event.tags, "description");
+    let image = first_tag_value(&event.tags, "image");
+    let banner = first_tag_value(&event.tags, "banner");
+    let rules = first_tag_value(&event.tags, "rules");
     let moderators: Vec<String> = event
         .tags
         .iter()
@@ -508,19 +509,6 @@ pub fn newest_members_list_event(
 
 /// Helper to extract uppercase tags (A, K, P for NIP-22)
 fn extract_uppercase_tag(tags: &Tags, tag_name: &str) -> Option<String> {
-    tags.iter()
-        .find(|t| {
-            let slice = t.as_slice();
-            slice.first().map(|s| s.as_str()) == Some(tag_name)
-        })
-        .and_then(|t| {
-            let slice = t.as_slice();
-            slice.get(1).map(|s| s.to_string())
-        })
-}
-
-/// Helper to extract multi-letter tag values
-fn extract_tag_value(tags: &Tags, tag_name: &str) -> Option<String> {
     tags.iter()
         .find(|t| {
             let slice = t.as_slice();

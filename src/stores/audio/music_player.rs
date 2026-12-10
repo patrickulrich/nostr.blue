@@ -1,5 +1,6 @@
 #[cfg(feature = "mobile_platform")]
 use crate::platform::android_media::{self, AndroidPlaybackSnapshot};
+use crate::utils::event::build_naddr;
 use crate::platform::storage;
 use crate::routes::Route;
 use crate::services::podcast_index::{Episode as PodcastIndexEpisode, PodcastFeed};
@@ -235,7 +236,7 @@ impl MusicTrack {
                 format!("https://nostr.blue/music/track/{}", self.id)
             }
             TrackSource::Nostr { pubkey, d_tag, .. } => {
-                Self::build_naddr_url(KIND_MUSIC_TRACK, pubkey, d_tag)
+                build_naddr(KIND_MUSIC_TRACK, pubkey, d_tag)
                     .map(|n| format!("https://nostr.blue/music/track/{}", n))
                     .unwrap_or_else(|| format!("https://nostr.blue/music/track/{}", self.id))
             }
@@ -270,7 +271,7 @@ impl MusicTrack {
                 )
             }
             TrackSource::Radio { pubkey, d_tag, .. } => {
-                Self::build_naddr_url(KIND_RADIO_STATION, pubkey, d_tag)
+                build_naddr(KIND_RADIO_STATION, pubkey, d_tag)
                     .map(|n| format!("https://nostr.blue/radio/{}", n))
                     .unwrap_or_else(|| format!("https://nostr.blue/radio/{}", self.id))
             }
@@ -289,12 +290,6 @@ impl MusicTrack {
                 format!("https://nostr.blue/quran/{}", surah)
             }
         }
-    }
-    fn build_naddr_url(kind: u16, pubkey: &str, d_tag: &str) -> Option<String> {
-        let pk = nostr::key::PublicKey::from_hex(pubkey).ok()?;
-        let coord = Coordinate::new(Kind::Custom(kind), pk).identifier(d_tag);
-        use nostr::nips::nip19::ToBech32;
-        coord.to_bech32().ok()
     }
     fn resolve_image_url<'a>(
         episode: &'a PodcastIndexEpisode,

@@ -9,6 +9,7 @@
 //! in the live stream components at /videos/live.
 //!
 //! NIP-53 defines a standard for live activities on Nostr.
+use crate::utils::event::{tag_value, tag_values, tag_list, build_naddr};
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 /// A room is considered live if a presence event was seen within this window.
@@ -248,26 +249,26 @@ pub fn parse_meeting_space(event: &Event) -> Result<MeetingSpace, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let coordinate = format!("{}:{}:{}", KIND_MEETING_SPACE, pubkey, d_tag);
     let naddr = build_naddr(KIND_MEETING_SPACE, &pubkey, &d_tag).unwrap_or_default();
-    let room_name = get_tag_value(event, "title")
-        .or_else(|| get_tag_value(event, "room"))
+    let room_name = tag_value(event, "title")
+        .or_else(|| tag_value(event, "room"))
         .ok_or("Missing required 'title'/'room' tag")?;
-    let summary = get_tag_value(event, "summary");
-    let image = get_tag_value(event, "image");
-    let status = get_tag_value(event, "status")
+    let summary = tag_value(event, "summary");
+    let image = tag_value(event, "image");
+    let status = tag_value(event, "status")
         .and_then(|s| RoomStatus::from_str(&s))
         .unwrap_or_default();
-    let service_url = get_tag_value(event, "auth")
-        .or_else(|| get_tag_value(event, "service"))
+    let service_url = tag_value(event, "auth")
+        .or_else(|| tag_value(event, "service"))
         .ok_or("Missing required 'auth'/'service' tag")?;
-    let endpoint_url = get_tag_value(event, "streaming")
-        .or_else(|| get_tag_value(event, "endpoint"));
-    let recording = get_tag_value(event, "recording");
-    let starts = get_tag_value(event, "starts").and_then(|s| s.parse::<u64>().ok());
-    let hashtags = get_all_tag_values(event, "t");
-    let relays = get_relay_tag_values(event);
+    let endpoint_url = tag_value(event, "streaming")
+        .or_else(|| tag_value(event, "endpoint"));
+    let recording = tag_value(event, "recording");
+    let starts = tag_value(event, "starts").and_then(|s| s.parse::<u64>().ok());
+    let hashtags = tag_values(event, "t");
+    let relays = tag_list(event, "relays");
     let providers = parse_participants(event);
     Ok(MeetingSpace {
         d_tag,
@@ -299,28 +300,28 @@ pub fn parse_meeting_room_event(event: &Event) -> Result<MeetingRoomEvent, Strin
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let coordinate = format!("{}:{}:{}", KIND_MEETING_ROOM, pubkey, d_tag);
     let naddr = build_naddr(KIND_MEETING_ROOM, &pubkey, &d_tag).unwrap_or_default();
-    let title = get_tag_value(event, "title").ok_or("Missing required 'title' tag")?;
-    let summary = get_tag_value(event, "summary");
-    let image = get_tag_value(event, "image");
-    let starts = get_tag_value(event, "starts")
+    let title = tag_value(event, "title").ok_or("Missing required 'title' tag")?;
+    let summary = tag_value(event, "summary");
+    let image = tag_value(event, "image");
+    let starts = tag_value(event, "starts")
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or("Missing required 'starts' tag")?;
-    let ends = get_tag_value(event, "ends").and_then(|s| s.parse::<u64>().ok());
-    let status = get_tag_value(event, "status")
+    let ends = tag_value(event, "ends").and_then(|s| s.parse::<u64>().ok());
+    let status = tag_value(event, "status")
         .and_then(|s| LiveStatus::from_str(&s))
         .ok_or("Missing required 'status' tag")?;
-    let space_coordinate = get_coordinate_tags(event)
+    let space_coordinate = tag_values(event, "a")
         .into_iter()
         .find(|c| c.starts_with("30312:"));
     let current_participants =
-        get_tag_value(event, "current_participants").and_then(|s| s.parse::<u32>().ok());
+        tag_value(event, "current_participants").and_then(|s| s.parse::<u32>().ok());
     let total_participants =
-        get_tag_value(event, "total_participants").and_then(|s| s.parse::<u32>().ok());
+        tag_value(event, "total_participants").and_then(|s| s.parse::<u32>().ok());
     let participants = parse_participants(event);
-    let hashtags = get_all_tag_values(event, "t");
+    let hashtags = tag_values(event, "t");
     Ok(MeetingRoomEvent {
         d_tag,
         event_id: event.id.to_hex(),
@@ -351,20 +352,20 @@ pub fn parse_room_presence(event: &Event) -> Result<RoomPresence, String> {
             event.kind.as_u16()
         ));
     }
-    let room_coordinate = get_coordinate_tags(event)
+    let room_coordinate = tag_values(event, "a")
         .into_iter()
         .next()
         .ok_or("Missing required 'a' tag (room coordinate)")?;
-    let hand_raised = get_tag_value(event, "hand")
+    let hand_raised = tag_value(event, "hand")
         .map(|s| s == "1" || s.to_lowercase() == "true")
         .unwrap_or(false);
-    let muted = get_tag_value(event, "muted")
+    let muted = tag_value(event, "muted")
         .map(|s| s == "1" || s.to_lowercase() == "true")
         .unwrap_or(false);
-    let publishing = get_tag_value(event, "publishing")
+    let publishing = tag_value(event, "publishing")
         .map(|s| s == "1" || s.to_lowercase() == "true")
         .unwrap_or(false);
-    let onstage = get_tag_value(event, "onstage")
+    let onstage = tag_value(event, "onstage")
         .map(|s| s == "1" || s.to_lowercase() == "true")
         .unwrap_or(false);
     Ok(RoomPresence {
@@ -377,41 +378,6 @@ pub fn parse_room_presence(event: &Event) -> Result<RoomPresence, String> {
         publishing,
         onstage,
     })
-}
-/// Get a tag value by name (first parameter after tag name)
-fn get_tag_value(event: &Event, tag_name: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-}
-/// Get all values for tags with given name
-fn get_all_tag_values(event: &Event, tag_name: &str) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .filter_map(|t| t.as_slice().get(1).map(|s| s.to_string()))
-        .collect()
-}
-/// Get all coordinate (a-tag) values
-fn get_coordinate_tags(event: &Event) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some("a"))
-        .filter_map(|t| t.as_slice().get(1).map(|s| s.to_string()))
-        .collect()
-}
-/// Get relay URLs from relays tag: ["relays", url1, url2, ...]
-fn get_relay_tag_values(event: &Event) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("relays"))
-        .map(|t| t.as_slice().iter().skip(1).map(|s| s.to_string()).collect())
-        .unwrap_or_default()
 }
 /// Parse participants from p-tags: ["p", pubkey, relay_hint?, role?, proof?]
 fn parse_participants(event: &Event) -> Vec<LiveParticipant> {
@@ -442,13 +408,6 @@ fn parse_participants(event: &Event) -> Vec<LiveParticipant> {
             })
         })
         .collect()
-}
-/// Build naddr from kind, pubkey, and d-tag
-fn build_naddr(kind: u16, pubkey: &str, d_tag: &str) -> Option<String> {
-    let pk = PublicKey::from_hex(pubkey).ok()?;
-    let coordinate = Coordinate::new(Kind::Custom(kind), pk).identifier(d_tag);
-    let nip19 = Nip19Coordinate::new(coordinate, vec![]);
-    nip19.to_bech32().ok()
 }
 /// Unified type for display in events page (combines meeting types)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

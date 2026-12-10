@@ -27,18 +27,14 @@ pub async fn create_topic_metadata(
     let builder = EventBuilder::new(Kind::ApplicationSpecificData, content)
         .tag(Tag::identifier(&d_tag));
 
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign topic metadata: {}", e))?;
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Topic,
+    )
+    .await
+    .map_err(|e| format!("Failed to sign topic metadata: {}", e))?;
 
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Topic,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
 
     TOPIC_METADATA_CACHE.write().put(
         topic.to_string(),
@@ -159,18 +155,14 @@ pub async fn create_topic_post_with_media(
         ));
     }
 
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign topic post: {}", e))?;
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Topic,
+    )
+    .await
+    .map_err(|e| format!("Failed to sign topic post: {}", e))?;
 
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Topic,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
 
     log::info!("Topic post with media published in #{}: {}", topic, event_id);
     Ok(event_id)
@@ -212,18 +204,14 @@ pub async fn reply_to_topic_post_with_media(
         ));
     }
 
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign reply: {}", e))?;
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Topic,
+    )
+    .await
+    .map_err(|e| format!("Failed to sign reply: {}", e))?;
 
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Topic,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
 
     log::info!("Topic reply with media published: {}", event_id);
     Ok(event_id)
@@ -258,17 +246,14 @@ pub async fn vote_on_post(
 
     let builder = ReactionBuilder::new(target, reaction).into_event_builder();
 
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign vote: {}", e))?;
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Topic,
+    )
+    .await
+    .map_err(|e| format!("Failed to sign vote: {}", e))?;
 
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Topic,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
 
     let mut counts = get_cached_votes(&post.id).unwrap_or_default();
     if let Some(prev) = counts.user_vote {

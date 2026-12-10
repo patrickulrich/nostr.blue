@@ -9,12 +9,11 @@ use super::proofs::{cdk_proof_to_proof_data, register_proofs_in_event_map};
 use super::signals::{try_acquire_mint_lock, WALLET_TOKENS};
 pub use super::types::ReceiveOptions as ReceiveTokensOptions;
 use super::types::{
-    ExtendedCashuProof, ExtendedTokenEvent, ProofData, TokenData, WalletTokensStoreStoreExt,
+    ProofData, TokenData, WalletTokensStoreStoreExt,
 };
 use super::utils::{normalize_mint_url, sanitize_and_validate_token};
-use crate::stores::{auth_store, cashu_cdk_bridge};
+use crate::stores::cashu_cdk_bridge;
 use dioxus::prelude::*;
-use nostr::prelude::{Kind, PublicKey};
 /// P2PK lock info extracted from token preview
 #[derive(Clone, Debug, Default)]
 #[allow(dead_code)]
@@ -369,41 +368,8 @@ pub async fn receive_tokens_with_options(
         .await
         .map_err(|e| format!("Failed to get proofs: {}", e))?;
     let proof_data: Vec<ProofData> = new_proofs.iter().map(cdk_proof_to_proof_data).collect();
-    let extended_proofs: Vec<ExtendedCashuProof> = proof_data
-        .iter()
-        .map(|p| ExtendedCashuProof::from(p.clone()))
-        .collect();
-    let token_event_data = ExtendedTokenEvent {
-        mint: mint_url.clone(),
-        unit: "sat".to_string(),
-        proofs: extended_proofs,
-        del: vec![],
-    };
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let json_content = serde_json::to_string(&token_event_data)
-        .map_err(|e| format!("Failed to serialize token event: {}", e))?;
-    let encrypted = signer
-        .nip44_encrypt(&pubkey, &json_content)
-        .await
-        .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
-    let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted.clone());
-    let signed_event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign token event: {}", e))?;
-    let event_id = signed_event.id.to_hex();
-    let mut metadata = std::collections::HashMap::new();
-    metadata.insert("pending_token_id".to_string(), event_id.clone());
-    metadata.insert("mint_url".to_string(), mint_url.clone());
-    crate::stores::publish_queue::enqueue(
-        signed_event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        metadata,
-    ).await;
+    let event_id =
+        super::events::publish_token_event(&mint_url, "sat", &proof_data, vec![], None).await?;
     log::info!("Queued token event: {}", event_id);
     {
         let store = WALLET_TOKENS.read();

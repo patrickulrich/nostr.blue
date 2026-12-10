@@ -2,6 +2,7 @@
 //!
 //! Utilities for fetching metadata (title, image, description) from URLs and Nostr events
 //! for pin creation previews.
+use crate::utils::event::{first_tag, imeta_fields, imeta_tags};
 use crate::stores::nostr_client;
 use crate::utils::url_metadata::fetch_url_metadata;
 use nostr_sdk::prelude::*;
@@ -167,21 +168,11 @@ fn extract_addressable_metadata(event: &Event, kind: u16) -> PinPreviewMetadata 
         source_type,
     }
 }
-/// Extract image URL from imeta tags (NIP-92)
+/// The first image URL among the event's `imeta` tags (NIP-92).
 fn extract_imeta_image(event: &Event) -> Option<String> {
-    for tag in event.tags.iter() {
-        let tag_slice = tag.as_slice();
-        if tag_slice.first().map(|s| s.as_str()) == Some("imeta") {
-            for field in tag_slice.iter().skip(1) {
-                if let Some(url) = field.strip_prefix("url ") {
-                    if is_image_url(url) {
-                        return Some(url.to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
+    imeta_tags(event)
+        .flat_map(imeta_fields)
+        .find_map(|(key, url)| (key == "url" && is_image_url(url)).then(|| url.to_string()))
 }
 /// Extract first image URL from note content using regex
 fn extract_first_image_from_content(content: &str) -> Option<String> {
@@ -206,15 +197,12 @@ fn is_image_url(url: &str) -> bool {
         .iter()
         .any(|ext| lower.ends_with(ext) || lower.contains(&format!("{ext}?")))
 }
-/// Extract a tag value by name (first match)
+/// The first `name` tag's value, when it is not empty: an empty tag is no value.
 fn extract_tag_value(tags: &Tags, name: &str) -> Option<String> {
-    for tag in tags.iter() {
-        let vec = tag.as_slice();
-        if vec.first().map(|s| s.as_str()) == Some(name) {
-            return vec.get(1).map(|s| s.to_string()).filter(|s| !s.is_empty());
-        }
-    }
-    None
+    first_tag(tags, name)
+        .and_then(|tag| tag.content())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 #[cfg(test)]
 mod tests {

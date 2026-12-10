@@ -13,14 +13,13 @@ use cdk::nuts::{
 };
 use cdk::Amount;
 use dioxus::prelude::*;
-use nostr::prelude::{EventId, Kind, PublicKey};
+use nostr::prelude::{EventId, PublicKey};
 use std::str::FromStr;
 
 use crate::platform::http::http_client;
 /// Error message returned when a payment request is cancelled by the user.
 /// This is NOT an error condition - it indicates a clean shutdown.
 pub const PAYMENT_CANCELLED_MSG: &str = "Payment request cancelled";
-use super::events::enqueue_signed_cashu_event;
 use super::internal::create_ephemeral_wallet;
 use super::mint_mgmt::{get_mint_balance, get_mints};
 use super::proofs::{
@@ -31,26 +30,13 @@ use super::signals::{
     try_acquire_mint_lock, PAYMENT_REQUEST_PROGRESS, PENDING_PAYMENT_REQUESTS, WALLET_TOKENS,
 };
 use super::types::{
-    ExtendedCashuProof, ExtendedTokenEvent, NostrPaymentWaitInfo, PaymentRequestProgress,
+    NostrPaymentWaitInfo, PaymentRequestProgress,
     ProofData, TokenData, WalletTokensStoreStoreExt,
 };
 use super::utils::{mint_matches, normalize_mint_url};
-use crate::stores::signer::SignerType;
-use crate::stores::auth_store;
 use crate::utils::format::safe_slice;
 use crate::utils::shorten_url;
 
-async fn sign_cashu_event_builder(
-    signer: &SignerType,
-    builder: nostr::event::EventBuilder,
-) -> Result<nostr::event::Event, String> {
-    use nostr::event::FinalizeUnsignedEvent;
-    let builder = crate::utils::nips::nip89::tag_event_builder(builder);
-    let blue_signer = signer.as_nostr_signer();
-    let pubkey = blue_signer.get_public_key().await?;
-    let unsigned = builder.finalize_unsigned(pubkey);
-    blue_signer.sign_event(unsigned).await
-}
 /// Create a payment request (NUT-18)
 ///
 /// Returns the request string (creqA...) and optionally NostrPaymentWaitInfo
@@ -396,49 +382,26 @@ pub async fn pay_payment_request(
     }
     super::proofs::move_proofs_to_spent(&token_proof_secrets);
     let _token_proofs: Vec<ProofData> = proofs.iter().map(cdk_proof_to_proof_data).collect();
-    let signer = crate::stores::signer::get_signer().ok_or("No signer available")?;
-    let nostr_signer = signer.as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    super::events::wallet_signer().await?;
     let mut new_event_id: Option<String> = None;
     if !keep_proofs.is_empty() {
         let proof_data: Vec<ProofData> = keep_proofs.iter().map(cdk_proof_to_proof_data).collect();
-        let extended_proofs: Vec<ExtendedCashuProof> = proof_data
-            .iter()
-            .map(|p| ExtendedCashuProof::from(p.clone()))
-            .collect();
-        let token_event_data = ExtendedTokenEvent {
-            mint: mint_url.clone(),
-            unit: "sat".to_string(),
-            proofs: extended_proofs,
-            del: event_ids_to_delete.clone(),
-        };
-        let json_content = serde_json::to_string(&token_event_data)
-            .map_err(|e| format!("Failed to serialize token event: {}", e))?;
-        let encrypted = nostr_signer
-            .nip44_encrypt(&pubkey, &json_content)
-            .await
-            .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
-        let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
-        let event = sign_cashu_event_builder(&signer, builder).await?;
-        let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
         new_event_id = Some(
-            enqueue_signed_cashu_event(event, Some(pending_id), Some(mint_url.clone())).await,
+            super::events::publish_token_event(
+                &mint_url,
+                "sat",
+                &proof_data,
+                event_ids_to_delete.clone(),
+                None,
+            )
+            .await?,
         );
     } else if !event_ids_to_delete.is_empty() {
-        use nostr::nips::nip09::EventDeletionRequest;
-        let mut deletion_request = EventDeletionRequest::new();
-        for event_id_str in &event_ids_to_delete {
-            if let Ok(event_id) = EventId::parse(event_id_str) {
-                deletion_request = deletion_request.id(event_id);
-            }
-        }
-        let event = {
-            use nostr::event::IntoEventBuilder;
-            let builder = deletion_request.into_event_builder();
-            sign_cashu_event_builder(&signer, builder).await?
-        };
-        enqueue_signed_cashu_event(event, None, None).await;
+        let deleted: Vec<EventId> = event_ids_to_delete
+            .iter()
+            .filter_map(|id| EventId::parse(id).ok())
+            .collect();
+        super::events::publish_deletion_request(&deleted, "").await?;
     }
     {
         let store = WALLET_TOKENS.read();
@@ -608,32 +571,9 @@ async fn receive_payment_proofs(mint_url: &str, proofs: Vec<ProofData>) -> Resul
         .await
         .map_err(|e| format!("Failed to swap proofs: {}", e))?;
     let final_proofs = swapped.ok_or("Swap validation failed - proofs rejected by mint")?;
-    let signer = crate::stores::signer::get_signer().ok_or("No signer available")?;
-    let nostr_signer = signer.as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let proof_data: Vec<ProofData> = final_proofs.iter().map(cdk_proof_to_proof_data).collect();
-    let extended_proofs: Vec<ExtendedCashuProof> = proof_data
-        .iter()
-        .map(|p| ExtendedCashuProof::from(p.clone()))
-        .collect();
-    let token_event_data = ExtendedTokenEvent {
-        mint: mint_url.to_string(),
-        unit: "sat".to_string(),
-        proofs: extended_proofs,
-        del: vec![],
-    };
-    let json_content = serde_json::to_string(&token_event_data)
-        .map_err(|e| format!("Failed to serialize token event: {}", e))?;
-    let encrypted = nostr_signer
-        .nip44_encrypt(&pubkey, &json_content)
-        .await
-        .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
-    let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
-    let event = sign_cashu_event_builder(&signer, builder).await?;
-    let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
     let new_event_id =
-        enqueue_signed_cashu_event(event, Some(pending_id), Some(mint_url.to_string())).await;
+        super::events::publish_token_event(&mint_url, "sat", &proof_data, vec![], None).await?;
     {
         let store = WALLET_TOKENS.read();
         let mut data = store.data();

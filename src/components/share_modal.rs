@@ -7,6 +7,7 @@
 //! is composed on a second page, with the link, the thing's own Nostr
 //! reference, its media and its passage one button away.
 
+use crate::utils::event::{first_tag_value, imeta_fields, imeta_tags};
 use crate::components::icons::{
     ArrowLeftIcon, BarChartIcon, BookOpenIcon, CameraIcon, FileVideoIcon, HashIcon, Link2Icon,
     MessageCircleIcon, MusicIcon, QuranIcon, RssIcon, SendIcon, ShareIcon,
@@ -151,25 +152,11 @@ impl ShareTarget {
     /// read off the event; `web_url` is its page, for the routes that build
     /// it themselves.
     pub fn event(event: &NostrEvent, web_url: Option<String>) -> Self {
-        let tag_value = |name: &str| {
-            event
-                .tags
-                .iter()
-                .find(|tag| tag.as_slice().first().map(|s| s.as_str()) == Some(name))
-                .and_then(|tag| tag.as_slice().get(1).map(|s| s.to_string()))
-        };
+        let tag_value = |name: &str| first_tag_value(&event.tags, name);
         // The address in the first `imeta`: `url <address>` within it.
-        let media_url = event
-            .tags
-            .iter()
-            .filter(|tag| tag.as_slice().first().map(|s| s.as_str()) == Some("imeta"))
-            .filter_map(|tag| {
-                tag.as_slice()
-                    .iter()
-                    .skip(1)
-                    .find_map(|part| part.as_str().strip_prefix("url ").map(str::to_string))
-            })
-            .next();
+        let media_url = imeta_tags(event)
+            .flat_map(imeta_fields)
+            .find_map(|(key, url)| (key == "url").then(|| url.to_string()));
         let reference = if event.kind.is_addressable() {
             event
                 .coordinate()

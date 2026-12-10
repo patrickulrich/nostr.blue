@@ -13,6 +13,7 @@
 //! - citation::quote::nevent... - Block quotes
 //! - citation::prompt-end::nevent... - AI citation endnote
 //! - citation::prompt-inline::nevent... - AI citation inline
+use crate::utils::event::{first_tag, tag_value};
 use nostr_sdk::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -702,13 +703,13 @@ pub fn parse_internal_citation(event: &Event) -> Result<InternalCitation, String
         ));
     }
     let base = parse_citation_base(event)?;
-    let coordinate = get_tag_value(event, "c").ok_or("Missing required 'c' tag (coordinate)")?;
+    let coordinate = tag_value(event, "c").ok_or("Missing required 'c' tag (coordinate)")?;
     Ok(InternalCitation {
         base,
         coordinate,
-        published_on: get_tag_value(event, "published_on"),
-        location: get_tag_value(event, "location"),
-        geohash: get_tag_value(event, "g"),
+        published_on: tag_value(event, "published_on"),
+        location: tag_value(event, "location"),
+        geohash: tag_value(event, "g"),
     })
 }
 /// Parse an external web citation from a Kind 31 event
@@ -721,16 +722,16 @@ pub fn parse_external_web_citation(event: &Event) -> Result<ExternalWebCitation,
         ));
     }
     let base = parse_citation_base(event)?;
-    let url = get_tag_value(event, "u").ok_or("Missing required 'u' tag (URL)")?;
+    let url = tag_value(event, "u").ok_or("Missing required 'u' tag (URL)")?;
     Ok(ExternalWebCitation {
         base,
         url,
-        published_on: get_tag_value(event, "published_on"),
-        published_by: get_tag_value(event, "published_by"),
-        version: get_tag_value(event, "version"),
-        open_timestamp: get_tag_value(event, "open_timestamp"),
-        location: get_tag_value(event, "location"),
-        geohash: get_tag_value(event, "g"),
+        published_on: tag_value(event, "published_on"),
+        published_by: tag_value(event, "published_by"),
+        version: tag_value(event, "version"),
+        open_timestamp: tag_value(event, "open_timestamp"),
+        location: tag_value(event, "location"),
+        geohash: tag_value(event, "g"),
     })
 }
 /// Parse a hardcopy citation from a Kind 32 event
@@ -746,16 +747,16 @@ pub fn parse_hardcopy_citation(event: &Event) -> Result<HardcopyCitation, String
     let published_in = get_tag_with_optional_second(event, "published_in");
     Ok(HardcopyCitation {
         base,
-        page_range: get_tag_value(event, "page_range"),
-        chapter_title: get_tag_value(event, "chapter_title"),
-        editor: get_tag_value(event, "editor"),
-        published_on: get_tag_value(event, "published_on"),
-        published_by: get_tag_value(event, "published_by"),
+        page_range: tag_value(event, "page_range"),
+        chapter_title: tag_value(event, "chapter_title"),
+        editor: tag_value(event, "editor"),
+        published_on: tag_value(event, "published_on"),
+        published_by: tag_value(event, "published_by"),
         published_in,
-        doi: get_tag_value(event, "doi"),
-        version: get_tag_value(event, "version"),
-        location: get_tag_value(event, "location"),
-        geohash: get_tag_value(event, "g"),
+        doi: tag_value(event, "doi"),
+        version: tag_value(event, "version"),
+        location: tag_value(event, "location"),
+        geohash: tag_value(event, "g"),
     })
 }
 /// Parse a prompt citation from a Kind 33 event
@@ -768,12 +769,12 @@ pub fn parse_prompt_citation(event: &Event) -> Result<PromptCitation, String> {
         ));
     }
     let base = parse_citation_base(event)?;
-    let llm = get_tag_value(event, "llm").ok_or("Missing required 'llm' tag")?;
+    let llm = tag_value(event, "llm").ok_or("Missing required 'llm' tag")?;
     Ok(PromptCitation {
         base,
         llm,
-        version: get_tag_value(event, "version"),
-        url: get_tag_value(event, "u"),
+        version: tag_value(event, "version"),
+        url: tag_value(event, "u"),
     })
 }
 /// Parse any citation from an event
@@ -791,16 +792,16 @@ pub fn parse_citation(event: &Event) -> Result<Citation, String> {
 /// Parse base citation data from any citation event
 fn parse_citation_base(event: &Event) -> Result<CitationBase, String> {
     let pubkey = event.pubkey.to_hex();
-    let title = get_tag_value(event, "title").ok_or("Missing required 'title' tag")?;
-    let author = get_tag_value(event, "author").ok_or("Missing required 'author' tag")?;
+    let title = tag_value(event, "title").ok_or("Missing required 'title' tag")?;
+    let author = tag_value(event, "author").ok_or("Missing required 'author' tag")?;
     Ok(CitationBase {
         event_id: event.id.to_hex(),
         pubkey,
         title,
         author,
         content: event.content.clone(),
-        accessed_on: get_tag_value(event, "accessed_on"),
-        summary: get_tag_value(event, "summary"),
+        accessed_on: tag_value(event, "accessed_on"),
+        summary: tag_value(event, "summary"),
         created_at: event.created_at.as_secs(),
     })
 }
@@ -831,26 +832,10 @@ pub fn citation_type_filter(citation_type: CitationType, limit: usize) -> Filter
         .kind(Kind::Custom(citation_type.kind()))
         .limit(limit)
 }
-/// Get first value of a tag by name
-fn get_tag_value(event: &Event, tag_name: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-}
 /// Get tag with optional second value (e.g., published_in: journal, volume)
 fn get_tag_with_optional_second(event: &Event, tag_name: &str) -> Option<(String, Option<String>)> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| {
-            let slice = t.as_slice();
-            slice
-                .get(1)
-                .map(|first| (first.to_string(), slice.get(2).map(|s| s.to_string())))
-        })
+    let slice = first_tag(&event.tags, tag_name)?.as_slice();
+    Some((slice[1].clone(), slice.get(2).cloned()))
 }
 #[cfg(test)]
 mod tests {

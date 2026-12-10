@@ -713,16 +713,13 @@ pub async fn delete_recipe(recipe: &CachedRecipe) -> StdResult<String, String> {
         .identifier(recipe.metadata.identifier.as_deref().unwrap_or(""));
     let deletion_request = EventDeletionRequest::new().coordinate(coord);
     let builder = deletion_request.into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("recipe".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     RECIPES_CACHE.write().pop(&recipe.a_tag);
     Ok(event_id)
 }
@@ -743,16 +740,13 @@ pub async fn comment_on_recipe(recipe: &CachedRecipe, content: &str) -> StdResul
         Tag::public_key(recipe.event.pubkey),
     ];
     let builder = EventBuilder::new(Kind::TextNote, content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("recipe".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 /// Recipe bookmark list kind (NIP-51): a curation set holding `a` tags

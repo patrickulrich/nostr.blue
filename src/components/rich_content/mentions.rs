@@ -6,7 +6,8 @@ use crate::components::{
 use crate::routes::Route;
 use crate::stores::calendar_store::UnifiedEvent;
 use crate::stores::nostr_client;
-use crate::stores::nostr_music::{build_naddr_for, parse_playlist_event, parse_track_event};
+use crate::stores::nostr_music::{parse_playlist_event, parse_track_event};
+use crate::utils::event::build_naddr;
 use crate::stores::pin_boards_store::parse_pinboard_event;
 use crate::stores::profiles;
 use crate::stores::publication_store::parse_publication_index;
@@ -309,7 +310,7 @@ fn naddr_for_link(event: &Event) -> String {
         .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("d"))
         .and_then(|t| t.as_slice().get(1).cloned())
         .unwrap_or_default();
-    build_naddr_for(event.kind.as_u16(), &pk, &d)
+    build_naddr(event.kind.as_u16(), &pk, &d)
         .unwrap_or_else(|| event.id.to_hex())
 }
 

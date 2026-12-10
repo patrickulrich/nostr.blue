@@ -509,15 +509,12 @@ async fn create_new_curation_list(name: String, event_id: String) -> Result<(), 
         Tag::event(target_event_id),
     ];
     let builder = EventBuilder::new(Kind::from(30004), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("list".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     Ok(())
 }
 #[cfg(feature = "native")]
@@ -554,15 +551,12 @@ async fn add_to_existing_list(list_event_id: String, event_id: String) -> Result
     }
     tags.push(Tag::event(target_event_id));
     let builder = EventBuilder::new(Kind::from(30004), existing_content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("list".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     Ok(())
 }
 

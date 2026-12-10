@@ -284,15 +284,12 @@ pub async fn save_settings(settings: &AppSettings) -> Result<(), String> {
         .map_err(|e| format!("Failed to serialize settings: {}", e))?;
     let builder =
         EventBuilder::new(Kind::from(APP_DATA_KIND), content).tag(Tag::identifier(SETTINGS_D_TAG));
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("settings".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     cache_settings(&settings_to_save);
     // Write the signal FIRST, then enqueue the unified-blob sidecar
     // (Phase 2 write migration): `UserPrefsBlob::snapshot` reads `SETTINGS`, so

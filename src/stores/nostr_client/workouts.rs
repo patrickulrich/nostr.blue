@@ -23,18 +23,13 @@ pub async fn publish_workout_tracked(draft: WorkoutDraft) -> Result<PublishResul
     );
     let workout_id = uuid::Uuid::new_v4().to_string();
     let builder = nip101e::build_workout_event(&draft, workout_id);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign workout: {}", e))?;
-    let event_id = event.id.to_hex();
-    let queue_id = crate::stores::publish_queue::enqueue(
-        event,
+    let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Workout,
-        // None = the user's WRITE-flagged relay pool, matching shop/sidebar.
-        None,
-        std::collections::HashMap::new(),
     )
-    .await;
+    .await
+    .map_err(|e| format!("Failed to sign workout: {}", e))?;
+    let event_id = event.id.to_hex();
     log::info!("Workout enqueued: {} (queue: {})", event_id, queue_id);
     Ok(PublishResult::queued(queue_id, event_id))
 }

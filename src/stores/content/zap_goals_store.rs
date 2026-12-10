@@ -617,16 +617,13 @@ pub async fn publish_zap_goal_tracked(
         ));
     }
 
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {e}"))?;
-    let event_id = event.id.to_hex();
-    let queue_id = crate::stores::publish_queue::enqueue(
-        event,
+    let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("zap_goal".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {e}"))?;
+    let event_id = event.id.to_hex();
     Ok(PublishResult::queued(queue_id, event_id))
 }
 

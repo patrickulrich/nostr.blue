@@ -6,6 +6,7 @@
 //! cached keyed by sha256 so the cache survives server flips, with a short
 //! negative cache so dead URIs stay cheap (the resolver pattern).
 
+use crate::utils::event::{imeta_fields, imeta_tags};
 use std::collections::HashMap;
 
 use dioxus::prelude::*;
@@ -290,16 +291,9 @@ pub fn sanitize_server_text(raw: &str) -> String {
 /// fields, `blossom:` URIs, and any 64-hex path segment in a content URL.
 pub fn extract_blob_hashes(event: &nostr::event::Event) -> Vec<String> {
     let mut hashes = Vec::new();
-    for tag in event.tags.iter() {
-        let values = tag.as_slice();
-        if values.first().map(String::as_str) == Some("imeta") {
-            for field in values.iter().skip(1) {
-                if let Some(url) = field.strip_prefix("url ") {
-                    if let Some(hash) = bud03::extract_sha256(url) {
-                        hashes.push(hash.to_string());
-                    }
-                }
-            }
+    for (_, url) in imeta_tags(event).flat_map(imeta_fields).filter(|(key, _)| *key == "url") {
+        if let Some(hash) = bud03::extract_sha256(url) {
+            hashes.push(hash.to_string());
         }
     }
     for token in crate::utils::content_parser::parse_content(&event.content, &event.tags) {

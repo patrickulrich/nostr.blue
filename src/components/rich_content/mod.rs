@@ -6,6 +6,7 @@ mod nostr_blue_renderers;
 
 pub use blossom_renderer::BlossomUriRenderer;
 
+use crate::utils::event::{imeta_fields, parse_dimensions};
 use crate::components::media::ImageGrid;
 use embeds::{
     AppleMusicRenderer, BitcoinAddressRenderer, BitcoinTxRenderer, DoiRenderer, GeohashRenderer,
@@ -49,35 +50,25 @@ pub fn RichContent(
     let tokens = use_memo(use_reactive!(|content, tags| parse_content(&content, &tags)));
     let emoji_map = use_memo(use_reactive!(|tags| custom_emoji_map(&tags)));
     let video_dims = use_memo(use_reactive!(|tags| {
-        let mut map = HashMap::new();
-        for tag in &tags {
-            let tag_vec = tag.clone().to_vec();
-            if tag_vec.first().map(|s| s.as_str()) == Some("imeta") {
+        tags.iter()
+            .filter(|tag| tag.kind() == "imeta")
+            .filter_map(|tag| {
                 let mut url = None;
                 let mut dim = None;
-                for field in tag_vec.iter().skip(1) {
-                    if let Some((key, value)) = field.split_once(' ') {
-                        match key {
-                            "url" => url = Some(value.to_string()),
-                            "dim" => {
-                                if let Some((w, h)) = value.split_once('x') {
-                                    if let (Ok(width), Ok(height)) =
-                                        (w.parse::<u32>(), h.parse::<u32>())
-                                    {
-                                        dim = Some((width, height));
-                                    }
-                                }
-                            }
-                            _ => {}
+                for (key, value) in imeta_fields(tag) {
+                    match key {
+                        "url" => url = Some(value.to_string()),
+                        "dim" => {
+                            dim = parse_dimensions(value).and_then(|(w, h)| {
+                                u32::try_from(w).ok().zip(u32::try_from(h).ok())
+                            })
                         }
+                        _ => {}
                     }
                 }
-                if let (Some(url), Some(dim)) = (url, dim) {
-                    map.insert(url, dim);
-                }
-            }
-        }
-        map
+                url.zip(dim)
+            })
+            .collect::<HashMap<String, (u32, u32)>>()
     }));
     let mut is_expanded = use_signal(|| false);
     let tokens_val = tokens();

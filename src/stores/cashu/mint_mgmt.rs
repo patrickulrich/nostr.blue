@@ -11,18 +11,18 @@ use super::signals::{
     WALLET_TOKENS,
 };
 use super::types::{
-    ConsolidationResult, CounterBackup, DiscoveredMint, ExtendedCashuProof, ExtendedTokenEvent,
+    ConsolidationResult, CounterBackup, DiscoveredMint,
     InFlightSendRequest, MintInfoDisplay, MintRecommendation, OperationType, ProofData, TokenData,
     WalletTokensStoreStoreExt,
 };
 use crate::platform::timestamp::now_secs;
 use super::utils::{mint_matches, normalize_mint_url};
-use crate::stores::{auth_store, nostr_client};
+use crate::stores::nostr_client;
 use crate::utils::format::safe_slice;
 use dioxus::prelude::*;
 #[cfg(feature = "native")]
 use dioxus_core::spawn_forever;
-use nostr::prelude::{Event, Filter, Kind, PublicKey};
+use nostr::prelude::{Event, Filter, Kind};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -43,8 +43,8 @@ fn wallet_snapshot_publish_lock() -> &'static tokio::sync::Mutex<()> {
 async fn publish_wallet_snapshot(privkey: &str, mints: &[String]) -> Result<Event, String> {
     let signer = crate::stores::signer::get_signer().ok_or("No signer available")?;
     let nostr_signer = signer.as_nostr_signer();
-    // Derive the pubkey from the ACTIVE signer (sibling:
-    // `payment_request::sign_cashu_event_builder`). A stale cached pubkey
+    // Derive the pubkey from the ACTIVE signer (same rule as
+    // `events::wallet_signer`). A stale cached pubkey
     // that diverges from the signer would NIP-44-encrypt the wallet
     // snapshot to the wrong key and fail signature verification.
     let pubkey = nostr_signer
@@ -1169,49 +1169,22 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
             persistence_failures.len()
         );
     }
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    super::events::wallet_signer().await?;
     let _client = nostr_client::NOSTR_CLIENT
         .read()
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
     let proof_data: Vec<ProofData> = new_proofs.iter().map(cdk_proof_to_proof_data).collect();
-    let extended_proofs: Vec<ExtendedCashuProof> = proof_data
-        .iter()
-        .map(|p| ExtendedCashuProof::from(p.clone()))
-        .collect();
-    let token_event_data = ExtendedTokenEvent {
-        mint: mint_url.clone(),
-        unit: unit_str.clone(),
-        proofs: extended_proofs,
-        del: event_ids_to_delete.clone(),
-    };
-    let json_content = serde_json::to_string(&token_event_data)
-        .map_err(|e| format!("Failed to serialize token event: {}", e))?;
-    let encrypted = signer
-        .nip44_encrypt(&pubkey, &json_content)
-        .await
-        .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
-    let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
-    let signed_event = crate::stores::publish_queue::signing::sign_event_builder(builder.clone())
-        .await
-        .map_err(|e| format!("Failed to sign token event: {}", e))?;
-    let pre_signed_event_id = signed_event.id.to_hex();
-    let mut metadata = std::collections::HashMap::new();
-    metadata.insert("pending_token_id".to_string(), pre_signed_event_id.clone());
-    metadata.insert("mint_url".to_string(), mint_url.clone());
-    crate::stores::publish_queue::enqueue(
-        signed_event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
+    let new_event_id = super::events::publish_token_event(
+        &mint_url,
+        &unit_str,
+        &proof_data,
+        event_ids_to_delete.clone(),
         None,
-        metadata,
-    ).await;
-    log::info!("Queued consolidation token event: {}", pre_signed_event_id);
-    let new_event_id = pre_signed_event_id;
+    )
+    .await?;
+    log::info!("Queued consolidation token event: {}", new_event_id);
     if let Some(ref emergency_id) = emergency_event_id {
         let replacement_token = TokenData {
             event_id: new_event_id.clone(),
@@ -1251,43 +1224,12 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
             super::proofs::rebuild_proof_event_map();
         }
     }
-    use nostr::nips::nip09::EventDeletionRequest;
-    let mut deletion_request = EventDeletionRequest::new();
-    for event_id_str in &event_ids_to_delete {
-        if let Ok(event_id) = nostr::event::EventId::from_hex(event_id_str) {
-            deletion_request = deletion_request.id(event_id);
-        }
-    }
-    if !deletion_request.ids.is_empty() {
-        let delete_builder = {
-            use nostr::event::IntoEventBuilder;
-            deletion_request.into_event_builder()
-        };
-        match crate::stores::publish_queue::signing::sign_event_builder(delete_builder.clone()).await {
-            Ok(signed_event) => {
-                crate::stores::publish_queue::enqueue(
-                    signed_event,
-                    crate::stores::publish_queue::types::QueueEventType::Cashu,
-                    None,
-                    std::collections::HashMap::new(),
-    ).await;
-            }
-            Err(e) => {
-                log::warn!("Failed to sign consolidation deletion event: {}", e);
-                if let Err(queue_err) = super::events::enqueue_cashu_event(
-                    delete_builder,
-                    None,
-                    None,
-                )
-                .await
-                {
-                    log::error!(
-                        "Failed to queue deletion event for retry after consolidation: {}",
-                        queue_err
-                    );
-                }
-            }
-        }
+    let deleted: Vec<nostr::event::EventId> = event_ids_to_delete
+        .iter()
+        .filter_map(|id| nostr::event::EventId::from_hex(id).ok())
+        .collect();
+    if let Err(e) = super::events::publish_deletion_request(&deleted, "").await {
+        log::error!("Failed to queue deletion event after consolidation: {}", e);
     }
     super::signals::update_wallet_balances();
     if let Err(e) = crate::stores::cashu_cdk_bridge::sync_wallet_state().await {

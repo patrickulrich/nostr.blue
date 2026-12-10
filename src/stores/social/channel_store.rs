@@ -355,15 +355,12 @@ pub async fn send_channel_message(
             public_key: None,
         }))
         .tags(build_custom_emoji_tags(content));
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event.clone(),
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Channel,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     Ok(event)
 }
 
@@ -382,14 +379,11 @@ pub async fn create_channel(
             .picture(Url::parse(picture).map_err(|e| format!("Invalid picture URL: {}", e))?);
     }
     let builder = EventBuilder::new(Kind::ChannelCreation, metadata.as_json());
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event.clone(),
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Channel,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     Ok(event)
 }

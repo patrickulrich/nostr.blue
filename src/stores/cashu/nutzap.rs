@@ -20,7 +20,7 @@ use super::nutzap_signals::*;
 use super::proofs::cdk_proof_to_proof_data;
 use super::signals::{try_acquire_mint_lock, WALLET_STATE, WALLET_TOKENS};
 use super::types::{
-    ExtendedCashuProof, ExtendedTokenEvent, ProofData, TokenData, WalletTokensStoreStoreExt,
+    ProofData, TokenData, WalletTokensStoreStoreExt,
 };
 use super::utils::{mint_matches, normalize_mint_url};
 use crate::stores::notification_dispatcher::DispatcherHandle;
@@ -152,16 +152,13 @@ pub async fn publish_nutzap_info(
         [p2pk_pubkey.as_str()],
     ));
     let builder = nostr::event::EventBuilder::new(Kind::from(10019), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign nutzap info: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign nutzap info: {}", e))?;
+    let event_id = event.id.to_hex();
     log::info!("Queued nutzap info event: {}", event_id);
     let info = NutzapInfo {
         pubkey: pubkey_str.clone(),
@@ -1140,55 +1137,30 @@ async fn publish_change_token_event(
     proofs: &[cdk::nuts::Proof],
     event_ids_to_delete: &[String],
 ) -> Result<String, String> {
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let proof_data: Vec<ProofData> = proofs.iter().map(cdk_proof_to_proof_data).collect();
-    let extended_proofs: Vec<ExtendedCashuProof> = proof_data
-        .iter()
-        .map(|p| ExtendedCashuProof::from(p.clone()))
-        .collect();
-    let token_event_data = ExtendedTokenEvent {
-        mint: mint_url.to_string(),
-        unit: unit.to_string(),
-        proofs: extended_proofs,
-        del: event_ids_to_delete.to_vec(),
-    };
-    let json_content = serde_json::to_string(&token_event_data)
-        .map_err(|e| format!("Failed to serialize: {}", e))?;
-    let encrypted = signer
-        .nip44_encrypt(&pubkey, &json_content)
-        .await
-        .map_err(|e| format!("Failed to encrypt: {}", e))?;
-    let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted.clone());
+    // Without a signer there is nothing to publish with; a signing that
+    // fails (a dismissed prompt) leaves a pending id, so the proofs stay
+    // tracked locally.
+    let builder = super::events::token_event_builder(
+        mint_url,
+        unit,
+        &proof_data,
+        event_ids_to_delete.to_vec(),
+    )
+    .await?;
     match crate::stores::publish_queue::signing::sign_event_builder(builder).await {
-        Ok(signed_event) => {
-            let event_id = signed_event.id.to_hex();
-            let mut metadata = std::collections::HashMap::new();
-            metadata.insert("pending_token_id".to_string(), event_id.clone());
-            metadata.insert("mint_url".to_string(), mint_url.to_string());
-            crate::stores::publish_queue::enqueue(
-                signed_event,
-                crate::stores::publish_queue::types::QueueEventType::Cashu,
-                None,
-                metadata,
-            ).await;
-            Ok(event_id)
+        Ok(event) => {
+            let pending = event.id.to_hex();
+            Ok(super::events::enqueue_signed_cashu_event(
+                event,
+                Some(pending),
+                Some(mint_url.to_string()),
+            )
+            .await)
         }
         Err(e) => {
             let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-            log::warn!("Failed to sign change token event, queuing unsigned: {}", e);
-            if let Err(queue_err) = super::events::enqueue_cashu_event(
-                nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted),
-                Some(pending_id.clone()),
-                Some(mint_url.to_string()),
-            )
-            .await
-            {
-                log::error!("Cannot queue token event: {}", queue_err);
-            }
+            log::warn!("Failed to sign change token event: {}", e);
             Ok(pending_id)
         }
     }

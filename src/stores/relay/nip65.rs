@@ -408,16 +408,13 @@ pub async fn publish_relay_list(
         })
         .collect();
     let builder = EventBuilder::new(Kind::RelayList, "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event.clone(),
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::RelayList,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     // Advertise the kind 10002 to indexer relays (NIP-65: spread to well-known
     // public indexers). Indexers are DISCOVERY-only and can't be reached via
     // the publish queue (which targets WRITE-flagged relays), so use the
@@ -440,16 +437,13 @@ pub async fn publish_dm_relay_list(
         .map(|url| Tag::custom("relay", vec![url]))
         .collect();
     let builder = EventBuilder::new(Kind::from(10050), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event.clone(),
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::RelayList,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     // Advertise kind 10050 to indexer relays so DM addressing can discover it.
     let _ = publish_event_to_indexers(&client, &event).await;
     Ok(event_id)

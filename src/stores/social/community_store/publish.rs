@@ -30,16 +30,13 @@ pub async fn create_community(
         ));
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_COMMUNITY_DEFINITION), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign community: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Community,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign community: {}", e))?;
+    let event_id = event.id.to_hex();
     log::info!("Community created: {}", event_id);
     Ok(event_id)
 }
@@ -55,16 +52,13 @@ pub async fn post_to_community(
     .identifier(&community.d_tag);
     let target = CommentTarget::coordinate(Cow::Owned(coord), None);
     let builder = CommentBuilder::new(content, target).into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign post: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Community,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign post: {}", e))?;
+    let event_id = event.id.to_hex();
     log::info!("Community post published: {}", event_id);
     Ok(event_id)
 }
@@ -88,16 +82,13 @@ pub async fn reply_to_post(
     let builder = CommentBuilder::new(content, parent_target)
         .root(root_target)
         .into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign reply: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Community,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign reply: {}", e))?;
+    let event_id = event.id.to_hex();
     log::info!("Community reply published: {}", event_id);
     Ok(event_id)
 }
@@ -123,16 +114,13 @@ pub async fn approve_post(
         Tag::custom("k", vec![post.kind.to_string()]),
     ];
     let builder = EventBuilder::new(Kind::Custom(KIND_APPROVAL), &post_json).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign approval: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Community,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign approval: {}", e))?;
+    let event_id = event.id.to_hex();
     log::info!("Post approved: {}", event_id);
     Ok(event_id)
 }
@@ -159,16 +147,13 @@ pub async fn remove_post(
         Tag::custom("k", vec![post.kind.to_string()]),
     ];
     let builder = EventBuilder::new(Kind::Custom(KIND_REMOVAL), content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign removal: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Community,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign removal: {}", e))?;
+    let event_id = event.id.to_hex();
     log::info!("Post removed: {}", event_id);
     Ok(event_id)
 }
@@ -191,16 +176,13 @@ pub async fn update_approved_members(
         }
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_APPROVED_MEMBERS), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign approved members: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Community,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign approved members: {}", e))?;
+    let event_id = event.id.to_hex();
     APPROVED_MEMBERS_CACHE
         .write()
         .insert(community.a_tag.clone(), members.into_iter().collect());
@@ -237,16 +219,13 @@ pub async fn submit_join_request(
         Tag::public_key(PublicKey::from_hex(&community.pubkey).map_err(|e| e.to_string())?),
     ];
     let builder = EventBuilder::new(Kind::Custom(KIND_JOIN_REQUEST), content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign join request: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Community,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign join request: {}", e))?;
+    let event_id = event.id.to_hex();
     let request = JoinRequest {
         id: event_id.clone(),
         community_a_tag: community.a_tag.clone(),
@@ -395,16 +374,13 @@ pub async fn decline_join_request(
     }
     let content = reason.unwrap_or("");
     let builder = EventBuilder::new(Kind::Custom(KIND_DECLINED_MEMBERS), content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign declined members: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Community,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign declined members: {}", e))?;
+    let event_id = event.id.to_hex();
     DECLINED_MEMBERS_CACHE
         .write()
         .insert(community.a_tag.clone(), declined.into_iter().collect());

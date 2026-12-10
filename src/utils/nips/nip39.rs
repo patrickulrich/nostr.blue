@@ -8,7 +8,6 @@
 use crate::stores::nostr_client;
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::time::Duration;
 
 pub const KIND_EXTERNAL_IDENTITIES: u16 = 10011;
@@ -173,21 +172,16 @@ pub async fn publish_external_identities(
 
     let builder = EventBuilder::new(Kind::Custom(KIND_EXTERNAL_IDENTITIES), "").tags(tags);
 
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign external identities: {}", e))?;
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Other(
+        "external_identity".to_string(),
+        ),
+    )
+    .await
+    .map_err(|e| format!("Failed to sign external identities: {}", e))?;
 
     let event_id = event.id.to_hex();
-
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Other(
-            "external_identity".to_string(),
-        ),
-        None,
-        HashMap::new(),
-    )
-    .await;
 
     Ok(event_id)
 }

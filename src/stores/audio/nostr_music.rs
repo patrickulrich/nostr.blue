@@ -1,3 +1,4 @@
+use crate::utils::event::{tag_value, build_naddr};
 use crate::stores::{auth_store, nostr_client, profiles};
 use chrono::{DateTime, Utc};
 use dioxus::prelude::*;
@@ -235,11 +236,11 @@ pub enum MusicFeedFilter {
 /// Parse a Kind 36787 event into a NostrTrack
 pub fn parse_track_event(event: &Event) -> Result<NostrTrack, String> {
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
-    let title = get_tag_value(event, "title").ok_or("Missing required 'title' tag")?;
-    let url = get_tag_value(event, "url").ok_or("Missing required 'url' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let title = tag_value(event, "title").ok_or("Missing required 'title' tag")?;
+    let url = tag_value(event, "url").ok_or("Missing required 'url' tag")?;
     let coordinate = format!("{}:{}:{}", KIND_MUSIC_TRACK, pubkey, d_tag);
-    let image = get_tag_value(event, "image");
+    let image = tag_value(event, "image");
     let gradient = event
         .tags
         .iter()
@@ -248,7 +249,7 @@ pub fn parse_track_event(event: &Event) -> Result<NostrTrack, String> {
             let slice = t.as_slice();
             slice.get(2).or(slice.get(1)).map(|s| s.to_string())
         });
-    let duration = get_tag_value(event, "duration").and_then(|d| d.parse::<u32>().ok());
+    let duration = tag_value(event, "duration").and_then(|d| d.parse::<u32>().ok());
     let genres: Vec<String> = event
         .tags
         .iter()
@@ -256,7 +257,7 @@ pub fn parse_track_event(event: &Event) -> Result<NostrTrack, String> {
         .filter_map(|t| t.as_slice().get(1).map(|s| s.to_string()))
         .filter(|g| g != "music")
         .collect();
-    let ai_generated = get_tag_value(event, "ai-generated")
+    let ai_generated = tag_value(event, "ai-generated")
         .map(|v| v == "true")
         .unwrap_or(false);
     Ok(NostrTrack {
@@ -337,20 +338,20 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
-    let title = get_tag_value(event, "title")
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let title = tag_value(event, "title")
         .or_else(|| {
             // NIP-51 bookmark sets use `name` (deprecated in favor of `title`).
             if kind == crate::utils::list_kinds::NAMED_BOOKMARKS {
-                get_tag_value(event, "name")
+                tag_value(event, "name")
             } else {
                 None
             }
         })
         .ok_or("Missing required 'title' tag")?;
     let coordinate = format!("{}:{}:{}", kind, pubkey, d_tag);
-    let naddr = build_naddr_for(kind, &pubkey, &d_tag);
-    let description = get_tag_value(event, "description").or_else(|| {
+    let naddr = build_naddr(kind, &pubkey, &d_tag);
+    let description = tag_value(event, "description").or_else(|| {
         // Only fall back to `content` when it is not an encrypted payload:
         // kind-30003 sets may carry NIP-44/NIP-04 ciphertext there, which
         // must never be surfaced as a description.
@@ -360,7 +361,7 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
             None
         }
     });
-    let image = get_tag_value(event, "image");
+    let image = tag_value(event, "image");
     let gradient = event
         .tags
         .iter()
@@ -397,10 +398,10 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
     // NIP-WW visibility rule: `private` wins when asserted; absent or
     // contradictory flags fall back to public (private is read first;
     // public is simply the absence of private).
-    let is_private = get_tag_value(event, "private")
+    let is_private = tag_value(event, "private")
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let is_collaborative = get_tag_value(event, "collaborative")
+    let is_collaborative = tag_value(event, "collaborative")
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     Ok(NostrPlaylist {
@@ -425,20 +426,7 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
 
 /// Backwards-compatible wrapper for kind-34139 playlists.
 #[allow(dead_code)]
-pub fn build_playlist_naddr(pubkey: &str, d_tag: &str) -> Option<String> {    build_naddr_for(KIND_PLAYLIST, pubkey, d_tag)
-}
-
-/// Build a bech32 `naddr` for an addressable event of any kind
-/// ("kind:pubkey:d-tag" coordinate). This is the canonical NIP-19
-/// reference for addressable events like playlists (34139) and
-/// playlist-shaped bookmark sets (30003).
-pub fn build_naddr_for(kind: u16, pubkey: &str, d_tag: &str) -> Option<String> {
-    let pk = PublicKey::from_hex(pubkey).ok()?;
-    let coordinate =
-        nostr::nips::nip01::Coordinate::new(Kind::Custom(kind), pk)
-            .identifier(d_tag);
-    let nip19 = Nip19Coordinate::new(coordinate, vec![]);
-    nip19.to_bech32().ok()
+pub fn build_playlist_naddr(pubkey: &str, d_tag: &str) -> Option<String> {    build_naddr(KIND_PLAYLIST, pubkey, d_tag)
 }
 
 /// Build a bech32 share id for a Nostr podcast EPISODE.
@@ -489,14 +477,6 @@ pub fn show_share_bech32(pubkey: &str, addr: &PodcastAddr) -> Option<String> {
     Nip19Coordinate::new(coord, vec![]).to_bech32().ok()
 }
 
-/// Helper to get a tag value by name
-fn get_tag_value(event: &Event, tag_name: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-}
 /// Ensure music specialty relays (Basspistol/nostria — the primary hosts of
 /// kind-36787 events) and, for signed-in users, the user's NIP-65 read relays
 /// are connected before a music fetch. Idempotent; no-op-safe when logged out.
@@ -1039,16 +1019,13 @@ pub async fn publish_track(
         ));
     }
     let builder = EventBuilder::new(Kind::from(KIND_MUSIC_TRACK), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("music".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 /// Publish a new music playlist (Kind 34139)
@@ -1116,16 +1093,13 @@ pub async fn publish_playlist(
         ));
     }
     let builder = EventBuilder::new(Kind::from(KIND_PLAYLIST), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("music".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 // ---------------------------------------------------------------------------
@@ -1328,17 +1302,13 @@ fn ensure_playlist_owned(playlist: &NostrPlaylist) -> Result<(), String> {
 async fn republish_playlist_event(earlier: &Event, tags: Vec<Tag>) -> Result<String, String> {
     let builder =
         EventBuilder::new(earlier.kind, earlier.content.to_string()).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("music".to_string()),
-        None,
-        std::collections::HashMap::new(),
     )
-    .await;
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 
@@ -1411,17 +1381,13 @@ pub async fn delete_playlist(playlist: &NostrPlaylist) -> Result<String, String>
     let coord = Coordinate::new(Kind::Custom(playlist.kind), author)
         .identifier(&playlist.d_tag);
     let builder = EventDeletionRequest::new().coordinate(coord).into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign deletion: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("music".to_string()),
-        None,
-        std::collections::HashMap::new(),
     )
-    .await;
+    .await
+    .map_err(|e| format!("Failed to sign deletion: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 

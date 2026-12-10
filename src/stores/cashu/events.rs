@@ -6,7 +6,7 @@
 use super::proofs::rebuild_proof_event_map;
 use super::signals::{SHARED_LOCALSTORE, SYNC_STATE, WALLET_TOKENS};
 use super::types::{
-    ProofData, ProofState, SyncState, TokenData,
+    ExtendedCashuProof, ExtendedTokenEvent, ProofData, ProofState, SyncState, TokenData,
     TokenEventData, WalletTokensStoreStoreExt,
 };
 use super::utils::normalize_mint_url;
@@ -54,10 +54,123 @@ pub async fn enqueue_signed_cashu_event(
     event_id
 }
 
-pub async fn sign_event_builder(
-    builder: nostr::event::EventBuilder,
+/// The wallet's signer and the public key it signs for. The errors are the
+/// ones every token-event caller reports: no signer attached, no account,
+/// a key the signer will not give.
+pub async fn wallet_signer() -> Result<(std::sync::Arc<dyn crate::stores::signer::BlueSigner>, PublicKey), String> {
+    let signer = crate::stores::signer::get_signer().ok_or("No signer available")?;
+    auth_store::get_pubkey().ok_or("Not authenticated")?;
+    let signer = signer.as_nostr_signer();
+    // The key comes from the ACTIVE signer, not the cached account pubkey:
+    // a stale cache that diverges from the signer would NIP-44-encrypt the
+    // token event to a key the event's author cannot decrypt with (the
+    // readers decrypt as the event's author). Same rule as
+    // `mint_mgmt::publish_wallet_snapshot`.
+    let pubkey = signer
+        .get_public_key()
+        .await
+        .map_err(|e| format!("Failed to get pubkey: {}", e))?;
+    Ok((signer, pubkey))
+}
+
+/// A token event (kind 7375) — the wallet's own record of a mint's unspent
+/// proofs — as it is signed: the [`ExtendedTokenEvent`] as JSON, NIP-44
+/// encrypted to the wallet's own key.
+pub async fn token_event_builder(
+    mint_url: &str,
+    unit: &str,
+    proofs: &[ProofData],
+    deleted: Vec<String>,
+) -> Result<nostr::event::EventBuilder, String> {
+    let (signer, pubkey) = wallet_signer().await?;
+    let token_event = ExtendedTokenEvent {
+        mint: mint_url.to_string(),
+        unit: unit.to_string(),
+        proofs: proofs.iter().cloned().map(ExtendedCashuProof::from).collect(),
+        del: deleted,
+    };
+    let json_content = serde_json::to_string(&token_event)
+        .map_err(|e| format!("Failed to serialize token event: {}", e))?;
+    let encrypted = signer
+        .nip44_encrypt(&pubkey, &json_content)
+        .await
+        .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
+    Ok(nostr::event::EventBuilder::new(
+        Kind::CashuWalletUnspentProof,
+        encrypted,
+    ))
+}
+
+/// [`token_event_builder`], signed with the attached signer — for a caller
+/// that delivers the signed event itself.
+pub async fn sign_token_event(
+    mint_url: &str,
+    unit: &str,
+    proofs: &[ProofData],
+    deleted: Vec<String>,
 ) -> Result<nostr::event::Event, String> {
-    crate::stores::publish_queue::signing::sign_event_builder(builder).await
+    crate::stores::publish_queue::signing::sign_event_builder(
+        token_event_builder(mint_url, unit, proofs, deleted).await?,
+    )
+    .await
+}
+
+/// Publish a token event: [`sign_token_event`], queued — tagged with the
+/// pending token it `replaces`, or with its own id when there is none, and
+/// with its mint. The id that comes back is the one the queue publishes
+/// under; a token record holds it.
+pub async fn publish_token_event(
+    mint_url: &str,
+    unit: &str,
+    proofs: &[ProofData],
+    deleted: Vec<String>,
+    replaces: Option<String>,
+) -> Result<String, String> {
+    let event = sign_token_event(mint_url, unit, proofs, deleted).await?;
+    let pending = replaces.or_else(|| Some(event.id.to_hex()));
+    Ok(enqueue_signed_cashu_event(event, pending, Some(mint_url.to_string())).await)
+}
+
+/// Queue a NIP-09 deletion request for the events `ids`, with `reason` as
+/// its content. Nothing is queued for an empty list.
+pub async fn publish_deletion_request(ids: &[EventId], reason: &str) -> Result<(), String> {
+    use nostr::event::IntoEventBuilder;
+    use nostr::nips::nip09::EventDeletionRequest;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let request = EventDeletionRequest::new()
+        .ids(ids.iter().copied())
+        .reason(reason);
+    let event =
+        crate::stores::publish_queue::signing::sign_event_builder(request.into_event_builder())
+            .await?;
+    enqueue_signed_cashu_event(event, None, None).await;
+    Ok(())
+}
+
+/// Queue the deletion of the token events `event_ids`: a NIP-09 request
+/// with each id as an `e` tag under a `k` tag naming kind 7375, and
+/// `reason` as its content. Ids that are not event ids are skipped; with
+/// none left, nothing is queued.
+pub async fn publish_token_deletion(event_ids: &[String], reason: &str) -> Result<(), String> {
+    let valid: Vec<EventId> = event_ids
+        .iter()
+        .filter_map(|id| EventId::from_hex(id).ok())
+        .collect();
+    if valid.is_empty() {
+        return Ok(());
+    }
+    let mut tags: Vec<nostr::event::Tag> = valid
+        .iter()
+        .map(|id| nostr::event::Tag::event(*id))
+        .collect();
+    tags.push(nostr::event::Tag::custom("k", ["7375"]));
+    let builder = nostr::event::EventBuilder::new(Kind::EventDeletion, reason).tags(tags);
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
+    enqueue_signed_cashu_event(event, None, None).await;
+    log::info!("Queued deletion events for {} token events", valid.len());
+    Ok(())
 }
 
 pub async fn sign_event_builder_with_signer(
@@ -509,36 +622,11 @@ pub async fn publish_orphaned_proofs_event(
     proofs: &[ProofData],
     unit: &str,
 ) -> Result<String, String> {
-    use super::types::ExtendedCashuProof;
     if proofs.is_empty() {
         return Err("No proofs to publish".to_string());
     }
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let event = sign_token_event(mint_url, unit, proofs, vec![]).await?;
     let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-    let extended_proofs: Vec<ExtendedCashuProof> = proofs
-        .iter()
-        .map(|p| ExtendedCashuProof::from(p.clone()))
-        .collect();
-    let token_event_data = super::types::ExtendedTokenEvent {
-        mint: mint_url.to_string(),
-        unit: unit.to_string(),
-        proofs: extended_proofs,
-        del: vec![],
-    };
-    let json_content = serde_json::to_string(&token_event_data)
-        .map_err(|e| format!("Failed to serialize: {}", e))?;
-    let encrypted = signer
-        .nip44_encrypt(&pubkey, &json_content)
-        .await
-        .map_err(|e| format!("Failed to encrypt: {}", e))?;
-    let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
-    let signed_event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
     let normalized_mint = normalize_mint_url(mint_url);
     let token_data = TokenData {
         event_id: pending_id.clone(),
@@ -555,15 +643,7 @@ pub async fn publish_orphaned_proofs_event(
     } else {
         super::proofs::register_proofs_in_event_map(&pending_id, proofs);
     }
-    let mut metadata = std::collections::HashMap::new();
-    metadata.insert("pending_token_id".to_string(), pending_id.clone());
-    metadata.insert("mint_url".to_string(), mint_url.to_string());
-    crate::stores::publish_queue::enqueue(
-        signed_event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        metadata,
-    ).await;
+    enqueue_signed_cashu_event(event, Some(pending_id.clone()), Some(mint_url.to_string())).await;
     log::info!("Queued orphaned proofs token event: {}", pending_id);
     Ok(pending_id)
 }

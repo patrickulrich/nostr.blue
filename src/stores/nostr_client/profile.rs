@@ -18,16 +18,13 @@ pub async fn publish_metadata_tracked(
     }
     log::info!("Publishing profile metadata");
     let builder = metadata.into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign metadata: {}", e))?;
-    let event_id = event.id.to_hex();
-    let queue_id = crate::stores::publish_queue::enqueue(
-        event.clone(),
+    let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Profile,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign metadata: {}", e))?;
+    let event_id = event.id.to_hex();
     // Advertise the user's own kind 0 to the indexer relays so other clients
     // can discover the profile. Indexers are DISCOVERY-only (can't be written
     // via the normal publish queue, which targets WRITE-flagged relays), so we

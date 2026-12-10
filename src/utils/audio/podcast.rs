@@ -17,6 +17,7 @@
 //! Use the `parse_any_*` entry points to handle both schemes transparently.
 //!
 //! Also includes Podcasting 2.0 data structures for V4V payments, chapters, etc.
+use crate::utils::event::{first_tag, tag_value};
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -295,11 +296,11 @@ pub fn parse_podcast_episode(event: &Event) -> Result<PodcastEpisode, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
-    let title = get_tag_value(event, "title").ok_or("Missing required 'title' tag")?;
-    let audio_url = get_tag_value(event, "audio")
-        .or_else(|| get_tag_value(event, "url"))
-        .or_else(|| get_tag_value(event, "enclosure"))
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let title = tag_value(event, "title").ok_or("Missing required 'title' tag")?;
+    let audio_url = tag_value(event, "audio")
+        .or_else(|| tag_value(event, "url"))
+        .or_else(|| tag_value(event, "enclosure"))
         .or_else(|| {
             if event.content.starts_with("http") {
                 Some(event.content.split_whitespace().next()?.to_string())
@@ -308,11 +309,11 @@ pub fn parse_podcast_episode(event: &Event) -> Result<PodcastEpisode, String> {
             }
         })
         .ok_or("Missing audio URL (audio, url, or enclosure tag)")?;
-    let audio_type = get_tag_second_value(event, "audio").or_else(|| get_tag_value(event, "type"));
+    let audio_type = get_tag_second_value(event, "audio").or_else(|| tag_value(event, "type"));
     let coordinate = format!("{}:{}:{}", KIND_PODCAST_EPISODE, pubkey, d_tag);
-    let pubdate = get_tag_value(event, "pubdate").or_else(|| get_tag_value(event, "published_at"));
-    let description = get_tag_value(event, "description")
-        .or_else(|| get_tag_value(event, "summary"))
+    let pubdate = tag_value(event, "pubdate").or_else(|| tag_value(event, "published_at"));
+    let description = tag_value(event, "description")
+        .or_else(|| tag_value(event, "summary"))
         .or_else(|| {
             if !event.content.is_empty() && !event.content.starts_with("http") {
                 Some(event.content.clone())
@@ -320,11 +321,11 @@ pub fn parse_podcast_episode(event: &Event) -> Result<PodcastEpisode, String> {
                 None
             }
         });
-    let image = get_tag_value(event, "image").or_else(|| get_tag_value(event, "thumb"));
-    let duration = get_tag_value(event, "duration").and_then(|d| d.parse::<u64>().ok());
-    let season = get_tag_value(event, "season").and_then(|s| s.parse::<u32>().ok());
-    let episode_number = get_tag_value(event, "episode").and_then(|e| e.parse::<u32>().ok());
-    let chapters_url = get_tag_value(event, "chapters");
+    let image = tag_value(event, "image").or_else(|| tag_value(event, "thumb"));
+    let duration = tag_value(event, "duration").and_then(|d| d.parse::<u64>().ok());
+    let season = tag_value(event, "season").and_then(|s| s.parse::<u32>().ok());
+    let episode_number = tag_value(event, "episode").and_then(|e| e.parse::<u32>().ok());
+    let chapters_url = tag_value(event, "chapters");
     let topics: Vec<String> = event
         .tags
         .iter()
@@ -368,7 +369,7 @@ pub fn parse_podcast_metadata(event: &Event) -> Result<PodcastMetadata, String> 
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let content_json: Option<serde_json::Value> = if !event.content.is_empty() {
         serde_json::from_str(&event.content).ok()
     } else {
@@ -381,7 +382,7 @@ pub fn parse_podcast_metadata(event: &Event) -> Result<PodcastMetadata, String> 
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         })
-        .or_else(|| get_tag_value(event, "title"))
+        .or_else(|| tag_value(event, "title"))
         .ok_or("Missing required 'title' in content or tags")?;
     let description = content_json
         .as_ref()
@@ -390,7 +391,7 @@ pub fn parse_podcast_metadata(event: &Event) -> Result<PodcastMetadata, String> 
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         })
-        .or_else(|| get_tag_value(event, "description"));
+        .or_else(|| tag_value(event, "description"));
     let author = content_json
         .as_ref()
         .and_then(|j| {
@@ -398,7 +399,7 @@ pub fn parse_podcast_metadata(event: &Event) -> Result<PodcastMetadata, String> 
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         })
-        .or_else(|| get_tag_value(event, "author"));
+        .or_else(|| tag_value(event, "author"));
     let image = content_json
         .as_ref()
         .and_then(|j| {
@@ -406,7 +407,7 @@ pub fn parse_podcast_metadata(event: &Event) -> Result<PodcastMetadata, String> 
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         })
-        .or_else(|| get_tag_value(event, "image"));
+        .or_else(|| tag_value(event, "image"));
     let language = content_json
         .as_ref()
         .and_then(|j| {
@@ -414,7 +415,7 @@ pub fn parse_podcast_metadata(event: &Event) -> Result<PodcastMetadata, String> 
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         })
-        .or_else(|| get_tag_value(event, "language"));
+        .or_else(|| tag_value(event, "language"));
     let website = content_json
         .as_ref()
         .and_then(|j| {
@@ -422,12 +423,12 @@ pub fn parse_podcast_metadata(event: &Event) -> Result<PodcastMetadata, String> 
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
         })
-        .or_else(|| get_tag_value(event, "website"))
-        .or_else(|| get_tag_value(event, "link"));
+        .or_else(|| tag_value(event, "website"))
+        .or_else(|| tag_value(event, "link"));
     let explicit = content_json
         .as_ref()
         .and_then(|j| j.get("explicit").and_then(|v| v.as_bool()))
-        .or_else(|| get_tag_value(event, "explicit").map(|v| v == "true" || v == "yes"))
+        .or_else(|| tag_value(event, "explicit").map(|v| v == "true" || v == "yes"))
         .unwrap_or(false);
     let categories: Vec<String> = content_json
         .as_ref()
@@ -500,10 +501,10 @@ pub fn parse_f4_podcast_metadata(event: &Event) -> Result<PodcastMetadata, Strin
     }
     let pubkey = event.pubkey.to_hex();
     let title =
-        get_tag_value(event, "title").ok_or("Missing required 'title' tag for NIP-F4 metadata")?;
-    let description = get_tag_value(event, "description");
-    let image = get_tag_value(event, "image");
-    let website = get_tag_value(event, "website");
+        tag_value(event, "title").ok_or("Missing required 'title' tag for NIP-F4 metadata")?;
+    let description = tag_value(event, "description");
+    let image = tag_value(event, "image");
+    let website = tag_value(event, "website");
     let authors = parse_authors(event);
     let categories: Vec<String> = event
         .tags
@@ -549,8 +550,8 @@ pub fn parse_f4_episode(event: &Event) -> Result<PodcastEpisode, String> {
     }
     let pubkey = event.pubkey.to_hex();
     let title =
-        get_tag_value(event, "title").ok_or("Missing required 'title' tag for NIP-F4 episode")?;
-    let audio_url = get_tag_value(event, "audio")
+        tag_value(event, "title").ok_or("Missing required 'title' tag for NIP-F4 episode")?;
+    let audio_url = tag_value(event, "audio")
         .ok_or("Missing required 'audio' tag for NIP-F4 episode")?;
     // SECURITY: reject non-http(s) URL schemes (javascript:, data:, file:)
     // injected via untrusted relay tags. `audio_url` is rendered into an
@@ -559,8 +560,8 @@ pub fn parse_f4_episode(event: &Event) -> Result<PodcastEpisode, String> {
         return Err("NIP-F4 episode audio URL is not a valid http(s) URL".to_string());
     }
     let audio_type = get_tag_second_value(event, "audio");
-    let pubdate = get_tag_value(event, "pubdate").or_else(|| get_tag_value(event, "published_at"));
-    let description = get_tag_value(event, "description").or_else(|| {
+    let pubdate = tag_value(event, "pubdate").or_else(|| tag_value(event, "published_at"));
+    let description = tag_value(event, "description").or_else(|| {
         if !event.content.is_empty() {
             Some(event.content.clone())
         } else {
@@ -569,13 +570,13 @@ pub fn parse_f4_episode(event: &Event) -> Result<PodcastEpisode, String> {
     });
     // Sanitize optional URLs: drop anything that isn't http(s) (rendered into
     // `<img src>` / fetched for chapters).
-    let image = get_tag_value(event, "image")
-        .or_else(|| get_tag_value(event, "thumb"))
+    let image = tag_value(event, "image")
+        .or_else(|| tag_value(event, "thumb"))
         .filter(|u| is_valid_http_url(u));
-    let duration = get_tag_value(event, "duration").and_then(|d| d.parse::<u64>().ok());
-    let season = get_tag_value(event, "season").and_then(|s| s.parse::<u32>().ok());
-    let episode_number = get_tag_value(event, "episode").and_then(|e| e.parse::<u32>().ok());
-    let chapters_url = get_tag_value(event, "chapters").filter(|u| is_valid_http_url(u));
+    let duration = tag_value(event, "duration").and_then(|d| d.parse::<u64>().ok());
+    let season = tag_value(event, "season").and_then(|s| s.parse::<u32>().ok());
+    let episode_number = tag_value(event, "episode").and_then(|e| e.parse::<u32>().ok());
+    let chapters_url = tag_value(event, "chapters").filter(|u| is_valid_http_url(u));
     let topics: Vec<String> = event
         .tags
         .iter()
@@ -662,7 +663,7 @@ pub fn parse_any_episode(event: &Event) -> Result<PodcastEpisode, String> {
 /// Whether an event is podcast metadata (legacy 30078 or NIP-F4 10154).
 pub fn is_any_podcast_metadata(event: &Event) -> bool {
     match event.kind.as_u16() {
-        KIND_F4_PODCAST_META => get_tag_value(event, "title").is_some(),
+        KIND_F4_PODCAST_META => tag_value(event, "title").is_some(),
         KIND_APP_DATA => is_podcast_metadata(event),
         _ => false,
     }
@@ -673,9 +674,9 @@ pub fn is_any_podcast_metadata(event: &Event) -> bool {
 pub fn is_any_episode(event: &Event) -> bool {
     match event.kind.as_u16() {
         KIND_F4_EPISODE => {
-            get_tag_value(event, "title").is_some() && get_tag_value(event, "audio").is_some()
+            tag_value(event, "title").is_some() && tag_value(event, "audio").is_some()
         }
-        KIND_PODCAST_EPISODE => get_tag_value(event, "title").is_some(),
+        KIND_PODCAST_EPISODE => tag_value(event, "title").is_some(),
         _ => false,
     }
 }
@@ -780,21 +781,9 @@ fn parse_authors(event: &Event) -> Vec<PodcastAuthor> {
         .collect()
 }
 
-/// Get a tag value by name (first parameter after tag name)
-fn get_tag_value(event: &Event, tag_name: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-}
 /// Get the second value of a tag (e.g., media type from ["audio", "url", "audio/mpeg"])
 fn get_tag_second_value(event: &Event, tag_name: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| t.as_slice().get(2).map(|s| s.to_string()))
+    first_tag(&event.tags, tag_name)?.as_slice().get(2).cloned()
 }
 /// Parse transcript references from event tags
 fn parse_transcripts(event: &Event) -> Vec<TranscriptRef> {
@@ -979,7 +968,7 @@ pub fn is_podcast_metadata(event: &Event) -> bool {
     if event.kind.as_u16() != KIND_APP_DATA {
         return false;
     }
-    let d_tag = match get_tag_value(event, "d") {
+    let d_tag = match tag_value(event, "d") {
         Some(d) => d,
         None => return false,
     };
@@ -993,7 +982,7 @@ pub fn is_podcast_metadata(event: &Event) -> bool {
             }
         }
     }
-    get_tag_value(event, "title").is_some()
+    tag_value(event, "title").is_some()
 }
 #[cfg(test)]
 mod tests {

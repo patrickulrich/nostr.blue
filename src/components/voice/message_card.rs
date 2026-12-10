@@ -55,30 +55,7 @@ pub fn VoiceMessageCard(
     let mut is_reposted = use_signal(|| false);
     let mut is_zapped = use_signal(|| false);
     let audio_id = format!("voice-audio-{}", event_id_str);
-    let imeta_duration = event
-        .tags
-        .iter()
-        .find(|tag| tag.as_slice().first().map(|s| s.as_str()) == Some("imeta"))
-        .and_then(|tag| {
-            let fields = tag.as_slice();
-            if fields.len() < 2 {
-                return None;
-            }
-            fields.iter().skip(1).find_map(|field| {
-                let field_str = field.as_str();
-                if field_str.starts_with("duration ") {
-                    field_str
-                        .strip_prefix("duration ")
-                        .and_then(|d| d.parse::<f64>().ok())
-                } else if field_str.starts_with("duration=") {
-                    field_str
-                        .strip_prefix("duration=")
-                        .and_then(|d| d.parse::<f64>().ok())
-                } else {
-                    None
-                }
-            })
-        });
+    let imeta_duration = crate::utils::event::imeta_duration(&event);
     use_effect(use_reactive(
         (&author_pubkey, &*nostr_client::CLIENT_INITIALIZED.read()),
         move |(pubkey, client_ready)| {

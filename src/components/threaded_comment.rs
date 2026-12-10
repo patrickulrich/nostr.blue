@@ -168,21 +168,7 @@ pub fn ThreadedComment(
     let event_id_parsed = event.id;
 
     let imeta_duration: Option<f64> = if is_voice {
-        event
-            .tags
-            .iter()
-            .find(|tag| tag.as_slice().first().map(|s| s.as_str()) == Some("imeta"))
-            .and_then(|tag| {
-                for field in tag.as_slice().iter().skip(1) {
-                    let field_str = field.as_str();
-                    if let Some(val) = field_str.strip_prefix("duration ") {
-                        if let Ok(d) = val.parse::<f64>() {
-                            return Some(d);
-                        }
-                    }
-                }
-                None
-            })
+        crate::utils::event::imeta_duration(event)
     } else {
         None
     };

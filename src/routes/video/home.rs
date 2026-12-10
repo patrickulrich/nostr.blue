@@ -1,3 +1,4 @@
+use crate::utils::video_kinds::video_event_meta;
 use crate::components::{ClientInitializing, MiniLiveStreamCard};
 use crate::routes::video::live_discovery::{
     load_following_live_streams, load_global_live_streams, LiveStreamStatusFilter,
@@ -521,7 +522,7 @@ pub fn Videos() -> Element {
 }
 #[component]
 fn LandscapeVideoCard(event: Event, feed_type: FeedType) -> Element {
-    let video_meta = parse_video_meta(&event);
+    let video_meta = video_event_meta(&event);
     let mut author_metadata = use_signal(|| None::<nostr::nips::nip01::Metadata>);
     let author_pubkey = event.pubkey.to_string();
     let mut is_hovering = use_signal(|| false);
@@ -639,7 +640,7 @@ fn LandscapeVideoCard(event: Event, feed_type: FeedType) -> Element {
 }
 #[component]
 fn VertsVideoCard(event: Event, feed_type: FeedType) -> Element {
-    let video_meta = parse_video_meta(&event);
+    let video_meta = video_event_meta(&event);
     let mut is_hovering = use_signal(|| false);
     let video_element_id = format!("preview-vert-{}", &event.id.to_hex()[..12]);
     let video_element_id_for_effect = video_element_id.clone();
@@ -718,47 +719,6 @@ fn VertsVideoCard(event: Event, feed_type: FeedType) -> Element {
             }
         }
     }
-}
-#[derive(Clone, Debug, PartialEq)]
-struct VideoMeta {
-    url: Option<String>,
-    thumbnail: Option<String>,
-    title: Option<String>,
-    duration: Option<String>,
-    dimensions: Option<String>,
-}
-fn parse_video_meta(event: &Event) -> VideoMeta {
-    let mut meta = VideoMeta {
-        url: None,
-        thumbnail: None,
-        title: None,
-        duration: None,
-        dimensions: None,
-    };
-    for tag in event.tags.iter() {
-        let slice = tag.as_slice();
-        if slice.first().map(|s| s.as_str()) == Some("title") && slice.len() > 1 {
-            meta.title = Some(slice[1].clone());
-            break;
-        }
-    }
-    for tag in event.tags.iter() {
-        let slice = tag.as_slice();
-        if slice.first().map(|s| s.as_str()) == Some("imeta") {
-            for field in slice.iter().skip(1) {
-                if let Some((key, value)) = field.split_once(' ') {
-                    match key {
-                        "url" => meta.url = Some(value.to_string()),
-                        "image" => meta.thumbnail = Some(value.to_string()),
-                        "duration" => meta.duration = Some(value.to_string()),
-                        "dim" => meta.dimensions = Some(value.to_string()),
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    meta
 }
 async fn load_featured_content() -> Result<Vec<Event>, String> {
     log::info!("Loading featured landscape videos...");

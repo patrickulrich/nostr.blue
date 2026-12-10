@@ -149,16 +149,13 @@ pub async fn publish_picture_tracked(
         tags.push(Tag::hashtag(hashtag));
     }
     let builder = nostr::event::EventBuilder::new(nostr::event::Kind::from(20), caption).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign picture: {}", e))?;
-    let event_id = event.id.to_hex();
-    let queue_id = crate::stores::publish_queue::enqueue(
-        event,
+    let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Media,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign picture: {}", e))?;
+    let event_id = event.id.to_hex();
     let result = PublishResult::queued(queue_id, event_id);
     log::info!("Picture '{}' queued: {}", title, result.event_id);
     Ok(result)
@@ -444,16 +441,13 @@ pub async fn publish_video_tracked(
     }
     let content = description;
     let builder = nostr::event::EventBuilder::new(nostr::event::Kind::from(kind), content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign video: {}", e))?;
-    let event_id = event.id.to_hex();
-    let queue_id = crate::stores::publish_queue::enqueue(
-        event,
+    let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Media,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign video: {}", e))?;
+    let event_id = event.id.to_hex();
     let result = PublishResult::queued(queue_id, event_id);
     log::info!("Video '{}' queued: {} (d-tag: {})", title, result.event_id, identifier);
     Ok(result)
@@ -518,16 +512,13 @@ pub async fn publish_voice_message_tracked(
         tags.push(Tag::hashtag(hashtag));
     }
     builder = builder.tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign voice message: {}", e))?;
-    let event_id = event.id.to_hex();
-    let queue_id = crate::stores::publish_queue::enqueue(
-        event,
+    let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Media,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign voice message: {}", e))?;
+    let event_id = event.id.to_hex();
     let result = PublishResult::queued(queue_id, event_id);
     log::info!("Voice message queued: {}", result.event_id);
     Ok(result)
@@ -631,16 +622,13 @@ pub async fn publish_voice_message_reply_tracked(
         }
     }
     builder = builder.tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign voice message reply: {}", e))?;
-    let event_id = event.id.to_hex();
-    let queue_id = crate::stores::publish_queue::enqueue(
-        event,
+    let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Media,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign voice message reply: {}", e))?;
+    let event_id = event.id.to_hex();
     let result = PublishResult::queued(queue_id, event_id);
     log::info!("Voice message reply queued: {}", result.event_id);
     Ok(result)

@@ -64,16 +64,13 @@ pub async fn publish_discussion(
     for label in labels {
         builder = builder.tag(Tag::hashtag(*label));
     }
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id;
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::GitHosting,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id;
     let filter = Filter::new().id(event_id);
     if let Ok(events) = fetch_events_aggregated(filter, Duration::from_secs(2)).await {
         cache_discussion_events(&events);
@@ -102,17 +99,13 @@ pub async fn publish_discussion_comment(
     if let Some(coord) = repository {
         builder = builder.tag(Tag::coordinate(coord.clone(), None));
     }
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id;
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::GitHosting,
-        None,
-        std::collections::HashMap::new(),
     )
-    .await;
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id;
     Ok(event_id)
 }
 /// Fetch comments for a discussion (by EventId)

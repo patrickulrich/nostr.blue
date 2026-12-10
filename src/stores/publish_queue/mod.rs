@@ -220,6 +220,29 @@ pub async fn enqueue(
     queue_id
 }
 
+/// Sign `builder` with the attached signer and [`enqueue`] it: no relay
+/// targets, no metadata. The signed event comes back — the id it will be
+/// published under is its own — so the caller can record or show it.
+pub async fn enqueue_builder(
+    builder: nostr::event::EventBuilder,
+    event_type: QueueEventType,
+) -> StdResult<nostr::event::Event, String> {
+    let event = signing::sign_event_builder(builder).await?;
+    enqueue(event.clone(), event_type, None, HashMap::new()).await;
+    Ok(event)
+}
+
+/// [`enqueue_builder`], with the queue entry's id too — for a caller that
+/// reports the entry.
+pub async fn enqueue_builder_tracked(
+    builder: nostr::event::EventBuilder,
+    event_type: QueueEventType,
+) -> StdResult<(String, nostr::event::Event), String> {
+    let event = signing::sign_event_builder(builder).await?;
+    let queue_id = enqueue(event.clone(), event_type, None, HashMap::new()).await;
+    Ok((queue_id, event))
+}
+
 /// Metadata key marking a queued event whose delivery is STRICT-TARGET:
 /// it is sent to exactly `target_relays` (after connecting any that are not
 /// in the pool) and to nothing else. There is no WRITE-relay fallback and no

@@ -69,15 +69,12 @@ pub async fn add_webbookmark(
     if let Some(img) = image_url {
         builder = builder.tag(Tag::custom("image", vec![img]));
     }
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("webbookmark".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     Ok(())
 }
 /// Update an existing web bookmark (creates new event with same URL)
@@ -108,15 +105,12 @@ pub async fn delete_webbookmark(event: &Event) -> Result<(), String> {
     use nostr::nips::nip09::EventDeletionRequest;
     let request = EventDeletionRequest::new().id(event.id);
     let builder = request.into_event_builder();
-    let signed_event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        signed_event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("webbookmark".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     log::info!("Web bookmark deleted");
     let mut bookmarks = WEB_BOOKMARKS.read().data().read().clone();
     bookmarks.retain(|e| e.id != event.id);

@@ -122,15 +122,12 @@ pub async fn add_person_to_list(
     }
     let encrypted_content = encrypt_private_tags(&private_tags).await?;
     let builder = EventBuilder::new(list_event.kind, encrypted_content).tags(public_tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("list".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     Ok(())
 }
 /// Remove a person from a list (checks both public and private members)
@@ -162,15 +159,12 @@ pub async fn remove_person_from_list(
         .collect();
     let encrypted_content = encrypt_private_tags(&private_tags).await?;
     let builder = EventBuilder::new(list_event.kind, encrypted_content).tags(public_tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("list".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     Ok(())
 }
 /// Result of getting list members with decryption status
@@ -284,15 +278,12 @@ pub async fn create_people_list(
         String::new()
     };
     let builder = EventBuilder::new(Kind::from(NAMED_PEOPLE), content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign list event: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event.clone(),
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("list".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign list event: {}", e))?;
     Ok(event)
 }
 

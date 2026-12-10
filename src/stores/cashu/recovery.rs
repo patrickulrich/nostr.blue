@@ -984,9 +984,6 @@ fn select_unrecorded_proofs(
 }
 /// Publish recovered proofs as a kind-7375 token event so other devices see them.
 ///
-/// Same pipeline as `internal::cleanup_spent_proofs_internal`:
-/// `ExtendedTokenEvent` → JSON → NIP-44 to self → `Kind::CashuWalletUnspentProof`
-/// → `publish_queue::signing::sign_event_builder` → `publish_queue::enqueue`.
 /// Nothing is deleted (`del: vec![]`): the recovered proofs are additive.
 /// Returns the signed event id.
 async fn publish_recovered_proofs_token(
@@ -994,39 +991,8 @@ async fn publish_recovered_proofs_token(
     proofs: &[ProofData],
 ) -> Result<String, String> {
     use super::utils::normalize_mint_url;
-    use nostr::prelude::{Kind, PublicKey};
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let pubkey_str = crate::stores::auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let extended_proofs: Vec<ExtendedCashuProof> = proofs
-        .iter()
-        .map(|p| ExtendedCashuProof::from(p.clone()))
-        .collect();
-    let token_event_data = ExtendedTokenEvent {
-        mint: normalize_mint_url(mint_url),
-        unit: "sat".to_string(),
-        proofs: extended_proofs,
-        del: vec![],
-    };
-    let json_content = serde_json::to_string(&token_event_data)
-        .map_err(|e| format!("Failed to serialize token event: {}", e))?;
-    let encrypted = signer
-        .nip44_encrypt(&pubkey, &json_content)
+    super::events::publish_token_event(&normalize_mint_url(mint_url), "sat", proofs, vec![], None)
         .await
-        .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
-    let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
-    let signed_event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
-    let event_id = signed_event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        signed_event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
-    Ok(event_id)
 }
 /// Attribute freshly recovered proofs to their new token event, exactly once.
 ///

@@ -1,3 +1,4 @@
+use crate::utils::event::{imeta_fields, imeta_tags, parse_dimensions, tag_value};
 use crate::components::icons::{BookmarkIcon, MessageCircleIcon, Repeat2Icon, ZapIcon};
 use crate::components::text_with_links::TextWithLinks;
 use crate::components::{ReactionButton, SensitiveContent, ZapModal};
@@ -52,49 +53,30 @@ pub struct ImageMeta {
 }
 /// Parse imeta tags from NIP-68 picture events
 pub fn parse_imeta_tags(event: &Event) -> Vec<ImageMeta> {
-    let mut images = Vec::new();
-    for tag in event.tags.iter() {
-        let tag_vec = tag.clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("imeta") {
+    imeta_tags(event)
+        .filter_map(|tag| {
             let mut image = ImageMeta {
                 url: String::new(),
                 alt: None,
                 blurhash: None,
                 dim: None,
             };
-            for field in tag_vec.iter().skip(1) {
-                if let Some((key, value)) = field.split_once(' ') {
-                    match key {
-                        "url" => image.url = value.to_string(),
-                        "alt" => image.alt = Some(value.to_string()),
-                        "blurhash" => image.blurhash = Some(value.to_string()),
-                        "dim" => {
-                            if let Some((w, h)) = value.split_once('x') {
-                                if let (Ok(width), Ok(height)) = (w.parse(), h.parse()) {
-                                    image.dim = Some((width, height));
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+            for (key, value) in imeta_fields(tag) {
+                match key {
+                    "url" => image.url = value.to_string(),
+                    "alt" => image.alt = Some(value.to_string()),
+                    "blurhash" => image.blurhash = Some(value.to_string()),
+                    "dim" => image.dim = parse_dimensions(value).and_then(|(w, h)| u32::try_from(w).ok().zip(u32::try_from(h).ok())),
+                    _ => {}
                 }
             }
-            if !image.url.is_empty() {
-                images.push(image);
-            }
-        }
-    }
-    images
+            (!image.url.is_empty()).then_some(image)
+        })
+        .collect()
 }
 /// Get the title from NIP-68 picture events
 pub fn get_title(event: &Event) -> Option<String> {
-    for tag in event.tags.iter() {
-        let tag_vec = tag.clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("title") {
-            return tag_vec.get(1).map(|s| s.to_string());
-        }
-    }
-    None
+    tag_value(event, "title")
 }
 #[component]
 pub fn PhotoCard(

@@ -363,16 +363,13 @@ async fn publish_enriched_contacts(
         input_count - contact_list.len()
     );
     let builder = nostr::nips::nip02::ContactListBuilder::new(contact_list).into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign contact list: {}", e))?;
-    let event_id = event.id.to_hex();
-    let queue_id = crate::stores::publish_queue::enqueue(
-        event,
+    let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Contacts,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign contact list: {}", e))?;
+    let event_id = event.id.to_hex();
     let result = PublishResult::queued(queue_id, event_id);
     log::info!("Contact list queued: {}", result.event_id);
     Ok(result)

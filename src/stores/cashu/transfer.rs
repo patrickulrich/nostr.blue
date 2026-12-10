@@ -1,7 +1,6 @@
 //! Cross-mint transfers
 //!
 //! Functions for transferring tokens between mints via Lightning.
-use super::events::enqueue_cashu_event;
 use super::internal::{create_ephemeral_wallet, get_or_create_wallet};
 use super::mint_mgmt::get_mint_balance;
 use super::proofs::{
@@ -9,13 +8,13 @@ use super::proofs::{
 };
 use super::signals::{try_acquire_mint_lock, TRANSFER_PROGRESS, WALLET_TOKENS};
 use super::types::{
-    ExtendedCashuProof, ExtendedTokenEvent, ProofData, TokenData, TransferProgress, TransferResult,
+    ProofData, TokenData, TransferProgress, TransferResult,
     WalletTokensStoreStoreExt,
 };
 use super::utils::normalize_mint_url;
-use crate::stores::{auth_store, nostr_client};
+use crate::stores::nostr_client;
 use dioxus::prelude::*;
-use nostr::prelude::{EventId, Kind, PublicKey};
+use nostr::prelude::EventId;
 /// Transfer tokens from one mint to another via Lightning
 ///
 /// This performs a melt at the source mint and mint at the target mint,
@@ -227,11 +226,7 @@ pub async fn transfer_between_mints(
         amount_received,
         target_proofs.len()
     );
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    super::events::wallet_signer().await?;
     let _client = nostr_client::NOSTR_CLIENT
         .read()
         .as_ref()
@@ -243,142 +238,33 @@ pub async fn transfer_between_mints(
             .iter()
             .map(cdk_proof_to_proof_data)
             .collect();
-        let extended_proofs: Vec<ExtendedCashuProof> = proof_data
-            .iter()
-            .map(|p| ExtendedCashuProof::from(p.clone()))
-            .collect();
-        let token_event_data = ExtendedTokenEvent {
-            mint: source_mint.clone(),
-            unit: "sat".to_string(),
-            proofs: extended_proofs,
-            del: event_ids_to_delete.clone(),
-        };
-        let json_content = serde_json::to_string(&token_event_data)
-            .map_err(|e| format!("Failed to serialize token event: {}", e))?;
-        let encrypted = signer
-            .nip44_encrypt(&pubkey, &json_content)
-            .await
-            .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
-        let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
-        match crate::stores::publish_queue::signing::sign_event_builder(builder.clone()).await {
-            Ok(signed_event) => {
-                source_new_event_id = Some(signed_event.id.to_hex());
-                let mut metadata = std::collections::HashMap::new();
-                metadata.insert("pending_token_id".to_string(), source_new_event_id.as_ref().unwrap().clone());
-                metadata.insert("mint_url".to_string(), source_mint.clone());
-                crate::stores::publish_queue::enqueue(
-                    signed_event,
-                    crate::stores::publish_queue::types::QueueEventType::Cashu,
-                    None,
-                    metadata,
-                ).await;
-                log::info!("Queued source token event: {:?}", source_new_event_id);
-            }
-            Err(e) => {
-                log::warn!("Failed to sign source token event, queuing unsigned: {}", e);
-                let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-                enqueue_cashu_event(
-                    builder,
-                    Some(pending_id.clone()),
-                    Some(source_mint.clone()),
-                )
-                .await
-                .map_err(|queue_err| {
-                    format!(
-                        "Failed to queue source token event for retry: {}",
-                        queue_err
-                    )
-                })?;
-                source_new_event_id = Some(pending_id);
-            }
-        }
+        let event_id = super::events::publish_token_event(
+            &source_mint,
+            "sat",
+            &proof_data,
+            event_ids_to_delete.clone(),
+            None,
+        )
+        .await?;
+        source_new_event_id = Some(event_id.clone());
+        log::info!("Queued source token event: {:?}", source_new_event_id);
     } else if !event_ids_to_delete.is_empty() {
-        use nostr::nips::nip09::EventDeletionRequest;
-        let mut deletion_request = EventDeletionRequest::new();
-        for event_id_str in &event_ids_to_delete {
-            if let Ok(event_id) = EventId::parse(event_id_str) {
-                deletion_request = deletion_request.id(event_id);
-            }
-        }
-        let builder = {
-            use nostr::event::IntoEventBuilder;
-            deletion_request.into_event_builder()
-        };
-        match crate::stores::publish_queue::signing::sign_event_builder(builder.clone()).await {
-            Ok(signed_event) => {
-                crate::stores::publish_queue::enqueue(
-                    signed_event,
-                    crate::stores::publish_queue::types::QueueEventType::Cashu,
-                    None,
-                    std::collections::HashMap::new(),
-                ).await;
-            }
-            Err(e) => {
-                log::warn!("Failed to sign transfer deletion event, queuing unsigned: {}", e);
-                enqueue_cashu_event(builder, None, None)
-                    .await
-                    .map_err(|queue_err| {
-                        format!(
-                            "Failed to queue transfer deletion event for retry: {}",
-                            queue_err
-                        )
-                    })?;
-            }
-        }
+        let deleted: Vec<EventId> = event_ids_to_delete
+            .iter()
+            .filter_map(|id| EventId::parse(id).ok())
+            .collect();
+        super::events::publish_deletion_request(&deleted, "").await.map_err(|queue_err| {
+            format!("Failed to queue transfer deletion event for retry: {}", queue_err)
+        })?;
     }
     let target_new_event_id: String = {
         let proof_data: Vec<ProofData> =
             target_proofs.iter().map(cdk_proof_to_proof_data).collect();
-        let extended_proofs: Vec<ExtendedCashuProof> = proof_data
-            .iter()
-            .map(|p| ExtendedCashuProof::from(p.clone()))
-            .collect();
-        let token_event_data = ExtendedTokenEvent {
-            mint: target_mint.clone(),
-            unit: "sat".to_string(),
-            proofs: extended_proofs,
-            del: vec![],
-        };
-        let json_content = serde_json::to_string(&token_event_data)
-            .map_err(|e| format!("Failed to serialize target token event: {}", e))?;
-        let encrypted = signer
-            .nip44_encrypt(&pubkey, &json_content)
-            .await
-            .map_err(|e| format!("Failed to encrypt target token event: {}", e))?;
-        let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
-        match crate::stores::publish_queue::signing::sign_event_builder(builder.clone()).await {
-            Ok(signed_event) => {
-                let event_id = signed_event.id.to_hex();
-                let mut metadata = std::collections::HashMap::new();
-                metadata.insert("pending_token_id".to_string(), event_id.clone());
-                metadata.insert("mint_url".to_string(), target_mint.clone());
-                crate::stores::publish_queue::enqueue(
-                    signed_event,
-                    crate::stores::publish_queue::types::QueueEventType::Cashu,
-                    None,
-                    metadata,
-                ).await;
-                log::info!("Queued target token event: {}", event_id);
-                event_id
-            }
-            Err(e) => {
-                log::warn!("Failed to sign target token event, queuing unsigned: {}", e);
-                let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-                enqueue_cashu_event(
-                    builder,
-                    Some(pending_id.clone()),
-                    Some(target_mint.clone()),
-                )
-                .await
-                .map_err(|queue_err| {
-                    format!(
-                        "Failed to queue target token event for retry: {}",
-                        queue_err
-                    )
-                })?;
-                pending_id
-            }
-        }
+        let event_id =
+            super::events::publish_token_event(&target_mint, "sat", &proof_data, vec![], None)
+                .await?;
+        log::info!("Queued target token event: {}", event_id);
+        event_id
     };
     {
         let store = WALLET_TOKENS.read();

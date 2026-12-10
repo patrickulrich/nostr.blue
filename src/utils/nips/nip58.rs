@@ -14,6 +14,7 @@
 //! named in its `a` tag ([`badge_award_is_authentic`]) and lists the profile
 //! among its `p` tags ([`badge_award_recipient`]). A badge is shown only
 //! when the award it references passes both checks ([`badge_award_proves`]).
+use crate::utils::event::{first_tag, tag_value, tag_values, build_naddr};
 use crate::stores::nostr_client::{self, FetchProfile};
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::replaceable_publish::{publish_verified_replaceable, ListMutation};
@@ -128,11 +129,11 @@ pub fn parse_badge_definition(event: &Event) -> Result<BadgeDefinition, String> 
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let id = get_tag_value(event, "d").ok_or("Missing required 'd' tag (badge ID)")?;
+    let id = tag_value(event, "d").ok_or("Missing required 'd' tag (badge ID)")?;
     let coordinate = format!("{}:{}:{}", KIND_BADGE_DEFINITION, pubkey, id);
     let naddr = build_badge_naddr(&pubkey, &id).unwrap_or_default();
-    let name = get_tag_value(event, "name");
-    let description = get_tag_value(event, "description");
+    let name = tag_value(event, "name");
+    let description = tag_value(event, "description");
     let (image, image_dimensions) = get_tag_with_dimensions(event, "image");
     let (thumb, thumb_dimensions) = get_tag_with_dimensions(event, "thumb");
     Ok(BadgeDefinition {
@@ -170,14 +171,14 @@ pub fn badge_definition_issuer(coordinate: &str) -> Option<PublicKey> {
 pub fn badge_award_is_authentic(award: &Event) -> bool {
     award.kind.as_u16() == KIND_BADGE_AWARD
         && award.verify().is_ok()
-        && get_tag_value(award, "a")
+        && tag_value(award, "a")
             .and_then(|coordinate| badge_definition_issuer(&coordinate))
             .is_some_and(|issuer| issuer == award.pubkey)
 }
 /// Whether `profile` is among the pubkeys a badge award names in its `p`
 /// tags: the users it was awarded to.
 pub fn badge_award_recipient(award: &Event, profile: &PublicKey) -> bool {
-    get_all_tag_values(award, "p").iter().any(|pubkey| {
+    tag_values(award, "p").iter().any(|pubkey| {
         PublicKey::from_hex(&pubkey.to_ascii_lowercase()).is_ok_and(|awardee| awardee == *profile)
     })
 }
@@ -191,7 +192,7 @@ pub fn badge_award_proves(
     profile: &PublicKey,
 ) -> bool {
     badge_award_is_authentic(award)
-        && get_tag_value(award, "a").as_deref() == Some(definition_coordinate)
+        && tag_value(award, "a").as_deref() == Some(definition_coordinate)
         && badge_award_recipient(award, profile)
 }
 /// Parse a badge award from a Kind 8 event
@@ -208,14 +209,14 @@ pub fn parse_badge_award(event: &Event) -> Result<BadgeAward, String> {
         ));
     }
     let definition_coordinate =
-        get_tag_value(event, "a").ok_or("Missing required 'a' tag (badge definition)")?;
+        tag_value(event, "a").ok_or("Missing required 'a' tag (badge definition)")?;
     if badge_definition_issuer(&definition_coordinate).is_none() {
         return Err(format!(
             "Invalid badge definition coordinate: {}",
             definition_coordinate
         ));
     }
-    let awardees = get_all_tag_values(event, "p");
+    let awardees = tag_values(event, "p");
     if awardees.is_empty() {
         return Err("Missing required 'p' tags (awardees)".to_string());
     }
@@ -241,7 +242,7 @@ pub fn parse_profile_badges(event: &Event) -> Result<Vec<ProfileBadgeEntry>, Str
     match event.kind.as_u16() {
         KIND_PROFILE_BADGES => {}
         KIND_PROFILE_BADGES_DEPRECATED => {
-            let d_tag = get_tag_value(event, "d");
+            let d_tag = tag_value(event, "d");
             if d_tag.as_deref() != Some(PROFILE_BADGES_D_TAG) {
                 return Err(format!(
                     "Expected d-tag '{}', got {:?}",
@@ -286,10 +287,7 @@ pub fn parse_profile_badges(event: &Event) -> Result<Vec<ProfileBadgeEntry>, Str
 }
 /// Build a NIP-19 naddr for a badge definition
 pub fn build_badge_naddr(pubkey: &str, badge_id: &str) -> Option<String> {
-    let pk = PublicKey::from_hex(pubkey).ok()?;
-    let coordinate = Coordinate::new(Kind::Custom(KIND_BADGE_DEFINITION), pk).identifier(badge_id);
-    let nip19 = Nip19Coordinate::new(coordinate, vec![]);
-    nip19.to_bech32().ok()
+    build_naddr(KIND_BADGE_DEFINITION, pubkey, badge_id)
 }
 /// Parse a badge naddr back to (pubkey, badge_id)
 #[allow(dead_code)]
@@ -388,7 +386,7 @@ fn is_profile_badges_event(event: &Event) -> bool {
         return true;
     }
     event.kind.as_u16() == KIND_PROFILE_BADGES_DEPRECATED
-        && get_tag_value(event, "d").as_deref() == Some(PROFILE_BADGES_D_TAG)
+        && tag_value(event, "d").as_deref() == Some(PROFILE_BADGES_D_TAG)
 }
 /// A user's Profile Badges events in both forms, oldest first: the relays
 /// and the local database merged, so a lagging copy cannot hide a newer
@@ -564,9 +562,7 @@ pub async fn fetch_badges_by_issuer(pubkey: &str) -> Result<Vec<BadgeDefinition>
 /// Create and publish a badge definition (kind 30009)
 /// Parse a "WxH" dimension string into the SDK's ImageDimensions.
 pub(crate) fn parse_dimensions(dims: &str) -> Option<nostr::nips::nip58::ImageDimensions> {
-    let (w, h) = dims.split_once('x')?;
-    let width: u64 = w.trim().parse().ok()?;
-    let height: u64 = h.trim().parse().ok()?;
+    let (width, height) = crate::utils::event::parse_dimensions(dims)?;
     Some(nostr::nips::nip58::ImageDimensions { width, height })
 }
 
@@ -608,16 +604,13 @@ pub async fn create_badge_definition(
     }
     use nostr::event::IntoEventBuilder;
     let builder = badge.into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("badge".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 /// Award a badge to one or more users (kind 8)
@@ -649,16 +642,13 @@ pub async fn award_badge(
         tags.push(Tag::public_key(pk));
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_BADGE_AWARD), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("badge".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 /// What a write to the user's Profile Badges event starts from.
@@ -812,37 +802,12 @@ pub async fn reject_badge(definition_coordinate: &str) -> Result<String, String>
     let base = ProfileBadgesBase::from_events(&fetch_profile_badges_events(&pubkey).await);
     publish_profile_badges_delta(ProfileBadgesDelta::reject(&base, definition_coordinate)).await
 }
-/// Get first value of a tag by name
-fn get_tag_value(event: &Event, tag_name: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-}
-/// Get all first values of tags with a given name
-fn get_all_tag_values(event: &Event, tag_name: &str) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .filter_map(|t| t.as_slice().get(1).map(|s| s.to_string()))
-        .collect()
-}
 /// Get tag value and optional dimensions (for image/thumb tags)
 fn get_tag_with_dimensions(event: &Event, tag_name: &str) -> (Option<String>, Option<String>) {
-    if let Some(tag) = event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-    {
-        let slice = tag.as_slice();
-        let url = slice.get(1).map(|s| s.to_string());
-        let dims = slice.get(2).map(|s| s.to_string());
-        (url, dims)
-    } else {
-        (None, None)
-    }
+    let Some(slice) = first_tag(&event.tags, tag_name).map(|t| t.as_slice()) else {
+        return (None, None);
+    };
+    (slice.get(1).cloned(), slice.get(2).cloned())
 }
 #[cfg(test)]
 mod tests {

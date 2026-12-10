@@ -1,3 +1,4 @@
+use crate::utils::event::{imeta_fields, imeta_tags, parse_dimensions};
 use crate::components::icons::{BookmarkIcon, MessageCircleIcon, PlayIcon, ZapIcon};
 use crate::components::{ReactionButton, SensitiveContent, ZapModal};
 use crate::hooks::{use_author_metadata, use_reaction};
@@ -49,10 +50,8 @@ pub struct VideoMeta {
 }
 /// Parse imeta tags from NIP-71 video events
 pub fn parse_video_imeta_tags(event: &Event) -> Vec<VideoMeta> {
-    let mut videos = Vec::new();
-    for tag in event.tags.iter() {
-        let tag_vec = tag.clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("imeta") {
+    imeta_tags(event)
+        .filter_map(|tag| {
             let mut video = VideoMeta {
                 url: String::new(),
                 mime_type: None,
@@ -62,42 +61,27 @@ pub fn parse_video_imeta_tags(event: &Event) -> Vec<VideoMeta> {
                 blurhash: None,
                 fallback_urls: Vec::new(),
             };
-            for field in tag_vec.iter().skip(1) {
-                if let Some((key, value)) = field.split_once(' ') {
-                    match key {
-                        "url" => video.url = value.to_string(),
-                        "m" => video.mime_type = Some(value.to_string()),
-                        "duration" => {
-                            if let Ok(dur) = value.parse::<f64>() {
-                                video.duration = Some(dur);
-                            }
-                        }
-                        "dim" => {
-                            if let Some((w, h)) = value.split_once('x') {
-                                if let (Ok(width), Ok(height)) = (w.parse(), h.parse()) {
-                                    video.dim = Some((width, height));
-                                }
-                            }
-                        }
-                        "image" if video.thumbnail.is_none() => {
-                            video.thumbnail = Some(value.to_string());
-                        }
-                        "blurhash" => {
-                            video.blurhash = Some(value.to_string());
-                        }
-                        "fallback" => {
-                            video.fallback_urls.push(value.to_string());
-                        }
-                        _ => {}
+            for (key, value) in imeta_fields(tag) {
+                match key {
+                    "url" => video.url = value.to_string(),
+                    "m" => video.mime_type = Some(value.to_string()),
+                    "duration" => video.duration = value.parse().ok(),
+                    "dim" => video.dim = parse_dimensions(value).and_then(|(w, h)| u32::try_from(w).ok().zip(u32::try_from(h).ok())),
+                    "image" if video.thumbnail.is_none() => {
+                        video.thumbnail = Some(value.to_string());
                     }
+                    "blurhash" => {
+                        video.blurhash = Some(value.to_string());
+                    }
+                    "fallback" => {
+                        video.fallback_urls.push(value.to_string());
+                    }
+                    _ => {}
                 }
             }
-            if !video.url.is_empty() {
-                videos.push(video);
-            }
-        }
-    }
-    videos
+            (!video.url.is_empty()).then_some(video)
+        })
+        .collect()
 }
 
 fn blurhash_js(hash: &str, width: u32, height: u32) -> String {

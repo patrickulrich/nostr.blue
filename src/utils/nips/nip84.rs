@@ -3,6 +3,7 @@
 //! Kind 9802 events for highlighting content from articles, URLs, or other sources.
 //! The `.content` field contains the highlighted text, with source references in tags.
 #![allow(dead_code)]
+use crate::utils::event::{tag_value};
 use crate::stores::nostr_client;
 use nostr::event::Event as NostrEvent;
 use nostr_sdk::prelude::*;
@@ -67,8 +68,8 @@ pub fn parse_highlight(event: &NostrEvent) -> Option<Highlight> {
         return None;
     }
     let content = event.content.clone();
-    let context = get_tag_value(event, "context");
-    let comment = get_tag_value(event, "comment");
+    let context = tag_value(event, "context");
+    let comment = tag_value(event, "comment");
     let source = parse_highlight_source(event);
     Some(Highlight {
         event: event.clone(),
@@ -133,17 +134,6 @@ fn parse_highlight_source(event: &NostrEvent) -> HighlightSource {
         }
     }
     HighlightSource::Unknown
-}
-/// Helper to extract a tag value by name
-fn get_tag_value(event: &NostrEvent, tag_name: &str) -> Option<String> {
-    event.tags.iter().find_map(|tag| {
-        let slice = tag.as_slice();
-        if slice.first().map(|s| s.as_str()) == Some(tag_name) {
-            slice.get(1).map(|s| s.to_string())
-        } else {
-            None
-        }
-    })
 }
 /// Check if event has a specific hashtag
 pub fn has_hashtag(event: &NostrEvent, hashtag: &str) -> bool {
@@ -332,16 +322,13 @@ pub async fn create_highlight(
         }
     }
     let builder = EventBuilder::new(highlight_kind(), content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id;
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("highlight".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id;
     Ok(event_id)
 }
 /// Check if a highlight is a Bible highlight (has "bible" hashtag or nostr.blue/bible URL)

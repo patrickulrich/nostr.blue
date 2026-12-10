@@ -1,3 +1,4 @@
+use crate::utils::video_kinds::video_event_meta;
 use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use chrono::Utc;
 use crate::components::icons::{CopyIcon, InfoIcon, Link2Icon, ListIcon, MailIcon, Repeat2Icon};
@@ -2193,41 +2194,6 @@ fn ProfileTabButton(
         }
     }
 }
-#[derive(Clone, Debug, PartialEq)]
-struct VideoMeta {
-    url: Option<String>,
-    thumbnail: Option<String>,
-    title: Option<String>,
-}
-fn parse_video_meta(event: &NostrEvent) -> VideoMeta {
-    let mut meta = VideoMeta {
-        url: None,
-        thumbnail: None,
-        title: None,
-    };
-    for tag in event.tags.iter() {
-        let tag_vec = (*tag).clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("title") && tag_vec.len() > 1 {
-            meta.title = Some(tag_vec[1].clone());
-            break;
-        }
-    }
-    for tag in event.tags.iter() {
-        let tag_vec = (*tag).clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("imeta") {
-            for field in tag_vec.iter().skip(1) {
-                if let Some((key, value)) = field.split_once(' ') {
-                    match key {
-                        "url" => meta.url = Some(value.to_string()),
-                        "image" => meta.thumbnail = Some(value.to_string()),
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    meta
-}
 #[cfg(feature = "cashu")]
 fn render_cashu_p2pk_section(is_own_profile: bool) -> Element {
     if !is_own_profile {
@@ -2265,7 +2231,7 @@ fn render_cashu_p2pk_section(is_own_profile: bool) -> Element {
 
 #[component]
 fn VertsVideoCard(event: NostrEvent) -> Element {
-    let video_meta = parse_video_meta(&event);
+    let video_meta = video_event_meta(&event);
     let mut is_hovering = use_signal(|| false);
     let video_element_id = format!("preview-vert-{}", &event.id.to_hex()[..12]);
     let video_element_id_for_effect = video_element_id.clone();

@@ -2,7 +2,7 @@
 //!
 //! Functions for mint/melt operations (lightning topup and withdrawal).
 use super::events::{
-    enqueue_cashu_event, publish_quote_event, sign_event_builder, sign_event_builder_with_signer,
+    publish_quote_event, sign_event_builder_with_signer,
 };
 use super::internal::{
     cleanup_spent_proofs_internal, create_ephemeral_wallet, is_token_spent_error_string,
@@ -18,7 +18,7 @@ use super::signals::{
     PENDING_MINT_QUOTES, WALLET_TOKENS,
 };
 use super::types::{
-    ExtendedCashuProof, ExtendedTokenEvent, InFlightMeltRequest, MeltProgress, MeltQuoteInfo,
+    InFlightMeltRequest, MeltProgress, MeltQuoteInfo,
     MeltQuoteState, MintQuoteInfo, MintQuoteState, PendingMeltQuotesStoreStoreExt,
     PendingMintQuotesStoreStoreExt, ProofData, TokenData, WalletTokensStoreStoreExt,
 };
@@ -200,28 +200,8 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         .ok_or("Minted amount overflow")?;
     log::info!("Minted {} sats", amount_minted);
     let proof_data: Vec<ProofData> = proofs.iter().map(cdk_proof_to_proof_data).collect();
-    let extended_proofs: Vec<ExtendedCashuProof> = proof_data
-        .iter()
-        .map(|p| ExtendedCashuProof::from(p.clone()))
-        .collect();
-    let token_event_data = ExtendedTokenEvent {
-        mint: mint_url.clone(),
-        unit: "sat".to_string(),
-        proofs: extended_proofs,
-        del: vec![],
-    };
-    let signer_type = crate::stores::signer::get_signer().ok_or("No signer available")?;
-    let signer = signer_type.as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let json_content = serde_json::to_string(&token_event_data)
-        .map_err(|e| format!("Failed to serialize token event: {}", e))?;
-    let encrypted = signer
-        .nip44_encrypt(&pubkey, &json_content)
-        .await
-        .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
-    let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
-    let signed_event = sign_event_builder_with_signer(builder.clone(), signer_type).await?;
+    let signed_event =
+        super::events::sign_token_event(&mint_url, "sat", &proof_data, vec![]).await?;
     // Delivery and retries belong to the publish queue; the event id it
     // returns is the one that reaches relays, so history and token records
     // link to the real event instead of a placeholder.
@@ -791,33 +771,18 @@ async fn publish_melt_events(
     keep_proofs: &[cdk::nuts::Proof],
     event_ids_to_delete: &[String],
 ) -> Result<Option<String>, String> {
-    let signer_type = crate::stores::signer::get_signer().ok_or("No signer available")?;
-    let signer = signer_type.as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    super::events::wallet_signer().await?;
     let client = nostr_client::NOSTR_CLIENT.read().as_ref().cloned();
     let mut new_event_id: Option<String> = None;
     if !keep_proofs.is_empty() {
         let proof_data: Vec<ProofData> = keep_proofs.iter().map(cdk_proof_to_proof_data).collect();
-        let extended_proofs: Vec<ExtendedCashuProof> = proof_data
-            .iter()
-            .map(|p| ExtendedCashuProof::from(p.clone()))
-            .collect();
-        let token_event_data = ExtendedTokenEvent {
-            mint: mint_url.to_string(),
-            unit: "sat".to_string(),
-            proofs: extended_proofs,
-            del: event_ids_to_delete.to_vec(),
-        };
-        let json_content = serde_json::to_string(&token_event_data)
-            .map_err(|e| format!("Failed to serialize token event: {}", e))?;
-        let encrypted = signer
-            .nip44_encrypt(&pubkey, &json_content)
-            .await
-            .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
-        let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
-        let signed_event =
-            sign_event_builder_with_signer(builder, signer_type.clone()).await?;
+        let signed_event = super::events::sign_token_event(
+            mint_url,
+            "sat",
+            &proof_data,
+            event_ids_to_delete.to_vec(),
+        )
+        .await?;
         // The publish queue owns delivery and retries; its id is the one
         // that reaches relays (see `send_signed_builder`).
         match client.as_ref() {
@@ -838,42 +803,10 @@ async fn publish_melt_events(
         }
     }
     if !event_ids_to_delete.is_empty() {
-        let valid_event_ids: Vec<EventId> = event_ids_to_delete
-            .iter()
-            .filter_map(|id| EventId::from_hex(id).ok())
-            .collect();
-        if !valid_event_ids.is_empty() {
-            let mut tags: Vec<nostr::event::Tag> = valid_event_ids
-                .iter()
-                .map(|id| nostr::event::Tag::event(*id))
-                .collect();
-            tags.push(nostr::event::Tag::custom("k",
-                ["7375"],
-            ));
-            let deletion_builder =
-                nostr::event::EventBuilder::new(Kind::from(5), "Melted token").tags(tags);
-            let signed_deletion = sign_event_builder(deletion_builder.clone()).await?;
-            if let Some(_client) = client.as_ref() {
-                crate::stores::publish_queue::enqueue(
-                    signed_deletion,
-                    crate::stores::publish_queue::types::QueueEventType::Cashu,
-                    None,
-                    std::collections::HashMap::new(),
-                ).await;
-                log::info!(
-                    "Queued deletion events for {} token events",
-                    valid_event_ids.len()
-                );
-            } else {
-                log::warn!("Client not initialized, queuing deletion event for retry");
-                enqueue_cashu_event(
-                    deletion_builder,
-                    None,
-                    None,
-                )
-                .await?;
-            }
+        if client.is_none() {
+            log::warn!("Client not initialized, queuing deletion event for retry");
         }
+        super::events::publish_token_deletion(event_ids_to_delete, "Melted token").await?;
     }
     Ok(new_event_id)
 }

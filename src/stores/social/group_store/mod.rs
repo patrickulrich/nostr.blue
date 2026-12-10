@@ -4,6 +4,7 @@ mod publish;
 pub use fetch::*;
 pub use publish::*;
 
+use crate::utils::event::{first_tag_value};
 use crate::utils::format::truncate_pubkey;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -436,9 +437,9 @@ pub fn parse_group_metadata(event: &NostrEvent, relay_url: &str) -> Option<Group
         })
         .and_then(|t| t.content())
         .map(|s| s.to_string())?;
-    let name = extract_tag_value(&event.tags, "name");
-    let about = extract_tag_value(&event.tags, "about");
-    let picture = extract_tag_value(&event.tags, "picture");
+    let name = first_tag_value(&event.tags, "name");
+    let about = first_tag_value(&event.tags, "about");
+    let picture = first_tag_value(&event.tags, "picture");
     let is_private = has_tag(&event.tags, "private");
     let is_restricted = has_tag(&event.tags, "restricted");
     let is_hidden = has_tag(&event.tags, "hidden");
@@ -694,15 +695,6 @@ pub fn parse_group_note(event: &NostrEvent) -> Option<GroupNote> {
         reactions: HashMap::new(),
         event: event.clone(),
     })
-}
-
-fn extract_tag_value(tags: &Tags, tag_name: &str) -> Option<String> {
-    tags.iter()
-        .find(|t| {
-            let slice = t.as_slice();
-            slice.first().map(|s| s.as_str()) == Some(tag_name)
-        })
-        .and_then(|t| t.as_slice().get(1).cloned())
 }
 
 fn has_tag(tags: &Tags, tag_name: &str) -> bool {

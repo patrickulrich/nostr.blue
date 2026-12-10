@@ -10,6 +10,7 @@
 //!
 //! This module provides data structures and parsing functions for a full
 //! decentralized marketplace implementation on Nostr.
+use crate::utils::event::{tag_value, tag_values, tag_list, build_naddr};
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 /// Extract product display name from NIP-99 coordinate (30402:pubkey:d-tag)
@@ -690,47 +691,47 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
-    let title = get_tag_value(event, "title").ok_or("Missing required 'title' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let title = tag_value(event, "title").ok_or("Missing required 'title' tag")?;
     let price = parse_price_tag(event).ok_or("Missing or invalid 'price' tag")?;
     let coordinate = format!("{}:{}:{}", KIND_PRODUCT, pubkey, d_tag);
-    let naddr = build_naddr(&pubkey, &d_tag, KIND_PRODUCT).unwrap_or_default();
+    let naddr = build_naddr(KIND_PRODUCT, &pubkey, &d_tag).unwrap_or_default();
     let (product_type, format) = parse_type_tag(event);
-    let visibility = get_tag_value(event, "visibility")
+    let visibility = tag_value(event, "visibility")
         .and_then(|s| ProductVisibility::from_str(&s))
         .unwrap_or_default();
-    let stock = get_tag_value(event, "stock").and_then(|s| s.parse().ok());
-    let summary = get_tag_value(event, "summary");
+    let stock = tag_value(event, "stock").and_then(|s| s.parse().ok());
+    let summary = tag_value(event, "summary");
     let images = parse_image_tags(event);
     let specs = parse_spec_tags(event);
-    let categories = get_all_tag_values(event, "t");
+    let categories = tag_values(event, "t");
     // Shipping option references (spec `shipping_option` coords), plus a lenient
     // fallback to the flat `shipping` tag emitted by Shopstr/older clients (display-only).
-    let mut shipping_options = get_all_tag_values(event, "shipping_option");
-    for region in get_all_tag_values(event, "shipping") {
+    let mut shipping_options = tag_values(event, "shipping_option");
+    for region in tag_values(event, "shipping") {
         if !shipping_options.contains(&region) {
             shipping_options.push(region);
         }
     }
-    let published_at = get_tag_value(event, "published_at").and_then(|s| s.parse().ok());
-    let collections = get_all_tag_values(event, "a")
+    let published_at = tag_value(event, "published_at").and_then(|s| s.parse().ok());
+    let collections = tag_values(event, "a")
         .into_iter()
         .filter(|a| a.starts_with("30405:"))
         .collect();
-    let parent_product = get_all_tag_values(event, "a")
+    let parent_product = tag_values(event, "a")
         .into_iter()
         .find(|a| a.starts_with("30402:"));
-    let location = get_tag_value(event, "location");
-    let geohash = get_tag_value(event, "g");
+    let location = tag_value(event, "location");
+    let geohash = tag_value(event, "g");
     let weight = parse_weight_tag(event, "weight");
     let dimensions = parse_dim_tag(event);
-    let condition = get_tag_value(event, "condition");
-    let download_url = get_tag_value(event, "download");
-    let license_key = get_tag_value(event, "license");
+    let condition = tag_value(event, "condition");
+    let download_url = tag_value(event, "download");
+    let license_key = tag_value(event, "license");
     let content_hash = parse_hash_tag(event, "sha256");
-    let file_size = get_tag_value(event, "size").and_then(|s| s.parse().ok());
+    let file_size = tag_value(event, "size").and_then(|s| s.parse().ok());
     // `type` is the product classification tag (market-spec); MIME lives in `mime`.
-    let file_type = get_tag_value(event, "mime");
+    let file_type = tag_value(event, "mime");
     Ok(Product {
         d_tag,
         event_id: event.id.to_hex(),
@@ -763,7 +764,7 @@ pub fn parse_product(event: &Event) -> Result<Product, String> {
         content_hash,
         file_size,
         file_type,
-        status: get_tag_value(event, "status"),
+        status: tag_value(event, "status"),
     })
 }
 /// Parse a Kind 30405 event into a ProductCollection
@@ -776,14 +777,14 @@ pub fn parse_collection(event: &Event) -> Result<ProductCollection, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
-    let title = get_tag_value(event, "title").ok_or("Missing required 'title' tag")?;
-    let products = get_all_tag_values(event, "a")
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let title = tag_value(event, "title").ok_or("Missing required 'title' tag")?;
+    let products = tag_values(event, "a")
         .into_iter()
         .filter(|a| a.starts_with("30402:"))
         .collect();
     let coordinate = format!("{}:{}:{}", KIND_COLLECTION, pubkey, d_tag);
-    let naddr = build_naddr(&pubkey, &d_tag, KIND_COLLECTION).unwrap_or_default();
+    let naddr = build_naddr(KIND_COLLECTION, &pubkey, &d_tag).unwrap_or_default();
     Ok(ProductCollection {
         d_tag,
         event_id: event.id.to_hex(),
@@ -794,11 +795,11 @@ pub fn parse_collection(event: &Event) -> Result<ProductCollection, String> {
         title,
         products,
         description: Some(event.content.clone()).filter(|s| !s.is_empty()),
-        summary: get_tag_value(event, "summary"),
-        image: get_tag_value(event, "image"),
-        location: get_tag_value(event, "location"),
-        geohash: get_tag_value(event, "g"),
-        shipping_options: get_all_tag_values(event, "shipping_option"),
+        summary: tag_value(event, "summary"),
+        image: tag_value(event, "image"),
+        location: tag_value(event, "location"),
+        geohash: tag_value(event, "g"),
+        shipping_options: tag_values(event, "shipping_option"),
     })
 }
 /// Parse a Kind 30406 event into a ShippingOption
@@ -811,19 +812,19 @@ pub fn parse_shipping(event: &Event) -> Result<ShippingOption, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
-    let title = get_tag_value(event, "title").ok_or("Missing required 'title' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let title = tag_value(event, "title").ok_or("Missing required 'title' tag")?;
     let (base_price, currency) =
         parse_shipping_price_tag(event).ok_or("Missing or invalid 'price' tag")?;
-    let countries = get_tag_values(event, "country");
+    let countries = tag_list(event, "country");
     if countries.is_empty() {
         return Err("Missing required 'country' tag".to_string());
     }
-    let service = get_tag_value(event, "service")
+    let service = tag_value(event, "service")
         .and_then(|s| ShippingService::from_str(&s))
         .ok_or("Missing or invalid 'service' tag")?;
     let coordinate = format!("{}:{}:{}", KIND_SHIPPING, pubkey, d_tag);
-    let naddr = build_naddr(&pubkey, &d_tag, KIND_SHIPPING).unwrap_or_default();
+    let naddr = build_naddr(KIND_SHIPPING, &pubkey, &d_tag).unwrap_or_default();
     let (duration_min, duration_max, duration_unit) = parse_duration_tag(event);
     Ok(ShippingOption {
         d_tag,
@@ -838,13 +839,13 @@ pub fn parse_shipping(event: &Event) -> Result<ShippingOption, String> {
         countries,
         service,
         description: Some(event.content.clone()).filter(|s| !s.is_empty()),
-        carrier: get_tag_value(event, "carrier"),
-        regions: get_tag_values(event, "region"),
+        carrier: tag_value(event, "carrier"),
+        regions: tag_list(event, "region"),
         duration_min,
         duration_max,
         duration_unit,
-        location: get_tag_value(event, "location"),
-        geohash: get_tag_value(event, "g"),
+        location: tag_value(event, "location"),
+        geohash: tag_value(event, "g"),
         weight_min: parse_weight_tag(event, "weight-min"),
         weight_max: parse_weight_tag(event, "weight-max"),
         dim_min: parse_dim_tag_named(event, "dim-min"),
@@ -863,7 +864,7 @@ pub fn parse_review(event: &Event) -> Result<ProductReview, String> {
             event.kind.as_u16()
         ));
     }
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let product_coordinate = if let Some(stripped) = d_tag.strip_prefix("a:") {
         stripped.to_string()
     } else {
@@ -889,32 +890,6 @@ pub fn parse_review(event: &Event) -> Result<ProductReview, String> {
         communication_rating,
         custom_ratings,
     })
-}
-/// Get a tag value by name (first value after tag name)
-fn get_tag_value(event: &Event, tag_name: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-}
-/// Get all values from a single tag (for multi-value tags like country)
-fn get_tag_values(event: &Event, tag_name: &str) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .map(|t| t.as_slice()[1..].iter().map(|s| s.to_string()).collect())
-        .unwrap_or_default()
-}
-/// Get values from all tags with the same name (for repeatable tags like image, t)
-fn get_all_tag_values(event: &Event, tag_name: &str) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .filter_map(|t| t.as_slice().get(1).map(|s| s.to_string()))
-        .collect()
 }
 /// Parse price tag: ["price", amount, currency, frequency?]
 fn parse_price_tag(event: &Event) -> Option<ProductPrice> {
@@ -1103,13 +1078,6 @@ fn parse_custom_ratings(event: &Event) -> Vec<(String, f64)> {
             }
         })
         .collect()
-}
-/// Build naddr from pubkey and d-tag
-fn build_naddr(pubkey: &str, d_tag: &str, kind: u16) -> Option<String> {
-    let pk = PublicKey::from_hex(pubkey).ok()?;
-    let coordinate = Coordinate::new(Kind::Custom(kind), pk).identifier(d_tag);
-    let nip19 = Nip19Coordinate::new(coordinate, vec![]);
-    nip19.to_bech32().ok()
 }
 #[cfg(test)]
 mod tests {

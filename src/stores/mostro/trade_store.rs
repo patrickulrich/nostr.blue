@@ -920,17 +920,12 @@ pub async fn publish_single(order_id: &str) -> Result<(), String> {
             return Ok(());
         }
     };
-    let event = publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign trade: {e}"))?;
-
-    publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         QueueEventType::Other("p2p_trade_single".to_string()),
-        None,
-        std::collections::HashMap::new(),
     )
-    .await;
+    .await
+    .map_err(|e| format!("Failed to sign trade: {e}"))?;
 
     Ok(())
 }

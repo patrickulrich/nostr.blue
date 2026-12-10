@@ -3,6 +3,7 @@
 //! Handles order creation, processing, status updates, gift-wrap messaging,
 //! payment receipts, DB persistence, and order lifecycle management.
 
+use crate::utils::event::{first_tag_value};
 use super::*;
 
 /// Ensure orders are loaded from DB (call when auth becomes available)
@@ -296,13 +297,6 @@ fn build_order_message_tags(msg: &OrderMessageContent) -> Vec<Tag> {
     tags
 }
 
-/// Read a single-valued tag (first match) from a tag list.
-fn single_tag_value(tags: &Tags, name: &str) -> Option<String> {
-    tags.iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(name))
-        .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-}
-
 /// Parse a market-spec kind-16 order message from a foreign (spec-compliant) rumor's TAGS.
 ///
 /// Used as a fallback when the JSON-content parse fails (i.e. for messages from other
@@ -320,7 +314,7 @@ fn parse_order_message_from_rumor(rumor: &nostr::event::UnsignedEvent) -> Option
         .ok()
         .and_then(OrderMessageType::from_u8)
         .or_else(|| OrderMessageType::from_str(type_str))?;
-    let order_id = single_tag_value(&rumor.tags, "order").unwrap_or_default();
+    let order_id = first_tag_value(&rumor.tags, "order").unwrap_or_default();
     let mut payload = serde_json::Map::new();
     let items: Vec<serde_json::Value> = rumor
         .tags
@@ -336,7 +330,7 @@ fn parse_order_message_from_rumor(rumor: &nostr::event::UnsignedEvent) -> Option
     if !items.is_empty() {
         payload.insert("items".into(), serde_json::Value::Array(items));
     }
-    if let Some(amt) = single_tag_value(&rumor.tags, "amount") {
+    if let Some(amt) = first_tag_value(&rumor.tags, "amount") {
         if let Ok(n) = amt.parse::<u64>() {
             payload.insert("amount_sats".into(), n.into());
         }
@@ -348,7 +342,7 @@ fn parse_order_message_from_rumor(rumor: &nostr::event::UnsignedEvent) -> Option
         ("shipping_address", "address"),
         ("shipping_option", "shipping"),
     ] {
-        if let Some(v) = single_tag_value(&rumor.tags, tag_name) {
+        if let Some(v) = first_tag_value(&rumor.tags, tag_name) {
             payload.insert(payload_key.into(), v.into());
         }
     }

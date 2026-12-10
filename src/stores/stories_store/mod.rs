@@ -14,6 +14,7 @@ pub mod loader;
 pub mod receipts;
 pub mod seen;
 
+use crate::utils::event::{imeta_fields, parse_dimensions};
 use crate::utils::stories as wire;
 use dioxus::prelude::*;
 use nostr::event::Event;
@@ -167,10 +168,7 @@ fn parse_imeta(tag: &nostr::event::Tag, kind: u16) -> Option<StoryMedia> {
     let mut width = None;
     let mut height = None;
     let mut preview = None;
-    for field in tag.as_slice().iter().skip(1) {
-        let Some((key, value)) = field.split_once(' ') else {
-            continue;
-        };
+    for (key, value) in imeta_fields(tag) {
         let value = value.trim();
         match key {
             "url" => {
@@ -180,10 +178,9 @@ fn parse_imeta(tag: &nostr::event::Tag, kind: u16) -> Option<StoryMedia> {
             }
             "m" => mime = Some(value.to_string()),
             "dim" => {
-                let mut parts = value.splitn(2, 'x');
-                if let (Some(w), Some(h)) = (parts.next(), parts.next()) {
-                    width = w.parse().ok();
-                    height = h.parse().ok();
+                if let Some((w, h)) = parse_dimensions(value) {
+                    width = u32::try_from(w).ok();
+                    height = u32::try_from(h).ok();
                 }
             }
             "image" | "thumb" if preview.is_none() && value.starts_with("http") => {

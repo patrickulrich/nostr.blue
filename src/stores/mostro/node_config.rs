@@ -837,17 +837,12 @@ pub async fn clear_config() -> Result<(), String> {
         .coordinate(coord)
         .reason("Clearing daemon configuration");
     let builder = deletion_request.into_event_builder();
-    let event = publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign node config deletion: {e}"))?;
-
-    publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         QueueEventType::Other("p2p_node_config".to_string()),
-        None,
-        std::collections::HashMap::new(),
     )
-    .await;
+    .await
+    .map_err(|e| format!("Failed to sign node config deletion: {e}"))?;
 
     clear_cache();
     let _ = storage::set(CLEARED_SENTINEL_KEY, &true);

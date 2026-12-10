@@ -14,13 +14,10 @@ pub async fn publish_admin_command(
     // others may not — keep the wire shape canonical.)
     let builder =
         nostr::event::EventBuilder::new(nostr::event::Kind::Custom(4312), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("nest-admin".to_string()),
-        None,
-        std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     Ok(())
 }

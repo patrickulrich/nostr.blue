@@ -1,3 +1,4 @@
+use crate::utils::video_kinds::{video_event_meta, VideoEventMeta};
 use crate::components::{icons::MessageCircleIcon, ClientInitializing, ReplyComposer, ThreadedComment};
 use crate::error::NostrBlueError;
 use crate::hooks::{use_mute_block_cache, use_relay_subscription};
@@ -245,7 +246,7 @@ fn LandscapePlayer(event: Event) -> Element {
         });
     }
 
-    let video_meta = parse_video_meta(&event);
+    let video_meta = video_event_meta(&event);
     // Divine hosts serve the original mp4 directly from the imeta URL (with
     // permissive CORS), so the raw URL is always a playable native source.
     // No hls.js attach cascade.
@@ -819,7 +820,7 @@ fn VerticalVideoPlayer(
     let video_id = format!("video-{}", &event.id.to_hex()[..8]);
     let video_id_for_effect = video_id.clone();
     let video_failed = use_video_error_detection(&video_id);
-    let video_meta = parse_video_meta(&event);
+    let video_meta = video_event_meta(&event);
     // Divine hosts serve the original mp4 directly from the imeta URL (with
     // permissive CORS), so the raw URL is always a playable native source —
     // identical to the hover-preview cards. No hls.js attach cascade.
@@ -873,7 +874,7 @@ fn VerticalVideoPlayer(
 #[component]
 fn VideoInfo(
     event: Event,
-    video_meta: VideoMeta,
+    video_meta: VideoEventMeta,
     is_muted: bool,
     on_mute_toggle: EventHandler<()>,
 ) -> Element {
@@ -1537,47 +1538,6 @@ fn AuthorInfo(pubkey: String) -> Element {
             }
         }
     }
-}
-#[derive(Clone, Debug, PartialEq)]
-struct VideoMeta {
-    url: Option<String>,
-    thumbnail: Option<String>,
-    title: Option<String>,
-    duration: Option<String>,
-    dimensions: Option<String>,
-}
-fn parse_video_meta(event: &Event) -> VideoMeta {
-    let mut meta = VideoMeta {
-        url: None,
-        thumbnail: None,
-        title: None,
-        duration: None,
-        dimensions: None,
-    };
-    for tag in event.tags.iter() {
-        let tag_vec = (*tag).clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("title") && tag_vec.len() > 1 {
-            meta.title = Some(tag_vec[1].clone());
-            break;
-        }
-    }
-    for tag in event.tags.iter() {
-        let tag_vec = (*tag).clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("imeta") {
-            for field in tag_vec.iter().skip(1) {
-                if let Some((key, value)) = field.split_once(' ') {
-                    match key {
-                        "url" => meta.url = Some(value.to_string()),
-                        "image" => meta.thumbnail = Some(value.to_string()),
-                        "duration" => meta.duration = Some(value.to_string()),
-                        "dim" => meta.dimensions = Some(value.to_string()),
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    meta
 }
 fn format_count(count: usize) -> String {
     if count >= 1_000_000 {

@@ -631,7 +631,6 @@ fn fully_spent_event_ids(
 }
 
 pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usize, u64), String> {
-    use nostr::prelude::{EventId, Kind, PublicKey};
     log::info!("Checking for spent proofs on {}", mint_url);
     let (cdk_proofs, event_secrets, all_mint_proofs, unit) = {
         let store = WALLET_TOKENS.read();
@@ -740,11 +739,7 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
         .into_iter()
         .filter(|p| !unavailable_secrets.contains(&p.secret))
         .collect();
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
+    super::events::wallet_signer().await?;
     let _client = crate::stores::nostr_client::NOSTR_CLIENT
         .read()
         .as_ref()
@@ -754,59 +749,16 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
     let synthetic_pending_id =
         (!available_proofs.is_empty()).then(|| format!("local_pending_{}", uuid::Uuid::new_v4()));
     if !available_proofs.is_empty() {
-        use super::types::ExtendedCashuProof;
-        use super::types::ExtendedTokenEvent;
-        let extended_proofs: Vec<ExtendedCashuProof> = available_proofs
-            .iter()
-            .map(|p| ExtendedCashuProof::from(p.clone()))
-            .collect();
-        let token_event_data = ExtendedTokenEvent {
-            mint: mint_url.to_string(),
-            unit: token_unit.clone(),
-            proofs: extended_proofs,
-            del: all_event_ids.clone(),
-        };
-        let json_content = serde_json::to_string(&token_event_data)
-            .map_err(|e| format!("Failed to serialize token event: {}", e))?;
-        let encrypted = signer
-            .nip44_encrypt(&pubkey, &json_content)
-            .await
-            .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
-        let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
-        match crate::stores::publish_queue::signing::sign_event_builder(builder.clone()).await {
-            Ok(signed_event) => {
-                let real_id = signed_event.id.to_hex();
-                let mut metadata = std::collections::HashMap::new();
-                if let Some(ref sid) = synthetic_pending_id {
-                    metadata.insert("pending_token_id".to_string(), sid.clone());
-                }
-                metadata.insert("mint_url".to_string(), mint_url.to_string());
-                crate::stores::publish_queue::enqueue(
-                    signed_event,
-                    crate::stores::publish_queue::types::QueueEventType::Cashu,
-                    None,
-                    metadata,
-                ).await;
-                new_event_id = Some(real_id);
-                log::info!("Queued cleanup token event: {}", new_event_id.as_ref().unwrap());
-            }
-            Err(e) => {
-                log::warn!("Failed to sign cleanup token event, queuing unsigned for retry: {}", e);
-                super::events::enqueue_cashu_event(
-                    builder,
-                    synthetic_pending_id.clone(),
-                    Some(mint_url.to_string()),
-                )
-                .await
-                .map_err(|queue_err| {
-                    format!(
-                        "Failed to queue cleanup token event for retry: {}",
-                        queue_err
-                    )
-                })?;
-                new_event_id = synthetic_pending_id.clone();
-            }
-        }
+        let real_id = super::events::publish_token_event(
+            mint_url,
+            &token_unit,
+            &available_proofs,
+            all_event_ids.clone(),
+            synthetic_pending_id.clone(),
+        )
+        .await?;
+        new_event_id = Some(real_id.clone());
+        log::info!("Queued cleanup token event: {}", real_id);
     }
     // A NIP-09 deletion asks relays to drop the event, so it is only correct
     // for originals whose every proof the mint confirmed spent. Originals that
@@ -816,54 +768,15 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
     let allow_deletion = available_proofs.is_empty() || new_event_id.is_some();
     let mut deletion_recorded = !allow_deletion || event_ids_to_delete.is_empty();
     if allow_deletion && !event_ids_to_delete.is_empty() {
-        let valid_event_ids: Vec<EventId> = event_ids_to_delete
-            .iter()
-            .filter_map(|id| EventId::from_hex(id).ok())
-            .collect();
-        if !valid_event_ids.is_empty() {
-            let mut tags: Vec<nostr::event::Tag> = valid_event_ids
-                .iter()
-                .map(|id| nostr::event::Tag::event(*id))
-                .collect();
-            tags.push(nostr::event::Tag::custom("k",
-                ["7375"],
-            ));
-            let deletion_builder =
-                nostr::event::EventBuilder::new(Kind::from(5), "Spent proofs cleanup").tags(tags);
-            match crate::stores::publish_queue::signing::sign_event_builder(deletion_builder.clone()).await {
-                Ok(signed_event) => {
-                    crate::stores::publish_queue::enqueue(
-                        signed_event,
-                        crate::stores::publish_queue::types::QueueEventType::Cashu,
-                        None,
-                        std::collections::HashMap::new(),
-                ).await;
-                    log::info!(
-                        "Queued deletion event for {} token events",
-                        valid_event_ids.len()
-                    );
-                    deletion_recorded = true;
-                }
-                Err(e) => {
-                    log::warn!("Failed to sign cleanup deletion event, queuing unsigned: {}", e);
-                    super::events::enqueue_cashu_event(
-                        deletion_builder,
-                        None,
-                        None,
-                    )
-                    .await
-                    .map_err(|queue_err| {
-                        format!(
-                            "Failed to queue cleanup deletion event for retry: {}",
-                            queue_err
-                        )
-                    })?;
-                    deletion_recorded = true;
-                }
-            }
-        } else {
-            deletion_recorded = true;
-        }
+        super::events::publish_token_deletion(&event_ids_to_delete, "Spent proofs cleanup")
+            .await
+            .map_err(|queue_err| {
+                format!(
+                    "Failed to queue cleanup deletion event for retry: {}",
+                    queue_err
+                )
+            })?;
+        deletion_recorded = true;
     }
     let available_proofs_is_empty = available_proofs.is_empty();
     let tokens_to_add = if let Some(ref event_id) = new_event_id {
