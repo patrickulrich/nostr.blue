@@ -1,5 +1,5 @@
 use crate::components::confirm_modal::ConfirmModal;
-use crate::components::{UnifiedTrackCard, UnifiedTrackCardSkeleton};
+use crate::components::{TrackCard, TrackCardSkeleton};
 use crate::routes::Route;
 use crate::stores::{auth_store, music_player, nostr_music, profiles};
 use dioxus::prelude::*;
@@ -64,7 +64,7 @@ pub fn PlaylistViewer(naddr: String) -> Element {
                     }
                     div { class: "space-y-2 mt-8",
                         for i in 0..5 {
-                            UnifiedTrackCardSkeleton { key: "{i}" }
+                            TrackCardSkeleton { key: "{i}" }
                         }
                     }
                 }
@@ -559,7 +559,7 @@ pub fn PlaylistBody(playlist: nostr_music::NostrPlaylist) -> Element {
                     if *loading_tracks.read() {
                         div { class: "space-y-2",
                             for i in 0..3 {
-                                UnifiedTrackCardSkeleton { key: "{i}" }
+                                TrackCardSkeleton { key: "{i}" }
                             }
                         }
                     } else if tracks.read().is_empty() {
@@ -580,7 +580,7 @@ pub fn PlaylistBody(playlist: nostr_music::NostrPlaylist) -> Element {
                                             div {
                                                 class: "flex-1 min-w-0 cursor-pointer",
                                                 onclick: move |_| play_track(track_clone.clone(), index),
-                                                UnifiedTrackCard { track: track.clone(), show_album: false, show_sats: true }
+                                                TrackCard { track: track.clone(), show_album: false, show_sats: true }
                                             }
                                             if show_remove {
                                                 button {

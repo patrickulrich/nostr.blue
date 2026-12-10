@@ -22,12 +22,6 @@ use nostr_sdk::prelude::{Event as NostrEvent, EventId, Filter, Kind};
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
 
-#[cfg(feature = "web")]
-/// What a click inside the card belongs to. The card itself is a button
-/// (`role="button"`, focusable), so its own root is marked and left out:
-/// without that, every click matched the root and none ever opened the note.
-#[cfg(feature = "web")]
-const INTERACTIVE_ELEMENT_SELECTOR: &str = "a, button, input, textarea, select, summary, audio, [role='button']:not([data-card-root]), [role='link'], [tabindex]:not([data-card-root]), [contenteditable='true']";
 #[component]
 pub fn VoiceMessageCard(
     event: NostrEvent,
@@ -338,7 +332,7 @@ pub fn VoiceMessageCard(
             {
                 if crate::platform::dom::target_matches(
                     _evt.data.as_web_event().as_ref(),
-                    INTERACTIVE_ELEMENT_SELECTOR,
+                    crate::platform::dom::CONTROL_IN_CARD_SELECTOR,
                 ) {
                     return;
                 }
@@ -408,7 +402,7 @@ pub fn VoiceMessageCard(
                     {
                         if crate::platform::dom::target_matches(
                             evt.data.as_web_event().as_ref(),
-                            INTERACTIVE_ELEMENT_SELECTOR,
+                            crate::platform::dom::CONTROL_IN_CARD_SELECTOR,
                         ) {
                             return;
                         }

@@ -1,5 +1,5 @@
 use crate::components::icons::*;
-use crate::components::{UnifiedTrackCard, UnifiedTrackCardSkeleton};
+use crate::components::{TrackCard, TrackCardSkeleton};
 use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::podcast_index::{self, Episode, PodcastFeed};
@@ -202,7 +202,7 @@ pub fn MusicRssAlbum(feed_id: u64) -> Element {
                                 } else {
                                     div { class: "divide-y divide-border/50",
                                         for track in tracks.iter() {
-                                            UnifiedTrackCard {
+                                            TrackCard {
                                                 key: "{track.id}",
                                                 track: track.clone(),
                                                 show_album: false,
@@ -229,7 +229,7 @@ pub fn MusicRssAlbum(feed_id: u64) -> Element {
                     }
                     div { class: "mt-6 space-y-1",
                         for i in 0..8 {
-                            UnifiedTrackCardSkeleton { key: "{i}" }
+                            TrackCardSkeleton { key: "{i}" }
                         }
                     }
                 },

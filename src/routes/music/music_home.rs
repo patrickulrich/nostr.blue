@@ -1,5 +1,5 @@
 use crate::components::{
-    DiscoveryTab, DiscoveryTabs, LoginModal, UnifiedTrackCard, UnifiedTrackCardSkeleton,
+    DiscoveryTab, DiscoveryTabs, LoginModal, TrackCard, TrackCardSkeleton,
 };
 use super::{MusicExplore, MusicLibrarySection};
 use crate::services::podcast_index;
@@ -447,7 +447,7 @@ pub fn MusicHome() -> Element {
                     }
                     if *chart_loading.read() {
                         for i in 0..8 {
-                            UnifiedTrackCardSkeleton { key: "{i}" }
+                            TrackCardSkeleton { key: "{i}" }
                         }
                     } else if *chart_auth_required.read() {
                         div { class: "text-center py-16",
@@ -503,7 +503,7 @@ pub fn MusicHome() -> Element {
                                                 "#{rank}"
                                             }
                                             div { class: "flex-1 min-w-0",
-                                                UnifiedTrackCard {
+                                                TrackCard {
                                                     key: "{track.id}",
                                                     track: track.clone(),
                                                     show_album: true,
@@ -524,7 +524,7 @@ pub fn MusicHome() -> Element {
                 } else {
                     if *loading.read() {
                         for i in 0..8 {
-                            UnifiedTrackCardSkeleton { key: "{i}" }
+                            TrackCardSkeleton { key: "{i}" }
                         }
                     } else if unified_tracks.read().is_empty() {
                         div { class: "text-center py-16",
@@ -545,7 +545,7 @@ pub fn MusicHome() -> Element {
                                 let tracks = Arc::new(unified_tracks.read().clone());
                                 rsx! {
                                     for track in tracks.iter() {
-                                        UnifiedTrackCard {
+                                        TrackCard {
                                             key: "{track.id}",
                                             track: track.clone(),
                                             show_album: true,

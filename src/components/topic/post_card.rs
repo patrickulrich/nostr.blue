@@ -1,11 +1,12 @@
 //! Topic Post Card Component
 //! Reddit-style post card with vote column on left, content on right
+use crate::components::HiddenPostBanner;
 use crate::components::SensitiveGuard;
 use crate::components::UserAvatar;
 use crate::components::topic::{TopicBadge, TopicPostMenu, VoteColumn};
 use crate::components::{LinkPreview, RichContent, ZapModal};
+use crate::hooks::use_content_filter;
 use crate::routes::Route;
-use crate::stores::nostr_client;
 use crate::stores::profiles::get_cached_profile;
 use crate::stores::topic_store::{TopicPost, VoteCounts};
 use crate::utils::format::format_relative_time_or;
@@ -16,9 +17,6 @@ use std::rc::Rc;
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
 
-#[cfg(feature = "web")]
-const INTERACTIVE_ELEMENT_SELECTOR: &str =
-    "a, button, input, textarea, select, summary, video, audio, iframe, [role=\"button\"], [role=\"link\"]:not([data-post-card-root]), [contenteditable=\"true\"], [data-interactive]";
 
 /// Reddit-style topic post card
 #[component]
@@ -34,78 +32,24 @@ pub fn TopicPostCard(
     #[props(default)] current_pins: Vec<String>,
     #[props(default)] on_pin_toggle: Option<EventHandler<()>>,
 ) -> Element {
-    let post_id_for_check = post.id.clone();
-    let author_pubkey_for_check = post.pubkey.clone();
-    let cached_muted_posts_reactive = cached_muted_posts.clone();
-    let cached_blocked_users_reactive = cached_blocked_users.clone();
-    let cached_muted_words_reactive = cached_muted_words.clone();
-    let mut is_muted = use_signal(|| None::<bool>);
-    let mut is_author_blocked = use_signal(|| None::<bool>);
-    let mut is_word_filtered = use_signal(|| None::<bool>);
-    let mut show_hidden_anyway = use_signal(|| false);
     let mut show_zap_modal = use_signal(|| false);
 
-    let content_for_word_filter = post.content.clone();
-    let hashtags_for_word_filter: Vec<String> = post.event.tags.iter()
-        .filter(|tag| tag.kind() == "t")
-        .filter_map(|tag| tag.content().map(|s| s.to_string()))
-        .collect();
-    let my_pubkey_for_filter = crate::stores::auth_store::get_pubkey().unwrap_or_default();
+    let content_filter = use_content_filter(
+        post.id.clone(),
+        post.pubkey.clone(),
+        post.content.clone(),
+        post.event
+            .tags
+            .iter()
+            .filter(|tag| tag.kind() == "t")
+            .filter_map(|tag| tag.content().map(|s| s.to_string()))
+            .collect(),
+        cached_muted_posts.clone(),
+        cached_blocked_users.clone(),
+        cached_muted_words.clone(),
+    );
 
-    use_effect(use_reactive!(|(
-        cached_muted_posts_reactive,
-        cached_blocked_users_reactive,
-        cached_muted_words_reactive,
-        post_id_for_check,
-        author_pubkey_for_check,
-    )| {
-        let post_id = post_id_for_check.clone();
-        let author_pubkey = author_pubkey_for_check.clone();
-        if let Some(ref muted_set) = cached_muted_posts_reactive {
-            if let Ok(muted) = nostr_client::is_post_muted_cached(&post_id, muted_set) {
-                is_muted.set(Some(muted));
-            }
-        }
-        if let Some(ref blocked_set) = cached_blocked_users_reactive {
-            if let Ok(blocked) = nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set) {
-                is_author_blocked.set(Some(blocked));
-            }
-        }
-        if let Some(ref words_set) = cached_muted_words_reactive {
-            if author_pubkey != my_pubkey_for_filter
-                && crate::utils::content_filter::contains_muted_word(
-                    &content_for_word_filter,
-                    &hashtags_for_word_filter,
-                    words_set,
-                )
-            {
-                is_word_filtered.set(Some(true));
-            } else {
-                is_word_filtered.set(Some(false));
-            }
-        }
-        if cached_muted_posts_reactive.is_none() || cached_blocked_users_reactive.is_none() {
-            let need_muted = cached_muted_posts_reactive.is_none();
-            let need_blocked = cached_blocked_users_reactive.is_none();
-            spawn(async move {
-                if need_muted {
-                    match nostr_client::is_post_muted(post_id.clone()).await {
-                        Ok(muted) => is_muted.set(Some(muted)),
-                        Err(_) => is_muted.set(Some(false)),
-                    }
-                }
-                if need_blocked {
-                    match nostr_client::is_user_blocked(author_pubkey).await {
-                        Ok(blocked) => is_author_blocked.set(Some(blocked)),
-                        Err(_) => is_author_blocked.set(Some(false)),
-                    }
-                }
-            });
-        }
-    }));
-
-    let is_hidden = (is_muted.read().unwrap_or(false) || is_author_blocked.read().unwrap_or(false) || is_word_filtered.read().unwrap_or(false))
-        && !*show_hidden_anyway.read();
+    let is_hidden = content_filter.hidden();
 
     let profile = get_cached_profile(&post.pubkey);
     let author_name = profile
@@ -138,23 +82,11 @@ pub fn TopicPostCard(
         div {
             class: "flex gap-3 bg-card border border-border rounded-lg p-4 hover:bg-accent/50 transition",
             if is_hidden {
-                div { class: "flex items-center gap-3 w-full py-2",
-                    div { class: "flex-1 text-muted-foreground text-sm",
-                        if is_author_blocked.read().unwrap_or(false) {
-                            "Post from blocked user"
-                        } else if is_muted.read().unwrap_or(false) {
-                            "Muted post"
-                        } else if is_word_filtered.read().unwrap_or(false) {
-                            "Contains muted word"
-                        }
-                    }
-                    button {
-                        class: "px-3 py-1 text-sm text-primary hover:underline",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            show_hidden_anyway.set(true);
-                        },
-                        "Show anyway"
+                if let Some(reason) = content_filter.hidden_reason() {
+                    HiddenPostBanner {
+                        reason,
+                        class: "flex items-center gap-3 w-full py-2".to_string(),
+                        on_show: EventHandler::new(move |_| content_filter.show_anyway()),
                     }
                 }
             } else {
@@ -220,6 +152,7 @@ pub fn TopicPostCard(
                 div {
                     class: "block cursor-pointer",
                     "data-post-card-root": "true",
+                    "data-card-root": "true",
                     role: "link",
                     tabindex: "0",
                     onkeydown: move |evt: KeyboardEvent| {
@@ -229,7 +162,7 @@ pub fn TopicPostCard(
                         {
                             if crate::platform::dom::target_matches(
                                 evt.data.as_web_event().as_ref(),
-                                INTERACTIVE_ELEMENT_SELECTOR,
+                                crate::platform::dom::CONTROL_IN_CARD_SELECTOR,
                             ) {
                                 return;
                             }
@@ -245,7 +178,7 @@ pub fn TopicPostCard(
                         {
                             if crate::platform::dom::target_matches(
                                 _evt.data.as_web_event().as_ref(),
-                                INTERACTIVE_ELEMENT_SELECTOR,
+                                crate::platform::dom::CONTROL_IN_CARD_SELECTOR,
                             ) {
                                 return;
                             }

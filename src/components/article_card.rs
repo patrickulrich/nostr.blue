@@ -1,5 +1,5 @@
 use crate::components::SensitiveGuard;
-use crate::components::UserAvatar;
+use crate::components::AuthorHeader;
 use crate::hooks::use_author_metadata;
 use crate::routes::Route;
 use crate::utils::article_meta::{
@@ -130,41 +130,22 @@ pub fn ArticleCard(event: NostrEvent) -> Element {
                                 }
                             }
                         }
-                        div { class: "flex items-center justify-between pt-2",
-                            div { class: "flex items-center gap-2",
-                                Link {
-                                    to: Route::AddressViewer {
-                                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
-                                    },
-                                    onclick: move |e: Event<MouseData>| {
-                                        e.stop_propagation();
-                                    },
-                                    class: "shrink-0",
-                                    UserAvatar {
-                                        picture: profile_picture.clone(),
-                                        name: display_name.clone(),
-                                        class: "w-8 h-8 rounded-full overflow-hidden".to_string(),
-                                        disc_class: "bg-muted text-xs font-semibold text-muted-foreground".to_string(),
-                                        alt: display_name.clone(),
-                                    }
-                                }
-                                div { class: "flex flex-col min-w-0",
-                                    Link {
-                                        to: Route::AddressViewer {
-                                            address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
-                                        },
-                                        onclick: move |e: Event<MouseData>| {
-                                            e.stop_propagation();
-                                        },
-                                        class: "text-sm font-medium hover:underline truncate",
-                                        "{display_name}"
-                                    }
+                        div { class: "pt-2",
+                            AuthorHeader {
+                                pubkey: author_pubkey.clone(),
+                                name: display_name.clone(),
+                                picture: profile_picture.clone(),
+                                avatar_class: "w-8 h-8 rounded-full overflow-hidden".to_string(),
+                                disc_class: "bg-muted text-xs font-semibold text-muted-foreground".to_string(),
+                                alt: display_name.clone(),
+                                name_class: "text-sm font-medium hover:underline truncate".to_string(),
+                                subtitle: rsx! {
                                     span { class: "text-xs text-muted-foreground", "{timestamp}" }
+                                },
+                                div { class: "flex items-center gap-1 text-xs text-muted-foreground shrink-0",
+                                    span { "📄" }
+                                    span { "{read_time} min read" }
                                 }
-                            }
-                            div { class: "flex items-center gap-1 text-xs text-muted-foreground shrink-0",
-                                span { "📄" }
-                                span { "{read_time} min read" }
                             }
                         }
                     }

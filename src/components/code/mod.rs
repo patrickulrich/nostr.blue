@@ -10,6 +10,7 @@ pub mod contribution_graph;
 pub mod contributors_list;
 pub mod dependency_viewer;
 pub mod diff_viewer;
+pub mod entry_card;
 pub mod file_tree;
 pub mod file_viewer;
 pub mod file_form;

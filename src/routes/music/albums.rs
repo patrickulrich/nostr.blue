@@ -1,4 +1,4 @@
-use crate::components::{ExploreAlbumCard, ExploreAlbumCardSkeleton};
+use crate::components::{album_key, AlbumCard, AlbumCardSkeleton, CardLayout};
 use crate::routes::Route;
 use crate::services::music_explore::{self, ExploreAlbum};
 use dioxus::prelude::*;
@@ -28,7 +28,7 @@ pub fn MusicAlbums() -> Element {
             if *loading.read() {
                 div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4",
                     for i in 0..12 {
-                        ExploreAlbumCardSkeleton { key: "{i}" }
+                        AlbumCardSkeleton { key: "{i}", layout: CardLayout::Cover }
                     }
                 }
             } else if albums.read().is_empty() {
@@ -38,20 +38,14 @@ pub fn MusicAlbums() -> Element {
             } else {
                 div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4",
                     for album in albums.read().iter() {
-                        ExploreAlbumCard {
-                            key: "{key_of(album)}",
+                        AlbumCard {
+                            key: "{album_key(album)}",
                             album: album.clone(),
+                            layout: CardLayout::Cover,
                         }
                     }
                 }
             }
         }
-    }
-}
-
-fn key_of(album: &ExploreAlbum) -> String {
-    match album {
-        ExploreAlbum::Wavlake { id, .. } => format!("wl-{id}"),
-        ExploreAlbum::Rss { feed_id, .. } => format!("rss-{feed_id}"),
     }
 }

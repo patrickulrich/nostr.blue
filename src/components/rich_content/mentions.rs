@@ -35,9 +35,6 @@ use crate::utils::validation::is_valid_http_url;
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
 
-#[cfg(feature = "web")]
-const INTERACTIVE_ELEMENT_SELECTOR: &str =
-    "a, button, input, textarea, select, summary, [role='button'], [role='link']:not([data-embedded-note]), [contenteditable='true'], video, audio, iframe, [data-interactive]";
 
 /// How long a pubkey's relay-hint resolution — hit or miss — holds it out
 /// of a new one. A miss (no NIP-65 list found) is the negative cache: the
@@ -629,6 +626,7 @@ pub(super) fn render_embedded_note(event: &Event, metadata: Option<&Metadata>) -
         div {
             class: "block my-2 bg-card border border-border rounded-lg p-4 hover:bg-accent/10 transition cursor-pointer",
             "data-embedded-note": "true",
+            "data-card-root": "true",
             role: "link",
             tabindex: "0",
             onkeydown: move |evt: KeyboardEvent| {
@@ -639,7 +637,7 @@ pub(super) fn render_embedded_note(event: &Event, metadata: Option<&Metadata>) -
                 {
                     if crate::platform::dom::target_matches(
                         evt.data.as_web_event().as_ref(),
-                        INTERACTIVE_ELEMENT_SELECTOR,
+                        crate::platform::dom::CONTROL_IN_CARD_SELECTOR,
                     ) {
                         return;
                     }
@@ -655,7 +653,7 @@ pub(super) fn render_embedded_note(event: &Event, metadata: Option<&Metadata>) -
                 {
                     if crate::platform::dom::target_matches(
                         _evt.data.as_web_event().as_ref(),
-                        INTERACTIVE_ELEMENT_SELECTOR,
+                        crate::platform::dom::CONTROL_IN_CARD_SELECTOR,
                     ) {
                         return;
                     }

@@ -1564,7 +1564,7 @@ pub fn ChevronRightAltIcon(props: IconProps) -> Element {
 }
 
 /// Written inline at 5 sites before it had a name
-/// (`components/music/explore_album_card.rs` first).
+/// (`components/music/album_card.rs`, the cover card, first).
 #[component]
 pub fn PlayTriangleAltIcon(props: IconProps) -> Element {
     rsx! {

@@ -1,3 +1,5 @@
+pub mod use_content_filter;
+pub use use_content_filter::{use_content_filter, HiddenReason};
 #[cfg(feature = "cashu")]
 pub mod use_selected_mint;
 #[cfg(feature = "cashu")]

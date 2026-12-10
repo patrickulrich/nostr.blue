@@ -1,5 +1,5 @@
 use crate::components::SensitiveGuard;
-use crate::components::UserAvatar;
+use crate::components::AuthorHeader;
 use crate::utils::event::{imeta_fields, imeta_tags, parse_dimensions, tag_value};
 use crate::components::icons::{BookmarkIcon, MessageCircleIcon, Repeat2Icon, ZapIcon};
 use crate::components::text_with_links::TextWithLinks;
@@ -274,32 +274,16 @@ pub fn PhotoCard(
                     address: crate::utils::nips::nip19_urls::note_route_id(&event_id_nav, None),
                 });
             },
-            div { class: "p-3 flex items-center gap-3",
-                Link {
-                    to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
-                    },
-                    class: "shrink-0",
-                    onclick: move |e: MouseEvent| e.stop_propagation(),
-                    UserAvatar {
-                        picture: picture_url.clone(),
-                        name: display_name.clone(),
-                        class: "w-8 h-8 rounded-full".to_string(),
-                        disc_class: "bg-gradient-to-br from-blue-400 to-purple-500 text-white font-bold text-sm".to_string(),
-                        alt: "Profile".to_string(),
-                    }
+            div { class: "p-3",
+                AuthorHeader {
+                    pubkey: author_pubkey.clone(),
+                    name: display_name.clone(),
+                    picture: picture_url.clone(),
+                    avatar_class: "w-8 h-8 rounded-full".to_string(),
+                    disc_class: "bg-gradient-to-br from-blue-400 to-purple-500 text-white font-bold text-sm".to_string(),
+                    alt: "Profile".to_string(),
+                    span { class: "text-xs text-muted-foreground", "{timestamp}" }
                 }
-                div { class: "flex-1 min-w-0",
-                    Link {
-                        to: Route::AddressViewer {
-                            address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
-                        },
-                        class: "font-semibold hover:underline text-sm",
-                        onclick: move |e: MouseEvent| e.stop_propagation(),
-                        "{display_name}"
-                    }
-                }
-                span { class: "text-xs text-muted-foreground", "{timestamp}" }
             }
             {
                 rsx! {

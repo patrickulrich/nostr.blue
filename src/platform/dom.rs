@@ -7,6 +7,13 @@
 /// the card's own on-click leaves the click to it.
 pub const INTERACTIVE_ELEMENT_SELECTOR: &str = "a, button, input, textarea, select, summary, [role='button'], [role='link'], [contenteditable='true'], video, audio, iframe, [data-interactive]";
 
+/// The same, for a card that is itself a button or a link. Its root
+/// carries `data-card-root` and is left out: a press on a control inside
+/// the card belongs to that control, and only a press anywhere else is
+/// the card's own. Without the exclusion every press inside the card
+/// matched the card itself, and a card with a key press never got one.
+pub const CONTROL_IN_CARD_SELECTOR: &str = "a, button, input, textarea, select, summary, [role='button']:not([data-card-root]), [role='link']:not([data-card-root]), [tabindex]:not([data-card-root]), [contenteditable='true'], video, audio, iframe, [data-interactive]";
+
 /// Whether the event's target is one of `selector`, or sits inside one.
 #[cfg(feature = "web")]
 pub fn target_matches(event: &web_sys::Event, selector: &str) -> bool {

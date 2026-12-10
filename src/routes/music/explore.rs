@@ -1,5 +1,5 @@
 use crate::components::{
-    ExploreAlbumCard, ExploreAlbumCardSkeleton, ExploreArtistCard, ExploreArtistCardSkeleton,
+    album_key, artist_key, AlbumCard, AlbumCardSkeleton, ArtistCard, ArtistCardSkeleton, CardLayout,
     ExploreTrackCard, ExploreTrackCardSkeleton, PlaylistCard,
 };
 use crate::routes::Route;
@@ -140,9 +140,10 @@ fn AlbumsRow(props: AlbumsRowProps) -> Element {
             } else {
                 div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4",
                     for album in props.albums.iter().take(PREVIEW_COUNT) {
-                        ExploreAlbumCard {
+                        AlbumCard {
                             key: "{album_key(album)}",
                             album: album.clone(),
+                            layout: CardLayout::Cover,
                         }
                     }
                 }
@@ -204,29 +205,15 @@ fn ArtistsRow(props: ArtistsRowProps) -> Element {
             } else {
                 div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4",
                     for artist in props.artists.iter().take(PREVIEW_COUNT) {
-                        ExploreArtistCard {
+                        ArtistCard {
                             key: "{artist_key(artist)}",
                             artist: artist.clone(),
+                            layout: CardLayout::Cover,
                         }
                     }
                 }
             }
         }
-    }
-}
-
-fn album_key(album: &music_explore::ExploreAlbum) -> String {
-    match album {
-        music_explore::ExploreAlbum::Wavlake { id, .. } => format!("wl-{id}"),
-        music_explore::ExploreAlbum::Rss { feed_id, .. } => format!("rss-{feed_id}"),
-    }
-}
-
-fn artist_key(artist: &music_explore::ExploreArtist) -> String {
-    match artist {
-        music_explore::ExploreArtist::Wavlake { id, .. } => format!("wl-{id}"),
-        music_explore::ExploreArtist::Nostr { pubkey } => format!("nostr-{pubkey}"),
-        music_explore::ExploreArtist::Rss { name } => format!("rss-{name}"),
     }
 }
 
@@ -257,7 +244,7 @@ fn CardGridSkeleton(count: usize) -> Element {
     rsx! {
         div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4",
             for i in 0..count {
-                ExploreAlbumCardSkeleton { key: "{i}" }
+                AlbumCardSkeleton { key: "{i}", layout: CardLayout::Cover }
             }
         }
     }
@@ -268,7 +255,7 @@ fn ArtistGridSkeleton(count: usize) -> Element {
     rsx! {
         div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4",
             for i in 0..count {
-                ExploreArtistCardSkeleton { key: "{i}" }
+                ArtistCardSkeleton { key: "{i}", layout: CardLayout::Cover }
             }
         }
     }

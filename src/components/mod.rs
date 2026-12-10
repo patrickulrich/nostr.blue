@@ -1,3 +1,7 @@
+pub mod author_header;
+pub mod hidden_post_banner;
+pub use author_header::AuthorHeader;
+pub use hidden_post_banner::HiddenPostBanner;
 pub mod user_avatar;
 pub mod sensitive_guard;
 pub use user_avatar::UserAvatar;
@@ -295,11 +299,10 @@ pub use list::{AddToListModal, AddToPeopleListModal, CreateListModal, PeopleList
 
 pub mod music;
 pub use music::{
-    AlbumCard, AlbumCardSkeleton, ArtistCard, ArtistCardSkeleton, DiscoveryTab, DiscoveryTabs,
-    ExploreAlbumCard, ExploreAlbumCardSkeleton, ExploreArtistCard, ExploreArtistCardSkeleton,
-    ExploreTrackCard, ExploreTrackCardSkeleton, MusicZapDialog, PersistentMusicPlayer,
-    PlaylistCard, PlaylistCardSkeleton, RadioCard, RadioCardSkeleton, TrackCard, UnifiedTrackCard,
-    UnifiedTrackCardSkeleton,
+    album_key, artist_key, AlbumCard, AlbumCardSkeleton, ArtistCard, ArtistCardSkeleton, CardLayout,
+    DiscoveryTab, DiscoveryTabs, ExploreTrackCard, ExploreTrackCardSkeleton, MusicZapDialog,
+    PersistentMusicPlayer, PlaylistCard, PlaylistCardSkeleton, RadioCard, RadioCardSkeleton,
+    TrackCard, TrackCardSkeleton,
 };
 
 pub mod podcast;

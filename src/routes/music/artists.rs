@@ -1,4 +1,4 @@
-use crate::components::{ExploreArtistCard, ExploreArtistCardSkeleton};
+use crate::components::{artist_key, ArtistCard, ArtistCardSkeleton, CardLayout};
 use crate::routes::Route;
 use crate::services::music_explore::{self, ExploreArtist};
 use dioxus::prelude::*;
@@ -28,7 +28,7 @@ pub fn MusicArtists() -> Element {
             if *loading.read() {
                 div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4",
                     for i in 0..12 {
-                        ExploreArtistCardSkeleton { key: "{i}" }
+                        ArtistCardSkeleton { key: "{i}", layout: CardLayout::Cover }
                     }
                 }
             } else if artists.read().is_empty() {
@@ -38,21 +38,14 @@ pub fn MusicArtists() -> Element {
             } else {
                 div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4",
                     for artist in artists.read().iter() {
-                        ExploreArtistCard {
-                            key: "{key_of(artist)}",
+                        ArtistCard {
+                            key: "{artist_key(artist)}",
                             artist: artist.clone(),
+                            layout: CardLayout::Cover,
                         }
                     }
                 }
             }
         }
-    }
-}
-
-fn key_of(artist: &ExploreArtist) -> String {
-    match artist {
-        ExploreArtist::Wavlake { id, .. } => format!("wl-{id}"),
-        ExploreArtist::Nostr { pubkey } => format!("nostr-{pubkey}"),
-        ExploreArtist::Rss { name } => format!("rss-{name}"),
     }
 }

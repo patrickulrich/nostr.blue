@@ -2,10 +2,9 @@
 //! Displays a community post with approval status badges, moderation actions,
 //! reactions, zaps, and threading support
 use crate::components::SensitiveGuard;
-use crate::components::UserAvatar;
+use crate::components::AuthorHeader;
 use crate::components::{CommunityPostComposer, RichContent, ZapModal};
 use crate::hooks::{use_reaction, ReactionState};
-use crate::routes::Route;
 use crate::services::aggregation::InteractionCounts;
 use crate::stores::auth_store;
 use crate::stores::community_store::{
@@ -141,31 +140,19 @@ pub fn CommunityPostCard(
             if depth > MAX_VISUAL_DEPTH {
                 div { class: "text-xs text-muted-foreground mb-2", "Nested {depth} levels deep" }
             }
-            div { class: "flex items-center justify-between mb-2",
-                div { class: "flex items-center gap-2",
-                    Link {
-                        to: Route::AddressViewer {
-                            address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
-                        },
-                        UserAvatar {
-                            picture: author_picture.clone(),
-                            name: author_name.clone(),
-                            class: "w-10 h-10 rounded-full".to_string(),
-                            alt: "Profile".to_string(),
-                        }
-                    }
-                    div {
-                        Link {
-                             to: Route::AddressViewer {
-                                 address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
-                             },
-                             class: "font-medium hover:underline",
-                            "{author_name}"
-                        }
+            div { class: "mb-2",
+                AuthorHeader {
+                    pubkey: author_pubkey.clone(),
+                    name: author_name.clone(),
+                    picture: author_picture.clone(),
+                    avatar_class: "w-10 h-10 rounded-full".to_string(),
+                    alt: "Profile".to_string(),
+                    name_class: "font-medium hover:underline".to_string(),
+                    subtitle: rsx! {
                         p { class: "text-xs text-muted-foreground", "{time_ago}" }
-                    }
+                    },
+                    ApprovalBadge { status: post.approval_status.clone() }
                 }
-                ApprovalBadge { status: post.approval_status.clone() }
             }
             div { class: "mb-3",
                 {

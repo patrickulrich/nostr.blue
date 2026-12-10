@@ -5,17 +5,17 @@ use crate::components::icons::{
     Repeat2Icon, RssIcon, ZapIcon,
 };
 use crate::components::{
-    ConfirmModal, EditStatus, ExternalContentList, NoteMenu, ReactionButton, ReplyComposer,
-    RichContent, ZapModal,
+    ConfirmModal, EditStatus, ExternalContentList, HiddenPostBanner, NoteMenu, ReactionButton,
+    ReplyComposer, RichContent, ZapModal,
 };
 use crate::hooks::use_reaction::reaction_emoji_from_counts;
-use crate::hooks::{use_reaction, ReactionEmoji, UseReaction};
+use crate::hooks::{use_content_filter, use_reaction, ReactionEmoji, UseReaction};
 use crate::hooks::use_global_interaction::{get_global_interaction, UseGlobalInteraction};
 use crate::routes::Route;
 use crate::services::aggregation::InteractionCounts;
 use crate::stores::bookmarks;
 use crate::stores::edit_cache;
-use crate::stores::nostr_client::{self, delete_repost, publish_repost, HAS_SIGNER};
+use crate::stores::nostr_client::{delete_repost, publish_repost, HAS_SIGNER};
 use crate::utils::{
     format_relative_time_or, format_sats_compact, is_valid_http_url, nip48, nip73, truncate_pubkey,
 };
@@ -83,10 +83,6 @@ pub fn NoteCard(
     let mut is_zapped = use_signal(|| false);
     let is_bookmarking = use_signal(|| false);
     let has_signer = *HAS_SIGNER.read();
-    let mut is_muted = use_signal(|| None::<bool>);
-    let mut is_author_blocked = use_signal(|| None::<bool>);
-    let mut is_word_filtered = use_signal(|| None::<bool>);
-    let mut show_hidden_anyway = use_signal(|| false);
     let mut reply_count = use_signal(|| 0usize);
     let mut repost_count = use_signal(|| 0usize);
     let mut zap_amount_sats = use_signal(|| 0u64);
@@ -291,68 +287,20 @@ pub fn NoteCard(
             }
         },
     ));
-    let event_id_mute_check = event_id.clone();
-    let author_pubkey_block_check = author_pubkey.clone();
-    let content_for_word_filter = content.clone();
-    let hashtags_for_word_filter: Vec<String> = event
-        .tags
-        .iter()
-        .filter(|tag| tag.kind() == "t")
-        .filter_map(|tag| tag.content().map(|s| s.to_string()))
-        .collect();
-    let my_pubkey_for_filter =
-        crate::stores::auth_store::get_pubkey().unwrap_or_default();
-    use_effect(use_reactive!(|(
-        cached_muted_posts,
-        cached_blocked_users,
-        cached_muted_words,
-        event_id_mute_check,
-        author_pubkey_block_check,
-    )| {
-        let event_id = event_id_mute_check.clone();
-        let author_pubkey = author_pubkey_block_check.clone();
-        if let Some(ref muted_set) = cached_muted_posts {
-            if let Ok(muted) = nostr_client::is_post_muted_cached(&event_id, muted_set) {
-                is_muted.set(Some(muted));
-            }
-        }
-        if let Some(ref blocked_set) = cached_blocked_users {
-            if let Ok(blocked) = nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set) {
-                is_author_blocked.set(Some(blocked));
-            }
-        }
-        if let Some(ref words_set) = cached_muted_words {
-            if author_pubkey != my_pubkey_for_filter
-                && crate::utils::content_filter::contains_muted_word(
-                    &content_for_word_filter,
-                    &hashtags_for_word_filter,
-                    words_set,
-                )
-            {
-                is_word_filtered.set(Some(true));
-            } else {
-                is_word_filtered.set(Some(false));
-            }
-        }
-        if cached_muted_posts.is_none() || cached_blocked_users.is_none() {
-            let need_muted = cached_muted_posts.is_none();
-            let need_blocked = cached_blocked_users.is_none();
-            spawn(async move {
-                if need_muted {
-                    match nostr_client::is_post_muted(event_id.clone()).await {
-                        Ok(muted) => is_muted.set(Some(muted)),
-                        Err(_) => is_muted.set(Some(false)),
-                    }
-                }
-                if need_blocked {
-                    match nostr_client::is_user_blocked(author_pubkey).await {
-                        Ok(blocked) => is_author_blocked.set(Some(blocked)),
-                        Err(_) => is_author_blocked.set(Some(false)),
-                    }
-                }
-            });
-        }
-    }));
+    let content_filter = use_content_filter(
+        event_id.clone(),
+        author_pubkey.clone(),
+        content.clone(),
+        event
+            .tags
+            .iter()
+            .filter(|tag| tag.kind() == "t")
+            .filter_map(|tag| tag.content().map(|s| s.to_string()))
+            .collect(),
+        cached_muted_posts.clone(),
+        cached_blocked_users.clone(),
+        cached_muted_words.clone(),
+    );
     let timestamp = format_relative_time_or(created_at.as_secs(), "just now");
     let display_name = author_metadata
         .read()
@@ -406,8 +354,7 @@ pub fn NoteCard(
     });
     let nav = use_navigator();
     let event_id_nav = event_id.clone();
-    let is_hidden = (is_muted.read().unwrap_or(false) || is_author_blocked.read().unwrap_or(false) || is_word_filtered.read().unwrap_or(false))
-        && !*show_hidden_anyway.read();
+    let is_hidden = content_filter.hidden();
     rsx! {
         UseGlobalInteraction { event_id: event_id_for_global }
         if let Some(counts_sig) = counts_signal {
@@ -445,23 +392,10 @@ pub fn NoteCard(
                 }
             },
             if is_hidden {
-                div { class: "flex items-center gap-3 py-4",
-                    div { class: "flex-1 text-muted-foreground text-sm",
-                        if is_author_blocked.read().unwrap_or(false) {
-                            "Post from blocked user"
-                        } else if is_muted.read().unwrap_or(false) {
-                            "Muted post"
-                        } else if is_word_filtered.read().unwrap_or(false) {
-                            "Contains muted word"
-                        }
-                    }
-                    button {
-                        class: "px-3 py-1 text-sm text-primary hover:underline",
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            show_hidden_anyway.set(true);
-                        },
-                        "Show anyway"
+                if let Some(reason) = content_filter.hidden_reason() {
+                    HiddenPostBanner {
+                        reason,
+                        on_show: EventHandler::new(move |_| content_filter.show_anyway()),
                     }
                 }
             } else {
