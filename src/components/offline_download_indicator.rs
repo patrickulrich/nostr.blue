@@ -48,15 +48,7 @@ pub fn DownloadProgressButton(translation_id: String) -> Element {
                     class: "p-1.5 hover:bg-muted rounded-lg transition text-green-500",
                     title: "Available offline — click to remove",
                     onclick: move |_| confirm_remove.set(true),
-                    svg {
-                        xmlns: "http://www.w3.org/2000/svg",
-                        class: "w-4 h-4",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path { stroke_linecap: "round", stroke_linejoin: "round", d: "M5 13l4 4L19 7" }
-                    }
+                    crate::components::icons::CheckMarkAlt3Icon { class: "w-4 h-4".to_string() }
                 }
             }
         }
@@ -77,6 +69,7 @@ pub fn DownloadProgressButton(translation_id: String) -> Element {
                     }
                 },
                 svg {
+                    "aria-hidden": "true",
                     xmlns: "http://www.w3.org/2000/svg",
                     class: "w-4 h-4",
                     view_box: "0 0 24 24",
@@ -96,15 +89,7 @@ pub fn OfflineBadge() -> Element {
         span {
             class: "inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] bg-green-500/10 text-green-600 dark:text-green-400 rounded font-medium",
             title: "Reading from offline storage",
-            svg {
-                xmlns: "http://www.w3.org/2000/svg",
-                class: "w-3 h-3",
-                view_box: "0 0 24 24",
-                fill: "none",
-                stroke: "currentColor",
-                stroke_width: "2",
-                path { stroke_linecap: "round", stroke_linejoin: "round", d: "M5 13l4 4L19 7" }
-            }
+            crate::components::icons::CheckMarkAlt3Icon { class: "w-3 h-3".to_string() }
             "Offline"
         }
     }

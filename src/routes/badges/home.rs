@@ -176,18 +176,7 @@ pub fn BadgesHome() -> Element {
                         Link {
                             to: Route::BadgeNew {},
                             class: "flex items-center gap-2 px-3 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition text-sm font-medium",
-                            svg {
-                                class: "w-4 h-4",
-                                fill: "none",
-                                stroke: "currentColor",
-                                view_box: "0 0 24 24",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M12 4v16m8-8H4",
-                                }
-                            }
+                            crate::components::icons::PlusSignAlt2Icon { class: "w-4 h-4".to_string() }
                             "Create"
                         }
                     }

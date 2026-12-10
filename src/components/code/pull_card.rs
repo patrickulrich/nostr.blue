@@ -63,6 +63,7 @@ pub fn CodePullRow(pr: PullRequest) -> Element {
             },
             class: "flex items-center gap-3 p-2 hover:bg-accent/50 transition rounded",
             svg {
+                "aria-hidden": "true",
                 class: format!("w-4 h-4 {}", status_color_class(pr.status)),
                 xmlns: "http://www.w3.org/2000/svg",
                 width: "24",

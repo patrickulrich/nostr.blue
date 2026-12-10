@@ -40,50 +40,14 @@ pub fn CodeSnippets() -> Element {
                             dangerous_inner_html: icons::ARROW_LEFT,
                         }
                         h1 { class: "text-xl font-bold flex items-center gap-2",
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                polyline { points: "16 18 22 12 16 6" }
-                                polyline { points: "8 6 2 12 8 18" }
-                            }
+                            crate::components::icons::CodeBracketIcon { class: "w-5 h-5".to_string() }
                             "Code Snippets"
                         }
                     }
                     Link {
                         to: Route::CodeSnippetNew {},
                         class: "px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition flex items-center gap-1",
-                        svg {
-                            class: "w-4 h-4",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            line {
-                                x1: "12",
-                                y1: "5",
-                                x2: "12",
-                                y2: "19",
-                            }
-                            line {
-                                x1: "5",
-                                y1: "12",
-                                x2: "19",
-                                y2: "12",
-                            }
-                        }
+                        crate::components::icons::PlusIcon { class: "w-4 h-4".to_string() }
                         "New"
                     }
                 }
@@ -121,21 +85,7 @@ pub fn CodeSnippets() -> Element {
                 div { class: "mb-6 p-4 bg-green-500/10 rounded-lg border border-green-500/20",
                     div { class: "flex items-start gap-3",
                         div { class: "w-8 h-8 rounded-lg bg-green-500/20 flex items-center justify-center shrink-0",
-                            svg {
-                                class: "w-4 h-4 text-green-500",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "10" }
-                                path { d: "M12 16v-4" }
-                                path { d: "M12 8h.01" }
-                            }
+                            crate::components::icons::InfoIcon { class: "w-4 h-4 text-green-500".to_string() }
                         }
                         div {
                             p { class: "text-sm",
@@ -218,20 +168,7 @@ fn EmptyState() -> Element {
     rsx! {
         div { class: "text-center py-16",
             div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                svg {
-                    class: "w-10 h-10 text-muted-foreground",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    polyline { points: "16 18 22 12 16 6" }
-                    polyline { points: "8 6 2 12 8 18" }
-                }
+                crate::components::icons::CodeBracketIcon { class: "w-10 h-10 text-muted-foreground".to_string() }
             }
             h3 { class: "font-semibold text-xl mb-2", "No Snippets Yet" }
             p { class: "text-muted-foreground max-w-md mx-auto mb-6",
@@ -240,30 +177,7 @@ fn EmptyState() -> Element {
             Link {
                 to: Route::CodeSnippetNew {},
                 class: "inline-flex items-center gap-2 px-6 py-3 bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition font-medium",
-                svg {
-                    class: "w-5 h-5",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    line {
-                        x1: "12",
-                        y1: "5",
-                        x2: "12",
-                        y2: "19",
-                    }
-                    line {
-                        x1: "5",
-                        y1: "12",
-                        x2: "19",
-                        y2: "12",
-                    }
-                }
+                crate::components::icons::PlusIcon { class: "w-5 h-5".to_string() }
                 "Create Your First Snippet"
             }
         }

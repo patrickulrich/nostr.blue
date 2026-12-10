@@ -153,19 +153,7 @@ pub fn WorkoutNew() -> Element {
                         button {
                             class: "text-muted-foreground hover:text-foreground transition",
                             onclick: handle_close,
-                            svg {
-                                class: "w-6 h-6",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M15 19l-7-7 7-7",
-                                }
-                            }
+                            crate::components::icons::ChevronLeftAlt3Icon { class: "w-6 h-6".to_string() }
                         }
                         h1 { class: "text-2xl font-bold", "\u{1F3C3} Log Workout" }
                     }

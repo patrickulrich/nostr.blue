@@ -164,6 +164,7 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
                 class: "p-2 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                 title: "Bold (Ctrl+B)",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     fill: "none",
                     stroke: "currentColor",
@@ -180,6 +181,7 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
                 class: "p-2 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                 title: "Italic (Ctrl+I)",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     fill: "none",
                     stroke: "currentColor",
@@ -212,6 +214,7 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
                 class: "p-2 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                 title: "Strikethrough",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     fill: "none",
                     stroke: "currentColor",
@@ -255,6 +258,7 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
                 class: "p-2 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                 title: "Bullet list",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     fill: "none",
                     stroke: "currentColor",
@@ -305,6 +309,7 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
                 class: "p-2 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                 title: "Numbered list",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     fill: "none",
                     stroke: "currentColor",
@@ -358,6 +363,7 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
                 class: "p-2 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                 title: "Quote",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     fill: "currentColor",
                     view_box: "0 0 24 24",
@@ -372,6 +378,7 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
                 class: "p-2 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                 title: "Inline code",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     fill: "none",
                     stroke: "currentColor",
@@ -388,6 +395,7 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
                 class: "p-2 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                 title: "Code block",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     fill: "none",
                     stroke: "currentColor",
@@ -418,6 +426,7 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
                 class: "p-2 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                 title: "Insert link",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     fill: "none",
                     stroke: "currentColor",
@@ -437,23 +446,7 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
                             disabled: props.disabled,
                             class: "p-2 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                             title: "Upload image",
-                            svg {
-                                class: "w-4 h-4",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                view_box: "0 0 24 24",
-                                rect {
-                                    x: "3",
-                                    y: "3",
-                                    width: "18",
-                                    height: "18",
-                                    rx: "2",
-                                    ry: "2",
-                                }
-                                circle { cx: "8.5", cy: "8.5", r: "1.5" }
-                                polyline { points: "21 15 16 10 5 21" }
-                            }
+                            crate::components::icons::ImageAltIcon { class: "w-4 h-4".to_string() }
                         }
                     }
                 }
@@ -464,23 +457,7 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
                     disabled: selection_actions_disabled,
                     class: "p-2 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                     title: "Insert image",
-                    svg {
-                        class: "w-4 h-4",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        view_box: "0 0 24 24",
-                        rect {
-                            x: "3",
-                            y: "3",
-                            width: "18",
-                            height: "18",
-                            rx: "2",
-                            ry: "2",
-                        }
-                        circle { cx: "8.5", cy: "8.5", r: "1.5" }
-                        polyline { points: "21 15 16 10 5 21" }
-                    }
+                    crate::components::icons::ImageAltIcon { class: "w-4 h-4".to_string() }
                 }
             }
             if let Some(on_mention) = &props.on_mention_request {
@@ -495,6 +472,7 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
                             class: "p-2 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                             title: "Insert Nostr mention",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 fill: "none",
                                 stroke: "currentColor",
@@ -515,6 +493,7 @@ pub fn MarkdownToolbar(props: MarkdownToolbarProps) -> Element {
                 class: "p-2 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition",
                 title: "Horizontal rule",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     fill: "none",
                     stroke: "currentColor",

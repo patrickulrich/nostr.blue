@@ -122,6 +122,7 @@ pub fn RadialMenu(props: RadialMenuProps) -> Element {
                         positions[5].0,
                         rsx! {
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-6 h-6",
                                 view_box: "0 0 24 24",
                                 fill: "currentColor",
@@ -140,6 +141,7 @@ pub fn RadialMenu(props: RadialMenuProps) -> Element {
                         positions[6].0,
                         rsx! {
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-6 h-6",
                                 view_box: "0 0 24 24",
                                 fill: "currentColor",

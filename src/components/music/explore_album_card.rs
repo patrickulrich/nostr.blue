@@ -35,13 +35,7 @@ pub fn ExploreAlbumCard(props: ExploreAlbumCardProps) -> Element {
                         }
                         div { class: "absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center",
                             div { class: "w-12 h-12 bg-primary rounded-full flex items-center justify-center shadow-lg",
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    class: "w-6 h-6 text-primary-foreground ml-1",
-                                    fill: "currentColor",
-                                    view_box: "0 0 24 24",
-                                    path { d: "M8 5v14l11-7z" }
-                                }
+                                crate::components::icons::PlayTriangleAltIcon { class: "w-6 h-6 text-primary-foreground ml-1".to_string() }
                             }
                         }
                     }
@@ -78,13 +72,7 @@ pub fn ExploreAlbumCard(props: ExploreAlbumCardProps) -> Element {
                         }
                         div { class: "absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center",
                             div { class: "w-12 h-12 bg-primary rounded-full flex items-center justify-center shadow-lg",
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    class: "w-6 h-6 text-primary-foreground ml-1",
-                                    fill: "currentColor",
-                                    view_box: "0 0 24 24",
-                                    path { d: "M8 5v14l11-7z" }
-                                }
+                                crate::components::icons::PlayTriangleAltIcon { class: "w-6 h-6 text-primary-foreground ml-1".to_string() }
                             }
                         }
                     }

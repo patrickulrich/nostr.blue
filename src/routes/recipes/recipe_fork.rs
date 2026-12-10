@@ -112,18 +112,7 @@ pub fn RecipeFork(naddr: String) -> Element {
                             naddr: naddr.clone(),
                         },
                         class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition",
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M15 19l-7-7 7-7",
-                            }
-                        }
+                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         if *is_owner.read() {

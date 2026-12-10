@@ -136,6 +136,7 @@ pub fn VoiceReplyComposer(
                     {
                         div { class: "flex items-center gap-2",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-5 h-5 text-primary",
                                 view_box: "0 0 24 24",
                                 fill: "currentColor",

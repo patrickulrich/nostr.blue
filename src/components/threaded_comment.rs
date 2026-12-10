@@ -514,30 +514,9 @@ pub fn ThreadedComment(
                                             if voice_messages_store::VOICE_PLAYBACK.read().currently_playing
                                                 == Some(event_id_parsed)
                                             {
-                                                svg {
-                                                    class: "w-4 h-4",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "currentColor",
-                                                    rect {
-                                                        x: "6",
-                                                        y: "4",
-                                                        width: "4",
-                                                        height: "16",
-                                                    }
-                                                    rect {
-                                                        x: "14",
-                                                        y: "4",
-                                                        width: "4",
-                                                        height: "16",
-                                                    }
-                                                }
+                                                crate::components::icons::PauseBarsIcon { class: "w-4 h-4".to_string() }
                                             } else {
-                                                svg {
-                                                    class: "w-4 h-4 ml-0.5",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "currentColor",
-                                                    polygon { points: "8,5 19,12 8,19" }
-                                                }
+                                                crate::components::icons::PlaySolidIcon { class: "w-4 h-4 ml-0.5".to_string() }
                                             }
                                         }
                                         div { class: "flex-1",

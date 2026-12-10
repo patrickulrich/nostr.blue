@@ -49,19 +49,7 @@ pub fn PlaylistViewer(naddr: String) -> Element {
             Link {
                 to: Route::MusicHome {},
                 class: "inline-flex items-center gap-2 text-muted-foreground hover:text-foreground mb-6 transition",
-                svg {
-                    xmlns: "http://www.w3.org/2000/svg",
-                    class: "w-4 h-4",
-                    fill: "none",
-                    view_box: "0 0 24 24",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    path {
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        d: "M10 19l-7-7m0 0l7-7m-7 7h18",
-                    }
-                }
+                crate::components::icons::ArrowLeftLineIcon { class: "w-4 h-4".to_string() }
                 "Back to Music"
             }
             if *loading.read() {
@@ -83,19 +71,7 @@ pub fn PlaylistViewer(naddr: String) -> Element {
             } else if let Some(err) = error_msg.read().clone() {
                 div { class: "text-center py-16",
                     div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                        svg {
-                            xmlns: "http://www.w3.org/2000/svg",
-                            class: "w-8 h-8 text-destructive",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z",
-                            }
-                        }
+                        crate::components::icons::WarningTriangleAltIcon { class: "w-8 h-8 text-destructive".to_string() }
                     }
                     p { class: "text-muted-foreground font-medium", "{err}" }
                     Link {
@@ -513,19 +489,7 @@ pub fn PlaylistBody(playlist: nostr_music::NostrPlaylist) -> Element {
                             }
                         } else {
                             div { class: "w-full h-full bg-gradient-to-br from-purple-500/30 to-blue-500/30 flex items-center justify-center",
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    class: "w-16 h-16 text-muted-foreground/50",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "1.5",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3",
-                                    }
-                                }
+                                crate::components::icons::MusicNotesAltIcon { class: "w-16 h-16 text-muted-foreground/50".to_string() }
                             }
                         }
                     }
@@ -572,13 +536,7 @@ pub fn PlaylistBody(playlist: nostr_music::NostrPlaylist) -> Element {
                                 class: "px-6 py-3 bg-primary text-primary-foreground rounded-full font-medium hover:bg-primary/90 transition flex items-center gap-2 disabled:opacity-50",
                                 disabled: tracks.read().is_empty(),
                                 onclick: play_playlist,
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    class: "w-5 h-5",
-                                    fill: "currentColor",
-                                    view_box: "0 0 24 24",
-                                    path { d: "M8 5v14l11-7z" }
-                                }
+                                crate::components::icons::PlayTriangleAltIcon { class: "w-5 h-5".to_string() }
                                 "Play"
                             }
                             button {

@@ -154,6 +154,7 @@ pub fn CodeSettings() -> Element {
                             to: Route::CodeHome {},
                             class: "text-muted-foreground hover:text-foreground transition",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-5 h-5",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 width: "24",
@@ -182,41 +183,14 @@ pub fn CodeSettings() -> Element {
                 // Error banner
                 if let Some(err) = save_error.read().as_ref() {
                     div { class: "p-4 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm flex items-center gap-2",
-                        svg {
-                            class: "w-4 h-4",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "12", cy: "12", r: "10" }
-                            line { x1: "15", y1: "9", x2: "9", y2: "15" }
-                            line { x1: "9", y1: "9", x2: "15", y2: "15" }
-                        }
+                        crate::components::icons::XCircleIcon { class: "w-4 h-4".to_string() }
                         "{err}"
                     }
                 }
                 // Success banner
                 if *save_success.read() {
                     div { class: "p-4 bg-green-500/10 border border-green-500/20 rounded-lg text-green-600 dark:text-green-400 text-sm flex items-center gap-2",
-                        svg {
-                            class: "w-4 h-4",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M22 11.08V12a10 10 0 1 1-5.93-9.14" }
-                            polyline { points: "22 4 12 14.01 9 11.01" }
-                        }
+                        crate::components::icons::CheckCircleIcon { class: "w-4 h-4".to_string() }
                         "Settings saved successfully!"
                     }
                 }
@@ -366,19 +340,7 @@ pub fn CodeSettings() -> Element {
                 // ── SSH Keys ────────────────────────────────────
                 div { class: "bg-card border border-border rounded-lg p-4 space-y-4",
                     h2 { class: "text-lg font-semibold text-foreground flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" }
-                        }
+                        crate::components::icons::KeyIcon { class: "w-5 h-5".to_string() }
                         "SSH Keys"
                     }
                     p { class: "text-sm text-muted-foreground",
@@ -456,19 +418,7 @@ fn WalletSection() -> Element {
     rsx! {
         div { class: "bg-card border border-border rounded-lg p-4 space-y-4",
             h2 { class: "text-lg font-semibold text-foreground flex items-center gap-2",
-                svg {
-                    class: "w-5 h-5",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M13 2L3 14h9l-1 8 10-12h-9l1-8z" }
-                }
+                crate::components::icons::BoltIcon { class: "w-5 h-5".to_string() }
                 "Lightning Wallet"
             }
             p { class: "text-sm text-muted-foreground",
@@ -522,6 +472,7 @@ fn WalletSection() -> Element {
                                 title: "Refresh balance",
                                 onclick: handle_refresh,
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-3.5 h-3.5",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     width: "24",

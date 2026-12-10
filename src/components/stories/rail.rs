@@ -138,6 +138,7 @@ pub fn StoriesRail() -> Element {
                                         bg-primary text-primary-foreground flex items-center \
                                         justify-center border-2 border-background",
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-3 h-3",
                                     view_box: "0 0 24 24",
                                     fill: "none",

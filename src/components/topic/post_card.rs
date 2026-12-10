@@ -205,17 +205,7 @@ pub fn TopicPostCard(
                                     e.stop_propagation();
                                     show_zap_modal.set(true);
                                 },
-                                svg {
-                                    class: "w-4 h-4",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    polygon { points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2" }
-                                }
+                                crate::components::icons::ZapFilledIcon { class: "w-4 h-4".to_string() }
                             }
                         }
                         TopicPostMenu {

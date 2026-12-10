@@ -45,46 +45,14 @@ ApiAuthRequiredState {
                             dangerous_inner_html: icons::ARROW_LEFT,
                         }
                         h1 { class: "text-xl font-bold flex items-center gap-2",
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.28 1.15-.28 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" }
-                                path { d: "M9 18c-4.51 2-5-2-7-2" }
-                            }
+                            crate::components::icons::GithubIcon { class: "w-5 h-5".to_string() }
                             "My Repositories"
                         }
                     }
                     Link {
                         to: Route::CodeImport {},
                         class: "px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition flex items-center gap-1",
-                        svg {
-                            class: "w-4 h-4",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }
-                            polyline { points: "17 8 12 3 7 8" }
-                            line {
-                                x1: "12",
-                                y1: "3",
-                                x2: "12",
-                                y2: "15",
-                            }
-                        }
+                        crate::components::icons::UploadIcon { class: "w-4 h-4".to_string() }
                         "Import"
                     }
                 }
@@ -93,27 +61,7 @@ ApiAuthRequiredState {
                 div { class: "mb-6 p-4 bg-blue-500/10 rounded-lg border border-blue-500/20",
                     div { class: "flex items-start gap-3",
                         div { class: "w-8 h-8 rounded-lg bg-blue-500/20 flex items-center justify-center shrink-0",
-                            svg {
-                                class: "w-4 h-4 text-blue-500",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                line {
-                                    x1: "6",
-                                    y1: "3",
-                                    x2: "6",
-                                    y2: "15",
-                                }
-                                circle { cx: "18", cy: "6", r: "3" }
-                                circle { cx: "6", cy: "18", r: "3" }
-                                path { d: "M18 9a9 9 0 0 1-9 9" }
-                            }
+                            crate::components::icons::GitBranchIcon { class: "w-4 h-4 text-blue-500".to_string() }
                         }
                         div {
                             p { class: "text-sm",
@@ -153,20 +101,7 @@ fn EmptyState() -> Element {
     rsx! {
         div { class: "text-center py-16",
             div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                svg {
-                    class: "w-10 h-10 text-muted-foreground",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.28 1.15-.28 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" }
-                    path { d: "M9 18c-4.51 2-5-2-7-2" }
-                }
+                crate::components::icons::GithubIcon { class: "w-10 h-10 text-muted-foreground".to_string() }
             }
             h3 { class: "font-semibold text-xl mb-2", "No Repositories Yet" }
             p { class: "text-muted-foreground max-w-md mx-auto mb-6",
@@ -175,26 +110,7 @@ fn EmptyState() -> Element {
             Link {
                 to: Route::CodeImport {},
                 class: "inline-flex items-center gap-2 px-6 py-3 bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition font-medium",
-                svg {
-                    class: "w-5 h-5",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }
-                    polyline { points: "17 8 12 3 7 8" }
-                    line {
-                        x1: "12",
-                        y1: "3",
-                        x2: "12",
-                        y2: "15",
-                    }
-                }
+                crate::components::icons::UploadIcon { class: "w-5 h-5".to_string() }
                 "Import Your First Repository"
             }
         }

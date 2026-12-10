@@ -178,31 +178,7 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                 } else if let Some(err) = error() {
                     div { class: "text-center py-12",
                         div { class: "text-red-400 mb-4",
-                            svg {
-                                class: "w-12 h-12 mx-auto",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "10" }
-                                line {
-                                    x1: "12",
-                                    y1: "8",
-                                    x2: "12",
-                                    y2: "12",
-                                }
-                                line {
-                                    x1: "12",
-                                    y1: "16",
-                                    x2: "12.01",
-                                    y2: "16",
-                                }
-                            }
+                            crate::components::icons::InfoCircleIcon { class: "w-12 h-12 mx-auto".to_string() }
                         }
                         p { class: "text-muted-foreground", "{err}" }
                         Link {
@@ -226,6 +202,7 @@ pub fn CodeRepoBlob(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                                 },
                                 class: "flex items-center gap-1.5 px-3 py-1.5 text-sm border border-border bg-muted hover:bg-accent rounded-lg transition",
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-4 h-4",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     width: "24",

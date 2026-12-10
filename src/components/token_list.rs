@@ -103,6 +103,7 @@ fn MintRow(
                             if *mint_info_loading.read() {
                                 div { class: "flex items-center justify-center gap-2 py-2",
                                     svg {
+                                        "aria-hidden": "true",
                                         class: "animate-spin h-4 w-4 text-muted-foreground",
                                         xmlns: "http://www.w3.org/2000/svg",
                                         fill: "none",

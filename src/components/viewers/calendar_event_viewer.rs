@@ -384,19 +384,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                         Link {
                             to: back_route.clone(),
                             class: "p-2 -ml-2 hover:bg-accent rounded-lg transition",
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M10 19l-7-7m0 0l7-7m-7 7h18",
-                                }
-                            }
+                            crate::components::icons::ArrowLeftLineIcon { class: "w-5 h-5".to_string() }
                         }
                         h1 { class: "text-lg font-bold", "Event Details" }
                     }
@@ -666,19 +654,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                     div { class: "p-4",
                         h1 { class: "text-2xl font-bold mb-4", "{evt.title()}" }
                         div { class: "flex items-center gap-3 text-muted-foreground mb-3",
-                            svg {
-                                class: "w-5 h-5 shrink-0",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z",
-                                }
-                            }
+                            crate::components::icons::ClockOutlineIcon { class: "w-5 h-5 shrink-0".to_string() }
                             div {
                                 div { class: "font-medium text-foreground",
                                     "{format_event_datetime(evt)}"
@@ -693,38 +669,9 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                                 for location in evt.locations().iter() {
                                     div { class: "flex items-center gap-3 text-muted-foreground mb-2",
                                         if is_online_location(location) {
-                                            svg {
-                                                class: "w-5 h-5 shrink-0 text-blue-500",
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                fill: "none",
-                                                view_box: "0 0 24 24",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z",
-                                                }
-                                            }
+                                            crate::components::icons::VideoCameraAltIcon { class: "w-5 h-5 shrink-0 text-blue-500".to_string() }
                                         } else {
-                                            svg {
-                                                class: "w-5 h-5 shrink-0 text-green-500",
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                fill: "none",
-                                                view_box: "0 0 24 24",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z",
-                                                }
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M15 11a3 3 0 11-6 0 3 3 0 016 0z",
-                                                }
-                                            }
+                                            crate::components::icons::MapPinOutlineAltIcon { class: "w-5 h-5 shrink-0 text-green-500".to_string() }
                                         }
                                         if location.starts_with("http") {
                                             a {
@@ -758,19 +705,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                                             target: "_blank",
                                             rel: "noopener noreferrer",
                                             class: "w-full flex items-center justify-center gap-2 px-4 py-3 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition font-medium",
-                                            svg {
-                                                class: "w-5 h-5",
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                fill: "none",
-                                                view_box: "0 0 24 24",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z",
-                                                }
-                                            }
+                                            crate::components::icons::VideoCameraAltIcon { class: "w-5 h-5".to_string() }
                                             "Join Meeting"
                                         }
                                     }
@@ -781,19 +716,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                         }
                         if *rsvp_count.read() > 0 {
                             div { class: "flex items-center gap-2 text-muted-foreground mb-4",
-                                svg {
-                                    class: "w-5 h-5",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 3a2 2 0 11-4 0 2 2 0 014 0zM7 10a2 2 0 11-4 0 2 2 0 014 0z",
-                                    }
-                                }
+                                crate::components::icons::UsersGroupOutlineIcon { class: "w-5 h-5".to_string() }
                                 span { "{rsvp_count} attending" }
                             }
                         }
@@ -801,6 +724,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                             div { class: "mb-4",
                                 div { class: "flex items-center gap-2 text-muted-foreground mb-2",
                                     svg {
+                                        "aria-hidden": "true",
                                         class: "w-5 h-5 text-green-500",
                                         xmlns: "http://www.w3.org/2000/svg",
                                         fill: "none",
@@ -950,19 +874,7 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                                             }
                                         }
                                     },
-                                    svg {
-                                        class: "w-4 h-4",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3",
-                                        }
-                                    }
+                                    crate::components::icons::DownloadArrowIcon { class: "w-4 h-4".to_string() }
                                     "Export to Calendar"
                                 }
                                 if let Some(err) = export_error.read().as_ref() {
@@ -1181,19 +1093,7 @@ fn OrganizerCard(pubkey: String) -> Element {
                 div { class: "font-medium truncate", "{display_name}" }
                 div { class: "text-sm text-muted-foreground truncate", "{npub}" }
             }
-            svg {
-                class: "w-5 h-5 text-muted-foreground",
-                xmlns: "http://www.w3.org/2000/svg",
-                fill: "none",
-                view_box: "0 0 24 24",
-                stroke: "currentColor",
-                stroke_width: "2",
-                path {
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    d: "M9 5l7 7-7 7",
-                }
-            }
+            crate::components::icons::ChevronRightAltIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
         }
     }
 }

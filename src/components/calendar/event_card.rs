@@ -85,19 +85,7 @@ pub fn EventCard(event: UnifiedEvent, #[props(default = None)] content_warning: 
                 } else {
                     rsx! {
                         div { class: "relative h-40 bg-gradient-to-br from-primary/20 to-secondary/20 flex items-center justify-center",
-                            svg {
-                                class: "w-12 h-12 text-muted-foreground/50",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "1.5",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M6.75 3v2.25M17.25 3v2.25M3 18.75V7.5a2.25 2.25 0 012.25-2.25h13.5A2.25 2.25 0 0121 7.5v11.25m-18 0A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75m-18 0v-7.5A2.25 2.25 0 015.25 9h13.5A2.25 2.25 0 0121 11.25v7.5",
-                                }
-                            }
+                            crate::components::icons::CalendarDaysIcon { class: "w-12 h-12 text-muted-foreground/50".to_string() }
                             {render_badges(&event)}
                         }
                     }
@@ -113,56 +101,15 @@ pub fn EventCard(event: UnifiedEvent, #[props(default = None)] content_warning: 
                     "{event.title()}"
                 }
                 div { class: "flex items-center gap-2 text-sm text-muted-foreground mb-2",
-                    svg {
-                        class: "w-4 h-4 shrink-0",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            d: "M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z",
-                        }
-                    }
+                    crate::components::icons::ClockOutlineIcon { class: "w-4 h-4 shrink-0".to_string() }
                     span { class: "truncate", "{time_display}" }
                 }
                 if let Some((location, is_online)) = &location_info {
                     div { class: "flex items-center gap-2 text-sm text-muted-foreground mb-3",
                         if *is_online {
-                            svg {
-                                class: "w-4 h-4 shrink-0 text-blue-500",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z",
-                                }
-                            }
+                            crate::components::icons::VideoCameraAltIcon { class: "w-4 h-4 shrink-0 text-blue-500".to_string() }
                         } else {
-                            svg {
-                                class: "w-4 h-4 shrink-0 text-green-500",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z",
-                                }
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M15 11a3 3 0 11-6 0 3 3 0 016 0z",
-                                }
-                            }
+                            crate::components::icons::MapPinOutlineAltIcon { class: "w-4 h-4 shrink-0 text-green-500".to_string() }
                         }
                         span { class: "truncate", "{location}" }
                     }
@@ -186,19 +133,7 @@ pub fn EventCard(event: UnifiedEvent, #[props(default = None)] content_warning: 
                 div { class: "flex items-center justify-between text-xs",
                     if rsvp_count > 0 {
                         div { class: "flex items-center gap-1 text-muted-foreground",
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 3a2 2 0 11-4 0 2 2 0 014 0zM7 10a2 2 0 11-4 0 2 2 0 014 0z",
-                                }
-                            }
+                            crate::components::icons::UsersGroupOutlineIcon { class: "w-4 h-4".to_string() }
                             span { "{rsvp_count} attending" }
                         }
                     } else {
@@ -239,6 +174,7 @@ pub fn EventCardCompact(event: UnifiedEvent, #[props(default = None)] content_wa
                     rsx! {
                         div { class: "w-12 h-12 rounded bg-primary/10 flex items-center justify-center shrink-0",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-6 h-6 text-primary",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",

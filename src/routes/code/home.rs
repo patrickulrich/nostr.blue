@@ -34,64 +34,19 @@ pub fn CodeHome() -> Element {
             div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
                 div { class: "p-4 flex items-center justify-between",
                     h1 { class: "text-xl font-bold flex items-center gap-2",
-                        svg {
-                            class: "w-6 h-6",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            polyline { points: "16 18 22 12 16 6" }
-                            polyline { points: "8 6 2 12 8 18" }
-                        }
+                        crate::components::icons::CodeBracketIcon { class: "w-6 h-6".to_string() }
                         "Code"
                     }
                     div { class: "flex items-center gap-2",
                         Link {
                             to: Route::CodeNotifications {},
                             class: "p-2 text-muted-foreground hover:text-foreground transition",
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" }
-                                path { d: "M13.73 21a2 2 0 0 1-3.46 0" }
-                            }
+                            crate::components::icons::BellOutlineIcon { class: "w-5 h-5".to_string() }
                         }
                         Link {
                             to: Route::CodeImport {},
                             class: "px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition flex items-center gap-1",
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }
-                                polyline { points: "17 8 12 3 7 8" }
-                                line {
-                                    x1: "12",
-                                    y1: "3",
-                                    x2: "12",
-                                    y2: "15",
-                                }
-                            }
+                            crate::components::icons::UploadIcon { class: "w-4 h-4".to_string() }
                             "Import"
                         }
                         Link {
@@ -269,27 +224,7 @@ fn RepositoriesTab() -> Element {
             div { class: "bg-gradient-to-r from-blue-500/10 to-purple-500/10 rounded-lg p-4 border border-border",
                 div { class: "flex items-start gap-3",
                     div { class: "w-10 h-10 rounded-lg bg-blue-500/20 flex items-center justify-center shrink-0",
-                        svg {
-                            class: "w-5 h-5 text-blue-500",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            line {
-                                x1: "6",
-                                y1: "3",
-                                x2: "6",
-                                y2: "15",
-                            }
-                            circle { cx: "18", cy: "6", r: "3" }
-                            circle { cx: "6", cy: "18", r: "3" }
-                            path { d: "M18 9a9 9 0 0 1-9 9" }
-                        }
+                        crate::components::icons::GitBranchIcon { class: "w-5 h-5 text-blue-500".to_string() }
                     }
                     div {
                         h2 { class: "font-semibold text-lg", "Decentralized Git Hosting" }
@@ -303,20 +238,7 @@ fn RepositoriesTab() -> Element {
                 Link {
                     to: Route::CodeExplore {},
                     class: "p-4 bg-card border border-border rounded-lg hover:bg-accent/50 transition flex items-center gap-3",
-                    svg {
-                        class: "w-5 h-5 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "12", cy: "12", r: "10" }
-                        polygon { points: "16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" }
-                    }
+                    crate::components::icons::CompassIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                     div {
                         div { class: "font-medium", "Explore" }
                         div { class: "text-xs text-muted-foreground", "Discover repos" }
@@ -325,20 +247,7 @@ fn RepositoriesTab() -> Element {
                 Link {
                     to: Route::CodeNew {},
                     class: "p-4 bg-card border border-border rounded-lg hover:bg-accent/50 transition flex items-center gap-3",
-                    svg {
-                        class: "w-5 h-5 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        line { x1: "12", y1: "5", x2: "12", y2: "19" }
-                        line { x1: "5", y1: "12", x2: "19", y2: "12" }
-                    }
+                    crate::components::icons::PlusIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                     div {
                         div { class: "font-medium", "New Repo" }
                         div { class: "text-xs text-muted-foreground", "Create repository" }
@@ -347,20 +256,7 @@ fn RepositoriesTab() -> Element {
                 Link {
                     to: Route::CodeGlobalIssues {},
                     class: "p-4 bg-card border border-border rounded-lg hover:bg-accent/50 transition flex items-center gap-3",
-                    svg {
-                        class: "w-5 h-5 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "12", cy: "12", r: "10" }
-                        circle { cx: "12", cy: "12", r: "1" }
-                    }
+                    crate::components::icons::IssueIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                     div {
                         div { class: "font-medium", "All Issues" }
                         div { class: "text-xs text-muted-foreground", "Browse issues" }
@@ -369,22 +265,7 @@ fn RepositoriesTab() -> Element {
                 Link {
                     to: Route::CodeGlobalPulls {},
                     class: "p-4 bg-card border border-border rounded-lg hover:bg-accent/50 transition flex items-center gap-3",
-                    svg {
-                        class: "w-5 h-5 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "18", cy: "18", r: "3" }
-                        circle { cx: "6", cy: "6", r: "3" }
-                        path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
-                        line { x1: "6", y1: "9", x2: "6", y2: "21" }
-                    }
+                    crate::components::icons::PullRequestIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                     div {
                         div { class: "font-medium", "All Pull Requests" }
                         div { class: "text-xs text-muted-foreground", "Browse PRs" }
@@ -393,19 +274,7 @@ fn RepositoriesTab() -> Element {
                 Link {
                     to: Route::CodeStars {},
                     class: "p-4 bg-card border border-border rounded-lg hover:bg-accent/50 transition flex items-center gap-3",
-                    svg {
-                        class: "w-5 h-5 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        polygon { points: "12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" }
-                    }
+                    crate::components::icons::StarIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                     div {
                         div { class: "font-medium", "Stars" }
                         div { class: "text-xs text-muted-foreground", "Starred repos" }
@@ -414,20 +283,7 @@ fn RepositoriesTab() -> Element {
                 Link {
                     to: Route::CodeSnippetNew {},
                     class: "p-4 bg-card border border-border rounded-lg hover:bg-accent/50 transition flex items-center gap-3",
-                    svg {
-                        class: "w-5 h-5 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        polyline { points: "16 18 22 12 16 6" }
-                        polyline { points: "8 6 2 12 8 18" }
-                    }
+                    crate::components::icons::CodeBracketIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                     div {
                         div { class: "font-medium", "New Snippet" }
                         div { class: "text-xs text-muted-foreground", "Share code" }
@@ -525,20 +381,7 @@ fn SnippetsTab() -> Element {
             div { class: "bg-gradient-to-r from-green-500/10 to-teal-500/10 rounded-lg p-4 border border-border",
                 div { class: "flex items-start gap-3",
                     div { class: "w-10 h-10 rounded-lg bg-green-500/20 flex items-center justify-center shrink-0",
-                        svg {
-                            class: "w-5 h-5 text-green-500",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            polyline { points: "16 18 22 12 16 6" }
-                            polyline { points: "8 6 2 12 8 18" }
-                        }
+                        crate::components::icons::CodeBracketIcon { class: "w-5 h-5 text-green-500".to_string() }
                     }
                     div {
                         h2 { class: "font-semibold text-lg", "Code Snippets (NIP-C0)" }
@@ -552,30 +395,7 @@ fn SnippetsTab() -> Element {
                 Link {
                     to: Route::CodeSnippetNew {},
                     class: "px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition flex items-center gap-2",
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        line {
-                            x1: "12",
-                            y1: "5",
-                            x2: "12",
-                            y2: "19",
-                        }
-                        line {
-                            x1: "5",
-                            y1: "12",
-                            x2: "19",
-                            y2: "12",
-                        }
-                    }
+                    crate::components::icons::PlusIcon { class: "w-4 h-4".to_string() }
                     "Create Snippet"
                 }
             }
@@ -662,20 +482,7 @@ fn MyReposTab() -> Element {
         return rsx! {
             div { class: "text-center py-12",
                 div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                    svg {
-                        class: "w-8 h-8 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                        circle { cx: "12", cy: "7", r: "4" }
-                    }
+                    crate::components::icons::UserRoundIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
                 }
                 h3 { class: "font-semibold text-lg mb-2", "Sign in to view your repositories" }
                 p { class: "text-muted-foreground text-sm max-w-md mx-auto",
@@ -756,6 +563,7 @@ fn DiscoverTab() -> Element {
             div {
                 h3 { class: "font-semibold mb-3 flex items-center gap-2",
                     svg {
+                        "aria-hidden": "true",
                         class: "w-5 h-5 text-muted-foreground",
                         xmlns: "http://www.w3.org/2000/svg",
                         width: "24",
@@ -800,20 +608,7 @@ fn DiscoverTab() -> Element {
             // Section 2: Trending Repositories
             div {
                 h3 { class: "font-semibold mb-3 flex items-center gap-2",
-                    svg {
-                        class: "w-5 h-5 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        polyline { points: "23 6 13.5 15.5 8.5 10.5 1 18" }
-                        polyline { points: "17 6 23 6 23 12" }
-                    }
+                    crate::components::icons::TrendingUpIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                     "Trending Repositories"
                     span { class: "text-xs text-muted-foreground font-normal", "(last 7 days)" }
                 }
@@ -847,22 +642,7 @@ fn DiscoverTab() -> Element {
             // Section 3: Top Developers
             div {
                 h3 { class: "font-semibold mb-3 flex items-center gap-2",
-                    svg {
-                        class: "w-5 h-5 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" }
-                        circle { cx: "9", cy: "7", r: "4" }
-                        path { d: "M23 21v-2a4 4 0 0 0-3-3.87" }
-                        path { d: "M16 3.13a4 4 0 0 1 0 7.75" }
-                    }
+                    crate::components::icons::UsersRoundIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                     "Top Developers"
                     span { class: "text-xs text-muted-foreground font-normal", "(last 30 days)" }
                 }
@@ -902,20 +682,7 @@ fn DiscoverTab() -> Element {
             // Section 4: Recent Global Activity
             div {
                 h3 { class: "font-semibold mb-3 flex items-center gap-2",
-                    svg {
-                        class: "w-5 h-5 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "12", cy: "12", r: "10" }
-                        polyline { points: "12 6 12 12 16 14" }
-                    }
+                    crate::components::icons::ClockIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                     "Recent Activity"
                 }
                 match &*global_activity.read() {
@@ -971,72 +738,16 @@ fn StatCard(label: &'static str, value: usize, icon_type: StatIcon) -> Element {
             div { class: "flex items-center gap-2 mb-2",
                 match icon_type {
                     StatIcon::Repo => rsx! {
-                        svg {
-                            class: "w-4 h-4 text-blue-500",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            line { x1: "6", y1: "3", x2: "6", y2: "15" }
-                            circle { cx: "18", cy: "6", r: "3" }
-                            circle { cx: "6", cy: "18", r: "3" }
-                            path { d: "M18 9a9 9 0 0 1-9 9" }
-                        }
+                        crate::components::icons::GitBranchIcon { class: "w-4 h-4 text-blue-500".to_string() }
                     },
                     StatIcon::Issue => rsx! {
-                        svg {
-                            class: "w-4 h-4 text-green-500",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "12", cy: "12", r: "10" }
-                            circle { cx: "12", cy: "12", r: "1" }
-                        }
+                        crate::components::icons::IssueIcon { class: "w-4 h-4 text-green-500".to_string() }
                     },
                     StatIcon::PullRequest => rsx! {
-                        svg {
-                            class: "w-4 h-4 text-purple-500",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "18", cy: "18", r: "3" }
-                            circle { cx: "6", cy: "6", r: "3" }
-                            path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
-                            line { x1: "6", y1: "9", x2: "6", y2: "21" }
-                        }
+                        crate::components::icons::PullRequestIcon { class: "w-4 h-4 text-purple-500".to_string() }
                     },
                     StatIcon::Snippet => rsx! {
-                        svg {
-                            class: "w-4 h-4 text-orange-500",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            polyline { points: "16 18 22 12 16 6" }
-                            polyline { points: "8 6 2 12 8 18" }
-                        }
+                        crate::components::icons::CodeBracketIcon { class: "w-4 h-4 text-orange-500".to_string() }
                     },
                 }
                 span { class: "text-xs text-muted-foreground", "{label}" }
@@ -1106,88 +817,19 @@ fn ActivityRow(activity: Activity) -> Element {
             div { class: "shrink-0",
                 match activity.activity_type {
                     crate::services::git_hosting::activity::ActivityType::RepoCreated => rsx! {
-                        svg {
-                            class: "w-4 h-4 text-blue-500",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            line { x1: "6", y1: "3", x2: "6", y2: "15" }
-                            circle { cx: "18", cy: "6", r: "3" }
-                            circle { cx: "6", cy: "18", r: "3" }
-                            path { d: "M18 9a9 9 0 0 1-9 9" }
-                        }
+                        crate::components::icons::GitBranchIcon { class: "w-4 h-4 text-blue-500".to_string() }
                     },
                     crate::services::git_hosting::activity::ActivityType::IssueOpened => rsx! {
-                        svg {
-                            class: "w-4 h-4 text-green-500",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "12", cy: "12", r: "10" }
-                            circle { cx: "12", cy: "12", r: "1" }
-                        }
+                        crate::components::icons::IssueIcon { class: "w-4 h-4 text-green-500".to_string() }
                     },
                     crate::services::git_hosting::activity::ActivityType::PullRequestOpened => rsx! {
-                        svg {
-                            class: "w-4 h-4 text-purple-500",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "18", cy: "18", r: "3" }
-                            circle { cx: "6", cy: "6", r: "3" }
-                            path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
-                            line { x1: "6", y1: "9", x2: "6", y2: "21" }
-                        }
+                        crate::components::icons::PullRequestIcon { class: "w-4 h-4 text-purple-500".to_string() }
                     },
                     crate::services::git_hosting::activity::ActivityType::SnippetCreated => rsx! {
-                        svg {
-                            class: "w-4 h-4 text-orange-500",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            polyline { points: "16 18 22 12 16 6" }
-                            polyline { points: "8 6 2 12 8 18" }
-                        }
+                        crate::components::icons::CodeBracketIcon { class: "w-4 h-4 text-orange-500".to_string() }
                     },
                     _ => rsx! {
-                        svg {
-                            class: "w-4 h-4 text-muted-foreground",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "12", cy: "12", r: "10" }
-                            polyline { points: "12 6 12 12 16 14" }
-                        }
+                        crate::components::icons::ClockIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                     },
                 }
             }
@@ -1211,20 +853,7 @@ fn EmptyState(title: &'static str, description: &'static str) -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-muted-foreground",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M4 19.5A2.5 2.5 0 0 1 6.5 17H20" }
-                    path { d: "M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" }
-                }
+                crate::components::icons::BookClosedIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "{title}" }
             p { class: "text-muted-foreground text-sm max-w-md mx-auto", "{description}" }

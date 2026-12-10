@@ -139,19 +139,7 @@ ApiAuthRequiredState {
                             dangerous_inner_html: icons::ARROW_LEFT,
                         }
                         h1 { class: "text-xl font-bold flex items-center gap-2",
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                polygon { points: "12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" }
-                            }
+                            crate::components::icons::StarIcon { class: "w-5 h-5".to_string() }
                             "Starred Repositories"
                         }
                     }
@@ -197,19 +185,7 @@ fn EmptyState(has_search: bool) -> Element {
     rsx! {
         div { class: "text-center py-16",
             div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                svg {
-                    class: "w-10 h-10 text-muted-foreground",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    polygon { points: "12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" }
-                }
+                crate::components::icons::StarIcon { class: "w-10 h-10 text-muted-foreground".to_string() }
             }
             h3 { class: "font-semibold text-xl mb-2",
                 if has_search {
@@ -229,20 +205,7 @@ fn EmptyState(has_search: bool) -> Element {
                 Link {
                     to: Route::CodeExplore {},
                     class: "inline-flex items-center gap-2 px-6 py-3 bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition font-medium",
-                    svg {
-                        class: "w-5 h-5",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "12", cy: "12", r: "10" }
-                        polygon { points: "16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" }
-                    }
+                    crate::components::icons::CompassIcon { class: "w-5 h-5".to_string() }
                     "Explore Repositories"
                 }
             }

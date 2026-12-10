@@ -355,6 +355,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                         to: Route::CodeHome {},
                         class: "flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground transition",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-4 h-4",
                             xmlns: "http://www.w3.org/2000/svg",
                             width: "24",
@@ -473,21 +474,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                                             target: "_blank",
                                             rel: "noopener noreferrer",
                                             class: "flex items-center gap-1 text-primary hover:underline",
-                                            svg {
-                                                class: "w-3.5 h-3.5",
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                width: "24",
-                                                height: "24",
-                                                view_box: "0 0 24 24",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                circle { cx: "12", cy: "12", r: "10" }
-                                                line { x1: "2", y1: "12", x2: "22", y2: "12" }
-                                                path { d: "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" }
-                                            }
+                                            crate::components::icons::CodeProfileViewerIcon { class: "w-3.5 h-3.5".to_string() }
                                             {
                                                 let display_url = website_url
                                                     .trim_start_matches("https://")
@@ -511,21 +498,10 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                                         onclick: on_copy_npub,
                                         "{npub_short}"
                                         if npub_copied() {
-                                            svg {
-                                                class: "w-3.5 h-3.5 text-green-500",
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                width: "24",
-                                                height: "24",
-                                                view_box: "0 0 24 24",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                polyline { points: "20 6 9 17 4 12" }
-                                            }
+                                            crate::components::icons::CheckIcon { class: "w-3.5 h-3.5 text-green-500".to_string() }
                                         } else {
                                             svg {
+                                                "aria-hidden": "true",
                                                 class: "w-3.5 h-3.5",
                                                 xmlns: "http://www.w3.org/2000/svg",
                                                 width: "24",
@@ -549,19 +525,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                                         to: Route::Profile { pubkey: crate::utils::nips::nip19_urls::profile_route_id(&pubkey_for_load) },
                                         class: "inline-flex items-center gap-1 text-sm text-primary hover:underline",
                                         "View Social Profile"
-                                        svg {
-                                            class: "w-3.5 h-3.5",
-                                            xmlns: "http://www.w3.org/2000/svg",
-                                            width: "24",
-                                            height: "24",
-                                            view_box: "0 0 24 24",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            polyline { points: "9 18 15 12 9 6" }
-                                        }
+                                        crate::components::icons::ChevronRightAlt2Icon { class: "w-3.5 h-3.5".to_string() }
                                     }
                                 }
                             }
@@ -675,71 +639,16 @@ fn StatChip(label: &'static str, count: usize, icon: &'static str) -> Element {
         div { class: "flex items-center gap-1.5 px-3 py-1.5 bg-muted rounded-full text-sm",
             match icon {
                 "repo" => rsx! {
-                    svg {
-                        class: "w-4 h-4 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M4 19.5A2.5 2.5 0 0 1 6.5 17H20" }
-                        path { d: "M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" }
-                    }
+                    crate::components::icons::BookClosedIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                 },
                 "issue" => rsx! {
-                    svg {
-                        class: "w-4 h-4 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "12", cy: "12", r: "10" }
-                        line { x1: "12", y1: "8", x2: "12", y2: "12" }
-                        line { x1: "12", y1: "16", x2: "12.01", y2: "16" }
-                    }
+                    crate::components::icons::InfoCircleIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                 },
                 "pr" => rsx! {
-                    svg {
-                        class: "w-4 h-4 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "18", cy: "18", r: "3" }
-                        circle { cx: "6", cy: "6", r: "3" }
-                        path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
-                        line { x1: "6", y1: "9", x2: "6", y2: "21" }
-                    }
+                    crate::components::icons::PullRequestIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                 },
                 _ => rsx! {
-                    svg {
-                        class: "w-4 h-4 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        polyline { points: "16 18 22 12 16 6" }
-                        polyline { points: "8 6 2 12 8 18" }
-                    }
+                    crate::components::icons::CodeBracketIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                 },
             }
             span { class: "font-medium", "{count}" }
@@ -774,6 +683,7 @@ fn EmptyTabState(label: &'static str) -> Element {
     rsx! {
         div { class: "py-12 text-center",
             svg {
+                "aria-hidden": "true",
                 class: "w-12 h-12 mx-auto text-muted-foreground/50 mb-3",
                 xmlns: "http://www.w3.org/2000/svg",
                 width: "24",

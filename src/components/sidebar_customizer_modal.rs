@@ -341,6 +341,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Music => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -370,6 +371,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Live => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     fill: "none",
@@ -415,6 +417,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::VoiceMessages => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -439,6 +442,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Polls => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -479,6 +483,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::WebBookmarks => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -503,6 +508,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Podcasts => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -531,6 +537,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
                 {
                     rsx! {
                         svg {
+                            "aria-hidden": "true",
                             class: "{class}",
                             xmlns: "http://www.w3.org/2000/svg",
                             width: "24",
@@ -556,6 +563,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Mostro => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -575,27 +583,13 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         }
         SidebarItem::Communities => {
             rsx! {
-                svg {
-                    class: "{class}",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" }
-                    circle { cx: "9", cy: "7", r: "4" }
-                    path { d: "M23 21v-2a4 4 0 0 0-3-3.87" }
-                    path { d: "M16 3.13a4 4 0 0 1 0 7.75" }
-                }
+                crate::components::icons::UsersRoundIcon { class: class.to_string() }
             }
         }
         SidebarItem::Events => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -614,6 +608,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Calendar => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -656,6 +651,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Recipes => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -683,25 +679,13 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         }
         SidebarItem::Trending => {
             rsx! {
-                svg {
-                    class: "{class}",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    polyline { points: "23 6 13.5 15.5 8.5 10.5 1 18" }
-                    polyline { points: "17 6 23 6 23 12" }
-                }
+                crate::components::icons::TrendingUpIcon { class: class.to_string() }
             }
         }
         SidebarItem::Nips => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -733,6 +717,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Badges => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -751,6 +736,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Citations => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -768,25 +754,13 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         }
         SidebarItem::Code => {
             rsx! {
-                svg {
-                    class: "{class}",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    polyline { points: "16 18 22 12 16 6" }
-                    polyline { points: "8 6 2 12 8 18" }
-                }
+                crate::components::icons::CodeBracketIcon { class: class.to_string() }
             }
         }
         SidebarItem::Lists => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -849,6 +823,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Dvm => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -926,6 +901,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Wiki => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -949,20 +925,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         }
         SidebarItem::Publications => {
             rsx! {
-                svg {
-                    class: "{class}",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" }
-                    path { d: "M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" }
-                }
+                crate::components::icons::BookOpenIcon { class: class.to_string() }
             }
         }
         SidebarItem::Shop => {
@@ -973,6 +936,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Blossom => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -990,6 +954,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Bible => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -1019,6 +984,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Highlights => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -1052,6 +1018,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         SidebarItem::Games => {
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",

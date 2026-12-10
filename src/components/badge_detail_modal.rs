@@ -117,18 +117,7 @@ pub fn BadgeDetailModal(
                     class: "absolute top-2 right-2 p-2 rounded-full hover:bg-black/20 transition",
                     aria_label: "Close",
                     onclick: move |_| on_close.call(()),
-                    svg {
-                        class: "w-5 h-5",
-                        fill: "none",
-                        stroke: "currentColor",
-                        view_box: "0 0 24 24",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            stroke_width: "2",
-                            d: "M6 18L18 6M6 6l12 12",
-                        }
-                    }
+                    crate::components::icons::XMarkAltIcon { class: "w-5 h-5".to_string() }
                 }
                 {
                     let valid_image = badge.get_image().filter(|url| is_valid_http_url(url));

@@ -196,21 +196,7 @@ fn RepositoriesContent() -> Element {
     rsx! {
         div { class: "space-y-4",
             div { class: "flex items-center gap-2 text-sm text-muted-foreground mb-4",
-                svg {
-                    class: "w-4 h-4",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    path { d: "M12 16v-4" }
-                    path { d: "M12 8h.01" }
-                }
+                crate::components::icons::InfoIcon { class: "w-4 h-4".to_string() }
                 span { "Repositories are published as NIP-34 events (Kind 30617)" }
             }
             match &*repos.read() {
@@ -224,27 +210,7 @@ fn RepositoriesContent() -> Element {
                 Some(Ok(_)) => rsx! {
                     div { class: "text-center py-12",
                         div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                            svg {
-                                class: "w-8 h-8 text-muted-foreground",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                line {
-                                    x1: "6",
-                                    y1: "3",
-                                    x2: "6",
-                                    y2: "15",
-                                }
-                                circle { cx: "18", cy: "6", r: "3" }
-                                circle { cx: "6", cy: "18", r: "3" }
-                                path { d: "M18 9a9 9 0 0 1-9 9" }
-                            }
+                            crate::components::icons::GitBranchIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
                         }
                         h3 { class: "font-semibold text-lg mb-2", "No repositories yet" }
                         p { class: "text-muted-foreground text-sm mb-4",
@@ -290,51 +256,14 @@ fn SnippetsContent() -> Element {
     rsx! {
         div { class: "space-y-4",
             div { class: "flex items-center gap-2 text-sm text-muted-foreground mb-4",
-                svg {
-                    class: "w-4 h-4",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    path { d: "M12 16v-4" }
-                    path { d: "M12 8h.01" }
-                }
+                crate::components::icons::InfoIcon { class: "w-4 h-4".to_string() }
                 span { "Code snippets are NIP-C0 events (Kind 1337)" }
             }
             div { class: "flex justify-center mb-4",
                 Link {
                     to: Route::CodeSnippetNew {},
                     class: "inline-flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition",
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        line {
-                            x1: "12",
-                            y1: "5",
-                            x2: "12",
-                            y2: "19",
-                        }
-                        line {
-                            x1: "5",
-                            y1: "12",
-                            x2: "19",
-                            y2: "12",
-                        }
-                    }
+                    crate::components::icons::PlusIcon { class: "w-4 h-4".to_string() }
                     "Create Snippet"
                 }
             }
@@ -349,20 +278,7 @@ fn SnippetsContent() -> Element {
                 Some(Ok(_)) => rsx! {
                     div { class: "text-center py-12",
                         div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                            svg {
-                                class: "w-8 h-8 text-muted-foreground",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                polyline { points: "16 18 22 12 16 6" }
-                                polyline { points: "8 6 2 12 8 18" }
-                            }
+                            crate::components::icons::CodeBracketIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
                         }
                         h3 { class: "font-semibold text-lg mb-2", "No snippets yet" }
                         p { class: "text-muted-foreground text-sm", "Be the first to share a code snippet!" }

@@ -250,7 +250,7 @@ pub fn Communities() -> Element {
                 div { class: "px-4 py-3",
                     div { class: "flex items-center justify-between mb-3",
                         h1 { class: "text-xl font-bold flex items-center gap-2",
-                            crate::components::icons::UsersGroupIcon { class: "w-6 h-6".to_string() }
+                            crate::components::icons::UsersIcon { class: "w-6 h-6".to_string() }
                             "Communities"
                         }
                         if *HAS_SIGNER.read() {
@@ -265,25 +265,7 @@ pub fn Communities() -> Element {
                         "Discover NIP-72 moderated communities and join the conversation"
                     }
                     div { class: "relative",
-                        svg {
-                            class: "absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "11", cy: "11", r: "8" }
-                            line {
-                                x1: "21",
-                                y1: "21",
-                                x2: "16.65",
-                                y2: "16.65",
-                            }
-                        }
+                        crate::components::icons::MagnifierAltIcon { class: "absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground".to_string() }
                         input {
                             class: "w-full pl-10 pr-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500",
                             r#type: "text",
@@ -314,19 +296,7 @@ pub fn Communities() -> Element {
                     if !is_searching && !pinned_communities.read().is_empty() {
                         div {
                             h2 { class: "text-lg font-semibold mb-3 flex items-center gap-2",
-                                svg {
-                                    class: "w-5 h-5 text-yellow-500",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "currentColor",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    path { d: "M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z" }
-                                }
+                                crate::components::icons::StarFilledIcon { class: "w-5 h-5 text-yellow-500".to_string() }
                                 "Pinned Communities"
                             }
                             div { class: "grid gap-4 md:grid-cols-2 lg:grid-cols-3",
@@ -344,19 +314,7 @@ pub fn Communities() -> Element {
                     {
                         div {
                             h2 { class: "text-lg font-semibold mb-3 flex items-center gap-2",
-                                svg {
-                                    class: "w-5 h-5 text-yellow-500",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "currentColor",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    path { d: "M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z" }
-                                }
+                                crate::components::icons::StarFilledIcon { class: "w-5 h-5 text-yellow-500".to_string() }
                                 "Pinned Communities"
                             }
                             div { class: "grid gap-4 md:grid-cols-2 lg:grid-cols-3",
@@ -371,19 +329,7 @@ pub fn Communities() -> Element {
                     {
                         div {
                             h2 { class: "text-lg font-semibold mb-3 flex items-center gap-2",
-                                svg {
-                                    class: "w-5 h-5 text-blue-500",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    path { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" }
-                                }
+                                crate::components::icons::ShieldIcon { class: "w-5 h-5 text-blue-500".to_string() }
                                 "Your Communities"
                             }
                             div { class: "grid gap-4 md:grid-cols-2 lg:grid-cols-3",
@@ -418,7 +364,7 @@ pub fn Communities() -> Element {
                         }
                         if display_communities.read().is_empty() {
                             div { class: "flex flex-col items-center justify-center py-12 px-4 text-center",
-                                crate::components::icons::UsersGroupIcon { class: "w-12 h-12 mb-4 text-muted-foreground".to_string() }
+                                crate::components::icons::UsersIcon { class: "w-12 h-12 mb-4 text-muted-foreground".to_string() }
                                 h3 { class: "text-lg font-medium mb-1",
                                     if is_searching {
                                         "No communities found"

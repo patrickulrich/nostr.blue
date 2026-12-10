@@ -87,6 +87,7 @@ pub fn LinkPreview(props: LinkPreviewProps) -> Element {
                 div {
                     class: "flex items-center gap-1.5 text-xs text-muted-foreground/70 pt-0.5",
                     svg {
+                        "aria-hidden": "true",
                         class: "h-3 w-3 shrink-0",
                         xmlns: "http://www.w3.org/2000/svg",
                         view_box: "0 0 24 24",

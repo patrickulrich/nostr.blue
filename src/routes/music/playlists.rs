@@ -92,15 +92,7 @@ pub fn MusicPlaylists() -> Element {
             Link {
                 to: Route::MusicHome {},
                 class: "inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground transition",
-                svg {
-                    xmlns: "http://www.w3.org/2000/svg",
-                    class: "w-4 h-4",
-                    fill: "none",
-                    view_box: "0 0 24 24",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    path { d: "M15 19l-7-7 7-7" }
-                }
+                crate::components::icons::ChevronLeftAlt4Icon { class: "w-4 h-4".to_string() }
                 "Back to Music"
             }
             h1 { class: "text-2xl font-bold", "All Playlists" }

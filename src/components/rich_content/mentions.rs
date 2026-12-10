@@ -892,6 +892,7 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
                                 class: "bg-card border border-border rounded-lg p-4 flex items-center gap-2 hover:bg-accent/50 transition",
                                 onclick: move |e: MouseEvent| e.stop_propagation(),
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-8 h-8 text-muted-foreground shrink-0",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     fill: "none",

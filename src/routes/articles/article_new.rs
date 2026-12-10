@@ -352,6 +352,7 @@ pub fn ArticleNew() -> Element {
             div { class: "flex items-center justify-center h-screen",
                 div { class: "flex flex-col items-center gap-4",
                     svg {
+                        "aria-hidden": "true",
                         class: "w-8 h-8 animate-spin text-primary",
                         fill: "none",
                         view_box: "0 0 24 24",
@@ -385,6 +386,7 @@ pub fn ArticleNew() -> Element {
                             onclick: handle_new_article,
                             div { class: "flex items-center gap-3",
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-6 h-6 text-primary",
                                     fill: "none",
                                     stroke: "currentColor",
@@ -424,6 +426,7 @@ pub fn ArticleNew() -> Element {
                                                 }
                                             }
                                             svg {
+                                                "aria-hidden": "true",
                                                 class: "w-5 h-5 text-muted-foreground",
                                                 fill: "none",
                                                 stroke: "currentColor",
@@ -505,6 +508,7 @@ pub fn ArticleNew() -> Element {
                                     onclick: handle_save_draft,
                                     if is_saving {
                                         svg {
+                                            "aria-hidden": "true",
                                             class: "w-4 h-4 animate-spin",
                                             fill: "none",
                                             stroke: "currentColor",

@@ -144,26 +144,7 @@ ApiAuthRequiredState {
                         dangerous_inner_html: icons::ARROW_LEFT,
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }
-                            polyline { points: "7 10 12 15 17 10" }
-                            line {
-                                x1: "12",
-                                y1: "15",
-                                x2: "12",
-                                y2: "3",
-                            }
-                        }
+                        crate::components::icons::DownloadIcon { class: "w-5 h-5".to_string() }
                         "Import Repository"
                     }
                 }
@@ -270,6 +251,7 @@ fn EnterUrlStep(
                 div { class: "flex items-start gap-3",
                     div { class: "w-10 h-10 rounded-full bg-primary/10 flex items-center justify-center shrink-0",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-5 h-5 text-primary",
                             xmlns: "http://www.w3.org/2000/svg",
                             width: "24",
@@ -315,6 +297,7 @@ fn EnterUrlStep(
                 onclick: move |_| on_submit.call(()),
                 if is_fetching {
                     svg {
+                        "aria-hidden": "true",
                         class: "w-4 h-4 animate-spin",
                         xmlns: "http://www.w3.org/2000/svg",
                         fill: "none",
@@ -457,21 +440,7 @@ fn ConfigureStep(
             div { class: "p-4 bg-purple-500/10 rounded-lg border border-purple-500/20",
                 div { class: "flex items-start gap-3",
                     div { class: "w-8 h-8 rounded-lg bg-purple-500/20 flex items-center justify-center shrink-0",
-                        svg {
-                            class: "w-4 h-4 text-purple-500",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "12", cy: "12", r: "10" }
-                            path { d: "M12 16v-4" }
-                            path { d: "M12 8h.01" }
-                        }
+                        crate::components::icons::InfoIcon { class: "w-4 h-4 text-purple-500".to_string() }
                     }
                     div {
                         p { class: "text-sm",
@@ -566,6 +535,7 @@ fn PublishingStep() -> Element {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-6 rounded-full bg-primary/10 flex items-center justify-center",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-8 h-8 text-primary animate-spin",
                     xmlns: "http://www.w3.org/2000/svg",
                     fill: "none",
@@ -596,20 +566,7 @@ fn CompleteStep(repo_name: String, event_id: Option<String>) -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-6 rounded-full bg-green-500/10 flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-green-500",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M22 11.08V12a10 10 0 1 1-5.93-9.14" }
-                    polyline { points: "22 4 12 14.01 9 11.01" }
-                }
+                crate::components::icons::CheckCircleIcon { class: "w-8 h-8 text-green-500".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "Repository Published!" }
             p { class: "text-muted-foreground mb-6", "\"{repo_name}\" has been published to Nostr." }

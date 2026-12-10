@@ -87,18 +87,7 @@ pub fn PublishConfirmDialog(props: PublishConfirmDialogProps) -> Element {
                         class: "p-2 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition",
                         onclick: handle_cancel,
                         disabled: props.is_publishing,
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M6 18L18 6M6 6l12 12",
-                            }
-                        }
+                        crate::components::icons::XMarkAlt3Icon { class: "w-5 h-5".to_string() }
                     }
                 }
                 DialogDescription {
@@ -129,6 +118,7 @@ pub fn PublishConfirmDialog(props: PublishConfirmDialogProps) -> Element {
                                 div { class: "flex items-center gap-4 text-xs text-muted-foreground",
                                     span { class: "flex items-center gap-1",
                                         svg {
+                                            "aria-hidden": "true",
                                             class: "w-3.5 h-3.5",
                                             fill: "none",
                                             stroke: "currentColor",
@@ -144,6 +134,7 @@ pub fn PublishConfirmDialog(props: PublishConfirmDialogProps) -> Element {
                                     }
                                     span { class: "flex items-center gap-1",
                                         svg {
+                                            "aria-hidden": "true",
                                             class: "w-3.5 h-3.5",
                                             fill: "none",
                                             stroke: "currentColor",
@@ -192,6 +183,7 @@ pub fn PublishConfirmDialog(props: PublishConfirmDialogProps) -> Element {
                         disabled: props.is_publishing,
                         if props.is_publishing {
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4 animate-spin",
                                 fill: "none",
                                 stroke: "currentColor",
@@ -213,6 +205,7 @@ pub fn PublishConfirmDialog(props: PublishConfirmDialogProps) -> Element {
                             "Publishing..."
                         } else {
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 fill: "none",
                                 stroke: "currentColor",

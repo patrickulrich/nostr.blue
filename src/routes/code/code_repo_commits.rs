@@ -149,31 +149,7 @@ pub fn CodeRepoCommits(naddr: String) -> Element {
                     }
                     div {
                         h1 { class: "text-xl font-bold flex items-center gap-2",
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "3" }
-                                line {
-                                    x1: "3",
-                                    y1: "12",
-                                    x2: "9",
-                                    y2: "12",
-                                }
-                                line {
-                                    x1: "15",
-                                    y1: "12",
-                                    x2: "21",
-                                    y2: "12",
-                                }
-                            }
+                            crate::components::icons::GitCommitHorizontalIcon { class: "w-5 h-5".to_string() }
                             "Commits"
                         }
                         p { class: "text-sm text-muted-foreground", "{repo_name}" }
@@ -212,31 +188,7 @@ pub fn CodeRepoCommits(naddr: String) -> Element {
                     Some(Err(e)) => rsx! {
                         div { class: "text-center py-12",
                             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                                svg {
-                                    class: "w-8 h-8 text-destructive",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    circle { cx: "12", cy: "12", r: "10" }
-                                    line {
-                                        x1: "12",
-                                        y1: "8",
-                                        x2: "12",
-                                        y2: "12",
-                                    }
-                                    line {
-                                        x1: "12",
-                                        y1: "16",
-                                        x2: "12.01",
-                                        y2: "16",
-                                    }
-                                }
+                                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
                             }
                             h3 { class: "font-semibold text-lg mb-2", "Failed to load commits" }
                             p { class: "text-muted-foreground text-sm", "{e}" }
@@ -311,37 +263,13 @@ fn GitHubCommitRow(commit: GitHubCommit) -> Element {
                         target: "_blank",
                         rel: "noopener noreferrer",
                         class: "flex items-center gap-2 px-2 py-1 bg-muted rounded text-xs font-mono hover:bg-accent transition",
-                        svg {
-                            class: "w-3 h-3 text-muted-foreground",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "12", cy: "12", r: "3" }
-                        }
+                        crate::components::icons::GitCommitIcon { class: "w-3 h-3 text-muted-foreground".to_string() }
                         "{short_sha}"
                     }
                 } else {
                     span {
                         class: "flex items-center gap-2 px-2 py-1 bg-muted rounded text-xs font-mono",
-                        svg {
-                            class: "w-3 h-3 text-muted-foreground",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "12", cy: "12", r: "3" }
-                        }
+                        crate::components::icons::GitCommitIcon { class: "w-3 h-3 text-muted-foreground".to_string() }
                         "{short_sha}"
                     }
                 }
@@ -381,19 +309,7 @@ fn GitCommitRow(commit: CommitEntry) -> Element {
                     }
                 }
                 span { class: "flex items-center gap-2 px-2 py-1 bg-muted rounded text-xs font-mono",
-                    svg {
-                        class: "w-3 h-3 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "12", cy: "12", r: "3" }
-                    }
+                    crate::components::icons::GitCommitIcon { class: "w-3 h-3 text-muted-foreground".to_string() }
                     "{short_oid}"
                 }
             }
@@ -406,31 +322,7 @@ fn EmptyCommits() -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-muted-foreground",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "3" }
-                    line {
-                        x1: "3",
-                        y1: "12",
-                        x2: "9",
-                        y2: "12",
-                    }
-                    line {
-                        x1: "15",
-                        y1: "12",
-                        x2: "21",
-                        y2: "12",
-                    }
-                }
+                crate::components::icons::GitCommitHorizontalIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "No Commits" }
             p { class: "text-muted-foreground text-sm", "This repository has no commits yet." }

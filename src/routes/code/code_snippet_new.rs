@@ -139,20 +139,7 @@ ApiAuthRequiredState {
                             dangerous_inner_html: icons::ARROW_LEFT,
                         }
                         h1 { class: "text-xl font-bold flex items-center gap-2",
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                polyline { points: "16 18 22 12 16 6" }
-                                polyline { points: "8 6 2 12 8 18" }
-                            }
+                            crate::components::icons::CodeBracketIcon { class: "w-5 h-5".to_string() }
                             "New Snippet"
                         }
                     }
@@ -162,6 +149,7 @@ ApiAuthRequiredState {
                         onclick: handle_submit,
                         if *is_publishing.read() {
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4 animate-spin",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",
@@ -196,21 +184,7 @@ ApiAuthRequiredState {
                 div { class: "p-4 bg-green-500/10 rounded-lg border border-green-500/20",
                     div { class: "flex items-start gap-3",
                         div { class: "w-8 h-8 rounded-lg bg-green-500/20 flex items-center justify-center shrink-0",
-                            svg {
-                                class: "w-4 h-4 text-green-500",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "10" }
-                                path { d: "M12 16v-4" }
-                                path { d: "M12 8h.01" }
-                            }
+                            crate::components::icons::InfoIcon { class: "w-4 h-4 text-green-500".to_string() }
                         }
                         div {
                             p { class: "text-sm",
@@ -281,6 +255,7 @@ ApiAuthRequiredState {
                             class: "flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition",
                             onclick: move |_| show_advanced.set(!is_advanced),
                             svg {
+                                "aria-hidden": "true",
                                 class: if is_advanced { "w-4 h-4 transform rotate-90 transition" } else { "w-4 h-4 transition" },
                                 xmlns: "http://www.w3.org/2000/svg",
                                 width: "24",

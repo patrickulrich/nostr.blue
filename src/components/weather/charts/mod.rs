@@ -104,6 +104,7 @@ pub fn SvgLineChart(
 
     rsx! {
         svg {
+            "aria-hidden": "true",
             view_box: "0 0 {width} {height}",
             class: "w-full",
             style: "height: 250px; min-width: {width}px;",
@@ -193,6 +194,7 @@ pub fn SvgBarChart(
 
     rsx! {
         svg {
+            "aria-hidden": "true",
             view_box: "0 0 {width} {height}",
             class: "w-full",
             style: "height: 250px; min-width: {width}px;",
@@ -277,6 +279,7 @@ pub fn ArcProgress(
 
     rsx! {
         svg {
+            "aria-hidden": "true",
             view_box: "0 0 {size} {size}",
             class: "w-full h-full",
             circle {
@@ -345,6 +348,7 @@ pub fn WindCompass(
 
     rsx! {
         svg {
+            "aria-hidden": "true",
             view_box: "0 0 {size} {size}",
             class: "w-full h-full",
             circle { cx: "{center}", cy: "{center}", r: "{radius}", fill: "none", stroke: "var(--color-border)", stroke_width: "1.5" }
@@ -421,6 +425,7 @@ pub fn SunArc(
 
     rsx! {
         svg {
+            "aria-hidden": "true",
             view_box: "0 0 {width} {height}",
             class: "w-full h-full",
             path { d: "{bg_path}", fill: "none", stroke: "var(--color-border)", stroke_width: "2", stroke_linecap: "round" }
@@ -457,6 +462,7 @@ pub fn WaterFill(percent: f64, width: f64, height: f64) -> Element {
 
     rsx! {
         svg {
+            "aria-hidden": "true",
             view_box: "0 0 {width} {height}",
             preserve_aspect_ratio: "none",
             class: "w-full h-full",
@@ -474,6 +480,7 @@ pub fn AqiGradientBar(aqi: f64, max: f64, width: f64) -> Element {
 
     rsx! {
         svg {
+            "aria-hidden": "true",
             view_box: "0 0 {width} {height}",
             class: "w-full",
             defs {

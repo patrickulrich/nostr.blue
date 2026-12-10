@@ -601,6 +601,7 @@ pub fn CodeFileForm(
                         onclick: handle_submit,
                         if *submitting.read() {
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4 animate-spin",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",

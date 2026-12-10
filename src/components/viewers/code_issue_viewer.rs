@@ -54,31 +54,7 @@ pub fn CodeIssueViewer(note_id: String) -> Element {
                         dangerous_inner_html: icons::ARROW_LEFT,
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "12", cy: "12", r: "10" }
-                            line {
-                                x1: "12",
-                                y1: "8",
-                                x2: "12",
-                                y2: "12",
-                            }
-                            line {
-                                x1: "12",
-                                y1: "16",
-                                x2: "12.01",
-                                y2: "16",
-                            }
-                        }
+                        crate::components::icons::InfoCircleIcon { class: "w-5 h-5".to_string() }
                         "Issue"
                     }
                 }
@@ -690,31 +666,7 @@ fn ErrorState(message: String) -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-destructive",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    line {
-                        x1: "12",
-                        y1: "8",
-                        x2: "12",
-                        y2: "12",
-                    }
-                    line {
-                        x1: "12",
-                        y1: "16",
-                        x2: "12.01",
-                        y2: "16",
-                    }
-                }
+                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "Issue Not Found" }
             p { class: "text-muted-foreground text-sm mb-4", "{message}" }

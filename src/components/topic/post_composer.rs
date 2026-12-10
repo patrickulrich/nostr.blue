@@ -176,6 +176,7 @@ pub fn TopicPostComposer(
                         },
                         onclick: move |_| show_media_uploader.set(!show_media_uploader()),
                         svg {
+                            "aria-hidden": "true",
                             class: "w-5 h-5",
                             xmlns: "http://www.w3.org/2000/svg",
                             view_box: "0 0 24 24",

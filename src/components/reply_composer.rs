@@ -223,19 +223,7 @@ pub fn ReplyComposer(
                 button {
                     class: "text-muted-foreground hover:text-foreground transition",
                     onclick: move |_| try_close(),
-                    svg {
-                        xmlns: "http://www.w3.org/2000/svg",
-                        class: "w-6 h-6",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            d: "M6 18L18 6M6 6l12 12",
-                        }
-                    }
+                    crate::components::icons::XMarkAlt2Icon { class: "w-6 h-6".to_string() }
                 }
             }
             if is_note {

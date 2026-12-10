@@ -210,18 +210,7 @@ pub fn ModalHeader(props: ModalHeaderProps) -> Element {
                 class: "p-2 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition",
                 aria_label: "Close",
                 onclick: move |_| props.on_close.call(()),
-                svg {
-                    class: "w-5 h-5",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    view_box: "0 0 24 24",
-                    path {
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        d: "M6 18L18 6M6 6l12 12",
-                    }
-                }
+                crate::components::icons::XMarkAlt3Icon { class: "w-5 h-5".to_string() }
             }
         }
     }

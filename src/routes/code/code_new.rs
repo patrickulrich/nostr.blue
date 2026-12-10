@@ -291,22 +291,7 @@ ApiAuthRequiredState {
                             dangerous_inner_html: icons::ARROW_LEFT,
                         }
                         h1 { class: "text-xl font-bold flex items-center gap-2",
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                line { x1: "6", y1: "3", x2: "6", y2: "15" }
-                                circle { cx: "18", cy: "6", r: "3" }
-                                circle { cx: "6", cy: "18", r: "3" }
-                                path { d: "M18 9a9 9 0 0 1-9 9" }
-                            }
+                            crate::components::icons::GitBranchIcon { class: "w-5 h-5".to_string() }
                             "New Repository"
                         }
                     }
@@ -317,6 +302,7 @@ ApiAuthRequiredState {
                         onclick: handle_submit,
                         if *is_publishing.read() {
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4 animate-spin",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",
@@ -353,21 +339,7 @@ ApiAuthRequiredState {
                 div { class: "bg-card border border-border rounded-lg p-4",
                     div { class: "flex items-start gap-3",
                         div { class: "w-8 h-8 rounded-lg bg-muted flex items-center justify-center shrink-0",
-                            svg {
-                                class: "w-4 h-4 text-primary",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "10" }
-                                path { d: "M12 16v-4" }
-                                path { d: "M12 8h.01" }
-                            }
+                            crate::components::icons::InfoIcon { class: "w-4 h-4 text-primary".to_string() }
                         }
                         div {
                             p { class: "text-sm",
@@ -528,6 +500,7 @@ fn DynamicListField(props: DynamicListFieldProps) -> Element {
                                 move |_| remove_item(id)
                             },
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 width: "24",
@@ -547,20 +520,7 @@ fn DynamicListField(props: DynamicListFieldProps) -> Element {
                     class: "flex items-center gap-2 text-sm text-primary hover:underline",
                     r#type: "button",
                     onclick: add_item,
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        line { x1: "12", y1: "5", x2: "12", y2: "19" }
-                        line { x1: "5", y1: "12", x2: "19", y2: "12" }
-                    }
+                    crate::components::icons::PlusIcon { class: "w-4 h-4".to_string() }
                     "Add"
                 }
             }

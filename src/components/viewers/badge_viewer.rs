@@ -95,18 +95,7 @@ pub fn BadgeViewer(naddr: String) -> Element {
                         onclick: move |_| {
                             navigator.go_back();
                         },
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M15 19l-7-7 7-7",
-                            }
-                        }
+                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
                     }
                     h1 { class: "text-xl font-bold", "Badge" }
                 }
@@ -144,18 +133,7 @@ pub fn BadgeViewer(naddr: String) -> Element {
                             }
                             if *is_accepted.read() {
                                 div { class: "absolute -top-2 -right-2 w-8 h-8 bg-green-500 rounded-full flex items-center justify-center",
-                                    svg {
-                                        class: "w-5 h-5 text-white",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        view_box: "0 0 24 24",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            stroke_width: "2",
-                                            d: "M5 13l4 4L19 7",
-                                        }
-                                    }
+                                    crate::components::icons::CheckMarkAltIcon { class: "w-5 h-5 text-white".to_string() }
                                 }
                             }
                         }
@@ -303,18 +281,7 @@ pub fn BadgeViewer(naddr: String) -> Element {
                                     });
                                 }
                             },
-                            svg {
-                                class: "w-5 h-5",
-                                fill: "none",
-                                stroke: "currentColor",
-                                view_box: "0 0 24 24",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z",
-                                }
-                            }
+                            crate::components::icons::ShareNodesAlt2Icon { class: "w-5 h-5".to_string() }
                             "Share Badge"
                         }
                     }

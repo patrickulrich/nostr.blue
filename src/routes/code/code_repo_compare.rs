@@ -118,6 +118,7 @@ pub fn CodeRepoCompare(naddr: String) -> Element {
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-5 h-5",
                             xmlns: "http://www.w3.org/2000/svg",
                             width: "24",

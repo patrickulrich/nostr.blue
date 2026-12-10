@@ -81,6 +81,7 @@ pub fn Highlights() -> Element {
                             onclick: move |_| show_dropdown.toggle(),
                             "{feed_type.read().label()}"
                             svg {
+                                "aria-hidden": "true",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 class: "w-4 h-4",
                                 fill: "none",

@@ -90,6 +90,7 @@ pub fn CodePullViewer(note_id: String) -> Element {
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-5 h-5",
                             xmlns: "http://www.w3.org/2000/svg",
                             width: "24",
@@ -562,20 +563,7 @@ fn PRContent(
                             class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 flex items-center gap-2",
                             disabled: *is_updating_status.read(),
                             onclick: move |_| show_merge_confirm.set(true),
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                polyline { points: "16 18 22 12 16 6" }
-                                polyline { points: "8 6 2 12 8 18" }
-                            }
+                            crate::components::icons::CodeBracketIcon { class: "w-4 h-4".to_string() }
                             "Merge Pull Request"
                         }
                     }
@@ -654,6 +642,7 @@ fn PRContent(
                         class: "px-3 py-1.5 text-sm bg-accent text-foreground rounded-lg hover:bg-accent/80 transition flex items-center gap-1",
                         onclick: move |_| show_update_form.set(true),
                         svg {
+                            "aria-hidden": "true",
                             class: "w-4 h-4",
                             xmlns: "http://www.w3.org/2000/svg",
                             width: "24",
@@ -759,19 +748,7 @@ fn PRContent(
                     tabindex: if current_tab == PrTab::Conversation { "0" } else { "-1" },
                     aria_controls: "pr-panel-conversation",
                     onclick: move |_| active_tab.set(PrTab::Conversation),
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }
-                    }
+                    crate::components::icons::CommentIcon { class: "w-4 h-4".to_string() }
                     "Conversation"
                     span { class: "ml-1 px-1.5 py-0.5 text-xs rounded-full bg-muted text-muted-foreground",
                         "{pr.comment_count}"
@@ -789,20 +766,7 @@ fn PRContent(
                     tabindex: if current_tab == PrTab::FilesChanged { "0" } else { "-1" },
                     aria_controls: "pr-panel-files-changed",
                     onclick: move |_| active_tab.set(PrTab::FilesChanged),
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }
-                        polyline { points: "14 2 14 8 20 8" }
-                    }
+                    crate::components::icons::FileSheetIcon { class: "w-4 h-4".to_string() }
                     "Files Changed"
                 }
             }
@@ -906,21 +870,7 @@ fn PRContent(
                                                     note_id: issue_id.clone(),
                                                 },
                                                 class: "flex items-center gap-2 text-sm text-primary hover:underline",
-                                                svg {
-                                                    class: "w-3 h-3 shrink-0",
-                                                    xmlns: "http://www.w3.org/2000/svg",
-                                                    width: "24",
-                                                    height: "24",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "none",
-                                                    stroke: "currentColor",
-                                                    stroke_width: "2",
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    circle { cx: "12", cy: "12", r: "10" }
-                                                    line { x1: "12", y1: "8", x2: "12", y2: "12" }
-                                                    line { x1: "12", y1: "16", x2: "12.01", y2: "16" }
-                                                }
+                                                crate::components::icons::InfoCircleIcon { class: "w-3 h-3 shrink-0".to_string() }
                                                 span { class: "font-mono text-xs truncate",
                                                     "Closes #{issue_id.chars().take(8).collect::<String>()}"
                                                 }
@@ -1065,31 +1015,7 @@ fn ErrorState(message: String) -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-destructive",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    line {
-                        x1: "12",
-                        y1: "8",
-                        x2: "12",
-                        y2: "12",
-                    }
-                    line {
-                        x1: "12",
-                        y1: "16",
-                        x2: "12.01",
-                        y2: "16",
-                    }
-                }
+                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "Pull Request Not Found" }
             p { class: "text-muted-foreground text-sm mb-4", "{message}" }
@@ -1184,21 +1110,7 @@ fn ConflictDetectionBanner(
     rsx! {
         div { class: "{banner_class}",
             div { class: "flex items-start gap-2",
-                svg {
-                    class: "{icon_class}",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    path { d: "M12 16v-4" }
-                    path { d: "M12 8h.01" }
-                }
+                crate::components::icons::InfoIcon { class: icon_class.to_string() }
                 div { class: "flex-1",
                     p { class: if conflict_count > 0 { "text-orange-400" } else { "text-blue-500" },
                         "Based on commit "

@@ -204,6 +204,7 @@ pub fn ImageUploadDialog(props: ImageUploadDialogProps) -> Element {
                         onclick: handle_insert,
                         disabled: !can_insert || is_uploading,
                         svg {
+                            "aria-hidden": "true",
                             class: "w-4 h-4",
                             fill: "none",
                             stroke: "currentColor",

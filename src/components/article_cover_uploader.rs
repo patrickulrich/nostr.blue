@@ -75,6 +75,7 @@ pub fn ArticleCoverUploader(props: ArticleCoverUploaderProps) -> Element {
                     class: "px-4 py-2 bg-accent hover:bg-accent/80 text-foreground rounded-lg font-medium transition flex items-center gap-2 text-sm",
                     onclick: move |_| show_upload_modal.set(true),
                     svg {
+                        "aria-hidden": "true",
                         class: "w-4 h-4",
                         fill: "none",
                         stroke: "currentColor",
@@ -124,18 +125,7 @@ pub fn ArticleCoverUploader(props: ArticleCoverUploaderProps) -> Element {
                             title: "Remove cover image",
                             aria_label: "Remove cover image",
                             onclick: handle_remove,
-                            svg {
-                                class: "w-4 h-4",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                view_box: "0 0 24 24",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M6 18L18 6M6 6l12 12",
-                                }
-                            }
+                            crate::components::icons::XMarkAlt3Icon { class: "w-4 h-4".to_string() }
                         }
                     }
                 }

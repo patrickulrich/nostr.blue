@@ -226,6 +226,7 @@ fn CloneUrlRow(url: String) -> Element {
                     });
                 },
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",

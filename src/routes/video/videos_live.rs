@@ -296,19 +296,7 @@ pub fn VideosLive() -> Element {
             div { class: "sticky top-0 z-20 bg-background/95 backdrop-blur-sm border-b border-border",
                 div { class: "px-6 py-4 flex items-center justify-between max-w-[1600px] mx-auto",
                     h1 { class: "text-2xl font-bold flex items-center gap-3",
-                        svg {
-                            class: "w-7 h-7",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z",
-                            }
-                        }
+                        crate::components::icons::VideoCameraAlt2Icon { class: "w-7 h-7".to_string() }
                         "Live Streams"
                     }
                     div { class: "flex items-center gap-3",

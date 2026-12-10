@@ -1338,6 +1338,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                     "aria-label": "Retry",
                                     title: "Retry loading profile",
                                     svg {
+                                        "aria-hidden": "true",
                                         class: "w-5 h-5",
                                         xmlns: "http://www.w3.org/2000/svg",
                                         view_box: "0 0 24 24",
@@ -1454,6 +1455,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                         class: "inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400 rounded-full",
                                         title: "This account is a bot",
                                         svg {
+                                            "aria-hidden": "true",
                                             class: "w-3 h-3",
                                             xmlns: "http://www.w3.org/2000/svg",
                                             fill: "none",

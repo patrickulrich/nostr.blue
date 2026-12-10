@@ -585,19 +585,7 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                         button {
                             class: "p-1 hover:bg-accent rounded transition",
                             onclick: handle_close,
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M6 18L18 6M6 6l12 12",
-                                }
-                            }
+                            crate::components::icons::XMarkAlt2Icon { class: "w-5 h-5".to_string() }
                         }
                         h1 { class: "text-lg font-bold",
                             if *is_edit_mode.read() { "Edit Event" } else { "Create Event" }

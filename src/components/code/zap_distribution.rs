@@ -648,20 +648,7 @@ pub fn ZapDistribution(
                             on_close.call(());
                         }
                     },
-                    svg {
-                        class: "w-5 h-5",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                        line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                    }
+                    crate::components::icons::CloseIcon { class: "w-5 h-5".to_string() }
                 }
             }
 
@@ -782,19 +769,7 @@ pub fn ZapDistribution(
                                                 span { class: "text-xs text-yellow-500 animate-pulse", "Sending..." }
                                             },
                                             PaymentStatus::Success => rsx! {
-                                                svg {
-                                                    class: "w-5 h-5 text-green-500",
-                                                    xmlns: "http://www.w3.org/2000/svg",
-                                                    width: "24",
-                                                    height: "24",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "none",
-                                                    stroke: "currentColor",
-                                                    stroke_width: "2",
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    polyline { points: "20 6 9 17 4 12" }
-                                                }
+                                                crate::components::icons::CheckIcon { class: "w-5 h-5 text-green-500".to_string() }
                                             },
                                             PaymentStatus::Failed(msg) => rsx! {
                                                 span { class: "text-xs text-destructive", title: "{msg}", "Failed" }

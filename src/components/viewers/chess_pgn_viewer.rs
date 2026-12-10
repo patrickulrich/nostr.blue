@@ -203,19 +203,7 @@ pub fn ChessPgnViewer(note_id: String) -> Element {
                     Link {
                         to: crate::routes::Route::GamesHub {},
                         class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition",
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M15 19l-7-7 7-7",
-                            }
-                        }
+                        crate::components::icons::ChevronLeftAlt3Icon { class: "w-5 h-5".to_string() }
                         "Back"
                     }
                     h1 { class: "text-xl font-bold", "\u{265F} Chess Game" }

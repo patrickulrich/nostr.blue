@@ -164,19 +164,7 @@ pub fn PollCreatorModal(show: Signal<bool>, on_poll_created: EventHandler<String
                 button {
                     class: "text-muted-foreground hover:text-foreground transition",
                     onclick: handle_close,
-                    svg {
-                        xmlns: "http://www.w3.org/2000/svg",
-                        class: "w-6 h-6",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            d: "M6 18L18 6M6 6l12 12",
-                        }
-                    }
+                    crate::components::icons::XMarkAlt2Icon { class: "w-6 h-6".to_string() }
                 }
             }
             div { class: "p-4 space-y-4 max-h-[60vh] overflow-y-auto",
@@ -246,6 +234,7 @@ pub fn PollCreatorModal(show: Signal<bool>, on_poll_created: EventHandler<String
                     },
                     if *show_advanced.read() {
                         svg {
+                            "aria-hidden": "true",
                             class: "w-4 h-4",
                             xmlns: "http://www.w3.org/2000/svg",
                             fill: "none",
@@ -261,6 +250,7 @@ pub fn PollCreatorModal(show: Signal<bool>, on_poll_created: EventHandler<String
                         "Less options"
                     } else {
                         svg {
+                            "aria-hidden": "true",
                             class: "w-4 h-4",
                             xmlns: "http://www.w3.org/2000/svg",
                             fill: "none",

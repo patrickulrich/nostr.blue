@@ -68,20 +68,7 @@ pub fn ApiAuthRequiredState(props: ApiAuthRequiredStateProps) -> Element {
         div { class: "min-h-[calc(100vh-73px)] flex items-center justify-center p-4",
             div { class: "text-center max-w-md",
                 div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                    svg {
-                        class: "w-10 h-10 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        rect { x: "3", y: "11", width: "18", height: "10", rx: "2" }
-                        path { d: "M7 11V7a5 5 0 0 1 10 0v4" }
-                    }
+                    crate::components::icons::SharedStatesIcon { class: "w-10 h-10 text-muted-foreground".to_string() }
                 }
                 h2 { class: "font-semibold text-xl mb-2", "Sign In Required" }
                 p { class: "text-muted-foreground mb-6", "{description}" }

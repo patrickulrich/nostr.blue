@@ -105,19 +105,7 @@ pub fn RecipesAll() -> Element {
                             Link {
                                 to: Route::RecipesHome {},
                                 class: "p-2 hover:bg-muted rounded-full transition-colors",
-                                svg {
-                                    class: "w-5 h-5",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M15 19l-7-7 7-7",
-                                    }
-                                }
+                                crate::components::icons::ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
                             }
                             h1 { class: "text-xl font-bold", "All Recipes" }
                         }
@@ -125,6 +113,7 @@ pub fn RecipesAll() -> Element {
                             to: Route::RecipeNew {},
                             class: "px-4 py-2 bg-primary text-primary-foreground rounded-full font-medium hover:bg-primary/90 transition-colors flex items-center gap-2",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",

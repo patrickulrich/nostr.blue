@@ -94,18 +94,7 @@ pub fn RecipeTagChipEditable(tag: String, on_remove: EventHandler<String>) -> El
                 r#type: "button",
                 class: "p-1 hover:bg-primary/20 rounded-full transition-colors",
                 onclick: move |_| on_remove.call(tag_for_remove.clone()),
-                svg {
-                    class: "w-3 h-3",
-                    fill: "none",
-                    stroke: "currentColor",
-                    view_box: "0 0 24 24",
-                    path {
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        stroke_width: "2",
-                        d: "M6 18L18 6M6 6l12 12",
-                    }
-                }
+                crate::components::icons::XMarkAltIcon { class: "w-3 h-3".to_string() }
             }
         }
     }

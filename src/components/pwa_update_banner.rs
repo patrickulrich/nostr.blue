@@ -62,6 +62,7 @@ pub fn PwaUpdateBanner() -> Element {
     rsx! {
         div { class: "fixed bottom-safe-banner left-1/2 -translate-x-1/2 z-50 px-4 py-3 bg-primary text-primary-foreground rounded-lg shadow-lg flex items-center gap-3 animate-in slide-in-from-bottom-4 duration-300",
             svg {
+                "aria-hidden": "true",
                 class: "w-5 h-5 shrink-0",
                 xmlns: "http://www.w3.org/2000/svg",
                 fill: "none",
@@ -84,19 +85,7 @@ pub fn PwaUpdateBanner() -> Element {
                 class: "p-1 hover:opacity-70 transition",
                 onclick: handle_dismiss,
                 title: "Dismiss",
-                svg {
-                    class: "w-4 h-4",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    fill: "none",
-                    view_box: "0 0 24 24",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    path {
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        d: "M6 18L18 6M6 6l12 12",
-                    }
-                }
+                crate::components::icons::XMarkAlt2Icon { class: "w-4 h-4".to_string() }
             }
         }
     }

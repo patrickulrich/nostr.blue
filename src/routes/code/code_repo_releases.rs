@@ -116,21 +116,7 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
                         }
                         div {
                             h1 { class: "text-xl font-bold flex items-center gap-2",
-                                svg {
-                                    class: "w-5 h-5",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    path { d: "M12 2L2 7l10 5 10-5-10-5z" }
-                                    path { d: "M2 17l10 5 10-5" }
-                                    path { d: "M2 12l10 5 10-5" }
-                                }
+                                crate::components::icons::LayersIcon { class: "w-5 h-5".to_string() }
                                 "Releases"
                             }
                             p { class: "text-sm text-muted-foreground",
@@ -148,20 +134,7 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
                                 let current = *show_new_form.read();
                                 show_new_form.set(!current);
                             },
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                line { x1: "12", y1: "5", x2: "12", y2: "19" }
-                                line { x1: "5", y1: "12", x2: "19", y2: "12" }
-                            }
+                            crate::components::icons::PlusIcon { class: "w-4 h-4".to_string() }
                             "New Release"
                         }
                     }
@@ -370,6 +343,7 @@ fn ReleaseCard(
                                 rel: "noopener noreferrer",
                                 class: "flex items-center gap-2 text-sm text-primary hover:underline",
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-3.5 h-3.5 shrink-0",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     width: "24",
@@ -552,20 +526,7 @@ fn EditReleaseForm(
                                     }
                                     asset_urls.set(urls);
                                 },
-                                svg {
-                                    class: "w-4 h-4",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                    line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                }
+                                crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
                             }
                         }
                     }
@@ -764,20 +725,7 @@ fn NewReleaseForm(naddr: String, on_published: EventHandler<()>) -> Element {
                                     }
                                     asset_urls.set(urls);
                                 },
-                                svg {
-                                    class: "w-4 h-4",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                    line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                }
+                                crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
                             }
                         }
                     }
@@ -822,21 +770,7 @@ fn EmptyReleases() -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-muted-foreground",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M12 2L2 7l10 5 10-5-10-5z" }
-                    path { d: "M2 17l10 5 10-5" }
-                    path { d: "M2 12l10 5 10-5" }
-                }
+                crate::components::icons::LayersIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "No Releases" }
             p { class: "text-muted-foreground text-sm", "This repository has no releases yet." }

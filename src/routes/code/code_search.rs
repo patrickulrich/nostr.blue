@@ -339,25 +339,7 @@ pub fn CodeSearch(q: String) -> Element {
                         dangerous_inner_html: icons::ARROW_LEFT,
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "11", cy: "11", r: "8" }
-                            line {
-                                x1: "21",
-                                y1: "21",
-                                x2: "16.65",
-                                y2: "16.65",
-                            }
-                        }
+                        crate::components::icons::MagnifierAltIcon { class: "w-5 h-5".to_string() }
                         "Search"
                     }
                 }
@@ -374,25 +356,7 @@ pub fn CodeSearch(q: String) -> Element {
                             onkeypress: handle_key_press,
                         }
                         div { class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground",
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "11", cy: "11", r: "8" }
-                                line {
-                                    x1: "21",
-                                    y1: "21",
-                                    x2: "16.65",
-                                    y2: "16.65",
-                                }
-                            }
+                            crate::components::icons::MagnifierAltIcon { class: "w-4 h-4".to_string() }
                         }
                     }
                     button {
@@ -623,25 +587,7 @@ fn EmptySearch() -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-muted-foreground",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "11", cy: "11", r: "8" }
-                    line {
-                        x1: "21",
-                        y1: "21",
-                        x2: "16.65",
-                        y2: "16.65",
-                    }
-                }
+                crate::components::icons::MagnifierAltIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "Search Code" }
             p { class: "text-muted-foreground text-sm",
@@ -656,6 +602,7 @@ fn NoResults(query: String) -> Element {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-8 h-8 text-muted-foreground",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",

@@ -460,19 +460,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                         show_actions_menu.set(!current);
                     },
                     "Actions"
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        polyline { points: "6 9 12 15 18 9" }
-                    }
+                    crate::components::icons::ChevronDownIcon { class: "w-4 h-4".to_string() }
                 }
                 if *show_actions_menu.read() {
                     div {
@@ -622,23 +610,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                                 disabled: *fork_loading.read(),
                                 onclick: handle_fork_submit,
                                 if *fork_loading.read() {
-                                    svg {
-                                        class: "w-4 h-4 animate-spin",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        width: "24",
-                                        height: "24",
-                                        view_box: "0 0 24 24",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        circle {
-                                            cx: "12",
-                                            cy: "12",
-                                            r: "10",
-                                            stroke_opacity: "0.25",
-                                        }
-                                        path { d: "M12 2a10 10 0 0 1 10 10", stroke_opacity: "1" }
-                                    }
+                                    crate::components::icons::RepoActionBarIcon { class: "w-4 h-4 animate-spin".to_string() }
                                     "Forking..."
                                 } else {
                                     span { class: "w-4 h-4", dangerous_inner_html: "{icons::GIT_FORK}" }
@@ -690,23 +662,7 @@ fn ActionButton(
                 }
             },
             if loading {
-                svg {
-                    class: "w-4 h-4 animate-spin",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    circle {
-                        cx: "12",
-                        cy: "12",
-                        r: "10",
-                        stroke_opacity: "0.25",
-                    }
-                    path { d: "M12 2a10 10 0 0 1 10 10", stroke_opacity: "1" }
-                }
+                crate::components::icons::RepoActionBarIcon { class: "w-4 h-4 animate-spin".to_string() }
             } else {
                 span { class: "w-4 h-4", dangerous_inner_html: "{icon}" }
             }
@@ -744,23 +700,7 @@ fn MobileMenuItem(
                 }
             },
             if loading {
-                svg {
-                    class: "w-4 h-4 animate-spin",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    circle {
-                        cx: "12",
-                        cy: "12",
-                        r: "10",
-                        stroke_opacity: "0.25",
-                    }
-                    path { d: "M12 2a10 10 0 0 1 10 10", stroke_opacity: "1" }
-                }
+                crate::components::icons::RepoActionBarIcon { class: "w-4 h-4 animate-spin".to_string() }
             } else {
                 span { class: "w-4 h-4", dangerous_inner_html: "{icon}" }
             }

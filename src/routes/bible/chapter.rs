@@ -207,19 +207,7 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                         Link {
                             to: crate::routes::Route::BibleHome {},
                             class: "p-2 hover:bg-muted rounded-lg transition",
-                            svg {
-                                xmlns: "http://www.w3.org/2000/svg",
-                                class: "w-5 h-5",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M15 19l-7-7 7-7",
-                                }
-                            }
+                            crate::components::icons::ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
                         }
                         div { class: "text-center flex-1",
                             match &*chapter_data.read() {
@@ -266,19 +254,7 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                                                 chapter: prev_ch,
                                             },
                                             class: "p-2 hover:bg-muted rounded-lg transition",
-                                            svg {
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                class: "w-5 h-5",
-                                                fill: "none",
-                                                view_box: "0 0 24 24",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M15 19l-7-7 7-7",
-                                                }
-                                            }
+                                            crate::components::icons::ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
                                         }
                                     }
                                 }
@@ -291,19 +267,7 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                                                 chapter: next_ch,
                                             },
                                             class: "p-2 hover:bg-muted rounded-lg transition",
-                                            svg {
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                class: "w-5 h-5",
-                                                fill: "none",
-                                                view_box: "0 0 24 24",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M9 5l7 7-7 7",
-                                                }
-                                            }
+                                            crate::components::icons::ChevronRightAltIcon { class: "w-5 h-5".to_string() }
                                         }
                                     }
                                 }

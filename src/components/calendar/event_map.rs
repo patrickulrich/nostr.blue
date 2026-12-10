@@ -480,19 +480,7 @@ pub fn EventMap(props: EventMapProps) -> Element {
             if let Some(ref err) = *leaflet_error.read() {
                 div { class: "absolute inset-0 flex items-center justify-center bg-background/80",
                     div { class: "text-center p-4",
-                        svg {
-                            class: "w-12 h-12 mx-auto text-red-500 mb-2",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "1.5",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z",
-                            }
-                        }
+                        crate::components::icons::ExclamationCircleIcon { class: "w-12 h-12 mx-auto text-red-500 mb-2".to_string() }
                         p { class: "text-red-600 dark:text-red-400", "{err}" }
                     }
                 }
@@ -520,19 +508,7 @@ pub fn EventMap(props: EventMapProps) -> Element {
             {
                 div { class: "absolute inset-0 flex items-center justify-center bg-background/80",
                     div { class: "text-center p-4",
-                        svg {
-                            class: "w-12 h-12 mx-auto text-amber-500 mb-2",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "1.5",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z",
-                            }
-                        }
+                        crate::components::icons::ExclamationCircleIcon { class: "w-12 h-12 mx-auto text-amber-500 mb-2".to_string() }
                         p { class: "text-sm font-medium text-foreground", "We couldn't map these event locations" }
                         if let Some(message) = geocode_error_message.read().as_ref() {
                             p { class: "mt-1 text-sm text-muted-foreground", "{message}" }
@@ -550,19 +526,7 @@ pub fn EventMap(props: EventMapProps) -> Element {
                 div { class: "absolute inset-0 flex items-center justify-center bg-background/80",
                     div { class: "text-center p-4",
                         if let Some(message) = geocode_error_message.read().as_ref() {
-                            svg {
-                                class: "w-12 h-12 mx-auto text-amber-500 mb-2",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "1.5",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z",
-                                }
-                            }
+                            crate::components::icons::ExclamationCircleIcon { class: "w-12 h-12 mx-auto text-amber-500 mb-2".to_string() }
                             p { class: "text-sm font-medium text-foreground", "Map data is temporarily incomplete" }
                             p { class: "mt-1 text-sm text-muted-foreground", "{message}" }
                         }
@@ -592,6 +556,7 @@ pub fn EventMap(props: EventMapProps) -> Element {
                 div { class: "absolute inset-0 flex items-center justify-center bg-background/80",
                     div { class: "text-center p-4",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-12 h-12 mx-auto text-muted-foreground mb-2",
                             xmlns: "http://www.w3.org/2000/svg",
                             fill: "none",

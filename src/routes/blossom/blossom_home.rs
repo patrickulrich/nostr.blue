@@ -21,6 +21,7 @@ pub fn BlossomPage() -> Element {
             div { class: "flex flex-col items-center justify-center min-h-[60vh] p-8",
                 div { class: "w-16 h-16 mb-4 rounded-full bg-muted flex items-center justify-center",
                     svg {
+                        "aria-hidden": "true",
                         class: "w-8 h-8 text-muted-foreground",
                         xmlns: "http://www.w3.org/2000/svg",
                         fill: "none",
@@ -183,6 +184,7 @@ pub fn BlossomPage() -> Element {
                         onclick: handle_refresh,
                         disabled: loading,
                         svg {
+                            "aria-hidden": "true",
                             class: if loading { "w-5 h-5 animate-spin" } else { "w-5 h-5" },
                             xmlns: "http://www.w3.org/2000/svg",
                             fill: "none",
@@ -195,15 +197,7 @@ pub fn BlossomPage() -> Element {
                     button {
                         class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white font-medium rounded-lg transition flex items-center gap-2",
                         onclick: move |_| show_upload_modal.set(true),
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path { d: "M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" }
-                        }
+                        crate::components::icons::DownloadOutlineIcon { class: "w-5 h-5".to_string() }
                         "Upload"
                     }
                 }
@@ -290,15 +284,7 @@ pub fn BlossomPage() -> Element {
             } else if filtered_items.is_empty() {
                 div { class: "flex flex-col items-center justify-center py-16",
                     div { class: "w-16 h-16 mb-4 rounded-full bg-muted flex items-center justify-center",
-                        svg {
-                            class: "w-8 h-8 text-muted-foreground",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path { d: "M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" }
-                        }
+                        crate::components::icons::ImageAlt2Icon { class: "w-8 h-8 text-muted-foreground".to_string() }
                     }
                     p { class: "text-muted-foreground font-medium",
                         "No {active_tab().label().to_lowercase()} found"
@@ -344,6 +330,7 @@ pub fn BlossomPage() -> Element {
                         disabled: mirroring(),
                         if mirroring() {
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4 animate-spin",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",
@@ -371,6 +358,7 @@ pub fn BlossomPage() -> Element {
                         disabled: deleting(),
                         if deleting() {
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4 animate-spin",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",
@@ -465,6 +453,7 @@ fn MediaCard(
                 } else if is_video {
                     div { class: "w-full h-full flex items-center justify-center bg-gray-900",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-12 h-12 text-white/60",
                             xmlns: "http://www.w3.org/2000/svg",
                             fill: "none",
@@ -477,15 +466,7 @@ fn MediaCard(
                     }
                 } else {
                     div { class: "w-full h-full flex items-center justify-center",
-                        svg {
-                            class: "w-12 h-12 text-muted-foreground",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path { d: "M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" }
-                        }
+                        crate::components::icons::FileOutlineIcon { class: "w-12 h-12 text-muted-foreground".to_string() }
                     }
                 }
             }
@@ -498,6 +479,7 @@ fn MediaCard(
                 div { class: if is_selected { "w-6 h-6 rounded-md bg-blue-500 flex items-center justify-center" } else { "w-6 h-6 rounded-md border-2 border-white/80 bg-black/30 group-hover:bg-black/50 transition" },
                     if is_selected {
                         svg {
+                            "aria-hidden": "true",
                             class: "w-4 h-4 text-white",
                             xmlns: "http://www.w3.org/2000/svg",
                             fill: "none",
@@ -573,15 +555,7 @@ fn FileDetailModal(
                 button {
                     class: "p-2 hover:bg-accent rounded-lg transition",
                     onclick: move |_| on_close.call(()),
-                    svg {
-                        class: "w-5 h-5",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path { d: "M6 18L18 6M6 6l12 12" }
-                    }
+                    crate::components::icons::XMarkAlt4Icon { class: "w-5 h-5".to_string() }
                 }
             }
             div { class: "flex-1 overflow-y-auto p-4 space-y-4",
@@ -610,15 +584,7 @@ fn FileDetailModal(
                         }
                     } else {
                         div { class: "p-16 flex items-center justify-center",
-                            svg {
-                                class: "w-24 h-24 text-muted-foreground",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path { d: "M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" }
-                            }
+                            crate::components::icons::FileOutlineIcon { class: "w-24 h-24 text-muted-foreground".to_string() }
                         }
                     }
                 }
@@ -680,6 +646,7 @@ fn FileDetailModal(
                         move |_| on_mirror.call(item_clone.clone())
                     },
                     svg {
+                        "aria-hidden": "true",
                         class: "w-4 h-4",
                         xmlns: "http://www.w3.org/2000/svg",
                         fill: "none",
@@ -844,15 +811,7 @@ fn UploadModal(on_close: EventHandler<()>, on_upload_complete: EventHandler<()>)
                     class: "p-2 hover:bg-accent rounded-lg transition",
                     disabled: uploading(),
                     onclick: move |_| on_close.call(()),
-                    svg {
-                        class: "w-5 h-5",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path { d: "M6 18L18 6M6 6l12 12" }
-                    }
+                    crate::components::icons::XMarkAlt4Icon { class: "w-5 h-5".to_string() }
                 }
             }
             div { class: "p-4 space-y-4",
@@ -860,25 +819,9 @@ fn UploadModal(on_close: EventHandler<()>, on_upload_complete: EventHandler<()>)
                     div { class: "p-4 bg-muted rounded-lg",
                         div { class: "flex items-center gap-3",
                             if mime_type.starts_with("image/") {
-                                svg {
-                                    class: "w-8 h-8 text-blue-500",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path { d: "M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" }
-                                }
+                                crate::components::icons::ImageAlt2Icon { class: "w-8 h-8 text-blue-500".to_string() }
                             } else {
-                                svg {
-                                    class: "w-8 h-8 text-blue-500",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path { d: "M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" }
-                                }
+                                crate::components::icons::FileOutlineIcon { class: "w-8 h-8 text-blue-500".to_string() }
                             }
                             div { class: "flex-1 min-w-0",
                                 p { class: "font-medium truncate", "{name}" }
@@ -890,15 +833,7 @@ fn UploadModal(on_close: EventHandler<()>, on_upload_complete: EventHandler<()>)
                                 class: "p-2 hover:bg-accent rounded-lg transition",
                                 disabled: uploading(),
                                 onclick: move |_| file_data.set(None),
-                                svg {
-                                    class: "w-4 h-4",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path { d: "M6 18L18 6M6 6l12 12" }
-                                }
+                                crate::components::icons::XMarkAlt4Icon { class: "w-4 h-4".to_string() }
                             }
                         }
                     }
@@ -928,15 +863,7 @@ fn UploadModal(on_close: EventHandler<()>, on_upload_complete: EventHandler<()>)
                         class: "w-full p-8 border-2 border-dashed border-border rounded-lg hover:border-blue-500 hover:bg-blue-500/5 transition",
                         onclick: handle_file_select,
                         div { class: "flex flex-col items-center gap-2",
-                            svg {
-                                class: "w-10 h-10 text-muted-foreground",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path { d: "M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" }
-                            }
+                            crate::components::icons::DownloadOutlineIcon { class: "w-10 h-10 text-muted-foreground".to_string() }
                             p { class: "font-medium", "Click to select a file" }
                             p { class: "text-sm text-muted-foreground",
                                 "Any file type"
@@ -1045,6 +972,7 @@ fn ServerList(
                                 move |_| on_set_preferred.call(url.clone())
                             },
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-5 h-5",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: if i == 0 { "currentColor" } else { "none" },
@@ -1063,15 +991,7 @@ fn ServerList(
                                     let url = server.clone();
                                     move |_| on_remove_server.call(url.clone())
                                 },
-                                svg {
-                                    class: "w-4 h-4",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path { d: "M6 18L18 6M6 6l12 12" }
-                                }
+                                crate::components::icons::XMarkAlt4Icon { class: "w-4 h-4".to_string() }
                             }
                         }
                     }

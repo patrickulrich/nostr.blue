@@ -101,19 +101,7 @@ pub fn ProductCard(props: ProductCardProps) -> Element {
                                         add_to_cart(product_clone.clone(), 1);
                                     },
                                     title: "Add to cart",
-                                    svg {
-                                        class: "w-4 h-4",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M12 4.5v15m7.5-7.5h-15",
-                                        }
-                                    }
+                                    crate::components::icons::PlusSignAltIcon { class: "w-4 h-4".to_string() }
                                 }
                             }
                         }

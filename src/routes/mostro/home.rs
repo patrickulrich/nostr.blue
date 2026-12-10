@@ -322,6 +322,7 @@ pub fn MostroHome() -> Element {
                                     let _ = navigator().push(Route::SettingsMostro {});
                                 },
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-4 h-4",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     fill: "none",
@@ -347,6 +348,7 @@ pub fn MostroHome() -> Element {
                                     let _ = navigator().push(Route::MostroCreateOrder {});
                                 },
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-4 h-4",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     fill: "none",
@@ -367,6 +369,7 @@ pub fn MostroHome() -> Element {
                             class: "flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition",
                             onclick: move |_| show_depth_chart.toggle(),
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",
@@ -416,6 +419,7 @@ pub fn MostroHome() -> Element {
                             class: "flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition",
                             onclick: move |_| show_filters.toggle(),
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",

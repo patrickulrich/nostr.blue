@@ -104,18 +104,7 @@ pub fn EmojiPackViewer(naddr: String) -> Element {
                     button {
                         class: "p-2 hover:bg-accent rounded-lg transition",
                         onclick: move |_| navigator.go_back(),
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M15 19l-7-7 7-7",
-                            }
-                        }
+                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
                     }
                     h1 { class: "text-xl font-bold", "Emoji Pack" }
                 }

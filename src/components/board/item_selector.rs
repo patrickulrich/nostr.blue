@@ -117,18 +117,7 @@ pub fn PinToBoardModal(props: PinToBoardModalProps) -> Element {
                 button {
                     class: "text-muted-foreground hover:text-foreground",
                     onclick: move |_| props.on_close.call(()),
-                    svg {
-                        class: "w-5 h-5",
-                        fill: "none",
-                        stroke: "currentColor",
-                        view_box: "0 0 24 24",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            stroke_width: "2",
-                            d: "M6 18L18 6M6 6l12 12",
-                        }
-                    }
+                    crate::components::icons::XMarkAltIcon { class: "w-5 h-5".to_string() }
                 }
             }
             if *success.read() {
@@ -246,18 +235,7 @@ fn BoardOption(board: Pinboard, is_selected: bool, on_toggle: EventHandler<Strin
             div { class: "flex items-center gap-3",
                 div { class: if is_selected { "w-5 h-5 rounded border-2 border-primary bg-primary flex items-center justify-center shrink-0" } else { "w-5 h-5 rounded border-2 border-muted-foreground shrink-0" },
                     if is_selected {
-                        svg {
-                            class: "w-3 h-3 text-primary-foreground",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "3",
-                                d: "M5 13l4 4L19 7",
-                            }
-                        }
+                        crate::components::icons::CheckMarkAlt2Icon { class: "w-3 h-3 text-primary-foreground".to_string() }
                     }
                 }
                 div { class: "w-10 h-10 rounded-lg overflow-hidden bg-muted shrink-0",
@@ -270,6 +248,7 @@ fn BoardOption(board: Pinboard, is_selected: bool, on_toggle: EventHandler<Strin
                     } else {
                         div { class: "w-full h-full flex items-center justify-center text-muted-foreground",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-5 h-5",
                                 fill: "none",
                                 stroke: "currentColor",
@@ -342,6 +321,7 @@ pub fn PinToBoardButton(props: PinToBoardButtonProps) -> Element {
             onclick: move |_| show_modal.set(true),
             title: "Pin to Board",
             svg {
+                "aria-hidden": "true",
                 class: if props.icon_only { "w-5 h-5" } else { "w-4 h-4" },
                 fill: "none",
                 stroke: "currentColor",

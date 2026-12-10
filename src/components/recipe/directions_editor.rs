@@ -69,18 +69,7 @@ pub fn RecipeDirectionsEditor(
                                     disabled: idx == 0,
                                     onclick: move |_| move_up(idx),
                                     title: "Move up",
-                                    svg {
-                                        class: "w-3 h-3",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        view_box: "0 0 24 24",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            stroke_width: "2",
-                                            d: "M5 15l7-7 7 7",
-                                        }
-                                    }
+                                    crate::components::icons::ChevronUpLineIcon { class: "w-3 h-3".to_string() }
                                 }
                                 button {
                                     r#type: "button",
@@ -88,18 +77,7 @@ pub fn RecipeDirectionsEditor(
                                     disabled: idx >= step_count - 1,
                                     onclick: move |_| move_down(idx),
                                     title: "Move down",
-                                    svg {
-                                        class: "w-3 h-3",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        view_box: "0 0 24 24",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            stroke_width: "2",
-                                            d: "M19 9l-7 7-7-7",
-                                        }
-                                    }
+                                    crate::components::icons::ChevronDownLineIcon { class: "w-3 h-3".to_string() }
                                 }
                             }
                             div { class: "shrink-0 w-8 h-8 rounded-full bg-primary/20 text-primary flex items-center justify-center font-semibold text-sm mt-1",
@@ -119,18 +97,7 @@ pub fn RecipeDirectionsEditor(
                                 disabled: !can_remove,
                                 onclick: move |_| remove_step(idx),
                                 title: if can_remove { "Remove step" } else { "At least 1 step required" },
-                                svg {
-                                    class: "w-4 h-4",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    view_box: "0 0 24 24",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        stroke_width: "2",
-                                        d: "M6 18L18 6M6 6l12 12",
-                                    }
-                                }
+                                crate::components::icons::XMarkAltIcon { class: "w-4 h-4".to_string() }
                             }
                         }
                     }
@@ -141,18 +108,7 @@ pub fn RecipeDirectionsEditor(
                 class: "w-full px-4 py-3 rounded-lg border-2 border-dashed border-border hover:border-primary hover:bg-primary/5 transition text-muted-foreground hover:text-primary text-sm",
                 onclick: add_step,
                 div { class: "flex items-center justify-center gap-2",
-                    svg {
-                        class: "w-4 h-4",
-                        fill: "none",
-                        stroke: "currentColor",
-                        view_box: "0 0 24 24",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            stroke_width: "2",
-                            d: "M12 4v16m8-8H4",
-                        }
-                    }
+                    crate::components::icons::PlusSignAlt2Icon { class: "w-4 h-4".to_string() }
                     "Add Step"
                 }
             }

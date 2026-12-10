@@ -76,6 +76,7 @@ pub fn TranslationPickerModal(show: Signal<bool>, on_select: EventHandler<String
                     class: "p-2 hover:bg-muted rounded-lg transition",
                     onclick: move |_| show.set(false),
                     svg {
+                        "aria-hidden": "true",
                         xmlns: "http://www.w3.org/2000/svg",
                         class: "w-5 h-5",
                         fill: "none",
@@ -98,6 +99,7 @@ pub fn TranslationPickerModal(show: Signal<bool>, on_select: EventHandler<String
                         oninput: move |evt| search.set(evt.value()),
                     }
                     svg {
+                        "aria-hidden": "true",
                         xmlns: "http://www.w3.org/2000/svg",
                         class: "w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground",
                         fill: "none",
@@ -310,6 +312,7 @@ fn translation_row(
                             });
                         },
                         svg {
+                            "aria-hidden": "true",
                             xmlns: "http://www.w3.org/2000/svg",
                             class: "w-4 h-4",
                             fill: "none",

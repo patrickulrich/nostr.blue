@@ -9,7 +9,7 @@
 //! `PayToTargetPanel` is the full payment surface used inside the zap modal:
 //! a QR of the preferred URI (scannable by wallet apps), a copyable address,
 //! and an "Open in …" handoff button.
-use crate::components::icons::{BitcoinIcon, QrCodeIcon, WalletLineIcon, ZapIcon};
+use crate::components::icons::{BitcoinIcon, QrCodeIcon, WalletIcon, ZapIcon};
 use crate::hooks::use_long_press;
 use crate::hooks::use_payto_targets;use crate::platform::payto::open_payment_uri;
 use crate::utils::nips::nipa3::{
@@ -203,7 +203,7 @@ fn PayToChip(
             } else if is_lightning {
                 ZapIcon { class: "w-3.5 h-3.5".to_string() }
             } else {
-                WalletLineIcon { class: "w-3.5 h-3.5".to_string() }
+                WalletIcon { class: "w-3.5 h-3.5".to_string() }
             }
             span { "{ticker}" }
             span { class: "font-mono opacity-70 max-w-[180px] truncate", "{display}" }
@@ -271,7 +271,7 @@ pub fn PayToTargetPanel(target: PayToTarget) -> Element {
                     class: "w-full flex items-center justify-center gap-2 bg-primary text-primary-foreground px-4 py-2 rounded hover:bg-primary/90 transition",
                     r#type: "button",
                     onclick: on_open,
-                    WalletLineIcon { class: "w-4 h-4".to_string() }
+                    WalletIcon { class: "w-4 h-4".to_string() }
                     "Open in {label}"
                 }
             } else {

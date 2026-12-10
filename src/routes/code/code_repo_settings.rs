@@ -295,6 +295,7 @@ ApiAuthRequiredState {
                         }
                         h1 { class: "text-xl font-bold flex items-center gap-2",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-5 h-5",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 width: "24",
@@ -317,6 +318,7 @@ ApiAuthRequiredState {
                         onclick: handle_save,
                         if *is_saving.read() {
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4 animate-spin",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",
@@ -345,20 +347,7 @@ ApiAuthRequiredState {
             div { class: "p-4 max-w-2xl mx-auto space-y-6",
                 if *save_success.read() {
                     div { class: "p-4 bg-green-500/10 border border-green-500/20 rounded-lg text-green-600 dark:text-green-400 text-sm flex items-center gap-2",
-                        svg {
-                            class: "w-4 h-4",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M22 11.08V12a10 10 0 1 1-5.93-9.14" }
-                            polyline { points: "22 4 12 14.01 9 11.01" }
-                        }
+                        crate::components::icons::CheckCircleIcon { class: "w-4 h-4".to_string() }
                         "Settings saved successfully!"
                     }
                 }
@@ -451,21 +440,7 @@ ApiAuthRequiredState {
                                     div {
                                         key: "{relay}",
                                         class: "flex items-center gap-2 p-2 bg-muted rounded-lg group",
-                                        svg {
-                                            class: "w-4 h-4 text-muted-foreground shrink-0",
-                                            xmlns: "http://www.w3.org/2000/svg",
-                                            width: "24",
-                                            height: "24",
-                                            view_box: "0 0 24 24",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            circle { cx: "12", cy: "12", r: "10" }
-                                            line { x1: "2", y1: "12", x2: "22", y2: "12" }
-                                            path { d: "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" }
-                                        }
+                                        crate::components::icons::CodeProfileViewerIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
                                         span { class: "flex-1 text-sm font-mono truncate", "{relay}" }
                                         button {
                                             class: "p-1 text-muted-foreground hover:text-destructive hover:bg-accent rounded opacity-0 group-hover:opacity-100 transition",
@@ -474,20 +449,7 @@ ApiAuthRequiredState {
                                                 let mut list = relay_list.write();
                                                 list.remove(index);
                                             },
-                                            svg {
-                                                class: "w-4 h-4",
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                width: "24",
-                                                height: "24",
-                                                view_box: "0 0 24 24",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                                line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                            }
+                                            crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
                                         }
                                     }
                                 }
@@ -553,20 +515,7 @@ ApiAuthRequiredState {
                                             div {
                                                 key: "{pubkey}",
                                                 class: "flex items-center gap-2 p-2 bg-muted rounded-lg group",
-                                                svg {
-                                                    class: "w-4 h-4 text-muted-foreground shrink-0",
-                                                    xmlns: "http://www.w3.org/2000/svg",
-                                                    width: "24",
-                                                    height: "24",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "none",
-                                                    stroke: "currentColor",
-                                                    stroke_width: "2",
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                                                    circle { cx: "12", cy: "7", r: "4" }
-                                                }
+                                                crate::components::icons::UserRoundIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
                                                 div { class: "flex-1 min-w-0",
                                                     span { class: "text-sm font-medium truncate block", "{display_name}" }
                                                     span { class: "text-xs text-muted-foreground font-mono truncate block", "{truncate_pubkey(pubkey)}" }
@@ -578,20 +527,7 @@ ApiAuthRequiredState {
                                                         let mut list = maintainer_list.write();
                                                         list.remove(index);
                                                     },
-                                                    svg {
-                                                        class: "w-4 h-4",
-                                                        xmlns: "http://www.w3.org/2000/svg",
-                                                        width: "24",
-                                                        height: "24",
-                                                        view_box: "0 0 24 24",
-                                                        fill: "none",
-                                                        stroke: "currentColor",
-                                                        stroke_width: "2",
-                                                        stroke_linecap: "round",
-                                                        stroke_linejoin: "round",
-                                                        line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                                        line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                                    }
+                                                    crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
                                                 }
                                             }
                                         }
@@ -679,20 +615,7 @@ ApiAuthRequiredState {
                                                 let mut list = topics_list.write();
                                                 list.remove(index);
                                             },
-                                            svg {
-                                                class: "w-3 h-3",
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                width: "24",
-                                                height: "24",
-                                                view_box: "0 0 24 24",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                                line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                            }
+                                            crate::components::icons::CloseIcon { class: "w-3 h-3".to_string() }
                                         }
                                     }
                                 }
@@ -732,6 +655,7 @@ ApiAuthRequiredState {
                         div { class: "space-y-4 pt-6 border-t border-border",
                             h2 { class: "font-semibold text-lg flex items-center gap-2",
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-5 h-5",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     width: "24",
@@ -765,20 +689,7 @@ ApiAuthRequiredState {
                                             div {
                                                 key: "{pubkey}",
                                                 class: "flex items-center gap-3 p-3 bg-muted/50 rounded-lg group",
-                                                svg {
-                                                    class: "w-4 h-4 text-muted-foreground shrink-0",
-                                                    xmlns: "http://www.w3.org/2000/svg",
-                                                    width: "24",
-                                                    height: "24",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "none",
-                                                    stroke: "currentColor",
-                                                    stroke_width: "2",
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                                                    circle { cx: "12", cy: "7", r: "4" }
-                                                }
+                                                crate::components::icons::UserRoundIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
                                                 div { class: "flex-1 min-w-0",
                                                     span { class: "text-sm font-medium truncate block", "{display_name}" }
                                                     span { class: "text-xs text-muted-foreground font-mono truncate block", "{pk_short}" }
@@ -792,20 +703,7 @@ ApiAuthRequiredState {
                                                             let mut splits = zap_splits.write();
                                                             splits.remove(idx);
                                                         },
-                                                        svg {
-                                                            class: "w-4 h-4",
-                                                            xmlns: "http://www.w3.org/2000/svg",
-                                                            width: "24",
-                                                            height: "24",
-                                                            view_box: "0 0 24 24",
-                                                            fill: "none",
-                                                            stroke: "currentColor",
-                                                            stroke_width: "2",
-                                                            stroke_linecap: "round",
-                                                            stroke_linejoin: "round",
-                                                            line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                                            line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                                        }
+                                                        crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
                                                     }
                                                 }
                                             }
@@ -905,20 +803,7 @@ ApiAuthRequiredState {
                         // Milestones section
                         div { class: "space-y-4 pt-6 border-t border-border",
                             h2 { class: "font-semibold text-lg flex items-center gap-2",
-                                svg {
-                                    class: "w-5 h-5",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    path { d: "M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z" }
-                                    line { x1: "4", y1: "22", x2: "4", y2: "15" }
-                                }
+                                crate::components::icons::FlagIcon { class: "w-5 h-5".to_string() }
                                 "Milestones"
                                 span { class: "text-xs text-muted-foreground bg-muted px-2 py-0.5 rounded-full",
                                     "{milestones.read().len()}"
@@ -932,20 +817,7 @@ ApiAuthRequiredState {
                                     div {
                                         key: "{ms.id}",
                                         class: "flex items-center gap-3 p-3 bg-muted/50 rounded-lg group",
-                                        svg {
-                                            class: "w-4 h-4 text-muted-foreground shrink-0",
-                                            xmlns: "http://www.w3.org/2000/svg",
-                                            width: "24",
-                                            height: "24",
-                                            view_box: "0 0 24 24",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            path { d: "M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z" }
-                                            line { x1: "4", y1: "22", x2: "4", y2: "15" }
-                                        }
+                                        crate::components::icons::FlagIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
                                         div { class: "flex-1 min-w-0",
                                             span { class: "text-sm font-medium truncate block", "{ms.name}" }
                                             if !ms.description.is_empty() {
@@ -959,20 +831,7 @@ ApiAuthRequiredState {
                                                 let mut list = milestones.write();
                                                 list.remove(idx);
                                             },
-                                            svg {
-                                                class: "w-4 h-4",
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                width: "24",
-                                                height: "24",
-                                                view_box: "0 0 24 24",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                                line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                            }
+                                            crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
                                         }
                                     }
                                 }
@@ -1128,6 +987,7 @@ fn NotOwnerState(naddr: String) -> Element {
             div { class: "text-center max-w-md",
                 div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
                     svg {
+                        "aria-hidden": "true",
                         class: "w-10 h-10 text-muted-foreground",
                         xmlns: "http://www.w3.org/2000/svg",
                         width: "24",

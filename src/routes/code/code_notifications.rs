@@ -89,20 +89,7 @@ pub fn CodeNotifications() -> Element {
                         dangerous_inner_html: icons::ARROW_LEFT,
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" }
-                            path { d: "M13.73 21a2 2 0 0 1-3.46 0" }
-                        }
+                        crate::components::icons::BellOutlineIcon { class: "w-5 h-5".to_string() }
                         "Notifications"
                     }
                 }
@@ -234,6 +221,7 @@ fn NotificationCard(notification: CodeNotification) -> Element {
             div { class: "flex items-start gap-3",
                 div { class: "w-8 h-8 rounded-full {icon_bg} flex items-center justify-center shrink-0",
                     svg {
+                        "aria-hidden": "true",
                         class: "w-4 h-4 {icon_color}",
                         xmlns: "http://www.w3.org/2000/svg",
                         width: "24",
@@ -303,20 +291,7 @@ fn EmptyState() -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-muted-foreground",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" }
-                    path { d: "M13.73 21a2 2 0 0 1-3.46 0" }
-                }
+                crate::components::icons::BellOutlineIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "No Notifications" }
             p { class: "text-muted-foreground text-sm",

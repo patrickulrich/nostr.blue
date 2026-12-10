@@ -2,7 +2,7 @@
 //! Displays a community in a card format for listing pages
 //! With membership badges, join buttons, and pin functionality
 use super::post_card::UserRoleBadge;
-use crate::components::icons::{PinIcon, ShieldIcon, UsersGroupIcon};
+use crate::components::icons::{PinIcon, ShieldIcon, UsersIcon};
 use crate::routes::Route;
 use crate::stores::auth_store;
 use crate::stores::community_store::{
@@ -231,7 +231,7 @@ pub fn CommunityCardWithMembership(data: CommunityWithMembership) -> Element {
                     }
                 } else {
                     div { class: "w-12 h-12 rounded-full bg-gradient-to-br from-purple-400 to-blue-500 flex items-center justify-center text-white shrink-0",
-                        UsersGroupIcon { class: "w-6 h-6".to_string() }
+                        UsersIcon { class: "w-6 h-6".to_string() }
                     }
                 }
                 div { class: "flex-1 min-w-0",
@@ -275,25 +275,7 @@ pub fn CommunityCardWithMembership(data: CommunityWithMembership) -> Element {
                     },
                     class: "flex-1 flex items-center justify-center gap-2 px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition text-sm",
                     "View"
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        line {
-                            x1: "5",
-                            y1: "12",
-                            x2: "19",
-                            y2: "12",
-                        }
-                        polyline { points: "12 5 19 12 12 19" }
-                    }
+                    crate::components::icons::ArrowRightLineIcon { class: "w-4 h-4".to_string() }
                 }
             }
         }
@@ -313,7 +295,7 @@ pub fn CommunityCard(community: CommunityCardData) -> Element {
                     }
                 } else {
                     div { class: "w-12 h-12 rounded-full bg-gradient-to-br from-purple-400 to-blue-500 flex items-center justify-center text-white",
-                        UsersGroupIcon { class: "w-6 h-6".to_string() }
+                        UsersIcon { class: "w-6 h-6".to_string() }
                     }
                 }
                 div { class: "flex-1 min-w-0",
@@ -344,25 +326,7 @@ pub fn CommunityCard(community: CommunityCardData) -> Element {
                     },
                     class: "w-full flex items-center justify-between px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition",
                     span { class: "flex items-center gap-2", "View Community" }
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        line {
-                            x1: "5",
-                            y1: "12",
-                            x2: "19",
-                            y2: "12",
-                        }
-                        polyline { points: "12 5 19 12 12 19" }
-                    }
+                    crate::components::icons::ArrowRightLineIcon { class: "w-4 h-4".to_string() }
                 }
             }
         }
@@ -385,7 +349,7 @@ pub fn CommunityCardCompact(community: Community) -> Element {
                 }
                 } else {
                     div { class: "w-10 h-10 rounded-full bg-gradient-to-br from-purple-400 to-blue-500 flex items-center justify-center text-white",
-                        UsersGroupIcon { class: "w-5 h-5".to_string() }
+                        UsersIcon { class: "w-5 h-5".to_string() }
                     }
                 }
             div { class: "flex-1 min-w-0",
@@ -402,19 +366,7 @@ pub fn CommunityCardCompact(community: Community) -> Element {
                     }
                 }
             }
-            svg {
-                class: "w-4 h-4 text-muted-foreground",
-                xmlns: "http://www.w3.org/2000/svg",
-                width: "24",
-                height: "24",
-                view_box: "0 0 24 24",
-                fill: "none",
-                stroke: "currentColor",
-                stroke_width: "2",
-                stroke_linecap: "round",
-                stroke_linejoin: "round",
-                polyline { points: "9 18 15 12 9 6" }
-            }
+            crate::components::icons::ChevronRightAlt2Icon { class: "w-4 h-4 text-muted-foreground".to_string() }
         }
     }
 }

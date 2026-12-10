@@ -51,6 +51,7 @@ pub fn P2POrderCard(order: P2POrder) -> Element {
             div { class: "flex items-center gap-4 text-sm text-muted-foreground mb-2",
                 span { class: "flex items-center gap-1",
                     svg {
+                        "aria-hidden": "true",
                         class: "w-4 h-4 text-orange-500",
                         xmlns: "http://www.w3.org/2000/svg",
                         fill: "none",
@@ -110,6 +111,7 @@ pub fn P2POrderCard(order: P2POrder) -> Element {
                 if remaining < 3600 {
                     div { class: "mt-2 text-xs text-red-500 flex items-center gap-1",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-3 h-3",
                             xmlns: "http://www.w3.org/2000/svg",
                             fill: "none",

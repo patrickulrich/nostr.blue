@@ -62,6 +62,7 @@ pub fn StoryRing(
         div { class: "relative shrink-0",
             style: "width:{total}px;height:{total}px;",
             svg {
+                "aria-hidden": "true",
                 width: "{total}",
                 height: "{total}",
                 view_box: "0 0 {total} {total}",

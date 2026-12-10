@@ -374,6 +374,7 @@ pub fn PinBoardCardMosaic(
                         "Like"
                     },
                     svg {
+                        "aria-hidden": "true",
                         class: "w-5 h-5 {heart_fill_class}",
                         fill: if *has_reacted.read() { "currentColor" } else { "none" },
                         stroke: "currentColor",
@@ -396,12 +397,7 @@ pub fn PinBoardCardMosaic(
                         }
                     },
                     title: "Zap",
-                    svg {
-                        class: "w-5 h-5",
-                        fill: "currentColor",
-                        view_box: "0 0 24 24",
-                        path { d: "M13 10V3L4 14h7v7l9-11h-7z" }
-                    }
+                    crate::components::icons::ZapOutlineIcon { class: "w-5 h-5".to_string() }
                 }
                 if let Some(error) = reaction_error.read().as_ref() {
                     div {
@@ -571,19 +567,7 @@ pub fn PinBoardCardCompact(board: Pinboard, #[props(default)] pin_count: Option<
                     p { class: "text-xs text-muted-foreground", "{text}" }
                 }
             }
-            svg {
-                class: "w-4 h-4 text-muted-foreground shrink-0",
-                xmlns: "http://www.w3.org/2000/svg",
-                width: "24",
-                height: "24",
-                view_box: "0 0 24 24",
-                fill: "none",
-                stroke: "currentColor",
-                stroke_width: "2",
-                stroke_linecap: "round",
-                stroke_linejoin: "round",
-                polyline { points: "9 18 15 12 9 6" }
-            }
+            crate::components::icons::ChevronRightAlt2Icon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
         }
     }
 }

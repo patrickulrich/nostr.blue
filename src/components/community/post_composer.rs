@@ -98,30 +98,7 @@ pub fn CommunityPostComposer(
                     aria_label: "Close composer",
                     title: "Close composer",
                     onclick: move |_| request_close(on_close_for_button),
-                    svg {
-                        class: "w-5 h-5",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        line {
-                            x1: "18",
-                            y1: "6",
-                            x2: "6",
-                            y2: "18",
-                        }
-                        line {
-                            x1: "6",
-                            y1: "6",
-                            x2: "18",
-                            y2: "18",
-                        }
-                    }
+                    crate::components::icons::CloseIcon { class: "w-5 h-5".to_string() }
                 }
             }
             div { class: "flex items-center gap-2 mb-4 p-2 bg-accent/50 rounded-lg",
@@ -135,42 +112,12 @@ pub fn CommunityPostComposer(
                         }
                     } else {
                         div { class: "w-8 h-8 rounded-full bg-gradient-to-br from-purple-400 to-blue-500 flex items-center justify-center text-white text-sm",
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" }
-                                circle { cx: "9", cy: "7", r: "4" }
-                                path { d: "M22 21v-2a4 4 0 0 0-3-3.87" }
-                                path { d: "M16 3.13a4 4 0 0 1 0 7.75" }
-                            }
+                            crate::components::icons::UsersIcon { class: "w-4 h-4".to_string() }
                         }
                     }
                 } else {
                     div { class: "w-8 h-8 rounded-full bg-gradient-to-br from-purple-400 to-blue-500 flex items-center justify-center text-white text-sm",
-                        svg {
-                            class: "w-4 h-4",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" }
-                            circle { cx: "9", cy: "7", r: "4" }
-                            path { d: "M22 21v-2a4 4 0 0 0-3-3.87" }
-                            path { d: "M16 3.13a4 4 0 0 1 0 7.75" }
-                        }
+                        crate::components::icons::UsersIcon { class: "w-4 h-4".to_string() }
                     }
                 }
                 div {
@@ -254,6 +201,7 @@ pub fn CommunityPostComposer(
                     } else if is_reply {
                         span { class: "flex items-center gap-2",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 width: "24",
@@ -271,25 +219,7 @@ pub fn CommunityPostComposer(
                         }
                     } else {
                         span { class: "flex items-center gap-2",
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                line {
-                                    x1: "22",
-                                    y1: "2",
-                                    x2: "11",
-                                    y2: "13",
-                                }
-                                polygon { points: "22 2 15 22 11 13 2 9 22 2" }
-                            }
+                            crate::components::icons::SendIcon { class: "w-4 h-4".to_string() }
                             "Post"
                         }
                     }
@@ -399,25 +329,7 @@ pub fn CommunityPostComposerInline(
                         }
                     } else {
                         span { class: "flex items-center gap-2",
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                line {
-                                    x1: "22",
-                                    y1: "2",
-                                    x2: "11",
-                                    y2: "13",
-                                }
-                                polygon { points: "22 2 15 22 11 13 2 9 22 2" }
-                            }
+                            crate::components::icons::SendIcon { class: "w-4 h-4".to_string() }
                             "Post"
                         }
                     }

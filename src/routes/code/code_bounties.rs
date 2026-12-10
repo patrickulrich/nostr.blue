@@ -314,21 +314,7 @@ pub fn CodeBounties() -> Element {
                 } else if let Some(err) = error.read().as_ref() {
                     div { class: "text-center py-12",
                         div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                            svg {
-                                class: "w-8 h-8 text-destructive",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "10" }
-                                line { x1: "15", y1: "9", x2: "9", y2: "15" }
-                                line { x1: "9", y1: "9", x2: "15", y2: "15" }
-                            }
+                            crate::components::icons::XCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
                         }
                         h3 { class: "font-semibold text-lg mb-2", "Failed to load bounties" }
                         p { class: "text-muted-foreground text-sm", "{err}" }
@@ -336,21 +322,7 @@ pub fn CodeBounties() -> Element {
                 } else if sorted_bounties.is_empty() {
                     div { class: "text-center py-12",
                         div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                            svg {
-                                class: "w-8 h-8 text-muted-foreground",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "10" }
-                                path { d: "M12 16v-4" }
-                                path { d: "M12 8h.01" }
-                            }
+                            crate::components::icons::InfoIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
                         }
                         h3 { class: "font-semibold text-lg mb-2", "No bounties found" }
                         p { class: "text-muted-foreground text-sm",
@@ -395,19 +367,7 @@ fn BountyCard(listing: BountyListing) -> Element {
                     div { class: "flex items-center gap-2 mb-1",
                         // Amount badge
                         span { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-400 text-sm font-semibold",
-                            svg {
-                                class: "w-3.5 h-3.5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M13 2L3 14h9l-1 8 10-12h-9l1-8z" }
-                            }
+                            crate::components::icons::BoltIcon { class: "w-3.5 h-3.5".to_string() }
                             "{amount_display} sats"
                         }
                         // Status badge
@@ -429,40 +389,12 @@ fn BountyCard(listing: BountyListing) -> Element {
                     div { class: "flex items-center gap-3 text-xs text-muted-foreground",
                         if let Some(repo) = &listing.repo_name {
                             span { class: "flex items-center gap-1",
-                                svg {
-                                    class: "w-3 h-3",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    line { x1: "6", y1: "3", x2: "6", y2: "15" }
-                                    circle { cx: "18", cy: "6", r: "3" }
-                                    circle { cx: "6", cy: "18", r: "3" }
-                                    path { d: "M18 9a9 9 0 0 1-9 9" }
-                                }
+                                crate::components::icons::GitBranchIcon { class: "w-3 h-3".to_string() }
                                 "{repo}"
                             }
                         }
                         span { class: "flex items-center gap-1",
-                            svg {
-                                class: "w-3 h-3",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                                circle { cx: "12", cy: "7", r: "4" }
-                            }
+                            crate::components::icons::UserRoundIcon { class: "w-3 h-3".to_string() }
                             "{pubkey_display}"
                         }
                         span { "{time_display}" }

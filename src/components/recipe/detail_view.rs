@@ -134,32 +134,10 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
                             }
                         },
                         if *share_copied.read() {
-                            svg {
-                                class: "w-4 h-4 text-green-500",
-                                fill: "none",
-                                stroke: "currentColor",
-                                view_box: "0 0 24 24",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M5 13l4 4L19 7",
-                                }
-                            }
+                            crate::components::icons::CheckMarkAltIcon { class: "w-4 h-4 text-green-500".to_string() }
                             "Copied!"
                         } else {
-                            svg {
-                                class: "w-4 h-4",
-                                fill: "none",
-                                stroke: "currentColor",
-                                view_box: "0 0 24 24",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z",
-                                }
-                            }
+                            crate::components::icons::ShareNodesAlt2Icon { class: "w-4 h-4".to_string() }
                             "Share"
                         }
                     }
@@ -170,18 +148,7 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
                             },
                             class: "flex items-center gap-2 px-4 py-2 bg-muted hover:bg-muted/80 rounded-lg transition text-sm font-medium",
                             if *is_owner.read() {
-                                svg {
-                                    class: "w-4 h-4",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    view_box: "0 0 24 24",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        stroke_width: "2",
-                                        d: "M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z",
-                                    }
-                                }
+                                crate::components::icons::EditSquareIcon { class: "w-4 h-4".to_string() }
                                 "Edit"
                             } else {
                                 span { class: "text-base", "🍴" }
@@ -192,18 +159,7 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
                             r#type: "button",
                             class: "flex items-center gap-2 px-4 py-2 bg-muted hover:bg-muted/80 rounded-lg transition text-sm font-medium",
                             onclick: move |_| show_cookbook_modal.set(true),
-                            svg {
-                                class: "w-4 h-4",
-                                fill: "none",
-                                stroke: "currentColor",
-                                view_box: "0 0 24 24",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M12 4v16m8-8H4",
-                                }
-                            }
+                            crate::components::icons::PlusSignAlt2Icon { class: "w-4 h-4".to_string() }
                             "Cookbook"
                         }
                     }
@@ -304,18 +260,7 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
                                             }
                                         },
                                         if checked_ingredients.read().contains(&idx) {
-                                            svg {
-                                                class: "w-3 h-3",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                view_box: "0 0 24 24",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    stroke_width: "3",
-                                                    d: "M5 13l4 4L19 7",
-                                                }
-                                            }
+                                            crate::components::icons::CheckMarkAlt2Icon { class: "w-3 h-3".to_string() }
                                         }
                                     }
                                 } else {
@@ -367,18 +312,7 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
                                         }
                                     },
                                     if *cooking_mode.read() && completed_steps.read().contains(&idx) {
-                                        svg {
-                                            class: "w-4 h-4",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            view_box: "0 0 24 24",
-                                            path {
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                stroke_width: "2",
-                                                d: "M5 13l4 4L19 7",
-                                            }
-                                        }
+                                        crate::components::icons::CheckMarkAltIcon { class: "w-4 h-4".to_string() }
                                     } else {
                                         "{idx + 1}"
                                     }

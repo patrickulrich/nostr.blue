@@ -172,20 +172,7 @@ pub fn ReadmeViewer(
     rsx! {
         div { class: "border border-border rounded-lg overflow-hidden",
             div { class: "flex items-center gap-2 px-4 py-3 bg-muted/50 border-b border-border",
-                svg {
-                    class: "w-4 h-4 text-muted-foreground",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" }
-                    polyline { points: "14 2 14 8 20 8" }
-                }
+                crate::components::icons::FileIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                 span { class: "text-sm font-medium", "{filename}" }
             }
             div { class: "p-6",
@@ -193,37 +180,14 @@ pub fn ReadmeViewer(
                     ReadmeSkeleton {}
                 } else if let Some(err) = error {
                     div { class: "text-center py-8 text-muted-foreground",
-                        svg {
-                            class: "w-12 h-12 mx-auto mb-3 text-muted-foreground/50",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "12", cy: "12", r: "10" }
-                            line {
-                                x1: "12",
-                                y1: "8",
-                                x2: "12",
-                                y2: "12",
-                            }
-                            line {
-                                x1: "12",
-                                y1: "16",
-                                x2: "12.01",
-                                y2: "16",
-                            }
-                        }
+                        crate::components::icons::InfoCircleIcon { class: "w-12 h-12 mx-auto mb-3 text-muted-foreground/50".to_string() }
                         p { class: "text-sm", "{err}" }
                     }
                 } else if let Some(markdown) = content {
                     if markdown.is_empty() {
                         div { class: "text-center py-8 text-muted-foreground",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-12 h-12 mx-auto mb-3 text-muted-foreground/50",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 width: "24",
@@ -288,20 +252,7 @@ pub fn ReadmeSkeleton() -> Element {
 fn NoReadme() -> Element {
     rsx! {
         div { class: "text-center py-12",
-            svg {
-                class: "w-16 h-16 mx-auto mb-4 text-muted-foreground/30",
-                xmlns: "http://www.w3.org/2000/svg",
-                width: "24",
-                height: "24",
-                view_box: "0 0 24 24",
-                fill: "none",
-                stroke: "currentColor",
-                stroke_width: "2",
-                stroke_linecap: "round",
-                stroke_linejoin: "round",
-                path { d: "M4 19.5A2.5 2.5 0 0 1 6.5 17H20" }
-                path { d: "M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" }
-            }
+            crate::components::icons::BookClosedIcon { class: "w-16 h-16 mx-auto mb-4 text-muted-foreground/30".to_string() }
             h3 { class: "text-lg font-medium text-muted-foreground mb-2", "No README found" }
             p { class: "text-sm text-muted-foreground",
                 "Add a README file to help others understand this repository."

@@ -171,20 +171,7 @@ pub fn CodeRepoProjects(naddr: String) -> Element {
             div { class: "p-4",
                 h2 { class: "text-lg font-bold mb-4 flex items-center gap-2",
                     // Kanban board icon
-                    svg {
-                        class: "w-5 h-5",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        rect { x: "3", y: "3", width: "7", height: "18", rx: "1" }
-                        rect { x: "14", y: "3", width: "7", height: "10", rx: "1" }
-                    }
+                    crate::components::icons::PanelsIcon { class: "w-5 h-5".to_string() }
                     "Project Board"
                 }
 
@@ -194,21 +181,7 @@ pub fn CodeRepoProjects(naddr: String) -> Element {
                     if all_empty {
                         div { class: "text-center py-12",
                             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                                svg {
-                                    class: "w-8 h-8 text-destructive",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    circle { cx: "12", cy: "12", r: "10" }
-                                    line { x1: "12", y1: "8", x2: "12", y2: "12" }
-                                    line { x1: "12", y1: "16", x2: "12.01", y2: "16" }
-                                }
+                                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
                             }
                             h3 { class: "font-semibold text-lg mb-2", "Failed to load project board" }
                             p { class: "text-muted-foreground text-sm", "{err}" }
@@ -328,40 +301,12 @@ fn BoardCard(item: BoardItem) -> Element {
                 // Type badge
                 if item.is_pr() {
                     span { class: "flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-400",
-                        svg {
-                            class: "w-3 h-3",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "18", cy: "18", r: "3" }
-                            circle { cx: "6", cy: "6", r: "3" }
-                            path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
-                            line { x1: "6", y1: "9", x2: "6", y2: "21" }
-                        }
+                        crate::components::icons::PullRequestIcon { class: "w-3 h-3".to_string() }
                         "PR"
                     }
                 } else {
                     span { class: "flex items-center gap-1 px-1.5 py-0.5 rounded bg-green-500/10 text-green-400",
-                        svg {
-                            class: "w-3 h-3",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "12", cy: "12", r: "10" }
-                            circle { cx: "12", cy: "12", r: "1" }
-                        }
+                        crate::components::icons::IssueIcon { class: "w-3 h-3".to_string() }
                         "Issue"
                     }
                 }
@@ -378,20 +323,7 @@ fn EmptyBoard() -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-muted-foreground",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    rect { x: "3", y: "3", width: "7", height: "18", rx: "1" }
-                    rect { x: "14", y: "3", width: "7", height: "10", rx: "1" }
-                }
+                crate::components::icons::PanelsIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "No Items Yet" }
             p { class: "text-muted-foreground text-sm",

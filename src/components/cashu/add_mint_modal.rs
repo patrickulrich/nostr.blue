@@ -108,19 +108,7 @@ pub fn CashuAddMintModal(
                 if *is_confirmed.read() {
                     div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
                         div { class: "flex items-start gap-3",
-                            svg {
-                                class: "w-6 h-6 text-green-600 shrink-0",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M5 13l4 4L19 7",
-                                }
-                            }
+                            crate::components::icons::CheckMarkAlt3Icon { class: "w-6 h-6 text-green-600 shrink-0".to_string() }
                             div {
                                 p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
                                     "Mint added successfully!"
@@ -135,19 +123,7 @@ pub fn CashuAddMintModal(
                 if let Some(msg) = error_message.read().as_ref() {
                     div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
                         div { class: "flex items-start gap-3",
-                            svg {
-                                class: "w-6 h-6 text-red-600 shrink-0",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M6 18L18 6M6 6l12 12",
-                                }
-                            }
+                            crate::components::icons::XMarkAlt2Icon { class: "w-6 h-6 text-red-600 shrink-0".to_string() }
                             p { class: "text-sm text-red-800 dark:text-red-200",
                                 "{msg}"
                             }

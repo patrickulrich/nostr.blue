@@ -97,25 +97,7 @@ pub fn CommunityNew() -> Element {
                             let nav = navigator();
                             nav.go_back();
                         },
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            line {
-                                x1: "19",
-                                y1: "12",
-                                x2: "5",
-                                y2: "12",
-                            }
-                            polyline { points: "12 19 5 12 12 5" }
-                        }
+                        crate::components::icons::ArrowLeftIcon { class: "w-5 h-5".to_string() }
                     }
                     h1 { class: "text-xl font-bold", "Create Community" }
                 }
@@ -238,19 +220,7 @@ pub fn CommunityNew() -> Element {
                                                     class: "flex items-center justify-between p-2 bg-accent/50 rounded-lg",
                                                     div { class: "flex items-center gap-2",
                                                         div { class: "w-8 h-8 rounded-full bg-gradient-to-br from-blue-400 to-purple-500 flex items-center justify-center text-white text-sm",
-                                                            svg {
-                                                                class: "w-4 h-4",
-                                                                xmlns: "http://www.w3.org/2000/svg",
-                                                                width: "24",
-                                                                height: "24",
-                                                                view_box: "0 0 24 24",
-                                                                fill: "none",
-                                                                stroke: "currentColor",
-                                                                stroke_width: "2",
-                                                                stroke_linecap: "round",
-                                                                stroke_linejoin: "round",
-                                                                path { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" }
-                                                            }
+                                                            crate::components::icons::ShieldIcon { class: "w-4 h-4".to_string() }
                                                         }
                                                         span { class: "text-sm font-mono truncate max-w-[200px]", "{truncated_pubkey}" }
                                                     }
@@ -258,30 +228,7 @@ pub fn CommunityNew() -> Element {
                                                         r#type: "button",
                                                         class: "p-1 hover:bg-red-100 dark:hover:bg-red-900 text-red-500 rounded transition",
                                                         onclick: move |_| remove_moderator(pk_for_remove.clone()),
-                                                        svg {
-                                                            class: "w-4 h-4",
-                                                            xmlns: "http://www.w3.org/2000/svg",
-                                                            width: "24",
-                                                            height: "24",
-                                                            view_box: "0 0 24 24",
-                                                            fill: "none",
-                                                            stroke: "currentColor",
-                                                            stroke_width: "2",
-                                                            stroke_linecap: "round",
-                                                            stroke_linejoin: "round",
-                                                            line {
-                                                                x1: "18",
-                                                                y1: "6",
-                                                                x2: "6",
-                                                                y2: "18",
-                                                            }
-                                                            line {
-                                                                x1: "6",
-                                                                y1: "6",
-                                                                x2: "18",
-                                                                y2: "18",
-                                                            }
-                                                        }
+                                                        crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
                                                     }
                                                 }
                                             }
@@ -307,6 +254,7 @@ pub fn CommunityNew() -> Element {
                                 } else {
                                     span { class: "flex items-center justify-center gap-2",
                                         svg {
+                                            "aria-hidden": "true",
                                             class: "w-5 h-5",
                                             xmlns: "http://www.w3.org/2000/svg",
                                             width: "24",

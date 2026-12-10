@@ -212,21 +212,7 @@ ApiAuthRequiredState {
                         dangerous_inner_html: icons::ARROW_LEFT,
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }
-                            polyline { points: "17 8 12 3 7 8" }
-                            line { x1: "12", y1: "3", x2: "12", y2: "15" }
-                        }
+                        crate::components::icons::UploadIcon { class: "w-5 h-5".to_string() }
                         "Upload Files"
                     }
                 }
@@ -340,21 +326,7 @@ ApiAuthRequiredState {
                             }
                         },
                         div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                            svg {
-                                class: "w-8 h-8 text-muted-foreground",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }
-                                polyline { points: "17 8 12 3 7 8" }
-                                line { x1: "12", y1: "3", x2: "12", y2: "15" }
-                            }
+                            crate::components::icons::UploadIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
                         }
                         if *is_dragging.read() {
                             h3 { class: "text-lg font-semibold mb-2 text-primary", "Drop files here" }
@@ -421,20 +393,7 @@ ApiAuthRequiredState {
                                             button {
                                                 class: "p-1 text-muted-foreground hover:text-destructive hover:bg-accent rounded transition",
                                                 onclick: move |_| handle_remove_file(file_id),
-                                                svg {
-                                                    class: "w-4 h-4",
-                                                    xmlns: "http://www.w3.org/2000/svg",
-                                                    width: "24",
-                                                    height: "24",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "none",
-                                                    stroke: "currentColor",
-                                                    stroke_width: "2",
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                                    line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                                }
+                                                crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
                                             }
                                         }
                                     }
@@ -476,6 +435,7 @@ ApiAuthRequiredState {
                         div { class: "bg-card border border-border rounded-lg p-4 space-y-3",
                             div { class: "flex items-center gap-3",
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-5 h-5 animate-spin text-primary shrink-0",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     fill: "none",
@@ -512,21 +472,7 @@ ApiAuthRequiredState {
                         button {
                             class: "w-full px-4 py-2.5 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition font-medium flex items-center justify-center gap-2",
                             onclick: handle_upload,
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }
-                                polyline { points: "17 8 12 3 7 8" }
-                                line { x1: "12", y1: "3", x2: "12", y2: "15" }
-                            }
+                            crate::components::icons::UploadIcon { class: "w-4 h-4".to_string() }
                             "Upload {files_count} File{files_plural}"
                         }
                     }
@@ -536,20 +482,7 @@ ApiAuthRequiredState {
                 if has_results {
                     div { class: "space-y-3",
                         h3 { class: "text-sm font-medium flex items-center gap-2",
-                            svg {
-                                class: "w-4 h-4 text-green-400",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M22 11.08V12a10 10 0 1 1-5.93-9.14" }
-                                polyline { points: "22 4 12 14.01 9 11.01" }
-                            }
+                            crate::components::icons::CheckCircleIcon { class: "w-4 h-4 text-green-400".to_string() }
                             "Uploaded Files"
                         }
                         div { class: "bg-green-500/10 border border-green-500/20 rounded-lg divide-y divide-green-500/10",
@@ -597,21 +530,7 @@ ApiAuthRequiredState {
                 div { class: "p-4 bg-blue-500/10 rounded-lg border border-blue-500/20",
                     div { class: "flex items-start gap-3",
                         div { class: "w-8 h-8 rounded-lg bg-blue-500/20 flex items-center justify-center shrink-0",
-                            svg {
-                                class: "w-4 h-4 text-blue-500",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "10" }
-                                path { d: "M12 16v-4" }
-                                path { d: "M12 8h.01" }
-                            }
+                            crate::components::icons::InfoIcon { class: "w-4 h-4 text-blue-500".to_string() }
                         }
                         div {
                             p { class: "text-sm",

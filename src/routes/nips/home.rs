@@ -309,6 +309,7 @@ pub fn NipsHome() -> Element {
                             },
                         }
                         svg {
+                            "aria-hidden": "true",
                             class: "absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground",
                             xmlns: "http://www.w3.org/2000/svg",
                             fill: "none",
@@ -325,15 +326,7 @@ pub fn NipsHome() -> Element {
                                     search_query.set(String::new());
                                     search_input.set(String::new());
                                 },
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    class: "w-4 h-4",
-                                    path { d: "M6 18L18 6M6 6l12 12" }
-                                }
+                                crate::components::icons::XMarkAlt4Icon { class: "w-4 h-4".to_string() }
                             }
                         }
                     }

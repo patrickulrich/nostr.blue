@@ -189,6 +189,7 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
                             onclick: on_swap_mints,
                             title: "Swap source and target",
                             svg {
+                                "aria-hidden": "true",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 class: "w-6 h-6",
                                 fill: "none",

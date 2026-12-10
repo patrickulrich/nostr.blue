@@ -142,18 +142,7 @@ pub fn PodcastAddFeedModal(
                     button {
                         class: "p-2 hover:bg-accent rounded-lg transition",
                         onclick: move |_| on_close.call(()),
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M6 18L18 6M6 6l12 12",
-                            }
-                        }
+                        crate::components::icons::XMarkAlt3Icon { class: "w-5 h-5".to_string() }
                     }
                 }
             }
@@ -200,6 +189,7 @@ pub fn PodcastAddFeedModal(
                                 } else {
                                     div { class: "w-full h-full flex items-center justify-center text-muted-foreground",
                                         svg {
+                                            "aria-hidden": "true",
                                             class: "w-8 h-8",
                                             fill: "none",
                                             stroke: "currentColor",

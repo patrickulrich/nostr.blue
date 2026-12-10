@@ -330,18 +330,7 @@ pub fn AddToCookbookModal(
                             on_close.call(());
                         }
                     },
-                    svg {
-                        class: "w-5 h-5",
-                        fill: "none",
-                        stroke: "currentColor",
-                        view_box: "0 0 24 24",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            stroke_width: "2",
-                            d: "M6 18L18 6M6 6l12 12",
-                        }
-                    }
+                    crate::components::icons::XMarkAltIcon { class: "w-5 h-5".to_string() }
                 }
             }
             div { class: "p-4",
@@ -552,18 +541,7 @@ pub fn AddToCookbookModal(
                                                         }
                                                     }
                                                     if is_selected {
-                                                        svg {
-                                                            class: "w-5 h-5 text-primary shrink-0",
-                                                            fill: "none",
-                                                            stroke: "currentColor",
-                                                            view_box: "0 0 24 24",
-                                                            path {
-                                                                stroke_linecap: "round",
-                                                                stroke_linejoin: "round",
-                                                                stroke_width: "2",
-                                                                d: "M5 13l4 4L19 7",
-                                                            }
-                                                        }
+                                                        crate::components::icons::CheckMarkAltIcon { class: "w-5 h-5 text-primary shrink-0".to_string() }
                                                     }
                                                 }
                                             }

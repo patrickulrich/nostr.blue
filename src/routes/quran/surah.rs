@@ -249,19 +249,7 @@ pub fn QuranSurah(surah: u32) -> Element {
                         Link {
                             to: Route::QuranHome {},
                             class: "p-2 hover:bg-muted rounded-lg transition",
-                            svg {
-                                xmlns: "http://www.w3.org/2000/svg",
-                                class: "w-5 h-5",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M15 19l-7-7 7-7",
-                                }
-                            }
+                            crate::components::icons::ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
                         }
                         // Center title
                         div { class: "text-center flex-1",
@@ -282,19 +270,7 @@ pub fn QuranSurah(surah: u32) -> Element {
                                     to: Route::QuranSurah { surah: surah - 1 },
                                     class: "p-2 hover:bg-muted rounded-lg transition",
                                     aria_label: "Previous surah",
-                                    svg {
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        class: "w-5 h-5",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M15 19l-7-7 7-7",
-                                        }
-                                    }
+                                    crate::components::icons::ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
                                 }
                             }
                             if surah < 114 {
@@ -302,19 +278,7 @@ pub fn QuranSurah(surah: u32) -> Element {
                                     to: Route::QuranSurah { surah: surah + 1 },
                                     class: "p-2 hover:bg-muted rounded-lg transition",
                                     aria_label: "Next surah",
-                                    svg {
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        class: "w-5 h-5",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M9 5l7 7-7 7",
-                                        }
-                                    }
+                                    crate::components::icons::ChevronRightAltIcon { class: "w-5 h-5".to_string() }
                                 }
                             }
                         }

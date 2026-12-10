@@ -224,19 +224,7 @@ pub fn SshKeyManager() -> Element {
             // Header
             div { class: "flex items-center justify-between",
                 div { class: "flex items-center gap-2",
-                    svg {
-                        class: "w-5 h-5 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" }
-                    }
+                    crate::components::icons::KeyIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                     h2 { class: "text-lg font-semibold text-foreground", "SSH Keys" }
                 }
                 if !*show_add_form.read() {
@@ -318,19 +306,7 @@ pub fn SshKeyManager() -> Element {
                 }
             } else if keys.read().is_empty() {
                 div { class: "bg-card border border-border rounded-lg p-8 text-center",
-                    svg {
-                        class: "w-10 h-10 text-muted-foreground mx-auto mb-3",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" }
-                    }
+                    crate::components::icons::KeyIcon { class: "w-10 h-10 text-muted-foreground mx-auto mb-3".to_string() }
                     p { class: "text-sm text-muted-foreground",
                         "No SSH keys found. Add one to get started with git operations."
                     }
@@ -353,19 +329,7 @@ pub fn SshKeyManager() -> Element {
                                     div { class: "flex items-start justify-between gap-3",
                                         div { class: "flex-1 min-w-0",
                                             div { class: "flex items-center gap-2",
-                                                svg {
-                                                    class: "w-4 h-4 text-muted-foreground shrink-0",
-                                                    xmlns: "http://www.w3.org/2000/svg",
-                                                    width: "24",
-                                                    height: "24",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "none",
-                                                    stroke: "currentColor",
-                                                    stroke_width: "2",
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    path { d: "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" }
-                                                }
+                                                crate::components::icons::KeyIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
                                                 h3 { class: "font-medium text-foreground truncate", "{key.title}" }
                                             }
                                             p { class: "text-xs text-muted-foreground font-mono mt-1 truncate",
@@ -409,6 +373,7 @@ pub fn SshKeyManager() -> Element {
                                                     aria_label: "Delete SSH key",
                                                     onclick: move |_| confirm_delete.set(Some(eid_for_confirm.clone())),
                                                     svg {
+                                                        "aria-hidden": "true",
                                                         class: "w-4 h-4",
                                                         xmlns: "http://www.w3.org/2000/svg",
                                                         width: "24",

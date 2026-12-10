@@ -1797,18 +1797,7 @@ fn SubscribedFeedCard(props: SubscribedFeedCardProps) -> Element {
                 if *is_removing.read() {
                     span { class: "text-xs", "..." }
                 } else {
-                    svg {
-                        class: "w-4 h-4",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        view_box: "0 0 24 24",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            d: "M6 18L18 6M6 6l12 12",
-                        }
-                    }
+                    crate::components::icons::XMarkAlt3Icon { class: "w-4 h-4".to_string() }
                 }
             }
         }

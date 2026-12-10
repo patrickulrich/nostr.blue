@@ -417,20 +417,7 @@ pub fn PRReviewSection(
         div { class: "border border-border rounded-lg",
             div { class: "px-4 py-3 border-b border-border bg-muted/30",
                 h3 { class: "font-semibold text-sm flex items-center gap-2",
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" }
-                        path { d: "M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" }
-                    }
+                    crate::components::icons::BookOpenIcon { class: "w-4 h-4".to_string() }
                     "Reviews"
                 }
             }

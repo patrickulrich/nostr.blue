@@ -139,6 +139,7 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                         onclick: handle_refresh,
                         disabled: *loading.read(),
                         svg {
+                            "aria-hidden": "true",
                             class: if *loading.read() { "w-6 h-6 animate-spin" } else { "w-6 h-6" },
                             xmlns: "http://www.w3.org/2000/svg",
                             fill: "none",
@@ -165,19 +166,7 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                 } else if let Some(error_msg) = error.read().as_ref() {
                     div { class: "flex items-center justify-center h-full",
                         div { class: "text-center p-6 max-w-md",
-                            svg {
-                                class: "w-16 h-16 text-red-500 mx-auto mb-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z",
-                                }
-                            }
+                            crate::components::icons::WarningTriangleAltIcon { class: "w-16 h-16 text-red-500 mx-auto mb-4".to_string() }
                             h2 { class: "text-2xl font-bold mb-2", "Error Loading Stream" }
                             p { class: "text-muted-foreground mb-4", "{error_msg}" }
                             button {
@@ -242,17 +231,7 @@ pub fn LiveStreamViewer(note_id: String) -> Element {
                                                             }
                                                             if host_verified {
                                                                 span { class: "text-green-500", title: "Verified host",
-                                                                    svg {
-                                                                        class: "w-4 h-4",
-                                                                        xmlns: "http://www.w3.org/2000/svg",
-                                                                        fill: "currentColor",
-                                                                        view_box: "0 0 20 20",
-                                                                        path {
-                                                                            fill_rule: "evenodd",
-                                                                            d: "M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z",
-                                                                            clip_rule: "evenodd",
-                                                                        }
-                                                                    }
+                                                                    crate::components::icons::CheckCircleSolidIcon { class: "w-4 h-4".to_string() }
                                                                 }
                                                             }
                                                         }

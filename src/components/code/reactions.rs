@@ -34,6 +34,7 @@ pub fn CodeReactions(event_id: String, event_author: String) -> Element {
                 },
                 // Thumbs up icon
                 svg {
+                    "aria-hidden": "true",
                     class: "w-3.5 h-3.5",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",

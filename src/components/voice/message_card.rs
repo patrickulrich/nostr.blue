@@ -363,30 +363,9 @@ pub fn VoiceMessageCard(
                     class: "shrink-0 w-10 h-10 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 transition flex items-center justify-center",
                     onclick: toggle_play,
                     if voice_messages_store::VOICE_PLAYBACK.read().currently_playing == Some(event_id) {
-                        svg {
-                            class: "w-5 h-5",
-                            view_box: "0 0 24 24",
-                            fill: "currentColor",
-                            rect {
-                                x: "6",
-                                y: "4",
-                                width: "4",
-                                height: "16",
-                            }
-                            rect {
-                                x: "14",
-                                y: "4",
-                                width: "4",
-                                height: "16",
-                            }
-                        }
+                        crate::components::icons::PauseBarsIcon { class: "w-5 h-5".to_string() }
                     } else {
-                        svg {
-                            class: "w-5 h-5 ml-0.5",
-                            view_box: "0 0 24 24",
-                            fill: "currentColor",
-                            polygon { points: "8,5 19,12 8,19" }
-                        }
+                        crate::components::icons::PlaySolidIcon { class: "w-5 h-5 ml-0.5".to_string() }
                     }
                 }
                 div { class: "flex-1",

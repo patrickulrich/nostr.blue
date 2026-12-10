@@ -231,30 +231,14 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
                                 class: "p-2 rounded-lg hover:bg-muted transition",
                                 onclick: move |_| show_share_modal.set(true),
                                 title: "Share",
-                                svg {
-                                    class: "w-5 h-5",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    view_box: "0 0 24 24",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        stroke_width: "2",
-                                        d: "M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.367 2.684 3 3 0 00-5.367-2.684z",
-                                    }
-                                }
+                                crate::components::icons::ShareNodesAltIcon { class: "w-5 h-5".to_string() }
                             }
                             if *HAS_SIGNER.read() {
                                 button {
                                     class: "p-2 rounded-lg hover:bg-muted transition text-amber-500",
                                     onclick: move |_| show_zap_modal.set(true),
                                     title: "Zap",
-                                    svg {
-                                        class: "w-5 h-5",
-                                        fill: "currentColor",
-                                        view_box: "0 0 24 24",
-                                        path { d: "M13 10V3L4 14h7v7l9-11h-7z" }
-                                    }
+                                    crate::components::icons::ZapOutlineIcon { class: "w-5 h-5".to_string() }
                                 }
                             }
                             if is_owner {
@@ -264,18 +248,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
                                     },
                                     class: "p-2 rounded-lg hover:bg-muted transition",
                                     title: "Edit",
-                                    svg {
-                                        class: "w-5 h-5",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        view_box: "0 0 24 24",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            stroke_width: "2",
-                                            d: "M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z",
-                                        }
-                                    }
+                                    crate::components::icons::EditSquareIcon { class: "w-5 h-5".to_string() }
                                 }
                                 button {
                                     class: if *delete_task_id.read() > 0 { "p-2 rounded-lg text-red-500/50 cursor-not-allowed" } else { "p-2 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/20 text-red-500 transition" },
@@ -287,36 +260,14 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
                                         }
                                     },
                                     title: "Delete",
-                                    svg {
-                                        class: "w-5 h-5",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        view_box: "0 0 24 24",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            stroke_width: "2",
-                                            d: "M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16",
-                                        }
-                                    }
+                                    crate::components::icons::TrashBinIcon { class: "w-5 h-5".to_string() }
                                 }
                             }
                             button {
                                 class: "p-2 rounded-lg hover:bg-muted transition ml-2",
                                 onclick: move |_| on_close.call(()),
                                 title: "Close",
-                                svg {
-                                    class: "w-6 h-6",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    view_box: "0 0 24 24",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        stroke_width: "2",
-                                        d: "M6 18L18 6M6 6l12 12",
-                                    }
-                                }
+                                crate::components::icons::XMarkAltIcon { class: "w-6 h-6".to_string() }
                             }
                         }
                     }
@@ -392,18 +343,7 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
                         }
                     } else if let Some(ref err) = *pins_error.read() {
                         div { class: "text-center py-12",
-                            svg {
-                                class: "w-12 h-12 mx-auto mb-4 text-red-500/50",
-                                fill: "none",
-                                stroke: "currentColor",
-                                view_box: "0 0 24 24",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z",
-                                }
-                            }
+                            crate::components::icons::WarningTriangleAlt2Icon { class: "w-12 h-12 mx-auto mb-4 text-red-500/50".to_string() }
                             p { class: "text-red-500 mb-2", "{err}" }
                             button {
                                 class: "px-4 py-2 text-sm bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg transition",

@@ -385,6 +385,7 @@ pub fn Search(q: String) -> Element {
                                     show_sort_dropdown.set(!current);
                                 },
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-4 h-4 text-muted-foreground",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     view_box: "0 0 24 24",
@@ -400,6 +401,7 @@ pub fn Search(q: String) -> Element {
                                 }
                                 span { "{sort_order.read().label()}" }
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-4 h-4 text-muted-foreground",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     view_box: "0 0 24 24",
@@ -431,6 +433,7 @@ pub fn Search(q: String) -> Element {
                                                     div { class: "flex items-center gap-2",
                                                         if is_selected {
                                                             svg {
+                                                                "aria-hidden": "true",
                                                                 class: "w-4 h-4 text-primary",
                                                                 xmlns: "http://www.w3.org/2000/svg",
                                                                 view_box: "0 0 24 24",

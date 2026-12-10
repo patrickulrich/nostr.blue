@@ -158,6 +158,7 @@ pub fn StoryNew() -> Element {
                         aria_label: "Back",
                         onclick: move |_| navigator.go_back(),
                         svg {
+                            "aria-hidden": "true",
                             class: "w-6 h-6",
                             view_box: "0 0 24 24",
                             fill: "none",
@@ -199,6 +200,7 @@ pub fn StoryNew() -> Element {
                         div { class: "flex flex-col items-center gap-6 py-16 text-center",
                             div { class: "w-16 h-16 rounded-full bg-accent flex items-center justify-center",
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-8 h-8 text-muted-foreground",
                                     view_box: "0 0 24 24",
                                     fill: "none",

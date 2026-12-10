@@ -39,6 +39,7 @@ pub fn P2POrderViewer(naddr: String) -> Element {
                             navigator.go_back();
                         },
                         svg {
+                            "aria-hidden": "true",
                             class: "w-5 h-5",
                             xmlns: "http://www.w3.org/2000/svg",
                             fill: "none",
@@ -175,6 +176,7 @@ fn OrderDetailContent(order: P2POrder) -> Element {
                             class: "text-sm text-primary hover:underline flex items-center gap-1",
                             "View on platform"
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",

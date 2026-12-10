@@ -53,6 +53,7 @@ pub fn CodeRepoInsights(naddr: String) -> Element {
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         // Pie chart icon for insights
                         svg {
+                            "aria-hidden": "true",
                             class: "w-5 h-5",
                             xmlns: "http://www.w3.org/2000/svg",
                             width: "24",
@@ -319,20 +320,7 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
                 // Recent Activity Timeline
                 div { class: "pt-6",
                     h2 { class: "text-lg font-semibold mb-4 flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5 text-muted-foreground",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "12", cy: "12", r: "10" }
-                            polyline { points: "12 6 12 12 16 14" }
-                        }
+                        crate::components::icons::ClockIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                         "Recent Activity"
                     }
                     ActivityTimeline {
@@ -344,22 +332,7 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
                 // Contributors Overview
                 div { class: "pt-6",
                     h2 { class: "text-lg font-semibold mb-4 flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5 text-muted-foreground",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" }
-                            circle { cx: "9", cy: "7", r: "4" }
-                            path { d: "M23 21v-2a4 4 0 0 0-3-3.87" }
-                            path { d: "M16 3.13a4 4 0 0 1 0 7.75" }
-                        }
+                        crate::components::icons::UsersRoundIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                         "Maintainers"
                     }
                     ContributorsOverview { repo: repo.clone() }
@@ -593,21 +566,7 @@ fn ErrorState(message: String) -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-destructive",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    line { x1: "12", y1: "8", x2: "12", y2: "12" }
-                    line { x1: "12", y1: "16", x2: "12.01", y2: "16" }
-                }
+                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "Failed to load insights" }
             p { class: "text-muted-foreground text-sm mb-4", "{message}" }

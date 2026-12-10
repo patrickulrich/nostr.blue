@@ -64,6 +64,7 @@ fn RowHeader(props: RowHeaderProps) -> Element {
                     class: "text-sm text-primary hover:underline flex items-center gap-1",
                     "Show all"
                     svg {
+                        "aria-hidden": "true",
                         xmlns: "http://www.w3.org/2000/svg",
                         class: "w-4 h-4",
                         fill: "none",
@@ -365,13 +366,7 @@ fn ListeningCard(props: ListeningCardProps) -> Element {
                         class: "w-8 h-8 shrink-0 rounded-full bg-primary text-primary-foreground flex items-center justify-center hover:bg-primary/90 transition",
                         title: "Play this track",
                         onclick: handle_play,
-                        svg {
-                            xmlns: "http://www.w3.org/2000/svg",
-                            class: "w-4 h-4 ml-0.5",
-                            fill: "currentColor",
-                            view_box: "0 0 24 24",
-                            path { d: "M8 5v14l11-7z" }
-                        }
+                        crate::components::icons::PlayTriangleAltIcon { class: "w-4 h-4 ml-0.5".to_string() }
                     }
                 }
                 span { class: "text-sm font-medium truncate", "{props.entry.content}" }

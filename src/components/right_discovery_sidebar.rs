@@ -395,6 +395,7 @@ fn TrendSparkline(data: Vec<u32>) -> Element {
 
     rsx! {
         svg {
+            "aria-hidden": "true",
             class: "h-7 w-12 text-primary/70",
             width: "50",
             height: "28",
