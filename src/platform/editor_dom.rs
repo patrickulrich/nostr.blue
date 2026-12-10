@@ -81,6 +81,17 @@ pub async fn read_caret(textarea_id: &str, text: &str, fallback: usize) -> usize
     }
 }
 
+/// Place the caret at `position` (a UTF-8 byte index into `content`) without
+/// changing the textarea's value, and focus it.
+#[cfg(feature = "web")]
+pub fn place_caret_sync(textarea_id: &str, content: &str, position: usize) {
+    if let Some(textarea) = textarea_element(textarea_id) {
+        let utf16_pos = utf8_to_utf16_index(content, position) as u32;
+        let _ = textarea.set_selection_range(utf16_pos, utf16_pos);
+        let _ = textarea.focus();
+    }
+}
+
 /// Atomically write `value` and place the caret at `caret_utf8` (UTF-8 byte index
 /// into `value`), refocusing the textarea.
 #[cfg(feature = "web")]

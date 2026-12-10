@@ -27,12 +27,7 @@ use std::rc::Rc;
 
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
-#[cfg(feature = "web")]
-use wasm_bindgen::JsCast;
 
-#[cfg(feature = "web")]
-const INTERACTIVE_ELEMENT_SELECTOR: &str =
-    "a, button, input, textarea, select, summary, [role='button'], [role='link'], [contenteditable='true'], video, audio, iframe, [data-interactive]";
 
 /// Modal/action state for a note card. Module-scoped so the extracted
 /// `NoteActionBar` leaf can share the signal type with the card body.
@@ -434,13 +429,11 @@ pub fn NoteCard(
             onclick: move |_evt: MouseEvent| {
                 #[cfg(feature = "web")]
                 {
-                    if let Some(target) = _evt.data.as_web_event().target() {
-                        if let Some(element) = target.dyn_ref::<web_sys::Element>() {
-                            if element.closest(INTERACTIVE_ELEMENT_SELECTOR).ok().flatten().is_some()
-                            {
-                                return;
-                            }
-                        }
+                    if crate::platform::dom::target_matches(
+                        _evt.data.as_web_event().as_ref(),
+                        crate::platform::dom::INTERACTIVE_ELEMENT_SELECTOR,
+                    ) {
+                        return;
                     }
                 }
                 if !is_hidden {

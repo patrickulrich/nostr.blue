@@ -167,27 +167,8 @@ async fn eval_blurhash(hash: &str, width: u32, height: u32) -> Option<String> {
         .and_then(|v| v.as_str().map(|s| s.to_string()))
 }
 
-fn capture_frame_js(element_id: &str) -> String {
-    // The id is interpolated into a script: encode it as a JS string literal.
-    let element_id = crate::platform::editor_dom::js_string_literal(element_id);
-    format!(
-        r#"
-        return (function() {{
-            var v = document.getElementById({element_id});
-            if (!v || !v.videoWidth) return null;
-            try {{
-                var c = document.createElement('canvas');
-                c.width = v.videoWidth; c.height = v.videoHeight;
-                c.getContext('2d').drawImage(v, 0, 0);
-                return c.toDataURL('image/jpeg', 0.7);
-            }} catch(e) {{ return null; }}
-        }})()
-        "#
-    )
-}
-
 async fn eval_capture_frame(element_id: &str) -> Option<String> {
-    let js = capture_frame_js(element_id);
+    let js = crate::platform::dom::video_poster_frame_script(element_id);
     document::eval(&js)
         .await
         .ok()

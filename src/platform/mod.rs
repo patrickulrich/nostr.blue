@@ -12,6 +12,7 @@ compile_error!("Cannot enable both 'desktop' and 'mobile' features");
 compile_error!("Must enable exactly one of 'web', 'desktop', or 'mobile' feature");
 
 pub mod clipboard;
+pub mod dom;
 pub mod download;
 pub mod logging;
 pub mod perf;

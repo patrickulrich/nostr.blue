@@ -552,10 +552,7 @@ fn InlineVideoPlayer(
         let vid = vid_for_capture.clone();
         spawn(async move {
             crate::platform::timer::sleep_ms(1500).await;
-            let js = format!(
-                r#"return (function() {{ var v = document.getElementById({vid}); if (!v || !v.videoWidth) return null; try {{ var c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight; c.getContext('2d').drawImage(v, 0, 0); return c.toDataURL('image/jpeg', 0.7); }} catch(e) {{ return null; }} }})()"#,
-                vid = crate::platform::editor_dom::js_string_literal(&vid)
-            );
+            let js = crate::platform::dom::video_poster_frame_script(&vid);
             if let Some(data_url) = document::eval(&js)
                 .await
                 .ok()

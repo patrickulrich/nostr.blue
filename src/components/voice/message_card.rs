@@ -21,8 +21,11 @@ use nostr_sdk::prelude::{Event as NostrEvent, EventId, Filter, Kind};
 use wasm_bindgen::JsCast;
 
 #[cfg(feature = "web")]
-const INTERACTIVE_ELEMENT_SELECTOR: &str =
-    "a, button, input, textarea, select, summary, audio, [role=\"button\"], [tabindex], [contenteditable=\"true\"]";
+/// What a click inside the card belongs to. The card itself is a button
+/// (`role="button"`, focusable), so its own root is marked and left out:
+/// without that, every click matched the root and none ever opened the note.
+#[cfg(feature = "web")]
+const INTERACTIVE_ELEMENT_SELECTOR: &str = "a, button, input, textarea, select, summary, audio, [role='button']:not([data-card-root]), [role='link'], [tabindex]:not([data-card-root]), [contenteditable='true']";
 #[component]
 pub fn VoiceMessageCard(
     event: NostrEvent,
@@ -331,17 +334,11 @@ pub fn VoiceMessageCard(
         move |_evt: Event<MouseData>| {
             #[cfg(feature = "web")]
             {
-                if let Some(target) = _evt.data.as_web_event().target() {
-                    if let Some(element) = target.dyn_ref::<web_sys::Element>() {
-                        if element
-                            .closest(INTERACTIVE_ELEMENT_SELECTOR)
-                            .ok()
-                            .flatten()
-                            .is_some()
-                        {
-                            return;
-                        }
-                    }
+                if crate::platform::dom::target_matches(
+                    _evt.data.as_web_event().as_ref(),
+                    INTERACTIVE_ELEMENT_SELECTOR,
+                ) {
+                    return;
                 }
             }
             nav.push(Route::AddressViewer {
@@ -412,6 +409,7 @@ pub fn VoiceMessageCard(
             class: "{card_class}",
             role: "button",
             tabindex: "0",
+            "data-card-root": "true",
             onclick: handle_click,
             onkeydown: {
                 let voice_id = event_id_str.clone();
@@ -427,17 +425,11 @@ pub fn VoiceMessageCard(
                     }
                     #[cfg(feature = "web")]
                     {
-                        if let Some(target) = evt.data.as_web_event().target() {
-                            if let Some(element) = target.dyn_ref::<web_sys::Element>() {
-                                if element
-                                    .closest(INTERACTIVE_ELEMENT_SELECTOR)
-                                    .ok()
-                                    .flatten()
-                                    .is_some()
-                                {
-                                    return;
-                                }
-                            }
+                        if crate::platform::dom::target_matches(
+                            evt.data.as_web_event().as_ref(),
+                            INTERACTIVE_ELEMENT_SELECTOR,
+                        ) {
+                            return;
                         }
                     }
                     evt.prevent_default();

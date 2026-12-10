@@ -24,9 +24,6 @@ use std::rc::Rc;
 use wasm_bindgen::JsCast;
 
 const MAX_DEPTH: usize = 8;
-#[cfg(feature = "web")]
-const INTERACTIVE_ELEMENT_SELECTOR: &str =
-    "a, button, input, textarea, select, summary, [role='button'], [role='link'], [contenteditable='true'], video, audio, iframe, [data-interactive], [data-interactive-media]";
 
 #[component]
 pub fn ThreadedComment(
@@ -424,12 +421,11 @@ pub fn ThreadedComment(
                     move |_evt: MouseEvent| {
                         #[cfg(feature = "web")]
                         {
-                            if let Some(target) = _evt.data.as_web_event().target() {
-                                if let Some(element) = target.dyn_ref::<web_sys::Element>() {
-                                    if element.closest(INTERACTIVE_ELEMENT_SELECTOR).ok().flatten().is_some() {
-                                        return;
-                                    }
-                                }
+                            if crate::platform::dom::target_matches(
+                                _evt.data.as_web_event().as_ref(),
+                                crate::platform::dom::INTERACTIVE_ELEMENT_SELECTOR,
+                            ) {
+                                return;
                             }
                         }
                         navigator.push(Route::AddressViewer {

@@ -355,26 +355,9 @@ pub fn CashuSendModal(on_close: EventHandler<()>) -> Element {
                                         class: "flex-1 px-3 py-2 bg-white dark:bg-gray-900 border border-green-300 dark:border-green-700 rounded font-mono text-xs min-h-[80px]",
                                         readonly: true,
                                         value: token.clone(),
-                                        onclick: move |_| {
+onclick: move |_| {
                                             #[cfg(feature = "web")]
-                                            {
-                                                use wasm_bindgen::JsCast;
-                                                if let Some(window) = web_sys::window() {
-                                                    if let Some(document) = window.document() {
-                                                        if let Some(textarea) = document
-                                                            .query_selector("#send-token")
-                                                            .ok()
-                                                            .flatten()
-                                                        {
-                                                            if let Ok(element) = textarea
-                                                                .dyn_into::<web_sys::HtmlTextAreaElement>()
-                                                            {
-                                                                element.select();
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                            crate::platform::dom::select_text("send-token");
                                         },
                                     }
                                     button {

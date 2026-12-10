@@ -453,26 +453,9 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
                                     class: "flex-1 px-3 py-2 bg-background border border-border rounded font-mono text-xs min-h-[80px]",
                                     readonly: true,
                                     value: q.invoice.clone(),
-                                    onclick: move |_| {
+onclick: move |_| {
                                         #[cfg(feature = "web")]
-                                        {
-                                            use wasm_bindgen::JsCast;
-                                            if let Some(window) = web_sys::window() {
-                                                if let Some(document) = window.document() {
-                                                    if let Some(textarea) = document
-                                                        .query_selector("#lightning-invoice")
-                                                        .ok()
-                                                        .flatten()
-                                                    {
-                                                        if let Ok(element) = textarea
-                                                            .dyn_into::<web_sys::HtmlTextAreaElement>()
-                                                        {
-                                                            element.select();
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        crate::platform::dom::select_text("lightning-invoice");
                                     },
                                 }
                                 button {

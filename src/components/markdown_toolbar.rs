@@ -592,18 +592,7 @@ pub fn apply_markdown_format(
 /// Set cursor position in a textarea element (WASM only)
 #[cfg(feature = "web")]
 pub fn set_textarea_cursor(textarea_id: &str, position: usize, content: &str) {
-    use wasm_bindgen::JsCast;
-    if let Some(window) = web_sys::window() {
-        if let Some(document) = window.document() {
-            if let Some(element) = document.get_element_by_id(textarea_id) {
-                if let Ok(textarea) = element.dyn_into::<web_sys::HtmlTextAreaElement>() {
-                    let utf16_pos = utf8_to_utf16_index(content, position) as u32;
-                    let _ = textarea.set_selection_range(utf16_pos, utf16_pos);
-                    let _ = textarea.focus();
-                }
-            }
-        }
-    }
+    crate::platform::editor_dom::place_caret_sync(textarea_id, content, position);
 }
 #[cfg(not(feature = "web"))]
 #[allow(dead_code)]
@@ -630,21 +619,6 @@ pub fn get_textarea_cursor(textarea_id: &str, content: &str) -> Option<(usize, u
 #[cfg(not(feature = "web"))]
 pub fn get_textarea_cursor(_textarea_id: &str, _content: &str) -> Option<(usize, usize)> {
     None
-}
-/// Convert UTF-8 byte index (from Rust string) to UTF-16 code unit index (for DOM)
-#[cfg(feature = "web")]
-fn utf8_to_utf16_index(text: &str, utf8_index: usize) -> usize {
-    let utf8_index = utf8_index.min(text.len());
-    let mut utf16_count = 0;
-    let mut utf8_byte_index = 0;
-    for ch in text.chars() {
-        if utf8_byte_index >= utf8_index {
-            break;
-        }
-        utf16_count += ch.len_utf16();
-        utf8_byte_index += ch.len_utf8();
-    }
-    utf16_count
 }
 #[cfg(test)]
 mod tests {

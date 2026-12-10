@@ -206,9 +206,8 @@ pub fn BoardSlideover(board: Pinboard, show: Signal<bool>, on_close: EventHandle
             onmounted: move |evt| {
                 #[cfg(feature = "web")]
                 {
-                    let element = evt.data();
-                    if let Some(html_element) = element.downcast::<web_sys::HtmlElement>() {
-                        let _ = html_element.focus();
+                    if let Some(element) = evt.data().downcast::<web_sys::Element>() {
+                        crate::platform::dom::focus_element(element);
                     }
                 }
                 #[cfg(not(feature = "web"))]

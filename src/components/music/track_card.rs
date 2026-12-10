@@ -5,28 +5,27 @@ use crate::stores::music_player::{self, MusicPlayerStateStoreExt, MusicTrack};
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
-#[cfg(feature = "web")]
-use wasm_bindgen::JsCast;
 
+/// What a key press inside the card belongs to. The card itself is a
+/// button (`role="button"`, focusable), so its own root is marked and left
+/// out: without that, Enter on the focused card read as a key press on a
+/// control and never played the track.
 #[cfg(feature = "web")]
 const INTERACTIVE_ELEMENT_SELECTOR: &str =
-    "a,button,input,textarea,select,[role='button'],[role='link']";
+    "a, button, input, textarea, select, [role='button']:not([data-card-root]), [role='link']";
 
 fn is_event_from_interactive_element(_evt: &KeyboardEvent) -> bool {
     #[cfg(feature = "web")]
     {
-        if let Some(target) = _evt.data.as_web_event().target() {
-            if let Some(element) = target.dyn_ref::<web_sys::Element>() {
-                return element
-                    .closest(INTERACTIVE_ELEMENT_SELECTOR)
-                    .ok()
-                    .flatten()
-                    .is_some();
-            }
-        }
+        crate::platform::dom::target_matches(
+            _evt.data.as_web_event().as_ref(),
+            INTERACTIVE_ELEMENT_SELECTOR,
+        )
     }
-
-    false
+    #[cfg(not(feature = "web"))]
+    {
+        false
+    }
 }
 #[derive(Props, Clone, PartialEq)]
 pub struct TrackCardProps {
@@ -74,6 +73,7 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
             class: "flex items-center gap-3 p-3 hover:bg-muted/50 rounded-lg transition group cursor-pointer",
             role: "button",
             tabindex: "0",
+            "data-card-root": "true",
             onclick: move |_| play_track_on_click(),
             onkeydown: move |evt| {
                 if is_event_from_interactive_element(&evt) {

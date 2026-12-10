@@ -16,8 +16,6 @@ use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
-#[cfg(feature = "web")]
-use wasm_bindgen::JsCast;
 use nostr::nips::nip19::Nip19Event;
 use nostr::nips::nip88::{Nip88Tag, Poll, PollResponse, PollType};
 use nostr::prelude::{
@@ -27,9 +25,6 @@ use nostr::prelude::{
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-#[cfg(feature = "web")]
-const INTERACTIVE_ELEMENT_SELECTOR: &str =
-    "a, button, input, textarea, select, summary, [role='button'], [role='link'], [contenteditable='true'], video, audio, iframe, [data-interactive]";
 
 #[component]
 pub fn PollCard(
@@ -275,12 +270,11 @@ pub fn PollCard(
             onclick: move |_evt: MouseEvent| {
                 #[cfg(feature = "web")]
                 {
-                    if let Some(target) = _evt.data.as_web_event().target() {
-                        if let Some(element) = target.dyn_ref::<web_sys::Element>() {
-                            if element.closest(INTERACTIVE_ELEMENT_SELECTOR).ok().flatten().is_some() {
-                                return;
-                            }
-                        }
+                    if crate::platform::dom::target_matches(
+                        _evt.data.as_web_event().as_ref(),
+                        crate::platform::dom::INTERACTIVE_ELEMENT_SELECTOR,
+                    ) {
+                        return;
                     }
                 }
                 nav.push(Route::AddressViewer {

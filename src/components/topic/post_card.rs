@@ -13,8 +13,6 @@ use std::collections::HashSet;
 use std::rc::Rc;
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
-#[cfg(feature = "web")]
-use wasm_bindgen::JsCast;
 
 #[cfg(feature = "web")]
 const INTERACTIVE_ELEMENT_SELECTOR: &str =
@@ -241,12 +239,11 @@ pub fn TopicPostCard(
                         if !activate { return; }
                         #[cfg(feature = "web")]
                         {
-                            if let Some(target) = evt.data.as_web_event().target() {
-                                if let Some(element) = target.dyn_ref::<web_sys::Element>() {
-                                    if element.closest(INTERACTIVE_ELEMENT_SELECTOR).ok().flatten().is_some() {
-                                        return;
-                                    }
-                                }
+                            if crate::platform::dom::target_matches(
+                                evt.data.as_web_event().as_ref(),
+                                INTERACTIVE_ELEMENT_SELECTOR,
+                            ) {
+                                return;
                             }
                         }
                         evt.prevent_default();
@@ -258,12 +255,11 @@ pub fn TopicPostCard(
                     onclick: move |_evt| {
                         #[cfg(feature = "web")]
                         {
-                            if let Some(target) = _evt.data.as_web_event().target() {
-                                if let Some(element) = target.dyn_ref::<web_sys::Element>() {
-                                    if element.closest(INTERACTIVE_ELEMENT_SELECTOR).ok().flatten().is_some() {
-                                        return;
-                                    }
-                                }
+                            if crate::platform::dom::target_matches(
+                                _evt.data.as_web_event().as_ref(),
+                                INTERACTIVE_ELEMENT_SELECTOR,
+                            ) {
+                                return;
                             }
                         }
                         navigator().push(Route::TopicPostDetail {
