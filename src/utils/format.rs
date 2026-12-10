@@ -297,6 +297,16 @@ pub fn generate_unique_id() -> String {
     }
 }
 
+/// `text` as HTML text, or as a double-quoted attribute value: `&`, `<`,
+/// `>`, `"` and `'` become their entities.
+pub fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 #[cfg(test)]
 mod tests {
 

@@ -742,32 +742,57 @@ fn rebuild_meeting_space_tags_inner(
     tags
 }
 
-/// Append optional fields (streaming, summary, image, recording, hashtags,
-/// relays) from `ms` to `tags`. Shared by `rebuild_meeting_space_tags_inner`
-/// and any future callers.
-fn append_optional_meeting_space_tags(tags: &mut Vec<Tag>, ms: &MeetingSpace) {
-    if let Some(ref url) = ms.endpoint_url {
-        tags.push(Tag::custom("streaming", [url.as_str()]));
+/// The optional tags of a kind-30312 room event.
+struct OptionalMeetingTags<'a> {
+    streaming: Option<&'a str>,
+    summary: Option<&'a str>,
+    image: Option<&'a str>,
+    recording: Option<&'a str>,
+    starts: Option<u64>,
+    hashtags: &'a [String],
+    relays: &'a [String],
+}
+
+/// Append them to `tags`, in a fixed order: `streaming`, `summary`,
+/// `image`, `recording`, `starts`, the `t` hashtags, `relays`.
+fn push_optional_meeting_tags(tags: &mut Vec<Tag>, optional: &OptionalMeetingTags) {
+    if let Some(url) = optional.streaming {
+        tags.push(Tag::custom("streaming", [url]));
     }
-    if let Some(ref s) = ms.summary {
-        tags.push(Tag::custom("summary", [s.as_str()]));
+    if let Some(s) = optional.summary {
+        tags.push(Tag::custom("summary", [s]));
     }
-    if let Some(ref url) = ms.image {
-        tags.push(Tag::custom("image", [url.as_str()]));
+    if let Some(url) = optional.image {
+        tags.push(Tag::custom("image", [url]));
     }
-    if let Some(ref url) = ms.recording {
-        tags.push(Tag::custom("recording", [url.as_str()]));
+    if let Some(url) = optional.recording {
+        tags.push(Tag::custom("recording", [url]));
     }
-    if let Some(ts) = ms.starts {
+    if let Some(ts) = optional.starts {
         tags.push(Tag::custom("starts", [ts.to_string()]));
     }
-    for hashtag in &ms.hashtags {
+    for hashtag in optional.hashtags {
         tags.push(Tag::custom("t", [hashtag.as_str()]));
     }
-    if !ms.relays.is_empty() {
-        let relay_strs: Vec<String> = ms.relays.iter().map(|r| r.as_str().to_string()).collect();
-        tags.push(Tag::custom("relays", relay_strs));
+    if !optional.relays.is_empty() {
+        tags.push(Tag::custom("relays", optional.relays.iter().map(String::as_str)));
     }
+}
+
+/// The optional tags of an existing room.
+fn append_optional_meeting_space_tags(tags: &mut Vec<Tag>, ms: &MeetingSpace) {
+    push_optional_meeting_tags(
+        tags,
+        &OptionalMeetingTags {
+            streaming: ms.endpoint_url.as_deref(),
+            summary: ms.summary.as_deref(),
+            image: ms.image.as_deref(),
+            recording: ms.recording.as_deref(),
+            starts: ms.starts,
+            hashtags: &ms.hashtags,
+            relays: &ms.relays,
+        },
+    );
 }
 /// Add optional tags to a meeting space event
 pub fn add_meeting_space_optional_tags(
@@ -779,29 +804,18 @@ pub fn add_meeting_space_optional_tags(
     recording: Option<&str>,
     relays: &[String],
 ) {
-    if let Some(url) = streaming_url {
-        tags.push(Tag::custom("streaming", [url]));
-    }
-    if let Some(s) = summary {
-        tags.push(Tag::custom("summary", [s]));
-    }
-    if let Some(url) = image {
-        tags.push(Tag::custom("image", [url]));
-    }
-    if let Some(ts) = starts {
-        tags.push(Tag::custom("starts",
-            [ts.to_string()],
-        ));
-    }
-    if let Some(url) = recording {
-        tags.push(Tag::custom("recording", [url]));
-    }
-    if !relays.is_empty() {
-        let relay_strs: Vec<String> = relays.iter().map(|r| r.as_str().to_string()).collect();
-        tags.push(Tag::custom("relays",
-            relay_strs,
-        ));
-    }
+    push_optional_meeting_tags(
+        tags,
+        &OptionalMeetingTags {
+            streaming: streaming_url,
+            summary,
+            image,
+            recording,
+            starts,
+            hashtags: &[],
+            relays,
+        },
+    );
 }
 /// Build tags for a Kind 10312 Room Presence event
 #[allow(dead_code)]

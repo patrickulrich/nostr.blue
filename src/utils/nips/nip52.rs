@@ -649,44 +649,18 @@ fn parse_iso_duration_days(s: &str) -> Option<u32> {
 }
 /// Calculate days since Unix epoch (simple implementation)
 fn days_since_epoch(year: i32, month: u32, day: u32) -> Option<i64> {
-    if year < 1970 {
+    if year < 1970 || !(1..=12).contains(&month) {
         return None;
     }
-    if !(1..=12).contains(&month) {
+    let max_day = crate::utils::date_helpers::days_in_month(year, month as i32);
+    if day == 0 || day > max_day as u32 {
         return None;
     }
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return None,
-    };
-    if day == 0 || day > max_day {
-        return None;
-    }
-    let mut days: i64 = 0;
-    for y in 1970..year {
-        days += if is_leap_year(y) { 366 } else { 365 };
-    }
-    for y in year..1970 {
-        days -= if is_leap_year(y) { 366 } else { 365 };
-    }
-    let days_in_months = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    for m in 1..month {
-        let mut d = days_in_months[(m - 1) as usize];
-        if m == 2 && is_leap_year(year) {
-            d = 29;
-        }
-        days += d as i64;
-    }
-    days += (day - 1) as i64;
-    Some(days)
+    Some(i64::from(crate::utils::date_helpers::unix_days_from_civil(
+        year,
+        month as i32,
+        day as i32,
+    )))
 }
 fn is_leap_year(year: i32) -> bool {
     crate::utils::date_helpers::is_leap_year(year)

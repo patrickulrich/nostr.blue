@@ -54,11 +54,19 @@ pub fn share_url_for_event(event: &Event) -> String {
 }
 
 pub fn content_label_for_event(event: &Event) -> &'static str {
-    content_label_for_kind(event.kind.as_u16())
+    let kind = event.kind.as_u16();
+    // A recipe is a kind-30023 article with a cooking tag: the kind alone says "Article".
+    if kind == 30023 && crate::utils::recipes::recipe::is_recipe_event(event) {
+        return "Recipe";
+    }
+    content_label_for_kind(kind)
 }
 
 pub fn content_label_for_kind(kind: u16) -> &'static str {
     match kind {
+        1 => "Note",
+        6 => "Repost",
+        7 => "Reaction",
         30..=33 => "Citation",
         20 => "Photo",
         21 | 22 | 34235 | 34236 => "Video",
@@ -79,7 +87,8 @@ pub fn content_label_for_kind(kind: u16) -> &'static str {
         30002 => "Relay List",
         30003 => "Bookmark Set",
         30004 => "Curation Set",
-        30040 => "Publication",
+        30040 | 30041 => "Publication",
+        30067 => "Pinboard",
         54 => "Podcast Episode",
         30054 => "Podcast Episode",
         10154 => "Podcast",
@@ -93,6 +102,7 @@ pub fn content_label_for_kind(kind: u16) -> &'static str {
         31237 => "Radio Station",
         31922 | 31923 => "Event",
         34139 => "Playlist",
+        31337 | 32267 => "Music",
         34550 => "Community",
         // NIP-B0 (name matches the SDK's kind table).
         39701 => "Web Bookmark",

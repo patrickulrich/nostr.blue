@@ -81,6 +81,7 @@ pub mod sdk_compat;
 pub use data_state::DataState;
 pub use error::log_fetch_error;
 pub use format::{
+    html_escape,
     format_bytes, format_relative_time_or, format_sats_compact, safe_slice, truncate_pubkey,
 };
 #[cfg(feature = "cashu")]

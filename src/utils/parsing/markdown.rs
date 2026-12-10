@@ -3,14 +3,7 @@ use once_cell::sync::Lazy;
 use pulldown_cmark::{html, Options, Parser};
 use regex::Regex;
 
-static NOSTR_URI_PATTERN: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)nostr:(npub1|nprofile1|note1|nevent1|naddr1)[a-zA-Z0-9]+")
-        .expect("Failed to compile nostr URI regex")
-});
-static BARE_BECH32_PATTERN: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\b(npub1|nprofile1|note1|nevent1|naddr1)[a-zA-Z0-9]+")
-        .expect("Failed to compile bare bech32 regex")
-});
+use crate::utils::parsing::nostr_entities::{BARE_BECH32_PATTERN, NOSTR_URI_PATTERN};
 /// Bare http(s) URLs in text nodes, to turn into links at the event level.
 static BARE_URL: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r#"https?://[^\s<>"']+"#).expect("bare url regex")
@@ -195,41 +188,6 @@ pub fn sanitize_html(html: &str) -> String {
         .clean(html)
         .to_string()
 }
-/// Extract plain text from markdown (for previews)
-#[allow(dead_code)]
-pub fn markdown_to_text(markdown: &str) -> String {
-    use pulldown_cmark::{Event, Tag};
-    let parser = Parser::new(markdown);
-    let mut text = String::new();
-    for event in parser {
-        match event {
-            Event::Text(t) | Event::Code(t) => {
-                text.push_str(&t);
-            }
-            Event::SoftBreak | Event::HardBreak
-                if !text.is_empty() && !text.ends_with(' ') =>
-            {
-                text.push(' ');
-            }
-            Event::Start(Tag::Paragraph)
-                if !text.is_empty() && !text.ends_with(' ') =>
-            {
-                text.push(' ');
-            }
-            _ => {}
-        }
-    }
-    text.trim().to_string()
-}
-/// Wrap rendered HTML in a styled container
-/// Returns HTML with prose styling classes
-#[allow(dead_code)]
-pub fn wrap_with_prose_styles(html: &str) -> String {
-    format!(
-        r#"<div class="prose prose-neutral dark:prose-invert max-w-none">{}</div>"#,
-        html,
-    )
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,12 +205,6 @@ mod tests {
         let safe = sanitize_html(dangerous);
         assert!(!safe.contains("<script"));
         assert!(safe.contains("<p>"));
-    }
-    #[test]
-    fn test_markdown_to_text() {
-        let md = "# Title\n\nThis is **bold** text with [a link](https://example.com).";
-        let text = markdown_to_text(md);
-        assert_eq!(text, "Title This is bold text with a link.");
     }
     #[test]
     fn test_render_links() {

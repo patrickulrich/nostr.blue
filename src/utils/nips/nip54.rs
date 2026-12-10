@@ -333,13 +333,7 @@ pub fn wiki_backlinks_filter(identifier: &str, limit: usize) -> Filter {
         .limit(limit)
 }
 /// Simple HTML escaping for display text
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
+use crate::utils::html_escape;
 /// Get tag value with a specific marker (e.g., ["a", "...", "relay", "fork"])
 fn get_tag_with_marker(event: &Event, tag_name: &str, marker: &str) -> Option<String> {
     event

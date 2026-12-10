@@ -288,12 +288,7 @@ impl BookReference {
     }
 }
 /// Escape HTML special characters
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+use crate::utils::html_escape;
 /// Extract BookReference from event tags
 pub fn extract_book_reference_from_tags(tags: &[Tag]) -> Option<BookReference> {
     let mut title: Option<String> = None;

@@ -101,7 +101,7 @@ fn format_vevent(event: &CalendarEvent) -> String {
         vevent.push_str(&format!("CATEGORIES:{}\r\n", event.hashtags.join(",")));
     }
     if let Some(geohash) = &event.geohash {
-        if let Some((lat, lon)) = decode_geohash_approx(geohash) {
+        if let Some((lat, lon)) = decode_geohash(geohash) {
             vevent.push_str(&format!("GEO:{};{}\r\n", lat, lon));
         }
     }
@@ -159,40 +159,10 @@ fn escape_ics_param_unquoted(text: &str) -> String {
         .replace(';', "\\;")
         .replace(':', "\\:")
 }
-/// Decode geohash to approximate lat/lon (simple implementation)
-fn decode_geohash_approx(geohash: &str) -> Option<(f64, f64)> {
-    if geohash.is_empty() {
-        return None;
-    }
-    const BASE32: &str = "0123456789bcdefghjkmnpqrstuvwxyz";
-    let mut lat_min = -90.0;
-    let mut lat_max = 90.0;
-    let mut lon_min = -180.0;
-    let mut lon_max = 180.0;
-    let mut is_lon = true;
-    for c in geohash.chars() {
-        let idx = BASE32.find(c.to_ascii_lowercase())? as u8;
-        for bit in (0..5).rev() {
-            let val = (idx >> bit) & 1;
-            if is_lon {
-                let mid = (lon_min + lon_max) / 2.0;
-                if val == 1 {
-                    lon_min = mid;
-                } else {
-                    lon_max = mid;
-                }
-            } else {
-                let mid = (lat_min + lat_max) / 2.0;
-                if val == 1 {
-                    lat_min = mid;
-                } else {
-                    lat_max = mid;
-                }
-            }
-            is_lon = !is_lon;
-        }
-    }
-    Some(((lat_min + lat_max) / 2.0, (lon_min + lon_max) / 2.0))
+/// The centre of a geohash's cell: its latitude and longitude.
+fn decode_geohash(geohash: &str) -> Option<(f64, f64)> {
+    let decoded = geohash::decode(&geohash.to_lowercase()).ok()?;
+    Some((decoded.0.y, decoded.0.x))
 }
 /// Parsed VEVENT from ICS file
 #[derive(Clone, Debug, Default)]
@@ -351,55 +321,31 @@ fn parse_ics_datetime(value: &str, params: &str) -> Option<IcsDateTime> {
             ));
         }
     } else if value.ends_with('Z') {
-        if let Some(ts) = parse_ics_utc_datetime(value) {
+        if let Some(ts) = parse_ics_wall_clock(value) {
             return Some(IcsDateTime::DateTime(ts));
         }
     } else if let Some(tz) = tzid {
-        if let Some(ts) = parse_ics_local_datetime(value) {
+        if let Some(ts) = parse_ics_wall_clock(value) {
             return Some(IcsDateTime::DateTimeWithTz {
                 timestamp: ts,
                 timezone: tz,
             });
         }
-    } else if let Some(ts) = parse_ics_local_datetime(value) {
+    } else if let Some(ts) = parse_ics_wall_clock(value) {
         return Some(IcsDateTime::DateTime(ts));
     }
     None
 }
-/// Parse UTC datetime: YYYYMMDDTHHmmssZ
+/// Parse `YYYYMMDDTHHmmss`, with or without a trailing `Z`, as a Unix
+/// timestamp: the wall clock read as UTC.
 #[cfg(feature = "web")]
-fn parse_ics_utc_datetime(value: &str) -> Option<u64> {
+fn parse_ics_wall_clock(value: &str) -> Option<u64> {
     if value.len() < 15 {
         return None;
     }
-    use chrono::NaiveDateTime;
-    // Strip trailing 'Z' if present for parsing
-    let clean = value.trim_end_matches('Z');
-    if clean.len() < 15 {
-        return None;
-    }
-    let ndt = NaiveDateTime::parse_from_str(clean, "%Y%m%dT%H%M%S").ok()?;
-    let ts = ndt.and_utc().timestamp();
-    if ts < 0 {
-        return None;
-    }
-    Some(ts as u64)
-}
-/// Parse local datetime: YYYYMMDDTHHmmss
-#[cfg(feature = "web")]
-fn parse_ics_local_datetime(value: &str) -> Option<u64> {
-    if value.len() < 15 {
-        return None;
-    }
-    use chrono::NaiveDateTime;
-    let clean = value.trim_end_matches('Z');
-    let ndt = NaiveDateTime::parse_from_str(clean, "%Y%m%dT%H%M%S").ok()?;
-    // Treat as UTC when no timezone info is available
-    let ts = ndt.and_utc().timestamp();
-    if ts < 0 {
-        return None;
-    }
-    Some(ts as u64)
+    let wall_clock = value.trim_end_matches('Z');
+    let naive = chrono::NaiveDateTime::parse_from_str(wall_clock, "%Y%m%dT%H%M%S").ok()?;
+    u64::try_from(naive.and_utc().timestamp()).ok()
 }
 /// Unescape ICS text
 #[cfg(feature = "web")]
@@ -483,7 +429,7 @@ mod tests {
     }
     #[test]
     fn test_decode_geohash() {
-        let result = decode_geohash_approx("u4pruydqqvj");
+        let result = decode_geohash("u4pruydqqvj");
         assert!(result.is_some());
         let (lat, lon) = result.unwrap();
         assert!((lat - 57.65).abs() < 0.1);

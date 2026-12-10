@@ -50,7 +50,7 @@ pub async fn fetch_address_preview(naddr: &str) -> Result<PinPreviewMetadata, St
         .limit(1);
     let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await?;
     let event = events.first().ok_or("Event not found on relays")?;
-    Ok(extract_addressable_metadata(event, coord.kind.as_u16()))
+    Ok(extract_addressable_metadata(event))
 }
 /// Parse an event ID from various formats (note1, nevent1, hex)
 fn parse_event_id(input: &str) -> Result<EventId, String> {
@@ -72,7 +72,7 @@ fn parse_event_id(input: &str) -> Result<EventId, String> {
 fn extract_event_metadata(event: &Event) -> PinPreviewMetadata {
     let kind = event.kind.as_u16();
     if (30000..40000).contains(&kind) {
-        return extract_addressable_metadata(event, kind);
+        return extract_addressable_metadata(event);
     }
     let image =
         extract_imeta_image(event).or_else(|| extract_first_image_from_content(&event.content));
@@ -97,15 +97,7 @@ fn extract_event_metadata(event: &Event) -> PinPreviewMetadata {
     } else {
         Some(event.content.clone())
     };
-    let source_type = match kind {
-        1 => "Note",
-        6 => "Repost",
-        7 => "Reaction",
-        20 => "Picture",
-        21 | 22 => "Video",
-        _ => "Event",
-    }
-    .to_string();
+    let source_type = crate::utils::route_for_kind::content_label_for_event(event).to_string();
     PinPreviewMetadata {
         title,
         description,
@@ -114,7 +106,7 @@ fn extract_event_metadata(event: &Event) -> PinPreviewMetadata {
     }
 }
 /// Extract metadata from addressable events (Kind 30000+)
-fn extract_addressable_metadata(event: &Event, kind: u16) -> PinPreviewMetadata {
+fn extract_addressable_metadata(event: &Event) -> PinPreviewMetadata {
     let title = extract_tag_value(&event.tags, "title");
     let image = extract_tag_value(&event.tags, "image")
         .or_else(|| extract_imeta_image(event))
@@ -132,35 +124,7 @@ fn extract_addressable_metadata(event: &Event, kind: u16) -> PinPreviewMetadata 
             None
         }
     });
-    let source_type = match kind {
-        30023 => {
-            let is_recipe = event.tags.iter().any(|t| {
-                let slice = t.as_slice();
-                slice.first().map(|s| s.as_str()) == Some("t")
-                    && slice
-                        .get(1)
-                        .map(|s| s.to_lowercase().contains("nostrcooking"))
-                        .unwrap_or(false)
-            });
-            if is_recipe {
-                "Recipe"
-            } else {
-                "Article"
-            }
-        }
-        30078 => "Recipe",
-        30067 => "Pinboard",
-        34550 => "Community",
-        30617 => "Repository",
-        31922 | 31923 => "Event",
-        30311 => "Live Stream",
-        30009 => "Badge",
-        31337 | 32267 => "Music",
-        30818 => "Wiki",
-        30040 | 30041 => "Publication",
-        _ => "Event",
-    }
-    .to_string();
+    let source_type = crate::utils::route_for_kind::content_label_for_event(event).to_string();
     PinPreviewMetadata {
         title,
         description,

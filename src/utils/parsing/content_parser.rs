@@ -9,9 +9,7 @@ const YOUTUBE_VIDEO_ID_LENGTH: usize = 11;
 static URL_PATTERN: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"https?://[^\s]+").expect("Failed to compile URL regex"));
 /// Clean trailing punctuation from URLs that may have been captured by regex
-fn clean_url_trailing_punctuation(url: &str) -> &str {
-    url.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"', '>'])
-}
+use crate::utils::parsing::nostr_entities::clean_url_trailing_punctuation;
 /// Extract every URL token from note content, applying the same
 /// trailing-punctuation cleaning as [`parse_content`].
 ///
@@ -28,14 +26,7 @@ pub fn extract_content_urls(content: &str) -> Vec<String> {
         .map(|mat| clean_url_trailing_punctuation(mat.as_str()).to_string())
         .collect()
 }
-static NOSTR_URI_PATTERN: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)nostr:(npub1|nprofile1|note1|nevent1|naddr1)[a-zA-Z0-9]+")
-        .expect("Failed to compile nostr URI regex")
-});
-static BARE_BECH32_PATTERN: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\b(npub1|nprofile1|note1|nevent1|naddr1)[a-zA-Z0-9]+")
-        .expect("Failed to compile bare bech32 regex")
-});
+use crate::utils::parsing::nostr_entities::{BARE_BECH32_PATTERN, NOSTR_URI_PATTERN};
 static HASHTAG_PATTERN: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"#(\w+)").expect("Failed to compile hashtag regex"));
 #[cfg(feature = "cashu")]

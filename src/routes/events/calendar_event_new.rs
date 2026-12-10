@@ -1178,14 +1178,11 @@ fn parse_datetime_to_timestamp(date: &str, time: &str) -> u64 {
         Some(m) if (0..=59).contains(&m) => m,
         _ => return 0,
     };
-    // Accurate days since Unix epoch using Hinnant's civil calendar algorithm
-    let (y, m) = if month <= 2 {
-        (year - 1, month + 9)
-    } else {
-        (year, month - 3)
-    };
-    let era_days = 365 * y + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1;
-    let days = era_days - 719468; // days_from_civil(1970, 1, 1) = 719468
+    let days = i64::from(crate::utils::date_helpers::unix_days_from_civil(
+        year as i32,
+        month as i32,
+        day as i32,
+    ));
     let total_secs = days * 86400 + hours * 3600 + minutes * 60;
     if total_secs < 0 {
         0u64

@@ -551,13 +551,7 @@ pub fn render_citations_with_data(
         .to_string()
 }
 /// Escape HTML special characters
-fn html_escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
+use crate::utils::html_escape;
 /// Generate footnotes HTML section (basic version).
 ///
 /// Renders footnote-style citations at the bottom of sections.

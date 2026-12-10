@@ -674,13 +674,7 @@ fn format_popup_time(event: &UnifiedEvent) -> String {
     }
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
+use crate::utils::html_escape;
 
 #[component]
 pub fn EventMapSkeleton() -> Element {
