@@ -6,6 +6,7 @@
 //! Withdraw: fetch the mint's fee menu, pick an option, melt through the
 //! standard melt flow.
 
+use crate::hooks::use_selected_mint;
 use crate::stores::cashu::{self, onchain};
 use dioxus::prelude::*;
 use crate::components::modal::DialogTitle;
@@ -24,7 +25,7 @@ pub fn CashuOnchainModal(on_close: EventHandler<()>) -> Element {
     let open = use_signal(|| true);
     let mints = cashu::get_mints();
     let mut tab = use_signal(|| OnchainTab::Deposit);
-    let mut selected_mint = use_signal(|| mints.first().cloned().unwrap_or_default());
+    let mut selected_mint = use_selected_mint();
     let mut busy = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
 

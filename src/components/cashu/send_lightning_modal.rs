@@ -1,3 +1,4 @@
+use crate::hooks::use_selected_mint;
 use crate::stores::cashu::{
     calculate_mpp_split, create_melt_quote, create_mpp_melt_quotes, execute_mpp_melt,
     get_balances_per_mint, get_mints, melt_tokens, mint_supports_mpp, preview_melt_fees,
@@ -25,7 +26,7 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>) -> Element {
     let open = use_signal(|| true);
     let mut invoice = use_signal(String::new);
     let mints = get_mints();
-    let mut selected_mint = use_signal(|| mints.first().cloned().unwrap_or_default());
+    let mut selected_mint = use_selected_mint();
     let mut is_creating_quote = use_signal(|| false);
     let mut is_paying = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
@@ -86,21 +87,6 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>) -> Element {
                 mpp_mint_balances.set(mpp_balances);
             }
         });
-    });
-    use_effect(move || {
-        let current_mints = get_mints();
-        let current_selection = selected_mint.read().clone();
-        if current_selection.is_empty() {
-            if let Some(first_mint) = current_mints.first() {
-                selected_mint.set(first_mint.clone());
-            }
-        } else if !current_mints.contains(&current_selection) {
-            if let Some(first_mint) = current_mints.first() {
-                selected_mint.set(first_mint.clone());
-            } else {
-                selected_mint.set(String::new());
-            }
-        }
     });
     let selected_mint_balance = use_memo(move || {
         let mint = selected_mint.read().clone();

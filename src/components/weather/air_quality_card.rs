@@ -1,3 +1,4 @@
+use crate::components::weather::WeatherMetricCard;
 use dioxus::prelude::*;
 use crate::services::weather::types::HourlyForecast;
 use crate::services::weather::units::*;
@@ -22,12 +23,9 @@ pub fn AirQualityCard(hourly: Vec<HourlyForecast>) -> Element {
     let level = AqiLevel::from_aqi(aqi);
 
     rsx! {
-        div { class: "bg-card border border-border rounded-2xl p-3 aspect-square flex flex-col overflow-hidden relative",
-            div { class: "flex items-center justify-center gap-1.5 text-sm font-medium text-foreground",
-                crate::components::icons::WindIcon { class: "w-4 h-4".to_string() }
-                span { class: "truncate", "Air quality" }
-            }
-            div { class: "flex-1 flex flex-col items-center justify-center min-h-0",
+        WeatherMetricCard {
+            title: "Air quality",
+            icon: rsx! { crate::components::icons::WindIcon { class: "w-4 h-4".to_string() } },
                 div { class: "text-5xl font-bold text-foreground", "{aqi:.0}" }
                 div { class: "w-full max-w-[100px] mt-3",
                     AqiGradientBar {
@@ -37,7 +35,6 @@ pub fn AirQualityCard(hourly: Vec<HourlyForecast>) -> Element {
                     }
                 }
                 div { class: "text-sm text-muted-foreground mt-2", "{level.label()}" }
-            }
         }
     }
 }

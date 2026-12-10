@@ -1,3 +1,5 @@
+pub mod status_pill;
+pub use status_pill::{PillEnds, PillLook, PillTone, StatusPill};
 pub mod action_menu;
 pub use action_menu::{ActionMenuPanel, ActionMenuTrigger};
 pub mod ai_settings_panel;

@@ -1,3 +1,4 @@
+use crate::hooks::use_selected_mint;
 use crate::stores::cashu;
 use crate::stores::cashu::ws as cashu_ws;
 use crate::utils::shorten_url;
@@ -141,7 +142,7 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
     let open = use_signal(|| true);
     let mut amount = use_signal(String::new);
     let mints = cashu::get_mints();
-    let mut selected_mint = use_signal(|| mints.first().cloned().unwrap_or_default());
+    let mut selected_mint = use_selected_mint();
     let mut is_generating = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
     let mut quote_info = use_signal(|| Option::<cashu::MintQuoteInfo>::None);
@@ -149,21 +150,6 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
     let mut success_message = use_signal(|| Option::<String>::None);
     let mut mint_status = use_signal(|| Option::<String>::None);
     let mut copy_error = use_signal(|| Option::<String>::None);
-    use_effect(move || {
-        let current_mints = cashu::get_mints();
-        let current_selection = selected_mint.read().clone();
-        if current_selection.is_empty() {
-            if let Some(first_mint) = current_mints.first() {
-                selected_mint.set(first_mint.clone());
-            }
-        } else if !current_mints.contains(&current_selection) {
-            if let Some(first_mint) = current_mints.first() {
-                selected_mint.set(first_mint.clone());
-            } else {
-                selected_mint.set(String::new());
-            }
-        }
-    });
     use_effect(move || {
         if let Some(q) = quote_info.read().as_ref() {
             if !*is_polling.read() && success_message.read().is_none() {
