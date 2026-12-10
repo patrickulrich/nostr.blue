@@ -167,7 +167,6 @@ pub fn truncate_with_word_break(text: &str, max_chars: usize) -> String {
 }
 /// Shortens a URL for display by stripping protocol and truncating
 /// Uses UTF-8 safe character-based slicing to avoid panic on multi-byte chars
-#[cfg(feature = "cashu")]
 pub fn shorten_url(url: &str, max_len: usize) -> String {
     let url = url
         .trim_start_matches("https://")
@@ -209,16 +208,10 @@ pub fn format_relative_time(timestamp: u64) -> Option<String> {
     if timestamp > now.saturating_add(86400) {
         return None;
     }
-    let diff = now.saturating_sub(timestamp);
-    Some(match diff {
-        0..=59 => "just now".to_string(),
-        60..=3599 => format!("{}m ago", diff / 60),
-        3600..=86399 => format!("{}h ago", diff / 3600),
-        86400..=604799 => format!("{}d ago", diff / 86400),
-        604800..=2591999 => format!("{}w ago", diff / 604800),
-        2592000..=31535999 => format!("{}mo ago", diff / 2592000),
-        _ => format!("{}y ago", diff / 31536000),
-    })
+    Some(crate::utils::time::elapsed_phrase(
+        now.saturating_sub(timestamp),
+        true,
+    ))
 }
 /// Format a Unix timestamp as relative time, with a fallback for invalid timestamps
 ///

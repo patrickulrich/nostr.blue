@@ -3,13 +3,10 @@
 //! Functions for creating, publishing, and fetching Nostr events for the Cashu wallet.
 //! Handles token events (kind 7375), history events (kind 7376), quote events (kind 7374),
 //! and deletion events (kind 5).
-#![allow(dead_code)]
 use super::proofs::rebuild_proof_event_map;
-#[allow(deprecated)]
-use super::signals::PENDING_NOSTR_EVENTS;
 use super::signals::{SHARED_LOCALSTORE, SYNC_STATE, WALLET_TOKENS};
 use super::types::{
-    PendingEventType, PendingNostrEvent, ProofData, ProofState, SyncState, TokenData,
+    ProofData, ProofState, SyncState, TokenData,
     TokenEventData, WalletTokensStoreStoreExt,
 };
 use super::utils::normalize_mint_url;
@@ -17,76 +14,46 @@ use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use nostr::nips::nip60::{SpendingHistory, TransactionDirection};
 use nostr::prelude::{EventId, Filter, Kind, PublicKey, Timestamp};
-#[deprecated(note = "Use publish_queue::enqueue instead. This uses the old Cashu-specific queue.")]
-pub async fn queue_nostr_event(
-    event_json: String,
-    event_type: PendingEventType,
-) -> Result<String, String> {
-    let event: nostr::event::Event = serde_json::from_str(&event_json)
-        .map_err(|e| format!("Failed to deserialize event: {}", e))?;
-    let mut metadata = std::collections::HashMap::new();
-    metadata.insert("event_type".to_string(), format!("{:?}", event_type));
-    Ok(crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        metadata,
-    ).await)
-}
-#[deprecated(note = "Use publish_queue::processor::deque instead. This uses the old Cashu-specific queue.")]
-pub async fn remove_pending_event(event_id: &str) -> Result<(), String> {
-    #[allow(deprecated)]
-    PENDING_NOSTR_EVENTS.write().retain(|e| e.id != event_id);
-    if let Some(ref localstore) = *SHARED_LOCALSTORE.read() {
-        if let Err(e) = localstore.remove_pending_event(event_id).await {
-            log::warn!("Failed to remove pending event from IndexedDB: {}", e);
-        }
-    }
-    log::debug!("Removed pending event from queue: {}", event_id);
-    Ok(())
-}
-pub async fn queue_signed_event_for_retry(
-    event: nostr::event::Event,
-    _event_type: PendingEventType,
-    pending_token_id: Option<String>,
-    mint_url: Option<String>,
-) {
-    let mut metadata = std::collections::HashMap::new();
-    if let Some(tid) = pending_token_id {
-        metadata.insert("pending_token_id".to_string(), tid);
-    }
-    if let Some(mu) = mint_url {
-        metadata.insert("mint_url".to_string(), mu);
-    }
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        metadata,
-    ).await;
-}
-
-pub async fn queue_signed_event_for_retry_result(
-    event: nostr::event::Event,
-    _event_type: PendingEventType,
+/// Sign `builder` with the reader's signer and queue it for the publish
+/// queue, tagged with the pending token it belongs to and its mint — what
+/// the queue's retry reads back. A builder that cannot be signed is not
+/// queued, and the error says why.
+pub async fn enqueue_cashu_event(
+    builder: nostr::event::EventBuilder,
     pending_token_id: Option<String>,
     mint_url: Option<String>,
 ) -> Result<(), String> {
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
+    enqueue_signed_cashu_event(event, pending_token_id, mint_url).await;
+    Ok(())
+}
+
+/// Queue an event that is signed already, the way [`enqueue_cashu_event`]
+/// does; its id comes back.
+pub async fn enqueue_signed_cashu_event(
+    event: nostr::event::Event,
+    pending_token_id: Option<String>,
+    mint_url: Option<String>,
+) -> String {
+    let event_id = event.id.to_hex();
     let mut metadata = std::collections::HashMap::new();
-    if let Some(tid) = pending_token_id {
-        metadata.insert("pending_token_id".to_string(), tid);
+    if let Some(pending_token_id) = pending_token_id {
+        metadata.insert("pending_token_id".to_string(), pending_token_id);
     }
-    if let Some(mu) = mint_url {
-        metadata.insert("mint_url".to_string(), mu);
+    if let Some(mint_url) = mint_url {
+        metadata.insert("mint_url".to_string(), mint_url);
     }
     crate::stores::publish_queue::enqueue(
         event,
         crate::stores::publish_queue::types::QueueEventType::Cashu,
         None,
         metadata,
-    ).await;
-    Ok(())
+    )
+    .await;
+    log::debug!("Queued cashu event: {}", event_id);
+    event_id
 }
+
 pub async fn sign_event_builder(
     builder: nostr::event::EventBuilder,
 ) -> Result<nostr::event::Event, String> {
@@ -98,92 +65,6 @@ pub async fn sign_event_builder_with_signer(
     signer: crate::stores::signer::SignerType,
 ) -> Result<nostr::event::Event, String> {
     crate::stores::publish_queue::signing::sign_event_builder_with_signer(builder, signer).await
-}
-
-pub async fn publish_signed_event(
-    _client: &nostr_sdk::client::Client,
-    event: &nostr::event::Event,
-) -> Result<(), String> {
-    crate::stores::publish_queue::enqueue(
-        event.clone(),
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
-    Ok(())
-}
-pub async fn queue_token_event_for_retry_with_history(
-    builder: nostr::event::EventBuilder,
-    pending_token_id: String,
-    mint_url: String,
-    _history_amount: u64,
-    _history_type: String,
-) -> Result<(), String> {
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
-    let mut metadata = std::collections::HashMap::new();
-    metadata.insert("pending_token_id".to_string(), pending_token_id);
-    metadata.insert("mint_url".to_string(), mint_url);
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        metadata,
-    ).await;
-    Ok(())
-}
-
-pub async fn queue_event_for_retry(
-    builder: nostr::event::EventBuilder,
-    _event_type: PendingEventType,
-    pending_token_id: Option<String>,
-    mint_url: Option<String>,
-) -> Result<(), String> {
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
-    let mut metadata = std::collections::HashMap::new();
-    if let Some(tid) = pending_token_id {
-        metadata.insert("pending_token_id".to_string(), tid);
-    }
-    if let Some(mu) = mint_url {
-        metadata.insert("mint_url".to_string(), mu);
-    }
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        metadata,
-    ).await;
-    Ok(())
-}
-pub async fn queue_token_event_for_retry(
-    builder: nostr::event::EventBuilder,
-    pending_token_id: String,
-    mint_url: String,
-) {
-    let event = match crate::stores::publish_queue::signing::sign_event_builder(builder).await {
-        Ok(e) => e,
-        Err(e) => {
-            log::error!("Cannot queue token event: {}", e);
-            return;
-        }
-    };
-    let mut metadata = std::collections::HashMap::new();
-    metadata.insert("pending_token_id".to_string(), pending_token_id.clone());
-    metadata.insert("mint_url".to_string(), mint_url);
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        metadata,
-    ).await;
-    log::info!(
-        "Queued token event for retry, pending_id={}",
-        pending_token_id
-    );
-}
-#[deprecated(note = "Use publish_queue::get_pending_count instead")]
-pub fn get_pending_event_count() -> usize {
-    #[allow(deprecated)]
-    PENDING_NOSTR_EVENTS.read().len()
 }
 pub async fn publish_quote_event(
     quote_id: &str,
@@ -213,24 +94,6 @@ pub async fn publish_quote_event(
     ).await;
     log::info!("Queued quote event for quote {}: {}", quote_id, event_id);
     Ok(event_id)
-}
-pub async fn delete_quote_event(event_id: &str) -> Result<(), String> {
-    let mut tags = vec![nostr::event::Tag::event(
-        nostr::event::EventId::from_hex(event_id).map_err(|e| format!("Invalid event ID: {}", e))?,
-    )];
-    tags.push(nostr::event::Tag::custom("k",
-        ["7374"],
-    ));
-    let deletion_builder = nostr::event::EventBuilder::new(Kind::from(5), "Quote expired").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(deletion_builder).await?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
-    log::info!("Queued deletion for quote event: {}", event_id);
-    Ok(())
 }
 /// Fetch token events (kind 7375) with incremental sync support
 ///
@@ -596,14 +459,6 @@ pub async fn create_history_event_full(
     ).await;
     Ok(())
 }
-async fn publish_pending_event(_event: &PendingNostrEvent) -> Result<String, String> {
-    Err("Deprecated: universal publish queue handles publishing".to_string())
-}
-
-pub async fn process_pending_events() -> Result<usize, String> {
-    log::debug!("process_pending_events is a no-op; universal publish queue handles this");
-    Ok(0)
-}
 /// Update a token's event_id after successful background publish
 ///
 /// Called when a pending TokenEvent is successfully published to Nostr.
@@ -631,126 +486,6 @@ pub(crate) fn update_token_event_id(pending_id: &str, real_event_id: &str) {
         return;
     }
     rebuild_proof_event_map();
-}
-/// Reconcile tokens with pending event IDs
-///
-/// Finds tokens in WALLET_TOKENS that have `pending_*` event IDs and attempts
-/// to publish them to Nostr. This handles cases where background retry failed
-/// permanently but proofs are valid in CDK.
-///
-/// CDK Pattern: Similar to CDK's `check_all_pending_proofs()` which reconciles
-/// pending proof states. We apply the same pattern for NIP-60 event IDs.
-///
-/// Called periodically by the background processor.
-pub async fn reconcile_pending_event_ids() -> Result<usize, String> {
-    use super::types::ExtendedCashuProof;
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let pending_tokens: Vec<TokenData> = {
-        let store = WALLET_TOKENS.read();
-        let data = store.data();
-        let tokens = data.read();
-        tokens
-            .iter()
-            .filter(|t| t.event_id.starts_with("pending_"))
-            .cloned()
-            .collect()
-    };
-    if pending_tokens.is_empty() {
-        return Ok(0);
-    }
-    log::info!(
-        "Found {} tokens with pending event IDs to reconcile",
-        pending_tokens.len()
-    );
-    let mut reconciled = 0;
-    for token in pending_tokens {
-        let old_event_id = token.event_id.clone();
-        let proof_secrets: std::collections::HashSet<&str> =
-            token.proofs.iter().map(|p| p.secret.as_str()).collect();
-        let existing_real_event = {
-            let store = WALLET_TOKENS.read();
-            let data = store.data();
-            let tokens = data.read();
-            tokens
-                .iter()
-                .filter(|t| !t.event_id.starts_with("pending_"))
-                .find(|t| {
-                    let t_secrets: std::collections::HashSet<&str> =
-                        t.proofs.iter().map(|p| p.secret.as_str()).collect();
-                    !proof_secrets.is_empty() && proof_secrets == t_secrets
-                })
-                .map(|t| t.event_id.clone())
-        };
-        if let Some(real_event_id) = existing_real_event {
-            log::info!(
-                "Found existing real event {} for pending token {}",
-                real_event_id,
-                old_event_id
-            );
-            update_token_event_id(&old_event_id, &real_event_id);
-            reconciled += 1;
-            continue;
-        }
-        let extended_proofs: Vec<ExtendedCashuProof> = token
-            .proofs
-            .iter()
-            .map(|p| ExtendedCashuProof::from(p.clone()))
-            .collect();
-        let token_event_data = super::types::ExtendedTokenEvent {
-            mint: token.mint.clone(),
-            unit: token.unit.clone(),
-            proofs: extended_proofs,
-            del: vec![],
-        };
-        let json_content = match serde_json::to_string(&token_event_data) {
-            Ok(j) => j,
-            Err(e) => {
-                log::warn!("Failed to serialize token {}: {}", old_event_id, e);
-                continue;
-            }
-        };
-        let encrypted = match signer.nip44_encrypt(&pubkey, &json_content).await {
-            Ok(e) => e,
-            Err(e) => {
-                log::warn!("Failed to encrypt token {}: {}", old_event_id, e);
-                continue;
-            }
-        };
-        let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
-        match crate::stores::publish_queue::signing::sign_event_builder(builder).await {
-            Ok(signed_event) => {
-                let real_event_id = signed_event.id.to_hex();
-                crate::stores::publish_queue::enqueue(
-                    signed_event,
-                    crate::stores::publish_queue::types::QueueEventType::Cashu,
-                    None,
-                    std::collections::HashMap::new(),
-                ).await;
-                log::info!(
-                    "Reconciled pending token: {} -> {} (queued for publish)",
-                    old_event_id,
-                    real_event_id
-                );
-                update_token_event_id(&old_event_id, &real_event_id);
-                reconciled += 1;
-            }
-            Err(e) => {
-                log::warn!(
-                    "Failed to sign reconciliation event for {}: {}",
-                    old_event_id,
-                    e
-                );
-            }
-        }
-    }
-    if reconciled > 0 {
-        log::info!("Reconciled {} pending event IDs", reconciled);
-    }
-    Ok(reconciled)
 }
 /// Publish a token event for orphaned proofs discovered in CDK
 ///
@@ -831,23 +566,4 @@ pub async fn publish_orphaned_proofs_event(
     ).await;
     log::info!("Queued orphaned proofs token event: {}", pending_id);
     Ok(pending_id)
-}
-/// Start background task to process pending events periodically
-///
-/// Uses AtomicBool guard to ensure only one processor runs at a time.
-/// Calling this function multiple times is safe - subsequent calls are no-ops.
-///
-/// Uses adaptive interval: 30s when there are pending events, 60s when idle.
-/// Maintenance tasks (recovery, cleanup) run every 6th idle iteration (~6 min cadence).
-/// Also runs periodic proof recovery and pending secrets cleanup.
-#[cfg(target_arch = "wasm32")]
-pub fn start_pending_events_processor() {
-    crate::stores::publish_queue::start_processor();
-    log::info!("Redirected to universal publish queue processor");
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn start_pending_events_processor() {
-    crate::stores::publish_queue::start_processor();
-    log::info!("Redirected to universal publish queue processor (native)");
 }

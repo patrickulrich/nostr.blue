@@ -20,6 +20,7 @@ use crate::platform::http::http_client;
 /// Error message returned when a payment request is cancelled by the user.
 /// This is NOT an error condition - it indicates a clean shutdown.
 pub const PAYMENT_CANCELLED_MSG: &str = "Payment request cancelled";
+use super::events::enqueue_signed_cashu_event;
 use super::internal::create_ephemeral_wallet;
 use super::mint_mgmt::{get_mint_balance, get_mints};
 use super::proofs::{
@@ -29,14 +30,13 @@ use crate::stores::subscription_manager::{ReqWatcher, SubTarget, WatchEnd};
 use super::signals::{
     try_acquire_mint_lock, PAYMENT_REQUEST_PROGRESS, PENDING_PAYMENT_REQUESTS, WALLET_TOKENS,
 };
-use super::types::PendingEventType;
 use super::types::{
     ExtendedCashuProof, ExtendedTokenEvent, NostrPaymentWaitInfo, PaymentRequestProgress,
     ProofData, TokenData, WalletTokensStoreStoreExt,
 };
 use super::utils::{mint_matches, normalize_mint_url};
 use crate::stores::signer::SignerType;
-use crate::stores::{auth_store, nostr_client};
+use crate::stores::auth_store;
 use crate::utils::format::safe_slice;
 use crate::utils::shorten_url;
 
@@ -51,41 +51,6 @@ async fn sign_cashu_event_builder(
     let unsigned = builder.finalize_unsigned(pubkey);
     blue_signer.sign_event(unsigned).await
 }
-
-async fn send_tagged_event_with_retry(
-    _client: &nostr_sdk::client::Client,
-    event: nostr::event::Event,
-    event_type: PendingEventType,
-    pending_token_id: Option<String>,
-    mint_url: Option<String>,
-) -> Result<String, String> {
-    let event_label = match &event_type {
-        PendingEventType::TokenEvent => "token",
-        PendingEventType::DeletionEvent => "deletion",
-        PendingEventType::HistoryEvent => "history",
-        PendingEventType::QuoteEvent => "quote",
-        PendingEventType::WalletSnapshot => "wallet snapshot",
-        PendingEventType::NutzapEvent => "nutzap",
-    };
-
-    let event_id = event.id.to_hex();
-    let mut metadata = std::collections::HashMap::new();
-    if let Some(tid) = pending_token_id {
-        metadata.insert("pending_token_id".to_string(), tid);
-    }
-    if let Some(mu) = mint_url {
-        metadata.insert("mint_url".to_string(), mu);
-    }
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        metadata,
-    ).await;
-    log::debug!("Queued {} event: {}", event_label, event_id);
-    Ok(event_id)
-}
-
 /// Create a payment request (NUT-18)
 ///
 /// Returns the request string (creqA...) and optionally NostrPaymentWaitInfo
@@ -435,11 +400,6 @@ pub async fn pay_payment_request(
     let nostr_signer = signer.as_nostr_signer();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
     let mut new_event_id: Option<String> = None;
     if !keep_proofs.is_empty() {
         let proof_data: Vec<ProofData> = keep_proofs.iter().map(cdk_proof_to_proof_data).collect();
@@ -463,14 +423,7 @@ pub async fn pay_payment_request(
         let event = sign_cashu_event_builder(&signer, builder).await?;
         let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
         new_event_id = Some(
-            send_tagged_event_with_retry(
-                &client,
-                event,
-                PendingEventType::TokenEvent,
-                Some(pending_id),
-                Some(mint_url.clone()),
-            )
-            .await?,
+            enqueue_signed_cashu_event(event, Some(pending_id), Some(mint_url.clone())).await,
         );
     } else if !event_ids_to_delete.is_empty() {
         use nostr::nips::nip09::EventDeletionRequest;
@@ -485,8 +438,7 @@ pub async fn pay_payment_request(
             let builder = deletion_request.into_event_builder();
             sign_cashu_event_builder(&signer, builder).await?
         };
-        send_tagged_event_with_retry(&client, event, PendingEventType::DeletionEvent, None, None)
-            .await?;
+        enqueue_signed_cashu_event(event, None, None).await;
     }
     {
         let store = WALLET_TOKENS.read();
@@ -660,11 +612,6 @@ async fn receive_payment_proofs(mint_url: &str, proofs: Vec<ProofData>) -> Resul
     let nostr_signer = signer.as_nostr_signer();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
     let proof_data: Vec<ProofData> = final_proofs.iter().map(cdk_proof_to_proof_data).collect();
     let extended_proofs: Vec<ExtendedCashuProof> = proof_data
         .iter()
@@ -685,14 +632,8 @@ async fn receive_payment_proofs(mint_url: &str, proofs: Vec<ProofData>) -> Resul
     let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
     let event = sign_cashu_event_builder(&signer, builder).await?;
     let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-    let new_event_id = send_tagged_event_with_retry(
-        &client,
-        event,
-        PendingEventType::TokenEvent,
-        Some(pending_id),
-        Some(mint_url.to_string()),
-    )
-    .await?;
+    let new_event_id =
+        enqueue_signed_cashu_event(event, Some(pending_id), Some(mint_url.to_string())).await;
     {
         let store = WALLET_TOKENS.read();
         let mut data = store.data();

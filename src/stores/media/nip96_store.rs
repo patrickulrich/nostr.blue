@@ -149,10 +149,10 @@ pub async fn upload_to_nip96(
     let payload_hash = nostr::nips::nip98::Sha256Hash::from_byte_array(file_hash.into());
     // Hex form of the same hash, to check the server's NIP-94 tags against.
     let local_sha256: String = file_hash.iter().map(|b| format!("{b:02x}")).collect();
-    let auth_result = match nip98_utils::create_auth_header_with_payload(
+    let auth_result = match nip98_utils::create_auth_header(
         NOSTR_BUILD_API_URL,
         nip98::HttpMethod::POST,
-        payload_hash,
+        Some(payload_hash),
     )
     .await
     {

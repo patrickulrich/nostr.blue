@@ -109,7 +109,7 @@ pub use enriched_history::{
     KeysetInfo, SwapDetails, SwapReason, TransactionType as HistoryTransactionType,
 };
 #[allow(unused_imports)]
-pub use events::queue_event_for_retry;
+pub use events::enqueue_cashu_event;
 #[allow(unused_imports)]
 pub use fees::{
     calculate_proof_fee, compare_mint_fees, estimate_htlc_fee, estimate_multisig_fee,

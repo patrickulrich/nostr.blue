@@ -28,6 +28,7 @@ pub mod ai_chat;
 pub mod ai_tools;
 pub mod bible_api;
 pub mod geocoding;
+pub mod http_json;
 pub mod git_hosting;
 #[cfg(any(feature = "desktop", feature = "mobile_platform"))]
 #[allow(dead_code)]

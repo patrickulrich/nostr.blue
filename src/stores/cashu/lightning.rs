@@ -2,7 +2,7 @@
 //!
 //! Functions for mint/melt operations (lightning topup and withdrawal).
 use super::events::{
-    publish_quote_event, queue_event_for_retry, sign_event_builder, sign_event_builder_with_signer,
+    enqueue_cashu_event, publish_quote_event, sign_event_builder, sign_event_builder_with_signer,
 };
 use super::internal::{
     cleanup_spent_proofs_internal, create_ephemeral_wallet, is_token_spent_error_string,
@@ -17,7 +17,6 @@ use super::signals::{
     remove_in_flight_melt_request, try_acquire_mint_lock, MELT_PROGRESS, PENDING_MELT_QUOTES,
     PENDING_MINT_QUOTES, WALLET_TOKENS,
 };
-use super::types::PendingEventType;
 use super::types::{
     ExtendedCashuProof, ExtendedTokenEvent, InFlightMeltRequest, MeltProgress, MeltQuoteInfo,
     MeltQuoteState, MintQuoteInfo, MintQuoteState, PendingMeltQuotesStoreStoreExt,
@@ -867,9 +866,8 @@ async fn publish_melt_events(
                 );
             } else {
                 log::warn!("Client not initialized, queuing deletion event for retry");
-                queue_event_for_retry(
+                enqueue_cashu_event(
                     deletion_builder,
-                    PendingEventType::DeletionEvent,
                     None,
                     None,
                 )

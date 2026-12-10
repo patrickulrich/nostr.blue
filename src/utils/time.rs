@@ -21,34 +21,83 @@ pub fn format_commit_date(date_str: &str) -> String {
     }
     date_str.to_string()
 }
-/// Format a Unix timestamp as relative time (e.g., "2h ago", "3d ago")
+/// The unit a span of seconds reads best in: under a minute is [`Self::Now`];
+/// then minutes, hours, days to a week, weeks to a month, months to a year,
+/// and years.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpanUnit {
+    Now,
+    Minutes(u64),
+    Hours(u64),
+    Days(u64),
+    Weeks(u64),
+    Months(u64),
+    Years(u64),
+}
+
+impl SpanUnit {
+    /// How many of the unit; none for [`Self::Now`].
+    pub fn count(self) -> Option<u64> {
+        match self {
+            Self::Now => None,
+            Self::Minutes(count)
+            | Self::Hours(count)
+            | Self::Days(count)
+            | Self::Weeks(count)
+            | Self::Months(count)
+            | Self::Years(count) => Some(count),
+        }
+    }
+
+    /// The unit as the apps write it after the number: "m", "h", "d", "w",
+    /// "mo", "y".
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Now => "",
+            Self::Minutes(_) => "m",
+            Self::Hours(_) => "h",
+            Self::Days(_) => "d",
+            Self::Weeks(_) => "w",
+            Self::Months(_) => "mo",
+            Self::Years(_) => "y",
+        }
+    }
+}
+
+/// The unit a past span of `seconds` reads in.
+pub fn span_unit(seconds: u64) -> SpanUnit {
+    match seconds {
+        0..=59 => SpanUnit::Now,
+        60..=3599 => SpanUnit::Minutes(seconds / 60),
+        3600..=86399 => SpanUnit::Hours(seconds / 3600),
+        86400..=604799 => SpanUnit::Days(seconds / 86400),
+        604800..=2591999 => SpanUnit::Weeks(seconds / 604800),
+        2592000..=31535999 => SpanUnit::Months(seconds / 2592000),
+        _ => SpanUnit::Years(seconds / 31536000),
+    }
+}
+
+/// How long ago a span of `seconds` was: "just now", or the count with its
+/// unit — "5m", "3d", "2w" — and " ago" after it when `include_ago`.
+pub fn elapsed_phrase(seconds: u64, include_ago: bool) -> String {
+    match span_unit(seconds) {
+        SpanUnit::Now => "just now".to_string(),
+        unit => format!(
+            "{}{}{}",
+            unit.count().unwrap_or(0),
+            unit.suffix(),
+            if include_ago { " ago" } else { "" }
+        ),
+    }
+}
+
+/// How long ago a Unix timestamp was, in the short words with "ago":
+/// "just now", "5m ago", "2h ago", "3d ago", "2w ago", "3mo ago", "2y ago".
 ///
-/// This version takes a raw `u64` timestamp and is cross-platform,
-/// using `crate::platform::timestamp::now_secs()` for current time.
-///
-/// # Examples
-/// - Recent: "just now"
-/// - Minutes: "5m ago"
-/// - Hours: "2h ago"
-/// - Days: "3d ago"
-/// - Weeks: "2w ago"
-/// - Months: "3mo ago"
+/// Read on the app's clock ([`crate::platform::timestamp::now_secs`]).
 pub fn format_time_ago(timestamp: u64) -> String {
     let now = crate::platform::timestamp::now_secs();
-    let diff = now.saturating_sub(timestamp);
-    if diff < 60 {
-        "just now".to_string()
-    } else if diff < 3600 {
-        format!("{}m ago", diff / 60)
-    } else if diff < 86400 {
-        format!("{}h ago", diff / 3600)
-    } else if diff < 604800 {
-        format!("{}d ago", diff / 86400)
-    } else if diff < 2592000 {
-        format!("{}w ago", diff / 604800)
-    } else {
-        format!("{}mo ago", diff / 2592000)
-    }
+    elapsed_phrase(now.saturating_sub(timestamp), true)
 }
 /// Convert a duration in seconds (f64) to milliseconds (u32) with overflow protection.
 ///
@@ -94,44 +143,21 @@ pub fn format_relative_time_ex(
     include_ago: bool,
     use_long_format: bool,
 ) -> String {
-    let now = Utc::now().timestamp() as u64;
+    let now = crate::platform::timestamp::now_secs();
     let ts = timestamp.as_secs();
     if ts > now {
         let diff = ts - now;
         return format_future_time(diff, use_long_format);
     }
     let diff = now - ts;
-    let ago_suffix = if include_ago { " ago" } else { "" };
-    match diff {
-        0..=59 => "just now".to_string(),
-        60..=3599 => {
-            let minutes = diff / 60;
-            format!("{}m{}", minutes, ago_suffix)
-        }
-        3600..=86399 => {
-            let hours = diff / 3600;
-            format!("{}h{}", hours, ago_suffix)
-        }
-        86400..=2591999 if use_long_format => {
-            let days = diff / 86400;
-            format!("{}d{}", days, ago_suffix)
-        }
-        2592000..=31535999 if use_long_format => {
-            let months = diff / 2592000;
-            format!("{}mo{}", months, ago_suffix)
-        }
-        31536000.. if use_long_format => {
-            let years = diff / 31536000;
-            format!("{}y{}", years, ago_suffix)
-        }
-        86400..=604799 => {
-            let days = diff / 86400;
-            format!("{}d{}", days, ago_suffix)
-        }
-        _ => {
+    match span_unit(diff) {
+        SpanUnit::Now => "just now".to_string(),
+        // Past a week the short form names the day instead of counting.
+        SpanUnit::Weeks(_) | SpanUnit::Months(_) | SpanUnit::Years(_) if !use_long_format => {
             let dt = DateTime::from_timestamp(ts as i64, 0).unwrap_or_else(Utc::now);
             dt.format("%b %d").to_string()
         }
+        _ => elapsed_phrase(diff, include_ago),
     }
 }
 /// Format a future time difference
@@ -221,5 +247,47 @@ pub fn calculate_end_time(preset: &str, custom_time: &str) -> Option<Timestamp> 
             }
         }
         _ => Some(Timestamp::from(now.as_secs() + 86400)),
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    /// The scale: under a minute, minutes, hours, days to a week, weeks to
+    /// a month, months to a year, then years.
+    #[test]
+    fn a_span_reads_in_its_largest_unit() {
+        assert_eq!(span_unit(59), SpanUnit::Now);
+        assert_eq!(span_unit(60), SpanUnit::Minutes(1));
+        assert_eq!(span_unit(3599), SpanUnit::Minutes(59));
+        assert_eq!(span_unit(3600), SpanUnit::Hours(1));
+        assert_eq!(span_unit(86399), SpanUnit::Hours(23));
+        assert_eq!(span_unit(86400), SpanUnit::Days(1));
+        assert_eq!(span_unit(604799), SpanUnit::Days(6));
+        assert_eq!(span_unit(604800), SpanUnit::Weeks(1));
+        assert_eq!(span_unit(2591999), SpanUnit::Weeks(4));
+        assert_eq!(span_unit(2592000), SpanUnit::Months(1));
+        // Just under a year is still its twelfth month, as both formatters always said.
+        assert_eq!(span_unit(31535999), SpanUnit::Months(12));
+        assert_eq!(span_unit(31536000), SpanUnit::Years(1));
+        assert_eq!(span_unit(u64::MAX), SpanUnit::Years(u64::MAX / 31536000));
+    }
+
+    /// " ago" is added when asked for, and never to "just now".
+    #[test]
+    fn the_phrase_carries_its_unit_and_the_ago() {
+        assert_eq!(elapsed_phrase(0, true), "just now");
+        assert_eq!(elapsed_phrase(300, false), "5m");
+        assert_eq!(elapsed_phrase(300, true), "5m ago");
+        assert_eq!(elapsed_phrase(14 * 86400, true), "2w ago");
+        assert_eq!(elapsed_phrase(90 * 86400, false), "3mo");
+        assert_eq!(elapsed_phrase(2 * 31536000, true), "2y ago");
+    }
+
+    /// A timestamp in the future reads as "now", not as a negative span.
+    #[test]
+    fn a_future_timestamp_is_now() {
+        assert_eq!(format_time_ago(crate::platform::timestamp::now_secs() + 3600), "just now");
     }
 }

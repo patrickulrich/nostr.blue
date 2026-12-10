@@ -39,7 +39,7 @@ use super::proofs::{
 use super::signals::InFlightGuard;
 use super::signals::{try_acquire_mint_lock, WALLET_TOKENS};
 use super::types::{
-    ExtendedCashuProof, ExtendedTokenEvent, InFlightSendRequest, PendingEventType, ProofData,
+    ExtendedCashuProof, ExtendedTokenEvent, InFlightSendRequest, ProofData,
     TokenData, WalletTokensStoreStoreExt,
 };
 use crate::platform::timestamp::now_secs;
@@ -648,9 +648,8 @@ async fn publish_deletion_events(
         }
         Err(e) => {
             log::warn!("Failed to sign swap deletion event, queuing unsigned: {}", e);
-            if let Err(queue_err) = super::events::queue_event_for_retry(
+            if let Err(queue_err) = super::events::enqueue_cashu_event(
                 deletion_builder,
-                PendingEventType::DeletionEvent,
                 None,
                 None,
             )

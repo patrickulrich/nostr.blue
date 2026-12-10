@@ -148,9 +148,9 @@ pub fn decode_lud06(lud06: &str) -> Result<String, LnUrlError> {
     let url = String::from_utf8(data).map_err(|e| LnUrlError::InvalidLud06(e.to_string()))?;
     Ok(url)
 }
-/// Fetch LNURL pay information
-pub async fn fetch_lnurl_pay_info(url: &str) -> Result<LnUrlPayResponse, LnUrlError> {
-    validate_url(url)?;
+/// GET `url` — validated by the caller — and parse its JSON: the request
+/// every call here makes of a pay point.
+async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, LnUrlError> {
     let client = http_client()
         .map_err(|e| LnUrlError::FetchError(format!("HTTP client init failed: {}", e)))?;
     let response = client
@@ -159,10 +159,15 @@ pub async fn fetch_lnurl_pay_info(url: &str) -> Result<LnUrlPayResponse, LnUrlEr
         .await
         .map_err(|e| LnUrlError::FetchError(e.to_string()))?;
     let response = ensure_success_response(response).await?;
-    let pay_info: LnUrlPayResponse = response
+    response
         .json()
         .await
-        .map_err(|e| LnUrlError::ParseError(e.to_string()))?;
+        .map_err(|e| LnUrlError::ParseError(e.to_string()))
+}
+
+/// Fetch LNURL pay information, for a zap: the pay point must accept them.
+pub async fn fetch_lnurl_pay_info(url: &str) -> Result<LnUrlPayResponse, LnUrlError> {
+    let pay_info = fetch_lnurl_pay_info_simple(url).await?;
     if !pay_info.allows_nostr {
         return Err(LnUrlError::NostrNotSupported);
     }
@@ -234,6 +239,33 @@ pub fn build_callback_url(
     }
     Ok(url)
 }
+/// Ask the pay point's `callback_url` for `amount_msats`, with `params`
+/// beside the amount, and check that the invoice is for that amount — and,
+/// where there is a zap request, bound to it. The callback is the payee's:
+/// nothing it returns is paid before this check.
+async fn request_invoice(
+    callback_url: &str,
+    amount_msats: u64,
+    params: Vec<(&str, &str)>,
+    zap_request_json: Option<&str>,
+) -> Result<LnUrlInvoiceResponse, LnUrlError> {
+    validate_url(callback_url)?;
+    let amount = amount_msats.to_string();
+    // Values are passed raw: `query_pairs_mut` percent-encodes each pair.
+    let mut all_params: Vec<(&str, &str)> = vec![("amount", amount.as_str())];
+    all_params.extend(params);
+    let url = build_callback_url(callback_url, &all_params)?;
+    let invoice: LnUrlInvoiceResponse = get_json(url.as_str()).await?;
+    check_returned_invoice(
+        &invoice.pr,
+        crate::utils::bolt11::InvoiceExpectation {
+            expected_msats: Some(amount_msats),
+            zap_request_json,
+        },
+    )?;
+    Ok(invoice)
+}
+
 /// Request a zap invoice from LNURL callback
 pub async fn request_zap_invoice(
     callback_url: &str,
@@ -241,38 +273,12 @@ pub async fn request_zap_invoice(
     zap_request_event: &Event,
     lnurl: Option<&str>,
 ) -> Result<LnUrlInvoiceResponse, LnUrlError> {
-    validate_url(callback_url)?;
     let zap_request_json = zap_request_event.as_json();
-    let amount = amount_msats.to_string();
-    // Values are passed raw: `query_pairs_mut` percent-encodes each pair.
-    let mut params: Vec<(&str, &str)> = vec![
-        ("amount", amount.as_str()),
-        ("nostr", zap_request_json.as_str()),
-    ];
+    let mut params: Vec<(&str, &str)> = vec![("nostr", zap_request_json.as_str())];
     if let Some(lnurl_value) = lnurl {
         params.push(("lnurl", lnurl_value));
     }
-    let url = build_callback_url(callback_url, &params)?;
-    let client = http_client()
-        .map_err(|e| LnUrlError::FetchError(format!("HTTP client init failed: {}", e)))?;
-    let response = client
-        .get(url.as_str())
-        .send()
-        .await
-        .map_err(|e| LnUrlError::FetchError(e.to_string()))?;
-    let response = ensure_success_response(response).await?;
-    let invoice: LnUrlInvoiceResponse = response
-        .json()
-        .await
-        .map_err(|e| LnUrlError::ParseError(e.to_string()))?;
-    check_returned_invoice(
-        &invoice.pr,
-        crate::utils::bolt11::InvoiceExpectation {
-            expected_msats: Some(amount_msats),
-            zap_request_json: Some(&zap_request_json),
-        },
-    )?;
-    Ok(invoice)
+    request_invoice(callback_url, amount_msats, params, Some(&zap_request_json)).await
 }
 /// Get LNURL pay info and return callback details for zap
 pub async fn prepare_zap(
@@ -283,32 +289,15 @@ pub async fn prepare_zap(
     if amount_sats == 0 {
         return Err(LnUrlError::InvalidAmount);
     }
-    let amount_msats = amount_sats
-        .checked_mul(1000)
-        .ok_or(LnUrlError::InvalidAmount)?;
     let pay_info = get_lnurl_pay_info(lud16, lud06).await?;
-    if amount_msats < pay_info.min_sendable || amount_msats > pay_info.max_sendable {
-        return Err(LnUrlError::InvalidAmount);
-    }
+    let amount_msats = msats_within_limits(&pay_info, amount_sats)?;
     Ok((pay_info, amount_msats))
 }
 /// Fetch LNURL pay information without requiring Nostr zap support
 /// Used for simple Lightning payments (not zaps)
 pub async fn fetch_lnurl_pay_info_simple(url: &str) -> Result<LnUrlPayResponse, LnUrlError> {
     validate_url(url)?;
-    let client = http_client()
-        .map_err(|e| LnUrlError::FetchError(format!("HTTP client init failed: {}", e)))?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| LnUrlError::FetchError(e.to_string()))?;
-    let response = ensure_success_response(response).await?;
-    let pay_info: LnUrlPayResponse = response
-        .json()
-        .await
-        .map_err(|e| LnUrlError::ParseError(e.to_string()))?;
-    Ok(pay_info)
+    get_json(url).await
 }
 /// Request a simple invoice (non-zap) from LNURL callback
 /// Used for merchant payments where we don't need a zap receipt
@@ -317,34 +306,21 @@ pub async fn request_simple_invoice(
     amount_msats: u64,
     comment: Option<&str>,
 ) -> Result<LnUrlInvoiceResponse, LnUrlError> {
-    validate_url(callback_url)?;
-    let amount = amount_msats.to_string();
-    let mut params: Vec<(&str, &str)> = vec![("amount", amount.as_str())];
-    if let Some(c) = comment {
-        params.push(("comment", c));
-    }
-    let url = build_callback_url(callback_url, &params)?;
-    let client = http_client()
-        .map_err(|e| LnUrlError::FetchError(format!("HTTP client init failed: {}", e)))?;
-    let response = client
-        .get(url.as_str())
-        .send()
-        .await
-        .map_err(|e| LnUrlError::FetchError(e.to_string()))?;
-    let response = ensure_success_response(response).await?;
-    let invoice: LnUrlInvoiceResponse = response
-        .json()
-        .await
-        .map_err(|e| LnUrlError::ParseError(e.to_string()))?;
-    check_returned_invoice(
-        &invoice.pr,
-        crate::utils::bolt11::InvoiceExpectation {
-            expected_msats: Some(amount_msats),
-            zap_request_json: None,
-        },
-    )?;
-    Ok(invoice)
+    let params: Vec<(&str, &str)> = comment.map(|comment| vec![("comment", comment)]).unwrap_or_default();
+    request_invoice(callback_url, amount_msats, params, None).await
 }
+/// `amount_sats` in millisats, where the pay point accepts it: nothing, an
+/// amount that overflows, or one outside its range is [`LnUrlError::InvalidAmount`].
+fn msats_within_limits(pay_info: &LnUrlPayResponse, amount_sats: u64) -> Result<u64, LnUrlError> {
+    let amount_msats = amount_sats
+        .checked_mul(1000)
+        .ok_or(LnUrlError::InvalidAmount)?;
+    if amount_msats == 0 || amount_msats < pay_info.min_sendable || amount_msats > pay_info.max_sendable {
+        return Err(LnUrlError::InvalidAmount);
+    }
+    Ok(amount_msats)
+}
+
 /// Get a Lightning invoice from a lud16 address for a specific amount
 /// Returns the bolt11 invoice string
 pub async fn get_invoice_from_lud16(
@@ -352,17 +328,9 @@ pub async fn get_invoice_from_lud16(
     amount_sats: u64,
     comment: Option<&str>,
 ) -> Result<String, LnUrlError> {
-    if amount_sats == 0 {
-        return Err(LnUrlError::InvalidAmount);
-    }
     let url = lud16_to_url(lud16)?;
     let pay_info = fetch_lnurl_pay_info_simple(&url).await?;
-    let amount_msats = amount_sats
-        .checked_mul(1000)
-        .ok_or(LnUrlError::InvalidAmount)?;
-    if amount_msats < pay_info.min_sendable || amount_msats > pay_info.max_sendable {
-        return Err(LnUrlError::InvalidAmount);
-    }
+    let amount_msats = msats_within_limits(&pay_info, amount_sats)?;
     let invoice_response =
         request_simple_invoice(&pay_info.callback, amount_msats, comment).await?;
     Ok(invoice_response.pr)

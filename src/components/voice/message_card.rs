@@ -332,17 +332,18 @@ pub fn VoiceMessageCard(
         .as_ref()
         .and_then(|m| m.picture.clone())
         .unwrap_or_default();
+    // A voice message is heard in the moment: under a minute counts the
+    // seconds, and past a day the days keep counting rather than turning
+    // into weeks.
     let time_ago = {
-        let now = crate::platform::timestamp::now_secs() as f64;
-        let diff = now - created_at.as_secs() as f64;
-        if diff < 60.0 {
-            format!("{}s", diff as u32)
-        } else if diff < 3600.0 {
-            format!("{}m", (diff / 60.0) as u32)
-        } else if diff < 86400.0 {
-            format!("{}h", (diff / 3600.0) as u32)
-        } else {
-            format!("{}d", (diff / 86400.0) as u32)
+        let diff = crate::platform::timestamp::now_secs().saturating_sub(created_at.as_secs());
+        match crate::utils::time::span_unit(diff) {
+            crate::utils::time::SpanUnit::Now => format!("{}s", diff),
+            unit @ (crate::utils::time::SpanUnit::Minutes(_)
+            | crate::utils::time::SpanUnit::Hours(_)) => {
+                format!("{}{}", unit.count().unwrap_or(0), unit.suffix())
+            }
+            _ => format!("{}d", diff / 86400),
         }
     };
     let nav = use_navigator();

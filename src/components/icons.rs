@@ -1749,7 +1749,6 @@ pub fn RadioIcon(props: IconProps) -> Element {
     }
 }
 /// Wallet icon
-#[cfg(feature = "cashu")]
 #[component]
 pub fn WalletIcon(props: IconProps) -> Element {
     rsx! {
@@ -1770,7 +1769,7 @@ pub fn WalletIcon(props: IconProps) -> Element {
         }
     }
 }
-/// Wallet line icon (always available, unlike the cashu-gated WalletIcon)
+/// Wallet line icon
 #[component]
 pub fn WalletLineIcon(props: IconProps) -> Element {
     rsx! {

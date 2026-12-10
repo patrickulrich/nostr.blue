@@ -1,4 +1,4 @@
-use crate::platform::http::http_client;
+use crate::services::http_json::{self, number_field, pretty_json, string_field, JsonResponse};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -511,116 +511,28 @@ fn array_from_value(value: &Value) -> Vec<&Value> {
     Vec::new()
 }
 
-fn string_field(value: &Value, keys: &[&str]) -> Option<String> {
-    for key in keys {
-        if let Some(found) = value.get(*key) {
-            if let Some(as_str) = found.as_str() {
-                let trimmed = as_str.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn number_field(value: &Value, keys: &[&str]) -> Option<f64> {
-    for key in keys {
-        if let Some(found) = value.get(*key) {
-            if let Some(number) = found.as_f64() {
-                return Some(number);
-            }
-            if let Some(as_str) = found.as_str() {
-                if let Ok(number) = as_str.parse::<f64>() {
-                    return Some(number);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn pretty_json(value: &Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
-}
-
-struct PpqRawResponse {
-    status: StatusCode,
-    value: Value,
-    body_len: usize,
-}
-
-async fn send_request_raw(
-    method: Method,
-    url: &str,
-    headers: Option<Vec<(String, String)>>,
-    body: Option<Value>,
-) -> Result<PpqRawResponse, String> {
-    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
-    let mut request = client.request(method, url);
-    if let Some(headers) = headers {
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-    }
-    if let Some(body) = body {
-        request = request
-            .header("Content-Type", "application/json")
-            .json(&body);
-    }
-
-    let response = request
-        .send()
-        .await
-        .map_err(|e| format!("Failed to send PPQ request: {}", e))?;
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read PPQ response: {}", e))?;
-    let body_len = body.len();
-    let value = if body.trim().is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_str(&body).map_err(|e| {
-            format!(
-                "Failed to parse PPQ response: {}. {}",
-                e,
-                redacted_response_body(&body)
-            )
-        })?
-    };
-    Ok(PpqRawResponse {
-        status,
-        value,
-        body_len,
-    })
-}
-
 async fn send_request(
     method: Method,
     url: &str,
     headers: Option<Vec<(String, String)>>,
     body: Option<Value>,
 ) -> Result<Value, String> {
-    let raw = send_request_raw(method, url, headers, body).await?;
-    if !raw.status.is_success() {
-        return Err(format!(
-            "PPQ request failed ({}). {}",
-            raw.status,
-            redacted_response_body_len(raw.body_len)
-        ));
-    }
-    Ok(raw.value)
+    send_request_raw(method, url, headers, body)
+        .await?
+        .into_value("PPQ")
 }
 
-fn redacted_response_body(body: &str) -> String {
-    redacted_response_body_len(body.len())
-}
-
-fn redacted_response_body_len(body_len: usize) -> String {
-    format!("Response body redacted ({} bytes).", body_len)
+/// The answer as it came — for the calls that read a status the way an
+/// answer (`validate_credit_id`).
+async fn send_request_raw(
+    method: Method,
+    url: &str,
+    headers: Option<Vec<(String, String)>>,
+    body: Option<Value>,
+) -> Result<JsonResponse, String> {
+    let no_headers = Vec::new();
+    let headers = headers.as_ref().unwrap_or(&no_headers);
+    http_json::send("PPQ", method, url, headers, body.as_ref()).await
 }
 
 #[cfg(test)]
@@ -663,17 +575,6 @@ mod tests {
         assert_eq!(parsed.usage_limit_usd, Some(10.5));
         assert_eq!(parsed.current_period_usage_usd, Some(1.25));
         assert_eq!(parsed.reset_period.as_deref(), Some("monthly"));
-    }
-
-    #[test]
-    fn redacted_response_body_hides_content() {
-        let body = "{\"secret\":\"sk-live-123\"}";
-        let summary = redacted_response_body(body);
-        assert_eq!(
-            summary,
-            format!("Response body redacted ({} bytes).", body.len())
-        );
-        assert!(!summary.contains("sk-live-123"));
     }
 
     #[test]

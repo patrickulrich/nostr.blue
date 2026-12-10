@@ -8,12 +8,12 @@
 //! - MPP quote creation with `MeltOptions::new_mpp(amount_msat)` per mint
 //! - MPP melt execution (sequential per-mint, no cross-mint atomicity)
 //! - Mint MPP support detection with caching
-use super::events::queue_event_for_retry;
+use super::events::enqueue_cashu_event;
 use super::lightning::create_history_event_with_type;
 use super::proofs::cdk_proof_to_proof_data;
 use super::signals::WALLET_TOKENS;
 use super::types::{
-    ExtendedCashuProof, ExtendedTokenEvent, PendingEventType, ProofData, TokenData,
+    ExtendedCashuProof, ExtendedTokenEvent, ProofData, TokenData,
     WalletTokensStoreStoreExt,
 };
 use crate::stores::cashu_cdk_bridge::{sync_wallet_state, MULTI_WALLET};
@@ -350,9 +350,8 @@ pub async fn execute_mpp_melt(
                                 e
                             );
                             let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-                            if let Err(queue_err) = queue_event_for_retry(
+                            if let Err(queue_err) = enqueue_cashu_event(
                                 builder,
-                                PendingEventType::TokenEvent,
                                 Some(pending_id.clone()),
                                 Some(mint_url.clone()),
                             )
@@ -430,9 +429,8 @@ pub async fn execute_mpp_melt(
                     }
                     Err(e) => {
                         log::warn!("Failed to sign MPP deletion event, queuing unsigned: {}", e);
-                        if let Err(queue_err) = queue_event_for_retry(
+                        if let Err(queue_err) = enqueue_cashu_event(
                             deletion_builder,
-                            PendingEventType::DeletionEvent,
                             None,
                             None,
                         )

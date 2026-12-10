@@ -1,14 +1,13 @@
 //! Send operations
 //!
 //! Functions for sending ecash tokens, including P2PK sends.
-use super::events::queue_event_for_retry;
+use super::events::enqueue_cashu_event;
 use super::internal::{
     cleanup_spent_proofs_internal, create_ephemeral_wallet, is_insufficient_funds_error_string,
     is_token_spent_error_string, nostr_pubkey_to_cdk_pubkey, validate_proofs_with_mint,
 };
 use super::proofs::{cdk_proof_to_proof_data, proof_data_to_cdk_proof};
 use super::signals::{try_acquire_mint_lock, WALLET_STATE, WALLET_TOKENS};
-use super::types::PendingEventType;
 use super::types::{
     ExtendedCashuProof, ExtendedTokenEvent, InFlightSendRequest, ProofData, TokenData,
     WalletTokensStoreStoreExt,
@@ -672,9 +671,8 @@ async fn publish_send_events(
                 }
                 Err(e) => {
                     log::warn!("Failed to sign send deletion event, queuing unsigned: {}", e);
-                    queue_event_for_retry(
+                    enqueue_cashu_event(
                         deletion_builder,
-                        PendingEventType::DeletionEvent,
                         None,
                         None,
                     )

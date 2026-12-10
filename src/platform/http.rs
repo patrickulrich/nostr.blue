@@ -30,18 +30,20 @@ pub(crate) fn http_client() -> Result<&'static reqwest::Client, &'static reqwest
     }
 }
 
-/// GET `url`, giving up after [`REQUEST_TIMEOUT`] with "Request timeout".
-/// `error_context` names what the request was for, for every other failure
-/// ("Failed to fetch books: …"). The response comes back as it is, success
-/// or not: the status is the caller's to read.
-pub async fn get_with_timeout(url: &str, error_context: &str) -> Result<reqwest::Response, String> {
-    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+/// Send `request`, giving up after [`REQUEST_TIMEOUT`] with "Request
+/// timeout". `error_context` names what the request was for, for every
+/// other failure ("Failed to fetch books: …"). The response comes back as
+/// it is, success or not: the status is the caller's to read.
+pub async fn send_with_timeout(
+    request: reqwest::RequestBuilder,
+    error_context: &str,
+) -> Result<reqwest::Response, String> {
     #[cfg(target_arch = "wasm32")]
     let response = {
         // The browser's fetch cannot be timed out through the client: the
         // request is raced against the clock.
         use futures::FutureExt;
-        let request = client.get(url).send().fuse();
+        let request = request.send().fuse();
         let deadline = crate::platform::timer::sleep(REQUEST_TIMEOUT).fuse();
         futures::pin_mut!(request, deadline);
         futures::select! {
@@ -50,7 +52,7 @@ pub async fn get_with_timeout(url: &str, error_context: &str) -> Result<reqwest:
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let response = client.get(url).timeout(REQUEST_TIMEOUT).send().await;
+    let response = request.timeout(REQUEST_TIMEOUT).send().await;
     response.map_err(|e| {
         if e.is_timeout() {
             "Request timeout".to_string()
@@ -58,4 +60,10 @@ pub async fn get_with_timeout(url: &str, error_context: &str) -> Result<reqwest:
             format!("Failed to {error_context}: {e}")
         }
     })
+}
+
+/// GET `url`: [`send_with_timeout`] around a GET.
+pub async fn get_with_timeout(url: &str, error_context: &str) -> Result<reqwest::Response, String> {
+    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
+    send_with_timeout(client.get(url), error_context).await
 }

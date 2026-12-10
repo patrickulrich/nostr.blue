@@ -88,9 +88,8 @@ async fn publish_or_queue_wallet_snapshot(event: Event) -> Result<(), String> {
 }
 
 async fn queue_mint_deletion_event_durably(builder: nostr::event::EventBuilder) -> Result<(), String> {
-    super::events::queue_event_for_retry(
+    super::events::enqueue_cashu_event(
         builder,
-        super::types::PendingEventType::DeletionEvent,
         None,
         None,
     )
@@ -1275,9 +1274,8 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
             }
             Err(e) => {
                 log::warn!("Failed to sign consolidation deletion event: {}", e);
-                if let Err(queue_err) = super::events::queue_event_for_retry(
+                if let Err(queue_err) = super::events::enqueue_cashu_event(
                     delete_builder,
-                    super::types::PendingEventType::DeletionEvent,
                     None,
                     None,
                 )

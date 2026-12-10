@@ -200,7 +200,7 @@ pub async fn authenticate_with_nest(
     publish: bool,
 ) -> Result<String, String> {
     use crate::platform::http::http_client;
-    use crate::utils::nips::nip98::{create_auth_header_with_payload, AuthResult};
+    use crate::utils::nips::nip98::{create_auth_header, AuthResult};
     use nostr::nips::nip98;
     use sha2::Digest;
 
@@ -216,7 +216,7 @@ pub async fn authenticate_with_nest(
     );
 
     let auth: AuthResult =
-        create_auth_header_with_payload(&full_url, nip98::HttpMethod::POST, payload_hash).await?;
+        create_auth_header(&full_url, nip98::HttpMethod::POST, Some(payload_hash)).await?;
 
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?

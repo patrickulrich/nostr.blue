@@ -101,6 +101,96 @@ pub fn tab_default_kinds(tab: &str) -> Vec<Kind> {
     }
 }
 
+/// What a search has found so far: everything is deduplicated by event id,
+/// and lives behind `Rc<RefCell<…>>` because the collector flushes from
+/// spawned tasks.
+struct Accumulator {
+    seen_ids: Rc<RefCell<HashSet<EventId>>>,
+    results: Rc<RefCell<Vec<ContentSearchResult>>>,
+}
+
+impl Accumulator {
+    fn new() -> Self {
+        Self {
+            seen_ids: Rc::new(RefCell::new(HashSet::new())),
+            results: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    /// What the local database had: recorded and emitted at once.
+    fn add_local(&self, local: Vec<ContentSearchResult>, on_batch: OnBatch<'static>) {
+        {
+            let mut all = self.results.borrow_mut();
+            let mut seen = self.seen_ids.borrow_mut();
+            for result in local {
+                seen.insert(result.event.id);
+                all.push(result);
+            }
+        }
+        if !self.results.borrow().is_empty() {
+            (on_batch.borrow_mut())(self.results.borrow().clone());
+        }
+    }
+
+    /// Stream every filter — from the connected search relays when there
+    /// are any, and from the pool otherwise — scoring what comes against
+    /// `text`, and emitting each batch as it arrives.
+    async fn stream(
+        &self,
+        client: &Client,
+        search_urls: &[String],
+        filters: &[Filter],
+        text: &str,
+        contact_pubkeys: &[PublicKey],
+        on_batch: OnBatch<'static>,
+    ) {
+        for filter in filters {
+            // From the connected search relays when there are any, and
+            // from the pool otherwise.
+            let target = search_stream_target(search_urls, filter.clone());
+            let collector = DebouncedCollector::<Event>::new(120);
+            let contacts = contact_pubkeys.to_vec();
+            let text = text.to_string();
+            let streamed = stream_events_from(client, target, Duration::from_secs(5), |_, event| {
+                let seen = self.seen_ids.clone();
+                let all = self.results.clone();
+                let batch_cb = on_batch.clone();
+                let contacts = contacts.clone();
+                let text = text.clone();
+                collector.extend([event], move |batch: Vec<Event>| {
+                    let converted = convert_events(&batch, &seen, &contacts, &text);
+                    if !converted.is_empty() {
+                        all.borrow_mut().extend(converted.iter().cloned());
+                        (batch_cb.borrow_mut())(converted);
+                    }
+                });
+            })
+            .await;
+            match streamed {
+                Ok(_) => {
+                    // Tail: events buffered after the last debounce window.
+                    let tail = collector.drain();
+                    let converted = convert_events(&tail, &self.seen_ids, contact_pubkeys, &text);
+                    if !converted.is_empty() {
+                        self.results.borrow_mut().extend(converted.iter().cloned());
+                        (on_batch.borrow_mut())(converted);
+                    }
+                }
+                Err(e) => {
+                    log::warn!("Search stream failed: {e}");
+                }
+            }
+        }
+    }
+
+    fn finish(&self) -> Vec<ContentSearchResult> {
+        self.results.borrow().clone()
+    }
+}
+
+/// Where a search's batches go as they arrive.
+type OnBatch<'a> = Rc<RefCell<dyn FnMut(Vec<ContentSearchResult>) + 'a>>;
+
 /// Streaming content search: emits progressive batches through `on_batch`
 /// as relays respond (first local-database hits, then streamed relay hits),
 /// and returns the complete enriched result list plus the detected
@@ -125,12 +215,7 @@ pub async fn search_content_streaming(
 ) -> std::result::Result<(Vec<ContentSearchResult>, SearchType), String> {
     // `FnMut` (signal writes take `&mut self`), shared with the debounced
     // flush closures behind an `Rc<RefCell<…>>`.
-    let on_batch = Rc::new(RefCell::new(on_batch));
-    let emit = |batch: Vec<ContentSearchResult>| {
-        if !batch.is_empty() {
-            (on_batch.borrow_mut())(batch);
-        }
-    };
+    let on_batch: OnBatch<'static> = Rc::new(RefCell::new(on_batch));
     if query.is_empty() {
         return Ok((Vec::new(), SearchType::FullText(ParsedSearchQuery::default())));
     }
@@ -164,24 +249,11 @@ pub async fn search_content_streaming(
             };
             ensure_relays_ready(&client).await;
 
-            // Shared accumulation state (the collector flushes from spawned
-            // tasks, so dedup + merge live behind Rc<RefCell>).
-            let seen_ids = Rc::new(RefCell::new(HashSet::<EventId>::new()));
-            let all_results = Rc::new(RefCell::new(Vec::<ContentSearchResult>::new()));
-
-            // 1. Local-first instant results.
-            let local = local_search::search_local_content(&parsed, &tab_kinds, limit, contact_pubkeys).await;
-            {
-                let mut all = all_results.borrow_mut();
-                let mut seen = seen_ids.borrow_mut();
-                for result in local {
-                    seen.insert(result.event.id);
-                    all.push(result);
-                }
-            }
-            if !all_results.borrow().is_empty() {
-                emit(all_results.borrow().clone());
-            }
+            let found = Accumulator::new();
+            found.add_local(
+                local_search::search_local_content(&parsed, &tab_kinds, limit, contact_pubkeys).await,
+                on_batch.clone(),
+            );
 
             // 2. Relay leg. Only queries carrying a `search` field need
             // NIP-50; pure structured filters (kind:/from:/since:/…) work on
@@ -193,49 +265,12 @@ pub async fn search_content_streaming(
                 // so the route can render them alongside the banner.
                 return Err(ERR_SEARCH_RELAYS_UNREACHABLE.to_string());
             }
-
-            for filter in filters {
-                // From the connected search relays when there are any, and
-                // from the pool otherwise.
-                let target = search_stream_target(&search_urls, filter);
-                let collector = DebouncedCollector::<Event>::new(120);
-                let contacts = contact_pubkeys.to_vec();
-                let text = parsed.text.clone();
-                let streamed = stream_events_from(&client, target, Duration::from_secs(5), |_, event| {
-                    let seen = seen_ids.clone();
-                    let all = all_results.clone();
-                    let batch_cb = on_batch.clone();
-                    let contacts = contacts.clone();
-                    let text = text.clone();
-                    collector.extend([event], move |batch: Vec<Event>| {
-                        let converted = convert_events(&batch, &seen, &contacts, &text);
-                        if !converted.is_empty() {
-                            all.borrow_mut().extend(converted.iter().cloned());
-                            (batch_cb.borrow_mut())(converted);
-                        }
-                    });
-                })
+            found
+                .stream(&client, &search_urls, &filters, &parsed.text, contact_pubkeys, on_batch.clone())
                 .await;
-                match streamed {
-                    Ok(_) => {
-                        // Tail: events buffered after the last debounce window.
-                        let tail = collector.drain();
-                        let converted = convert_events(&tail, &seen_ids, contact_pubkeys, &parsed.text);
-                        if !converted.is_empty() {
-                            all_results.borrow_mut().extend(converted.iter().cloned());
-                            emit(converted);
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("Search stream failed: {e}");
-                    }
-                }
-
-            }
 
             // 3. Client-side `-exclude` terms on the final list.
-            let mut final_results =
-                apply_client_side_filters(all_results.borrow().clone(), &parsed);
+            let mut final_results = apply_client_side_filters(found.finish(), &parsed);
             enrich_with_engagement(&mut final_results).await;
             log::debug!(
                 "Content search for '{}' returned {} results",
@@ -252,9 +287,7 @@ pub async fn search_content_streaming(
             };
             ensure_relays_ready(&client).await;
 
-            let seen_ids = Rc::new(RefCell::new(HashSet::<EventId>::new()));
-            let all_results = Rc::new(RefCell::new(Vec::<ContentSearchResult>::new()));
-
+            let found = Accumulator::new();
             // Local-first hashtag matches (`#t` is a structured filter the
             // local database handles natively).
             let local_parsed = ParsedSearchQuery {
@@ -262,18 +295,11 @@ pub async fn search_content_streaming(
                 hashtags: vec![tag.clone()],
                 ..Default::default()
             };
-            let local = local_search::search_local_content(&local_parsed, &tab_kinds, limit, contact_pubkeys).await;
-            {
-                let mut all = all_results.borrow_mut();
-                let mut seen = seen_ids.borrow_mut();
-                for result in local {
-                    seen.insert(result.event.id);
-                    all.push(result);
-                }
-            }
-            if !all_results.borrow().is_empty() {
-                emit(all_results.borrow().clone());
-            }
+            found.add_local(
+                local_search::search_local_content(&local_parsed, &tab_kinds, limit, contact_pubkeys)
+                    .await,
+                on_batch.clone(),
+            );
 
             // `#t` filters are supported by every relay — no NIP-50 needed,
             // so the general pool is a valid fallback here.
@@ -282,44 +308,11 @@ pub async fn search_content_streaming(
                 .hashtag(tag.as_str())
                 .limit(limit);
             let search_urls = get_connected_search_relays(&client).await;
-            // From the connected search relays when there are any, and
-            // from the pool otherwise.
-            let target = search_stream_target(&search_urls, filter);
-            let collector = DebouncedCollector::<Event>::new(120);
-            let contacts = contact_pubkeys.to_vec();
-            let tag_text = tag.clone();
-            let streamed = stream_events_from(&client, target, Duration::from_secs(5), |_, event| {
-                let seen = seen_ids.clone();
-                let all = all_results.clone();
-                let batch_cb = on_batch.clone();
-                let contacts = contacts.clone();
-                let tag_text = tag_text.clone();
-                collector.extend([event], move |batch: Vec<Event>| {
-                    let converted =
-                        convert_events(&batch, &seen, &contacts, &tag_text);
-                    if !converted.is_empty() {
-                        all.borrow_mut().extend(converted.iter().cloned());
-                        (batch_cb.borrow_mut())(converted);
-                    }
-                });
-            })
-            .await;
-            match streamed {
-                Ok(_) => {
-                    let tail = collector.drain();
-                    let converted = convert_events(&tail, &seen_ids, contact_pubkeys, tag);
-                    if !converted.is_empty() {
-                        all_results.borrow_mut().extend(converted.iter().cloned());
-                        emit(converted);
-                    }
-                }
-                Err(e) => {
-                    log::warn!("Hashtag search stream failed: {e}");
-                }
-            }
+            found
+                .stream(&client, &search_urls, &[filter], tag, contact_pubkeys, on_batch)
+                .await;
 
-
-            let mut final_results = all_results.borrow().clone();
+            let mut final_results = found.finish();
             final_results.sort_by_key(|b| std::cmp::Reverse(b.relevance));
             enrich_with_engagement(&mut final_results).await;
             Ok((final_results, search_type))

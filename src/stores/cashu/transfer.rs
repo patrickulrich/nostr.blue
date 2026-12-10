@@ -1,14 +1,13 @@
 //! Cross-mint transfers
 //!
 //! Functions for transferring tokens between mints via Lightning.
-use super::events::queue_event_for_retry;
+use super::events::enqueue_cashu_event;
 use super::internal::{create_ephemeral_wallet, get_or_create_wallet};
 use super::mint_mgmt::get_mint_balance;
 use super::proofs::{
     cdk_proof_to_proof_data, proof_data_to_cdk_proof, register_proofs_in_event_map,
 };
 use super::signals::{try_acquire_mint_lock, TRANSFER_PROGRESS, WALLET_TOKENS};
-use super::types::PendingEventType;
 use super::types::{
     ExtendedCashuProof, ExtendedTokenEvent, ProofData, TokenData, TransferProgress, TransferResult,
     WalletTokensStoreStoreExt,
@@ -278,9 +277,8 @@ pub async fn transfer_between_mints(
             Err(e) => {
                 log::warn!("Failed to sign source token event, queuing unsigned: {}", e);
                 let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-                queue_event_for_retry(
+                enqueue_cashu_event(
                     builder,
-                    PendingEventType::TokenEvent,
                     Some(pending_id.clone()),
                     Some(source_mint.clone()),
                 )
@@ -317,7 +315,7 @@ pub async fn transfer_between_mints(
             }
             Err(e) => {
                 log::warn!("Failed to sign transfer deletion event, queuing unsigned: {}", e);
-                queue_event_for_retry(builder, PendingEventType::DeletionEvent, None, None)
+                enqueue_cashu_event(builder, None, None)
                     .await
                     .map_err(|queue_err| {
                         format!(
@@ -366,9 +364,8 @@ pub async fn transfer_between_mints(
             Err(e) => {
                 log::warn!("Failed to sign target token event, queuing unsigned: {}", e);
                 let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-                queue_event_for_retry(
+                enqueue_cashu_event(
                     builder,
-                    PendingEventType::TokenEvent,
                     Some(pending_id.clone()),
                     Some(target_mint.clone()),
                 )

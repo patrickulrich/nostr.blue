@@ -3,6 +3,7 @@
 //! Utilities for extracting and displaying external content references from Nostr events.
 //! Leverages the rust-nostr SDK's built-in NIP-73 support.
 pub use nostr::nips::nip73::ExternalContentId;
+use crate::utils::format::shorten_url;
 use nostr_sdk::prelude::*;
 /// Extract external content references from an event's `i` tags
 ///
@@ -20,7 +21,7 @@ pub fn extract_external_content(event: &Event) -> Vec<(ExternalContentId, Option
 /// Get a human-readable display name for an external content type
 pub fn get_display_name(content: &ExternalContentId) -> String {
     match content {
-        ExternalContentId::Url(url) => format!("Link: {}", shorten_url(url.as_str())),
+        ExternalContentId::Url(url) => format!("Link: {}", shorten_url(url.as_str(), 40)),
         ExternalContentId::Hashtag(tag) => format!("#{}", tag),
         ExternalContentId::Book(isbn) => format!("ISBN: {}", isbn),
         ExternalContentId::Paper(doi) => format!("DOI: {}", doi),
@@ -132,17 +133,5 @@ fn truncate_id(id: &str) -> String {
         format!("{head}...{tail}")
     } else {
         id.to_string()
-    }
-}
-/// Shorten a URL for display
-fn shorten_url(url: &str) -> String {
-    let without_protocol = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
-    if without_protocol.len() > 40 {
-        format!("{}...", crate::utils::format::safe_slice(without_protocol, 37))
-    } else {
-        without_protocol.to_string()
     }
 }

@@ -614,7 +614,7 @@ pub async fn create_badge_definition(
     let event_id = event.id.to_hex();
     crate::stores::publish_queue::enqueue(
         event,
-        crate::stores::publish_queue::types::QueueEventType::Other("emoji".to_string()),
+        crate::stores::publish_queue::types::QueueEventType::Other("badge".to_string()),
         None,
         std::collections::HashMap::new(),
     ).await;
@@ -655,7 +655,7 @@ pub async fn award_badge(
     let event_id = event.id.to_hex();
     crate::stores::publish_queue::enqueue(
         event,
-        crate::stores::publish_queue::types::QueueEventType::Other("emoji".to_string()),
+        crate::stores::publish_queue::types::QueueEventType::Other("badge".to_string()),
         None,
         std::collections::HashMap::new(),
     ).await;

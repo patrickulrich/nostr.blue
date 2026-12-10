@@ -533,9 +533,8 @@ pub async fn send_nutzap(
         Ok(e) => e,
         Err(e) => {
             log::warn!("Failed to sign nutzap, queuing unsigned for retry: {}", e);
-            super::events::queue_event_for_retry(
+            super::events::enqueue_cashu_event(
                 builder,
-                super::types::PendingEventType::NutzapEvent,
                 Some(pending_event_id.clone()),
                 Some(mint_url.to_string()),
             )
@@ -1181,12 +1180,15 @@ async fn publish_change_token_event(
         Err(e) => {
             let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
             log::warn!("Failed to sign change token event, queuing unsigned: {}", e);
-            super::events::queue_token_event_for_retry(
+            if let Err(queue_err) = super::events::enqueue_cashu_event(
                 nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted),
-                pending_id.clone(),
-                mint_url.to_string(),
+                Some(pending_id.clone()),
+                Some(mint_url.to_string()),
             )
-            .await;
+            .await
+            {
+                log::error!("Cannot queue token event: {}", queue_err);
+            }
             Ok(pending_id)
         }
     }

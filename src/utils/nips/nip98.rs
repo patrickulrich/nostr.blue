@@ -41,9 +41,13 @@ fn parse_https_auth_url(url: &str) -> Result<Url, String> {
 /// IMPORTANT: Use `result.signed_url` for the HTTP request to ensure URL consistency
 /// with the signed NIP-98 event. URL parsing can normalize URLs slightly differently.
 ///
+/// For a request with a body (POST/PUT/PATCH), pass the SHA-256 hash of it as
+/// `payload_hash`: the hash is signed with the rest.
+///
 /// # Arguments
 /// * `url` - The absolute URL being requested. Must be `https`.
 /// * `method` - The HTTP method (GET, POST, etc.)
+/// * `payload_hash` - SHA-256 hash of the request body, where there is one
 ///
 /// # Returns
 /// * `Ok(AuthResult)` - The authorization header and signed URL
@@ -52,6 +56,7 @@ fn parse_https_auth_url(url: &str) -> Result<Url, String> {
 pub async fn create_auth_header(
     url: &str,
     method: nip98::HttpMethod,
+    payload_hash: Option<nip98::Sha256Hash>,
 ) -> Result<AuthResult, String> {
     // Refuse before touching the signer: a plaintext URL must never prompt
     // for (or spend) a signature.
@@ -59,58 +64,10 @@ pub async fn create_auth_header(
     let signer = nostr_client::get_signer()
         .ok_or_else(|| "Not authenticated. Please sign in to access this feature.".to_string())?;
     let signed_url = parsed_url.to_string();
-    let http_data = nip98::HttpData::new(parsed_url, method);
-    let header = match signer {
-        crate::stores::signer::SignerType::Keys(keys) => http_data
-            .to_authorization(&keys)
-            .await
-            .map_err(|e| format!("Failed to create NIP-98 auth: {}", e))?,
-        #[cfg(target_family = "wasm")]
-        crate::stores::signer::SignerType::BrowserExtension(browser_signer) => http_data
-            .to_authorization(browser_signer.as_ref())
-            .await
-            .map_err(|e| format!("Failed to create NIP-98 auth: {}", e))?,
-        crate::stores::signer::SignerType::NostrConnect(nostr_connect) => http_data
-            .to_authorization(nostr_connect.as_ref())
-            .await
-            .map_err(|e| format!("Failed to create NIP-98 auth: {}", e))?,
-        #[cfg(feature = "mobile_platform")]
-        crate::stores::signer::SignerType::AndroidSigner(android_signer) => http_data
-            .to_authorization(android_signer.as_ref())
-            .await
-            .map_err(|e| format!("Failed to create NIP-98 auth: {}", e))?,
-    };
-    Ok(AuthResult { header, signed_url })
-}
-/// Create a NIP-98 authorization header with a payload hash.
-///
-/// Used for POST/PUT/PATCH requests that include a body.
-///
-/// IMPORTANT: Use `result.signed_url` for the HTTP request to ensure URL consistency
-/// with the signed NIP-98 event.
-///
-/// # Arguments
-/// * `url` - The absolute URL being requested. Must be `https`.
-/// * `method` - The HTTP method
-/// * `payload_hash` - SHA-256 hash of the request body
-///
-/// # Returns
-/// * `Ok(AuthResult)` - The authorization header and signed URL
-/// * `Err(String)` - Error message if auth creation fails, or the URL is
-///   not `https`
-#[allow(dead_code)]
-pub async fn create_auth_header_with_payload(
-    url: &str,
-    method: nip98::HttpMethod,
-    payload_hash: nostr::nips::nip98::Sha256Hash,
-) -> Result<AuthResult, String> {
-    // Refuse before touching the signer: a plaintext URL must never prompt
-    // for (or spend) a signature.
-    let parsed_url = parse_https_auth_url(url)?;
-    let signer = nostr_client::get_signer()
-        .ok_or_else(|| "Not authenticated. Please sign in to access this feature.".to_string())?;
-    let signed_url = parsed_url.to_string();
-    let http_data = nip98::HttpData::new(parsed_url, method).payload(payload_hash);
+    let mut http_data = nip98::HttpData::new(parsed_url, method);
+    if let Some(payload_hash) = payload_hash {
+        http_data = http_data.payload(payload_hash);
+    }
     let header = match signer {
         crate::stores::signer::SignerType::Keys(keys) => http_data
             .to_authorization(&keys)

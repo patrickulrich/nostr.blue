@@ -792,9 +792,8 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
             }
             Err(e) => {
                 log::warn!("Failed to sign cleanup token event, queuing unsigned for retry: {}", e);
-                super::events::queue_event_for_retry(
+                super::events::enqueue_cashu_event(
                     builder,
-                    super::types::PendingEventType::TokenEvent,
                     synthetic_pending_id.clone(),
                     Some(mint_url.to_string()),
                 )
@@ -847,9 +846,8 @@ pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usi
                 }
                 Err(e) => {
                     log::warn!("Failed to sign cleanup deletion event, queuing unsigned: {}", e);
-                    super::events::queue_event_for_retry(
+                    super::events::enqueue_cashu_event(
                         deletion_builder,
-                        super::types::PendingEventType::DeletionEvent,
                         None,
                         None,
                     )
