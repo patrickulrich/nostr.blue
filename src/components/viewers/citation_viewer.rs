@@ -2,6 +2,7 @@
 //!
 //! Discovery/management page for NKBIP-03 citations.
 //! Shows user's citations grouped by type with search and filtering.
+use crate::components::viewers::ViewerHeader;
 use std::time::Duration;
 
 use crate::components::citation::card::{CitationCard, CitationCardSkeleton};
@@ -291,7 +292,6 @@ pub fn CitationViewer(naddr: String) -> Element {
     let mut error = use_signal(|| None::<String>);
     let request_id = use_stale_guard();
 
-    let navigator = use_navigator();
 
     let client_init = *nostr_client::CLIENT_INITIALIZED.read();
     use_effect(use_reactive(
@@ -382,15 +382,9 @@ pub fn CitationViewer(naddr: String) -> Element {
 
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 bg-background/95 backdrop-blur z-20 border-b border-border",
-                div { class: "flex items-center gap-4 px-4 py-3",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-lg transition",
-                        onclick: move |_| navigator.go_back(),
-                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
-                    }
-                    h1 { class: "text-xl font-bold", "Citation" }
-                }
+            ViewerHeader {
+                back_to: None,
+                title: "Citation".to_string(),
             }
 
             if loading_val {

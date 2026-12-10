@@ -1,7 +1,7 @@
 //! Code Snippet Detail Page
 //!
 //! View a single NIP-C0 code snippet (Kind 1337).
-use crate::components::icons;
+use crate::components::viewers::ViewerHeader;
 use crate::routes::Route;
 use crate::services::git_hosting::fetch_snippet_by_id;
 use crate::stores::{nostr_client, profiles::PROFILE_CACHE};
@@ -27,20 +27,12 @@ pub fn CodeSnippetViewer(note_id: String) -> Element {
     });
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center justify-between",
-                    div { class: "flex items-center gap-3",
-                        Link {
-                            to: Route::CodeSnippets {},
-                            class: "text-muted-foreground hover:text-foreground",
-                            dangerous_inner_html: icons::ARROW_LEFT,
-                        }
-                        h1 { class: "text-xl font-bold flex items-center gap-2",
-                            crate::components::icons::CodeBracketIcon { class: "w-5 h-5".to_string() }
-                            "Snippet"
-                        }
-                    }
-                }
+            ViewerHeader {
+                back_to: Some(Route::CodeSnippets {}),
+                title: "Snippet".to_string(),
+                title_icon: rsx! {
+                    crate::components::icons::CodeBracketIcon { class: "w-5 h-5".to_string() }
+                },
             }
             div { class: "p-4",
                 match &*snippet_result.read() {

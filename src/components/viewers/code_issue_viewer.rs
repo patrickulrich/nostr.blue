@@ -2,8 +2,9 @@
 //!
 //! View a single NIP-34 Git issue (Kind 1621) with comments,
 //! bounty display, and permission-based status controls.
+use crate::components::viewers::ViewerHeader;
 use crate::components::code::status_badge::StatusDisplayContext;
-use crate::components::{icons, CodeStatusBadge};
+use crate::components::CodeStatusBadge;
 use crate::routes::Route;
 use crate::services::git_hosting::bounties::{
     claim_bounty, fetch_bounties_for_issue, release_bounty,
@@ -46,18 +47,12 @@ pub fn CodeIssueViewer(note_id: String) -> Element {
     }));
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-3",
-                    Link {
-                        to: Route::CodeHome {},
-                        class: "text-muted-foreground hover:text-foreground",
-                        dangerous_inner_html: icons::ARROW_LEFT,
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        crate::components::icons::InfoCircleIcon { class: "w-5 h-5".to_string() }
-                        "Issue"
-                    }
-                }
+            ViewerHeader {
+                back_to: Some(Route::CodeHome {}),
+                title: "Issue".to_string(),
+                title_icon: rsx! {
+                    crate::components::icons::InfoCircleIcon { class: "w-5 h-5".to_string() }
+                },
             }
             div { class: "p-4",
                 if !*nostr_client::CLIENT_INITIALIZED.read()

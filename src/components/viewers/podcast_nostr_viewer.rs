@@ -5,6 +5,7 @@
 //! - Episode list with infinite scroll
 //! - V4V payment support
 //! - Follow/subscribe functionality
+use crate::components::viewers::ViewerHeader;
 use crate::components::{icons, DisplayEpisode, PodcastEpisodeList};
 use crate::hooks::use_infinite_scroll;
 use crate::routes::Route;
@@ -136,15 +137,9 @@ pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
 
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-4",
-                    Link {
-                        to: Route::PodcastHome {},
-                        class: "p-2 hover:bg-muted rounded-full transition",
-                        dangerous_inner_html: icons::ARROW_LEFT,
-                    }
-                    h1 { class: "text-xl font-bold", "Podcast" }
-                }
+            ViewerHeader {
+                back_to: Some(Route::PodcastHome {}),
+                title: "Podcast".to_string(),
             }
             if !*nostr_client::CLIENT_INITIALIZED.read() || *loading.read() {
                 PodcastDetailSkeleton {}

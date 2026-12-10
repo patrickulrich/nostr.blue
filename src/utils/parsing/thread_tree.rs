@@ -148,20 +148,6 @@ pub fn get_parent_id(event: &Event) -> Option<EventId> {
     None
 }
 
-/// Extract the root event id from an event's NIP-10 root tag.
-pub fn extract_root_event_id(event: &Event) -> Option<EventId> {
-    event.tags.iter().find_map(|tag| {
-        let slice = tag.as_slice();
-        if slice.first().map(|s| s.as_str()) == Some("e")
-            && slice.get(3).map(|s| s.as_str()) == Some("root")
-        {
-            slice.get(1).and_then(|id| EventId::from_hex(id).ok())
-        } else {
-            None
-        }
-    })
-}
-
 /// Resolve the thread root event ID from a note's tags, without network access.
 ///
 /// Uses NIP-10 tag semantics to determine the thread root:
@@ -577,7 +563,7 @@ pub fn invalidate_thread_tree_cache(root_event_id: &EventId) {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_thread_tree, extract_root_event_id, filter_replies_to_descendants,
+        build_thread_tree, filter_replies_to_descendants,
         get_parent_id, invalidate_thread_tree_cache, resolve_thread_root_id,
     };
     use nostr::prelude::{Event, EventBuilder, EventId, FinalizeEvent, Keys, Kind, PublicKey, Tag};
@@ -616,33 +602,6 @@ mod tests {
             ])
             .finalize(keys)
             .unwrap()
-    }
-
-    #[test]
-    fn extract_root_event_id_returns_root_marker_event() {
-        let keys = Keys::generate();
-        let root_id = EventId::from_byte_array([0u8; 32]);
-        let event = EventBuilder::new(Kind::TextNote, "reply")
-            .tags(vec![
-                Tag::parse(["e", &root_id.to_hex(), "", "root"]).unwrap()
-            ])
-            .finalize(&keys)
-            .unwrap();
-
-        assert_eq!(extract_root_event_id(&event), Some(root_id));
-    }
-
-    #[test]
-    fn extract_root_event_id_returns_none_without_root_marker() {
-        let keys = Keys::generate();
-        let event = EventBuilder::new(Kind::TextNote, "reply")
-            .tags(vec![
-                Tag::parse(["e", &EventId::from_byte_array([0u8; 32]).to_hex()]).unwrap()
-            ])
-            .finalize(&keys)
-            .unwrap();
-
-        assert_eq!(extract_root_event_id(&event), None);
     }
 
     /// Regression: when the active note is a deeply-nested reply, siblings of

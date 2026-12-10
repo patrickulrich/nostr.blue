@@ -7,6 +7,7 @@
 //! - Chapters list with images and links
 //! - Zap/reaction buttons (Nostr episodes)
 //! - Share functionality
+use crate::components::viewers::ViewerHeader;
 use crate::components::{icons, DisplayEpisode, FeaturedSoundbite, InlineCredits, PodcastChapters, PodcastPersons, PodcastSoundbites, PodcastTranscript, V4VBoostButton, V4VInfo};
 use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
@@ -141,15 +142,9 @@ pub fn PodcastRssEpisodeDetail(props: PodcastRssEpisodeDetailProps) -> Element {
 #[component]
 fn EpisodeDetailHeader() -> Element {
     rsx! {
-        div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-            div { class: "p-4 flex items-center gap-4",
-                Link {
-                    to: Route::PodcastHome {},
-                    class: "p-2 hover:bg-muted rounded-full transition",
-                    dangerous_inner_html: icons::ARROW_LEFT,
-                }
-                h1 { class: "text-xl font-bold", "Episode" }
-            }
+        ViewerHeader {
+            back_to: Some(Route::PodcastHome {}),
+            title: "Episode".to_string(),
         }
     }
 }

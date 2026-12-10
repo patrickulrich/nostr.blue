@@ -1,3 +1,4 @@
+use crate::components::viewers::ViewerHeader;
 use crate::components::{icons::*, ArticleContent, ClientInitializing, ReplyComposer, ThreadedComment};
 use crate::hooks::{use_mute_block_cache, use_relay_subscription};
 use crate::routes::Route;
@@ -234,15 +235,9 @@ pub fn ArticleViewer(naddr: String) -> Element {
 
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3",
-                    Link {
-                        to: Route::Articles {},
-                        class: "inline-flex items-center gap-2 text-sm hover:text-primary transition",
-                        span { "←" }
-                        span { "Back to Articles" }
-                    }
-                }
+            ViewerHeader {
+                back_to: Some(Route::Articles {}),
+                back_label: "Back to Articles".to_string(),
             }
             div { class: "max-w-4xl mx-auto px-4 py-8",
                 if !*nostr_client::CLIENT_INITIALIZED.read()

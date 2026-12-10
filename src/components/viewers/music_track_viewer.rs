@@ -11,6 +11,7 @@
 //! - Nostr tracks (naddr1... format, kind 36787)
 //! - RSS Music tracks (rss:{feed_id}:{episode_id} format)
 
+use crate::components::viewers::ViewerHeader;
 use crate::components::{icons};
 use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
@@ -87,15 +88,9 @@ pub fn MusicTrackViewer(track_id: ReadSignal<String>) -> Element {
 #[component]
 fn TrackDetailHeader() -> Element {
     rsx! {
-        div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-            div { class: "p-4 flex items-center gap-4",
-                Link {
-                    to: Route::MusicHome {},
-                    class: "p-2 hover:bg-muted rounded-full transition",
-                    dangerous_inner_html: icons::ARROW_LEFT,
-                }
-                h1 { class: "text-xl font-bold", "Track" }
-            }
+        ViewerHeader {
+            back_to: Some(Route::MusicHome {}),
+            title: "Track".to_string(),
         }
     }
 }

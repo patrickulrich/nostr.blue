@@ -1,6 +1,7 @@
+use crate::components::viewers::ViewerHeader;
 use crate::components::ClientInitializing;
 use crate::components::icons::{
-    ArrowLeftIcon, ClockIcon, ExternalLinkIcon, GlobeIcon, MapPinIcon, ShareIcon,
+    ClockIcon, ExternalLinkIcon, GlobeIcon, MapPinIcon, ShareIcon,
 };
 use crate::routes::Route;
 use crate::services::places::{self, OsmEnrichment, Place};
@@ -56,7 +57,6 @@ pub fn PlaceViewer(naddr: String) -> Element {
     let mut place = use_signal(|| None::<Place>);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
-    let navigator = use_navigator();
 
     use_effect(use_reactive(&naddr, move |addr| {
         let client_ready = *CLIENT_INITIALIZED.read();
@@ -144,17 +144,9 @@ pub fn PlaceViewer(naddr: String) -> Element {
 
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 bg-background/95 backdrop-blur z-20 border-b border-border",
-                div { class: "flex items-center gap-4 px-4 py-3",
-                    button {
-                        class: "p-2 rounded-full hover:bg-accent transition",
-                        onclick: move |_| {
-                            navigator.go_back();
-                        },
-                        ArrowLeftIcon { class: "w-5 h-5".to_string() }
-                    }
-                    h1 { class: "text-xl font-bold", "Place" }
-                }
+            ViewerHeader {
+                back_to: None,
+                title: "Place".to_string(),
             }
 
             if *loading.read() {

@@ -2,11 +2,11 @@
 //!
 //! View a single NIP-34 Git repository with README, issues, and PRs.
 //! Styled to match gittr's layout-client.tsx pattern.
+use crate::components::viewers::ViewerHeader;
 use crate::components::code::{
     CloneHelpModal, ContributorsList, ReadmeViewer, RelayDisplay, RepoActionBar, RepoHeader,
     RepoTabNav,
 };
-use crate::components::icons;
 use crate::routes::Route;
 use crate::services::git_hosting::{fetch_readme, fetch_repository};
 use crate::stores::nostr_client;
@@ -41,18 +41,12 @@ pub fn CodeRepoViewer(naddr: String) -> Element {
     }));
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-3",
-                    Link {
-                        to: Route::CodeHome {},
-                        class: "text-muted-foreground hover:text-foreground",
-                        dangerous_inner_html: icons::ARROW_LEFT,
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        crate::components::icons::GithubIcon { class: "w-5 h-5".to_string() }
-                        "Repository"
-                    }
-                }
+            ViewerHeader {
+                back_to: Some(Route::CodeHome {}),
+                title: "Repository".to_string(),
+                title_icon: rsx! {
+                    crate::components::icons::GithubIcon { class: "w-5 h-5".to_string() }
+                },
             }
             div { class: "p-4",
                 if !*nostr_client::CLIENT_INITIALIZED.read()

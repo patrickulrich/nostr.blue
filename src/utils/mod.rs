@@ -85,7 +85,7 @@ pub use list_kinds::{get_item_count, get_list_icon, get_list_type_name};
 pub use path_validation::is_safe_path;
 pub use repost::{process_events_to_feed_items, FeedItem};
 pub use thread_tree::{
-    build_thread_tree, extract_root_event_id, filter_replies_to_descendants,
+    build_thread_tree, filter_replies_to_descendants,
     resolve_thread_root_id, ThreadNode,
 };
 pub use time::{format_commit_date, format_time_ago, safe_duration_millis};

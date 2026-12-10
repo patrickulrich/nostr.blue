@@ -1,6 +1,7 @@
 //! Badge Detail Page
 //!
 //! Full page view of a badge definition with accept/reject actions.
+use crate::components::viewers::ViewerHeader;
 use crate::components::ClientInitializing;
 use crate::routes::Route;
 use crate::stores::{auth_store, nostr_client, profiles};
@@ -18,7 +19,6 @@ pub fn BadgeViewer(naddr: String) -> Element {
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut processing = use_signal(|| false);
-    let navigator = use_navigator();
     let is_authenticated = auth_store::is_authenticated();
     let user_pubkey = auth_store::get_pubkey();
     use_effect(use_reactive(&naddr, move |addr| {
@@ -88,17 +88,9 @@ pub fn BadgeViewer(naddr: String) -> Element {
     };
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 bg-background/95 backdrop-blur z-20 border-b border-border",
-                div { class: "flex items-center gap-4 px-4 py-3",
-                    button {
-                        class: "p-2 rounded-full hover:bg-accent transition",
-                        onclick: move |_| {
-                            navigator.go_back();
-                        },
-                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
-                    }
-                    h1 { class: "text-xl font-bold", "Badge" }
-                }
+            ViewerHeader {
+                back_to: None,
+                title: "Badge".to_string(),
             }
             if *loading.read() {
                 div { class: "p-4 space-y-4",

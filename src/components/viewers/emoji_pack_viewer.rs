@@ -5,6 +5,7 @@
 //! author, the full emoji grid, and an install/uninstall toggle that writes the
 //! pack's coordinate into the viewer's kind 10030 emoji list.
 
+use crate::components::viewers::ViewerHeader;
 use std::time::Duration;
 
 use dioxus::prelude::*;
@@ -31,7 +32,6 @@ pub fn EmojiPackViewer(naddr: String) -> Element {
     let mut toggle_error = use_signal(|| None::<String>);
     let request_id = use_stale_guard();
 
-    let navigator = use_navigator();
     let is_authenticated = auth_store::is_authenticated();
 
     let client_init = *nostr_client::CLIENT_INITIALIZED.read();
@@ -99,15 +99,9 @@ pub fn EmojiPackViewer(naddr: String) -> Element {
     rsx! {
         div { class: "min-h-screen",
             // Sticky header
-            div { class: "sticky top-0 bg-background/95 backdrop-blur z-20 border-b border-border",
-                div { class: "flex items-center gap-4 px-4 py-3",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-lg transition",
-                        onclick: move |_| navigator.go_back(),
-                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
-                    }
-                    h1 { class: "text-xl font-bold", "Emoji Pack" }
-                }
+            ViewerHeader {
+                back_to: None,
+                title: "Emoji Pack".to_string(),
             }
 
             if loading_val {

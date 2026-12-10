@@ -1,3 +1,5 @@
+pub mod use_comment_thread;
+pub use use_comment_thread::{use_comment_thread, CommentThread};
 pub mod use_content_filter;
 pub use use_content_filter::{use_content_filter, HiddenReason};
 #[cfg(feature = "cashu")]

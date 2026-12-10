@@ -2,6 +2,7 @@
 //!
 //! Full view of a starter pack with follow-all, edit, delete, and share actions.
 
+use crate::components::viewers::ViewerHeader;
 use crate::components::CopyButton;
 use std::time::Duration;
 
@@ -160,15 +161,9 @@ pub fn PackViewer(naddr: String) -> Element {
     rsx! {
         div { class: "min-h-screen",
             // Sticky header
-            div { class: "sticky top-0 bg-background/95 backdrop-blur z-20 border-b border-border",
-                div { class: "flex items-center gap-4 px-4 py-3",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-lg transition",
-                        onclick: move |_| navigator.go_back(),
-                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
-                    }
-                    h1 { class: "text-xl font-bold", "Pack" }
-                }
+            ViewerHeader {
+                back_to: None,
+                title: "Pack".to_string(),
             }
 
             if *loading.read() {

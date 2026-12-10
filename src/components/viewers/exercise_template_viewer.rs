@@ -1,10 +1,11 @@
 //! Exercise-template detail viewer for kind-33401 addressable events.
-use crate::components::{ClientInitializing, ExerciseTemplateCard};
+use crate::components::viewers::ViewerShell;
+use crate::components::ExerciseTemplateCard;
 use crate::stores::nostr_client;
 use crate::utils::nips::nip101e::KIND_EXERCISE_TEMPLATE;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
+use nostr_sdk::prelude::*;
 use std::time::Duration;
 
 async fn fetch_template_by_naddr(naddr: &str) -> std::result::Result<Option<NostrEvent>, String> {
@@ -57,55 +58,21 @@ pub fn ExerciseTemplateViewer(naddr: String) -> Element {
         });
     }));
 
-    let current = template_event.read().clone();
+    let content = template_event.read().clone().map(|event| {
+        rsx! {
+            ExerciseTemplateCard { event }
+        }
+    });
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center gap-4",
-                    Link {
-                        to: crate::routes::Route::Workouts {},
-                        class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition",
-                        crate::components::icons::ChevronLeftAlt3Icon { class: "w-5 h-5".to_string() }
-                        "Back to Workouts"
-                    }
-                    h1 { class: "text-xl font-bold", "Exercise Template" }
-                }
-            }
-            div { class: "max-w-2xl mx-auto",
-                if !*nostr_client::CLIENT_INITIALIZED.read() {
-                    ClientInitializing {}
-                } else if *loading.read() {
-                    div { class: "flex items-center justify-center py-12",
-                        div { class: "flex flex-col items-center gap-3 text-muted-foreground",
-                            span { class: "inline-block w-8 h-8 border-4 border-current border-t-transparent rounded-full animate-spin" }
-                            "Loading exercise template..."
-                        }
-                    }
-                } else if let Some(err) = error.read().as_ref() {
-                    div { class: "text-center py-12 px-4",
-                        div { class: "text-6xl mb-4", "\u{26A0}\u{FE0F}" }
-                        h3 { class: "text-xl font-semibold mb-2", "Error" }
-                        p { class: "text-muted-foreground mb-4", "{err}" }
-                        Link {
-                            to: crate::routes::Route::Workouts {},
-                            class: "inline-block px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                            "Back to Workouts"
-                        }
-                    }
-                } else if let Some(event) = current {
-                    ExerciseTemplateCard { event }
-                } else {
-                    div { class: "text-center py-12 px-4",
-                        div { class: "text-6xl mb-4", "\u{1F3CB}\u{FE0F}" }
-                        h3 { class: "text-xl font-semibold mb-2", "Exercise template not found" }
-                        Link {
-                            to: crate::routes::Route::Workouts {},
-                            class: "inline-block mt-4 px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                            "Back to Workouts"
-                        }
-                    }
-                }
-            }
+        ViewerShell {
+            back_to: crate::routes::Route::Workouts {},
+            back_label: "Back to Workouts".to_string(),
+            title: "Exercise Template".to_string(),
+            what: "exercise template".to_string(),
+            not_found_picture: "\u{1F3CB}\u{FE0F}".to_string(),
+            loading,
+            error,
+            content,
         }
     }
 }
