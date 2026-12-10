@@ -28,7 +28,7 @@ cargo clippy --no-default-features --features mobile -- -D warnings
 cargo check --no-default-features --features playstore
 cargo clippy --no-default-features --features playstore -- -D warnings
 
-# Tests (310+ inline #[cfg(test)] test modules across the codebase; ~1,830 #[test] fns —
+# Tests (360+ inline #[cfg(test)] test modules across the codebase; ~1,930 #[test] fns —
 # count with: grep -rc '#\[test\]' src | awk -F: '{s+=$2} END {print s}')
 cargo test
 ```
@@ -67,7 +67,7 @@ sudo apt-get install -y cmake libasound2-dev libglib2.0-dev libgtk-3-dev libwebk
 
 ### Verify, Don't Guess
 
-Don't assert a diagnosis you haven't reproduced. This repo gives you cheap verification tools — `cargo test` (~1,830 inline tests), `dx check --platform web`, and `dx serve` for live reload. If a claim is checkable in under a minute, check it before stating it: reproduce the failure first, then explain it. Read the actual SDK source under `/home/patrick/nostr` and Dioxus under `/home/patrick/dioxus` rather than assuming an API's behavior — relay flag semantics and connection lifecycle in particular are easy to get wrong from memory.
+Don't assert a diagnosis you haven't reproduced. This repo gives you cheap verification tools — `cargo test` (~1,930 inline tests), `dx check --platform web`, and `dx serve` for live reload. If a claim is checkable in under a minute, check it before stating it: reproduce the failure first, then explain it. Read the actual SDK source under `/home/patrick/nostr` and Dioxus under `/home/patrick/dioxus` rather than assuming an API's behavior — relay flag semantics and connection lifecycle in particular are easy to get wrong from memory.
 
 ### Dependency Licensing
 
@@ -83,7 +83,7 @@ No third-party client names anywhere in the repository — not in code, comments
 
 ## Project Overview
 
-**nostr.blue** is a comprehensive Nostr social client built with Rust + Dioxus, compiled to WebAssembly for browsers, Android via WebView, and Linux Desktop. It is a full-featured social platform with **150+ routes** and **450+ component files**.
+**nostr.blue** is a comprehensive Nostr social client built with Rust + Dioxus, compiled to WebAssembly for browsers, Android via WebView, and Linux Desktop. It is a full-featured social platform with **150+ routes** and **440+ component files**.
 
 **Stack**: Dioxus 0.7 (reactive UI), dioxus-stores (global state), rust-nostr SDK 0.45, CDK 0.18.3 (Cashu ecash; `cdk-redb` on native, IndexedDB on web), TailwindCSS 4
 
@@ -134,7 +134,6 @@ No third-party client names anywhere in the repository — not in code, comments
 | Highlights (NIP-84) | `/highlights` | `routes/highlights.rs`, `components/highlight/` |
 | Cashu Wallet | `/cashuwallet` | `routes/cashu_wallet.rs`, `components/cashu/`, `stores/cashu/` (37 files) |
 | Blossom Media | `/blossom` | `routes/blossom/`, `stores/media/blossom_store.rs` |
-| Blobbi Virtual Pet | `/blobbi` | `routes/blobbi/`, `components/blobbi/` (60+ files), `stores/blobbi/`, `hooks/blobbi/` |
 | Zap Goals (NIP-75) | `/zapgoals` | `routes/zapgoals.rs`, `stores/content/zap_goals_store.rs` |
 | Web Bookmarks | `/webbookmarks` | `routes/webbookmarks.rs`, `stores/webbookmarks.rs` |
 | Profile | `/profile/:pubkey` | `routes/profile/` |
@@ -148,10 +147,9 @@ No third-party client names anywhere in the repository — not in code, comments
 src/
 ├── main.rs               # Entry point: feature gating, service init, Router<Route>
 ├── error.rs              # NostrBlueError enum
-├── components/           # 450+ UI components across 114 directories
+├── components/           # 1,000 components across 38 directories
 │   ├── icons.rs          # All SVG icon components
 │   ├── viewers/          # 35+ content-type viewers (note, article, video, etc.)
-│   ├── blobbi/           # Virtual pet subsystem (60+ files)
 │   ├── cashu/            # Cashu wallet UI (20+ files, feature-gated)
 │   ├── code/             # Code hosting components (30+ files)
 │   ├── weather/          # Weather dashboard (20+ files)
@@ -237,17 +235,21 @@ src/
 │   ├── use_global_interaction.rs  # Global interaction count batching
 │   ├── use_mute_block_cache.rs  # Mute/block cache with auto-invalidation
 │   ├── use_unsaved_changes.rs  # Form dirty tracking with beforeunload
-│   ├── blobbi/           # Blobbi pet hooks (7 files: decay, sleep, quests, etc.)
+│   ├── use_paginated_feed.rs  # A page that scrolls back through time: gates, stale guard, dedup, sentinel
+│   ├── use_comment_thread.rs  # The comments on an event, as a viewer shows them
 │   └── ...
 ├── utils/                # Helpers + NIP implementations
 │   ├── nips/             # NIP parsers/builders (chess, nip34, nip36, nip39, nip48,
 │   │                     #   nip49, nip52, nip53, nip54, nip58, nip5a, nip69, nip73,
-│   │                     #   nip84, nip89, nip98, nip99, nip_bb)
+│   │                     #   nip84, nip89, nip98, nip99, nip_bb; and the NIP-19
+│   │                     #   readers nip06, nip19, nip19_urls, nip66)
 │   ├── nkbips/           # implementations of the external NKBIP specs (nkbip03, nkbip06, nkbip08)
 │   ├── parsing/          # Content parsing (markdown, asciidoc, mentions, thread tree)
 │   ├── audio/            # Audio utilities (podcast, radio, v4v payment)
 │   ├── recipes/          # Recipe data types and tag parsing
 │   ├── format.rs         # Text formatting (bytes, relative time, sats, pubkey)
+│   ├── event.rs          # Tag, naddr and imeta readers for every event
+│   ├── time.rs           # Relative time on the sanctioned clock
 │   ├── repost.rs         # FeedItem extraction, feed processing
 │   ├── route_for_kind.rs # Maps Nostr event kinds to app routes
 │   ├── stories.rs        # Stories wire format: labels, kinds 20/22, `story-text` stickers
@@ -265,6 +267,9 @@ src/
 │   ├── http.rs           # HTTP client (web: gloo, native: reqwest)
 │   ├── future.rs         # Future utilities (with_timeout_ms)
 │   ├── timestamp.rs      # The clock (now_secs / now_millis)
+│   ├── dom.rs            # What a pointer event landed on; a video's frame; focus
+│   ├── indexeddb.rs      # IdbKvDb: the key-value stores on IndexedDB
+│   ├── android_jni.rs    # The one JNI call wrapper
 │   ├── media_session.rs  # Media Session API (metadata, playback state, position)
 │   ├── android_media.rs  # Android media (mobile_platform feature)
 │   ├── android_signer.rs # NIP-55 Android signer (mobile_platform feature)
@@ -328,7 +333,7 @@ All nostr-sdk interaction goes through the wrappers in `src/stores/nostr_client/
 | Subscribe from a store/service task | `subscription_manager::spawn_subscription` (dispatcher-backed, stale-gated, leak-safe guard); `spawn_stream_listener` for one handler over a *set* of REQs | hand-rolled spawn+loop boilerplate |
 | Wait for the reply to something you send (a Mostro order, a Cashu payment) | `subscription_manager::ReqWatcher`: `open` (listener attached before the REQ), send, `wait` / `wait_polling`, `close` | `subscribe` + `notifications()` + `select!` — a one-shape loop never sees a raw `Message(Event)` echo |
 | Stream one filter as its events arrive | `nostr_client::streaming::stream_events_from` (auto or targeted relays) | raw `client.stream_events` |
-| Publish an event | `stores::publish_queue::enqueue` | direct `client.send_event` (exceptions: nip65 indexer advertise, `ephemeral_client` — each carries an inline allow with its reason) |
+| Publish an event | `stores::publish_queue::enqueue_builder` (`enqueue` for an event already signed, or one with relay targets) | direct `client.send_event` (exceptions: nip65 indexer advertise, `ephemeral_client` — each carries an inline allow with its reason) |
 | Build a throwaway client (payment transports, warmup) | `nostr_client::ephemeral::ephemeral_client(keys, relays, caps)` | hand-rolled `Client::builder()` + add_relay + connect |
 | Wait for readiness (signer/relays/any gate) | `nostr_client::wait_for_gate(...)` (used by `wait_for_signer`, `relay::wait_for_user_relays`) | copy-pasted 50ms poll loops |
 | EOSE/quorum thresholds | `nostr_client::eose::{fetch_quorum_threshold, realtime_liveness_threshold}` | re-derived threshold math |
@@ -344,7 +349,7 @@ The same is true of the raw web-platform APIs, each of which has one owner in `s
 | Create / revoke an object URL | `platform::download::{create_object_url, revoke_object_url}` | — (source-hygiene rule) |
 | Match a kind-9735 receipt to what it paid for | `services::aggregation::verified_zap_for_coordinate` | — (source-hygiene rule) |
 
-The platform layer's own use of what it wraps carries an inline allow and its reason, as do the panic hooks (`main.rs`, `platform/spawn.rs`: a hook must not depend on the layer that may have panicked), `platform/logging.rs` (one key read before the log facade exists) and the one callback-style timer in `utils/timed_serializer.rs`. Still open: `web_sys::Clipboard::write_text` — seven raw copy sites, which leave with the shared CopyButton.
+The platform layer's own use of what it wraps carries an inline allow and its reason, as do the panic hooks (`main.rs`, `platform/spawn.rs`: a hook must not depend on the layer that may have panicked), `platform/logging.rs` (one key read before the log facade exists) and the one callback-style timer in `utils/timed_serializer.rs`. Every copy goes through `platform::clipboard` behind the shared `CopyButton`; no raw `web_sys::Clipboard` call is left.
 
 Rules about *where* code may live, which neither the compiler nor clippy can express, are source-scanning tests in `tests/source_hygiene.rs`. Each runs two ways — against `src/`, where what it flags must equal an explicit allowlist, and against a fixture tree that must fail: a `use_drop` body may not call a scope-bound `spawn`; `src/platform/` may not import upward (`crate::hooks`, `crate::routes`, `crate::components`, `crate::stores`) and takes from `crate::utils` only the lateral leaves the test lists; zap receipts are matched only in `nip57_verify` and the aggregation service; `dangerous_inner_html` only in the reviewed files; object URLs only in `platform::download`; a constructed `document::eval` script only in files that route values through `js_string_literal` or `serde_json`; a stale guard only through `use_stale_guard`. Run `cargo test --test source_hygiene` when you touch any of these; a new legitimate site is an allowlist edit, made on purpose.
 
@@ -366,6 +371,30 @@ Register in `src/components/mod.rs`:
 pub mod my_component;
 pub use my_component::MyComponent;
 ```
+
+### Cards, Menus and Viewers
+
+The pieces a card, a menu and a viewer page are made of. Write the card's own part and take the rest:
+
+| You need… | Use | Note |
+|---|---|---|
+| An author's picture | `UserAvatar { picture, name, class, disc_class }` | Only an http(s) URL is loaded; anything else is a disc with the initial |
+| A card's author row | `AuthorHeader { pubkey, name, picture, subtitle?, .. }` | `children` is the slot at the right |
+| Media that may carry a NIP-36 warning | `SensitiveGuard { reason, children }` | The media is written once |
+| To hide a muted or blocked post | `use_content_filter` + `HiddenPostBanner` | The lists from `use_mute_block_cache` first, the relays when one is missing |
+| A 3-dot menu | `ActionMenuTrigger` / `ActionMenuPanel`, `use_follow_action` | ARIA roles; Escape and outside click close |
+| A track, album or artist card | `TrackCard`, `ExploreTrackCard`, `AlbumCard { layout: CardLayout }`, `ArtistCard { layout }` | One account of the data per card; a row or a cover |
+| A viewer's bar | `ViewerHeader { back_to, back_label, title, title_icon }` | `back_to: None` goes back in history |
+| A viewer page for one fetched event | `ViewerShell { back_to, title, what, loading, error, content }` | The client gate, the spinner, the error and not-found are its |
+| The comments under an event | `use_comment_thread` + `CommentThreadSection { thread, root, .. }` | Fetched when the root is known, live afterwards, counted |
+| A click or key press inside a card that is itself a button | `platform::dom::target_matches(event, CONTROL_IN_CARD_SELECTOR)` | The card's root carries `data-card-root` |
+
+### Zaps and Invoices
+
+Two amounts are shown or paid only after they have been checked, and each has one way to check it:
+
+- **A zap total** comes from `services::aggregation` (a card reads it through `use_global_interaction` or its counts), which verifies every kind-9735 receipt with `utils::nips::nip57_verify::verify_zap_receipt(receipt, &ZapExpectation)` before its amount counts. A card never reads the satoshis out of the receipt's `description` JSON itself: an unverified receipt can claim any amount.
+- **A BOLT11 invoice** that came back from a service goes through `utils::bolt11::validate_invoice(pr, InvoiceExpectation)` before it is paid or shown — the amount is the one the user approved, it has not expired, it is mainnet bitcoin, and for a zap its description hash is the zap request's (`InvoiceExpectation::for_sats` is the plain-payment shape; `for_zap` binds the invoice to the zap request) — and is then paid through `platform::lightning` or the wallet.
 
 ### Routes
 
@@ -457,9 +486,15 @@ use_effect(use_reactive(&id, move |id| {
 
 `current()` is the untracked read, for a task that compares; `track()` subscribes the reading scope — use it where the read is meant to be a dependency (an effect or resource that should re-run on a bump, or a component body feeding `use_reactive`). Do not declare a counter signal of your own for this (`request_gen`, `fetch_generation`, `load_version`…). The hygiene test `a_stale_guard_is_use_stale_guard` fails on a zero-initialised signal named like a stamp, and lists by name the few counters that legitimately stay signals — each a change trigger or the memory of a value from elsewhere, never a stamp.
 
+A page that scrolls backwards through time (a feed) is written on `hooks::use_paginated_feed`: it owns the readiness gates, the stale guard, the reset that re-attaches the scroll observer, the deduplicating append and the sentinel. The route says what a page of its feed is (`FeedPage<T>`: the items, where the next one starts, whether one follows) and how it is fetched, and hands the shell its signal-backed parameters. Eight routes are on it; a feed whose page is not a list of one kind (the video grid, the polls page) keeps its own pipeline.
+
+The home feed keeps its own, with five load paths; its teardown is one all the same: `Live::take` in `routes/home/mod.rs`, handed `Keep::EPOCH` (the same feed reloads), `Keep::REKEY` (a new follow set) or `Keep::NOTHING` (another feed takes over, or the route goes away). A `Keep` says which of two things stay running — the interaction-count stream, and the GOSSIP-only relays the relay feed added; those stay only where the feed's realtime session is rebuilt at once, because removing them would race that rebuild.
+
 ### Publish Queue
 
-Events are published via `stores/publish_queue/` which handles enqueue, signing, relay publishing, and retry with coalescence of replaceable events.
+Events are published via `stores/publish_queue/` which handles enqueue, signing, relay publishing, and retry with coalescence of replaceable events (`is_replaceable() || is_addressable()`).
+
+An event leaves through `publish_queue::enqueue_builder(builder, QueueEventType)`: it signs the builder with the unified signer, enqueues it with no relay targets and no metadata, and returns the signed event (its id is its own), so a caller can record or show it. `enqueue_builder_tracked` also returns the queue entry's id; plain `enqueue(event, event_type, target_relays, metadata)` is for an event that is already signed or needs targets. A store does not wrap these again: the per-store enqueue wrappers were that, and are gone.
 
 ### Account Lists
 
@@ -499,7 +534,7 @@ Pattern (all must hold for authenticated users; logged-out users proceed on `DEF
 - Never log or propagate private keys / session keys. The NIP-46 session keypair is **not** the user identity key — never surface it as "your pubkey".
 - All encryption (NIP-44, NIP-04 legacy, NIP-59 gift-wrap) goes through the signer abstraction, never direct key access.
 
-Reference implementations: `routes/home/mod.rs:850,856` (home feed), `routes/dms.rs:190-204` (DMs — canonical triple-gate), `hooks/use_lists.rs:118-157` (`use_user_lists`), `stores/ui/notifications.rs:191-236` (realtime subscription), `routes/nests/home.rs` (presence poll + fetch gate), `components/viewers/nest_viewer.rs` (room subscription gate + Join Audio signer guard), `stores/user_prefs/load.rs` (unified NIP-78 blob loader — `wait_for_user_relays` + `USER_RELAYS_APPLIED` check + quorum-EOSE fetch), `stores/auth_store.rs` (`warmup_profiles` — DB-warm-immediate + network-phase-gated follow-metadata bootstrap).
+Reference implementations, by name (line numbers rot): `routes/home/mod.rs` (`Home` — the gates before the first load), `routes/dms.rs` (`DMs` — the canonical triple-gate), `hooks/use_lists.rs` (`use_user_lists`), `stores/ui/notifications.rs` (`start_realtime_subscription`), `routes/nests/home.rs` (presence poll + fetch gate), `components/viewers/nest_viewer.rs` (room subscription gate + Join Audio signer guard), `stores/user_prefs/load.rs` (unified NIP-78 blob loader — `wait_for_user_relays` + `USER_RELAYS_APPLIED` check + quorum-EOSE fetch), `stores/auth_store.rs` (`warmup_profiles` — DB-warm-immediate + network-phase-gated follow-metadata bootstrap).
 
 ### Relay Routing & Discovery
 
@@ -531,7 +566,7 @@ The relay pool has several relay *categories* (by purpose) and each is added to 
 
 **Connection lifecycle:** indexer relays must be both in the pool AND connected before targeted fetches work. `client.connect()` connects **every** pool member regardless of capabilities. `run_post_login_init` therefore adds indexers (`add_indexer_relays_to_client` → `client.add_relay(url).capabilities(RelayCapabilities::DISCOVERY)`) **before** the post-login `client.connect()` so they're connected DISCOVERY members. For ad-hoc targeted fetches to relays not yet in the pool, use `relay::coverage::connect_ephemeral_relays` (temporarily adds + connects, idles out).
 
-**Signer & client rebuild (0.45)**: there is no `client.set_signer()` — signers attach at build time via `ClientBuilder::authenticator(...)`. nostr.blue wraps every backend behind `stores::signer::BlueSigner` (composite of upstream's decomposed `AsyncGetPublicKey + AsyncSignEvent + AsyncNip44 + AsyncNip04` traits) and rebuilds the whole client on login/logout (`stores/nostr_client::rebuild_client`) while sharing the database + gossip store across rebuilds. App-lifetime listeners (dispatcher, EOSE tracker, health poll, provenance recorder) use outer re-read loops: when the old client's `notifications()` stream ends on Shutdown, they re-read `NOSTR_CLIENT` and continue.
+**Signer & client rebuild (0.45)**: there is no `client.set_signer()` — signers attach at build time via `ClientBuilder::authenticator(...)`. nostr.blue wraps every backend behind `stores::signer::BlueSigner` (composite of upstream's decomposed `AsyncGetPublicKey + AsyncSignEvent + AsyncNip44 + AsyncNip04` traits) and rebuilds the whole client on login/logout (`rebuild_client`, private to `stores/nostr_client`, run by the login and the logout init) while sharing the database + gossip store across rebuilds. App-lifetime listeners (dispatcher, EOSE tracker, health poll, provenance recorder) use outer re-read loops: when the old client's `notifications()` stream ends on Shutdown, they re-read `NOSTR_CLIENT` and continue.
 
 **Outbox model** (per-author NIP-65 routing): `relay::coverage` resolves each pubkey's write/read relays into `RELAY_COVERAGE`. For author-scoped fetches (a user's posts), prefer `nostr_client::fetch_events_aggregated_outbox` (waits for `USER_RELAYS_APPLIED`, then gossip-routes to each author's write relays). For metadata, use the indexer helper instead (indexers aggregate everyone's kind 0).
 
@@ -627,11 +662,12 @@ An event's kind determines its storage/replacement behavior. Use the SDK helpers
 - **Addressable** (30000–39999): keyed by `pubkey+kind+d-tag`; only the latest per combination.
 - **Ephemeral** (20000–29999): may not be stored at all.
 
-This drives the publish queue's coalescence (`publish_queue/mod.rs:25-26`: `is_replaceable() || is_addressable()`) and route dispatch (`utils/route_for_kind.rs:24`).
+This drives the publish queue's coalescence (`is_replaceable() || is_addressable()`) and route dispatch (`utils/route_for_kind.rs`).
 
 ### Tag Design
 
 - **Kind = schema/structure; Tags = semantics.** Don't fork a kind just to add a category — add tags.
+- **Read tags through `utils::event`** (`tag_value`, `tag_values`, `first_tag_value`, `all_tag_values`, the `imeta_*` readers, `parse_dimensions`) and build an address with `build_naddr(kind, pubkey, d_tag)`; no card or store keeps its own tag reader.
 - **Relays only index single-letter tags.** Use `t` tags for categorization (multiple `t` tags = multiple categories), not multi-letter names like `product_type`. Design tags for relay-level filtering with `#t: ["x"]`; avoid client-side filtering when the relay could do it.
 
 ### Content-Field Rules
@@ -648,7 +684,8 @@ Minimize the number of separate REQs (each consumes relay resources and may rate
 
 ### NIP-19 Addressing
 
-- Handle NIP-19 identifiers at the **URL root** (`/npub1…`, `/note1…`, `/naddr1…`), not nested under `/profile/` etc. See `Route::Nip19Handler` (`routes/mod.rs:539`) → `routes/nips/nip19.rs`.
+- Handle NIP-19 identifiers at the **URL root** (`/npub1…`, `/note1…`, `/naddr1…`), not nested under `/profile/` etc. See `Route::Nip19Handler { identifier }` → `routes/address_viewer.rs` (`AddressViewer`).
+- The readers are `utils::nips::nip19` (`parse_pubkey`, `parse_event_id`, `parse_naddr`) and `utils::nips::nip19_urls` (the `nostr:` URI extraction). No file keeps a NIP-19 parser of its own.
 - **Always decode bech32 → hex/coordinate before building a `Filter`** — filters take hex, never pass a bech32 string into `ids`/`authors`/`#d`.
 - Prefer `naddr1` (embeds author pubkey) over a bare `d` tag for secure addressable-event filters.
 - `note1` = event ID only (kind 1); `nevent1` = event ID + optional relay hints + author (any kind). `npub1` = pubkey only; `nprofile1` = pubkey + optional relay hints + petname.
@@ -690,8 +727,6 @@ Modal { open, on_close, DialogTitle { "Delete list?" }, /* … */ }
 |------|---------|
 | `src/components/sheet.css` | Bottom sheet animations |
 | `src/components/toast/style.css` | Toast notification styles |
-| `src/components/dialog/style.css` | Modal dialog animations |
-| `src/components/blobbi/blobbi.css` | Virtual pet animations |
 | `public/css/chessboard.css` | Chess board grid layout |
 
 ### Custom Utilities
@@ -712,7 +747,7 @@ Live audio rooms powered by MoQ (Media over QUIC). Each Nest is a NIP-53 live ev
 
 ## Testing
 
-Tests are inline `#[cfg(test)]` modules within source files (310+ modules, ~1,830 tests). Run with:
+Tests are inline `#[cfg(test)]` modules within source files (360+ modules, ~1,930 tests). Run with:
 
 ```bash
 cargo test                                    # Default (web feature)
