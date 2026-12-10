@@ -1,7 +1,9 @@
 //! Topic Post Card Component
 //! Reddit-style post card with vote column on left, content on right
+use crate::components::SensitiveGuard;
+use crate::components::UserAvatar;
 use crate::components::topic::{TopicBadge, TopicPostMenu, VoteColumn};
-use crate::components::{LinkPreview, RichContent, SensitiveContent, ZapModal};
+use crate::components::{LinkPreview, RichContent, ZapModal};
 use crate::routes::Route;
 use crate::stores::nostr_client;
 use crate::stores::profiles::get_cached_profile;
@@ -181,15 +183,11 @@ pub fn TopicPostCard(
                         Link {
                             to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::profile_route_id(&post.pubkey) },
                             class: "flex items-center gap-1.5 hover:text-foreground transition",
-                            if let Some(pic) = author_picture
-                                .as_ref()
-                                .filter(|url| !url.trim().is_empty() && crate::utils::validation::is_valid_http_url(url))
-                            {
-                                img {
-                                    src: "{pic}",
-                                    alt: "{author_name}",
-                                    class: "w-5 h-5 rounded-full object-cover",
-                                }
+                            UserAvatar {
+                                picture: author_picture.clone(),
+                                name: author_name.clone(),
+                                class: "w-5 h-5 rounded-full".to_string(),
+                                alt: author_name.clone(),
                             }
                             span { class: "font-medium", "{author_name}" }
                         }
@@ -261,23 +259,16 @@ pub fn TopicPostCard(
                         class: "prose prose-sm max-w-none text-foreground",
                         {
                             let content_warning = nip36::get_content_warning(&post.event.tags);
-                            if let Some(reason) = content_warning {
-                                rsx! {
-                                    SensitiveContent { reason,
-                                        RichContent {
-                                            content: post.content.clone(),
-                                            tags: post.event.tags.to_vec(),
-                                            interactive_media: true,
-                                        }
-                                    }
-                                }
-                            } else {
-                                rsx! {
+                            rsx! {
+                                SensitiveGuard {
+                                    reason: content_warning,
+
                                     RichContent {
                                         content: post.content.clone(),
                                         tags: post.event.tags.to_vec(),
                                         interactive_media: true,
                                     }
+
                                 }
                             }
                         }

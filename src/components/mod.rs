@@ -1,3 +1,7 @@
+pub mod user_avatar;
+pub mod sensitive_guard;
+pub use user_avatar::UserAvatar;
+pub use sensitive_guard::SensitiveGuard;
 pub mod status_pill;
 pub use status_pill::{PillEnds, PillLook, PillTone, StatusPill};
 pub mod action_menu;

@@ -1,11 +1,12 @@
 //! Discover Recipe Card Component
 //! Recipe card for the Discover New section with author avatar in top-left
 //! Matches ~/frontend TrendingRecipeCard.svelte (w-56 h-72)
+use crate::components::UserAvatar;
 use crate::hooks::use_author_metadata;
 use crate::routes::Route;
 use crate::stores::recipe_store::CachedRecipe;
 use crate::utils::truncate_pubkey;
-use crate::utils::validation::{css_safe_url, is_valid_http_url};
+use crate::utils::validation::css_safe_url;
 use dioxus::prelude::*;
 /// Fallback image for recipes without a valid image URL
 #[component]
@@ -40,11 +41,6 @@ pub fn DiscoverRecipeCard(recipe: CachedRecipe) -> Element {
         .read()
         .as_ref()
         .and_then(|m| m.picture.clone());
-    let avatar_letter = display_name
-        .chars()
-        .next()
-        .unwrap_or('?')
-        .to_ascii_uppercase();
     rsx! {
         div { class: "group relative rounded-xl overflow-hidden hover:scale-[1.02] transition-transform duration-200 w-56 h-72 shrink-0 cursor-pointer",
             Link {
@@ -66,25 +62,12 @@ pub fn DiscoverRecipeCard(recipe: CachedRecipe) -> Element {
                     RecipeFallbackImage {}
                 }
                 div { class: "absolute top-3 left-3",
-                    div { class: "w-8 h-8 rounded-full overflow-hidden ring-2 ring-white bg-muted flex items-center justify-center",
-                        if let Some(ref pic_url) = profile_picture {
-                            if is_valid_http_url(pic_url) {
-                                img {
-                                    src: "{pic_url}",
-                                    alt: "{display_name}",
-                                    class: "w-full h-full object-cover",
-                                    loading: "lazy",
-                                }
-                            } else {
-                                span { class: "text-xs font-semibold text-muted-foreground",
-                                    "{avatar_letter}"
-                                }
-                            }
-                        } else {
-                            span { class: "text-xs font-semibold text-muted-foreground",
-                                "{avatar_letter}"
-                            }
-                        }
+                    UserAvatar {
+                        picture: profile_picture.clone(),
+                        name: display_name.clone(),
+                        class: "w-8 h-8 rounded-full overflow-hidden ring-2 ring-white".to_string(),
+                        disc_class: "bg-muted text-xs font-semibold text-muted-foreground".to_string(),
+                        alt: display_name.clone(),
                     }
                 }
                 div { class: "absolute inset-x-0 bottom-0 p-4 bg-gradient-to-t from-black/80 via-black/60 to-transparent",

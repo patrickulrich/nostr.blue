@@ -1,7 +1,9 @@
 //! Community Post Card Component
 //! Displays a community post with approval status badges, moderation actions,
 //! reactions, zaps, and threading support
-use crate::components::{CommunityPostComposer, RichContent, SensitiveContent, ZapModal};
+use crate::components::SensitiveGuard;
+use crate::components::UserAvatar;
+use crate::components::{CommunityPostComposer, RichContent, ZapModal};
 use crate::hooks::{use_reaction, ReactionState};
 use crate::routes::Route;
 use crate::services::aggregation::InteractionCounts;
@@ -13,7 +15,6 @@ use crate::stores::community_store::{
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::profiles::get_cached_profile;
 use crate::utils::format::{format_relative_time_or, format_sats_human};
-use crate::utils::validation::is_valid_http_url;
 use crate::utils::nip36;
 use dioxus::prelude::*;
 use crate::components::modal::DialogTitle;
@@ -146,16 +147,11 @@ pub fn CommunityPostCard(
                         to: Route::AddressViewer {
                             address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                         },
-                        if let Some(ref pic) = author_picture.as_ref().filter(|u| is_valid_http_url(u)) {
-                            img {
-                                class: "w-10 h-10 rounded-full object-cover",
-                                src: "{pic}",
-                                alt: "Profile",
-                            }
-                        } else {
-                            div { class: "w-10 h-10 rounded-full bg-gradient-to-br from-blue-400 to-purple-500 flex items-center justify-center text-white font-bold",
-                                "{author_name.chars().next().unwrap_or('?').to_uppercase()}"
-                            }
+                        UserAvatar {
+                            picture: author_picture.clone(),
+                            name: author_name.clone(),
+                            class: "w-10 h-10 rounded-full".to_string(),
+                            alt: "Profile".to_string(),
                         }
                     }
                     div {
@@ -174,23 +170,16 @@ pub fn CommunityPostCard(
             div { class: "mb-3",
                 {
                     let content_warning = nip36::get_content_warning(&post.event.tags);
-                    if let Some(reason) = content_warning {
-                        rsx! {
-                            SensitiveContent { reason,
-                                RichContent {
-                                    content: post.content.clone(),
-                                    tags: post.event.tags.iter().cloned().collect(),
-                                    interactive_media: true,
-                                }
-                            }
-                        }
-                    } else {
-                        rsx! {
+                    rsx! {
+                        SensitiveGuard {
+                            reason: content_warning,
+
                             RichContent {
                                 content: post.content.clone(),
                                 tags: post.event.tags.iter().cloned().collect(),
                                 interactive_media: true,
                             }
+
                         }
                     }
                 }

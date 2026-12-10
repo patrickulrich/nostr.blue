@@ -1,6 +1,8 @@
+use crate::components::SensitiveGuard;
+use crate::components::UserAvatar;
 use super::reply_composer::VoiceReplyComposer;
 use crate::components::icons::{MessageCircleIcon, Repeat2Icon, ZapIcon};
-use crate::components::{ReactionButton, SensitiveContent, ZapModal};
+use crate::components::{ReactionButton, ZapModal};
 use crate::utils::nip36;
 use crate::hooks::use_reaction;
 use crate::routes::Route;
@@ -424,18 +426,11 @@ pub fn VoiceMessageCard(
                     },
                     class: "shrink-0",
                     onclick: |e: MouseEvent| e.stop_propagation(),
-                    if !author_avatar.is_empty()
-                        && crate::utils::validation::is_valid_http_url(&author_avatar)
-                    {
-                        img {
-                            src: "{author_avatar}",
-                            alt: "Avatar",
-                            class: "w-12 h-12 rounded-full object-cover bg-muted",
-                        }
-                    } else {
-                        div { class: "w-12 h-12 rounded-full bg-gradient-to-br from-primary to-secondary flex items-center justify-center text-primary-foreground font-bold text-lg",
-                            {author_name.chars().next().unwrap_or('?').to_string().to_uppercase()}
-                        }
+                    UserAvatar {
+                        picture: Some(author_avatar.clone()),
+                        name: author_name.clone(),
+                        class: "w-12 h-12 rounded-full".to_string(),
+                        disc_class: "bg-gradient-to-br from-primary to-secondary text-primary-foreground font-bold text-lg".to_string(),
                     }
                 }
                 div { class: "flex-1 min-w-0",
@@ -457,9 +452,8 @@ pub fn VoiceMessageCard(
                     }
                 }
             }
-            if let Some(reason) = content_warning {
-                SensitiveContent { reason, {audio_player} }
-            } else {
+            SensitiveGuard {
+                reason: content_warning,
                 {audio_player}
             }
             div { class: "flex items-center justify-between text-muted-foreground",

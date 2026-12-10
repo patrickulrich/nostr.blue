@@ -1,7 +1,9 @@
+use crate::components::SensitiveGuard;
+use crate::components::UserAvatar;
 use crate::utils::event::{imeta_fields, imeta_tags, parse_dimensions, tag_value};
 use crate::components::icons::{BookmarkIcon, MessageCircleIcon, Repeat2Icon, ZapIcon};
 use crate::components::text_with_links::TextWithLinks;
-use crate::components::{ReactionButton, SensitiveContent, ZapModal};
+use crate::components::{ReactionButton, ZapModal};
 use crate::hooks::{use_author_metadata, use_reaction};
 use crate::routes::Route;
 use crate::services::aggregation::InteractionCounts;
@@ -279,19 +281,12 @@ pub fn PhotoCard(
                     },
                     class: "shrink-0",
                     onclick: move |e: MouseEvent| e.stop_propagation(),
-                    if let Some(pic) = picture_url
-                        .filter(|url| !url.trim().is_empty() && crate::utils::validation::is_valid_http_url(url))
-                    {
-                        img {
-                            class: "w-8 h-8 rounded-full object-cover",
-                            src: "{pic}",
-                            alt: "Profile",
-                            loading: "lazy",
-                        }
-                    } else {
-                        div { class: "w-8 h-8 rounded-full bg-gradient-to-br from-blue-400 to-purple-500 flex items-center justify-center text-white font-bold text-sm",
-                            "{display_name.chars().next().unwrap_or('?').to_ascii_uppercase()}"
-                        }
+                    UserAvatar {
+                        picture: picture_url.clone(),
+                        name: display_name.clone(),
+                        class: "w-8 h-8 rounded-full".to_string(),
+                        disc_class: "bg-gradient-to-br from-blue-400 to-purple-500 text-white font-bold text-sm".to_string(),
+                        alt: "Profile".to_string(),
                     }
                 }
                 div { class: "flex-1 min-w-0",
@@ -307,55 +302,10 @@ pub fn PhotoCard(
                 span { class: "text-xs text-muted-foreground", "{timestamp}" }
             }
             {
-                if let Some(reason) = content_warning.clone() {
-                    rsx! {
-                        SensitiveContent { reason,
-                            div { class: "relative bg-black",
-                                img {
-                                    class: "w-full max-h-[600px] object-contain",
-                                    src: "{images[*current_image_index.read()].url}",
-                                    alt: "{images[*current_image_index.read()].alt.as_deref().unwrap_or(\"Photo\")}",
-                                    loading: "lazy",
-                                }
-                                if images.len() > 1 {
-                                    div { class: "absolute bottom-3 left-1/2 -translate-x-1/2 flex gap-1.5",
-                                        for (idx , _) in images.iter().enumerate() {
-                                            button {
-                                                class: if idx == *current_image_index.read() { "w-2 h-2 rounded-full bg-white" } else { "w-2 h-2 rounded-full bg-white/50" },
-                                                onclick: move |_| current_image_index.set(idx),
-                                            }
-                                        }
-                                    }
-                                    if *current_image_index.read() > 0 {
-                                        button {
-                                            class: "absolute left-2 top-1/2 -translate-y-1/2 bg-black/50 text-white rounded-full p-2 hover:bg-black/70 transition",
-                                            onclick: move |_| {
-                                                let current = *current_image_index.read();
-                                                if current > 0 {
-                                                    current_image_index.set(current - 1);
-                                                }
-                                            },
-                                            "‹"
-                                        }
-                                    }
-                                    if *current_image_index.read() < images_carousel.len() - 1 {
-                                        button {
-                                            class: "absolute right-2 top-1/2 -translate-y-1/2 bg-black/50 text-white rounded-full p-2 hover:bg-black/70 transition",
-                                            onclick: move |_| {
-                                                let current = *current_image_index.read();
-                                                if current < images_carousel.len() - 1 {
-                                                    current_image_index.set(current + 1);
-                                                }
-                                            },
-                                            "›"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    rsx! {
+                rsx! {
+                    SensitiveGuard {
+                        reason: content_warning.clone(),
+
                         div { class: "relative bg-black",
                             img {
                                 class: "w-full max-h-[600px] object-contain",
@@ -398,6 +348,7 @@ pub fn PhotoCard(
                                 }
                             }
                         }
+
                     }
                 }
             }
@@ -526,31 +477,10 @@ pub fn PhotoCard(
                 }
             }
             {
-                if let Some(reason) = content_warning.clone() {
-                    rsx! {
-                        SensitiveContent { reason,
-                            div { class: "px-3 pb-2",
-                                if let Some(title_text) = &title {
-                                    div { class: "mb-1 break-all",
-                                        span { class: "font-semibold text-sm mr-2", "{display_name}" }
-                                        span { class: "font-bold", "{title_text}" }
-                                    }
-                                }
-                                if !description.is_empty() {
-                                    div { class: "text-sm break-words",
-                                        if title.is_none() {
-                                            span { class: "font-semibold text-sm mr-2", "{display_name}" }
-                                        }
-                                        TextWithLinks {
-                                            content: event.content.clone(),
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    rsx! {
+                rsx! {
+                    SensitiveGuard {
+                        reason: content_warning.clone(),
+
                         div { class: "px-3 pb-2",
                             if let Some(title_text) = &title {
                                 div { class: "mb-1 break-all",
@@ -569,6 +499,7 @@ pub fn PhotoCard(
                                 }
                             }
                         }
+
                     }
                 }
             }

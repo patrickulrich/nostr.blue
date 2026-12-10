@@ -1,6 +1,8 @@
+use crate::components::SensitiveGuard;
+use crate::components::UserAvatar;
 use crate::utils::event::{imeta_fields, imeta_tags, parse_dimensions};
 use crate::components::icons::{BookmarkIcon, MessageCircleIcon, PlayIcon, ZapIcon};
-use crate::components::{ReactionButton, SensitiveContent, ZapModal};
+use crate::components::{ReactionButton, ZapModal};
 use crate::hooks::{use_author_metadata, use_reaction};
 use crate::routes::Route;
 use crate::stores::bookmarks;
@@ -383,19 +385,11 @@ pub fn VideoCard(event: Event) -> Element {
                         address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                     },
                     class: "flex items-center gap-3 flex-1",
-                    if let Some(pic_url) = author_picture
-                        .filter(|url| !url.trim().is_empty() && crate::utils::validation::is_valid_http_url(url))
-                    {
-                        img {
-                            src: "{pic_url}",
-                            class: "w-12 h-12 rounded-full object-cover",
-                            alt: "Avatar",
-                            loading: "lazy",
-                        }
-                    } else {
-                        div { class: "w-12 h-12 rounded-full bg-blue-600 flex items-center justify-center text-white font-bold",
-                            "{author_name.chars().next().unwrap_or('?').to_uppercase()}"
-                        }
+                    UserAvatar {
+                        picture: author_picture.clone(),
+                        name: author_name.clone(),
+                        class: "w-12 h-12 rounded-full".to_string(),
+                        disc_class: "bg-blue-600 text-white font-bold".to_string(),
                     }
                     div { class: "flex-1",
                         div { class: "font-semibold", "{author_name}" }
@@ -406,48 +400,10 @@ pub fn VideoCard(event: Event) -> Element {
                 }
             }
             {
-                if let Some(reason) = content_warning.clone() {
-                    rsx! {
-                        SensitiveContent { reason,
-                            div { class: "relative bg-black",
-                                if let Some(ref bg) = *captured_poster.read() {
-                                    img {
-                                        src: "{bg}",
-                                        class: "absolute inset-0 w-full h-full object-contain",
-                                    }
-                                }
-                                video {
-                                    id: "{video_element_id}",
-                                    class: "w-full max-h-[600px] object-contain relative z-10",
-                                    controls: true,
-                                    preload: "metadata",
-                                    poster: effective_poster.as_deref(),
-                                    source {
-                                        src: "{video_src}",
-                                        r#type: first_video.mime_type.as_deref().unwrap_or("video/mp4"),
-                                    }
-                                    for fallback_url in &first_video.fallback_urls {
-                                        source { src: "{fallback_url}" }
-                                    }
-                                    "Your browser does not support the video tag."
-                                }
-                                if let Some(dur) = &formatted_duration {
-                                    div { class: "absolute bottom-2 right-2 bg-black/75 text-white text-xs px-2 py-1 rounded z-20",
-                                        "{dur}"
-                                    }
-                                }
-                                if show_play_overlay {
-                                    div { class: "absolute inset-0 flex items-center justify-center pointer-events-none z-20",
-                                        div { class: "w-16 h-16 rounded-full bg-white/20 backdrop-blur-sm flex items-center justify-center",
-                                            PlayIcon { class: "w-8 h-8 text-white ml-1" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    rsx! {
+                rsx! {
+                    SensitiveGuard {
+                        reason: content_warning.clone(),
+
                         div { class: "relative bg-black",
                             if let Some(ref bg) = *captured_poster.read() {
                                 img {
@@ -483,25 +439,15 @@ pub fn VideoCard(event: Event) -> Element {
                                 }
                             }
                         }
+
                     }
                 }
             }
             {
-                if let Some(reason) = content_warning.clone() {
-                    rsx! {
-                        SensitiveContent { reason,
-                            div { class: "p-4",
-                                if let Some(title_text) = &title {
-                                    h3 { class: "font-bold text-lg mb-2", "{title_text}" }
-                                }
-                                if !description.is_empty() {
-                                    p { class: "text-sm whitespace-pre-wrap", "{description}" }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    rsx! {
+                rsx! {
+                    SensitiveGuard {
+                        reason: content_warning.clone(),
+
                         div { class: "p-4",
                             if let Some(title_text) = &title {
                                 h3 { class: "font-bold text-lg mb-2", "{title_text}" }
@@ -510,6 +456,7 @@ pub fn VideoCard(event: Event) -> Element {
                                 p { class: "text-sm whitespace-pre-wrap", "{description}" }
                             }
                         }
+
                     }
                 }
             }

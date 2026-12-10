@@ -1,6 +1,7 @@
 //! Recipe Card Component
 //! Displays a recipe in a grid card format with image, title, and author
 //! Standard recipe card (160x237px)
+use crate::components::UserAvatar;
 use super::tag_chip::RecipeTagChipSmall;
 use crate::components::content_menu::{ContentMenu, ContentMenuType};
 use crate::hooks::use_author_metadata;
@@ -36,12 +37,6 @@ pub fn RecipeCard(recipe: CachedRecipe) -> Element {
         .read()
         .as_ref()
         .and_then(|m| m.picture.clone());
-    let avatar_letter = display_name
-        .chars()
-        .next()
-        .unwrap_or('?')
-        .to_uppercase()
-        .to_string();
     let displayed_tags: Vec<String> = tags.iter().take(2).cloned().collect();
     let preview = summary
         .or_else(|| recipe.parsed.as_ref().and_then(|p| p.chef_notes.clone()))
@@ -130,22 +125,12 @@ pub fn RecipeCard(recipe: CachedRecipe) -> Element {
                         }
                     }
                     div { class: "flex items-center gap-1 mt-1",
-                        div { class: "w-5 h-5 rounded-full overflow-hidden bg-muted flex items-center justify-center shrink-0",
-                            if let Some(ref pic_url) = profile_picture
-                                .as_ref()
-                                .filter(|url| !url.trim().is_empty() && crate::utils::validation::is_valid_http_url(url))
-                            {
-                                img {
-                                    src: "{pic_url}",
-                                    alt: "{display_name}",
-                                    class: "w-full h-full object-cover",
-                                    loading: "lazy",
-                                }
-                            } else {
-                                span { class: "text-[8px] font-semibold text-muted-foreground",
-                                    "{avatar_letter}"
-                                }
-                            }
+                        UserAvatar {
+                            picture: profile_picture.clone(),
+                            name: display_name.clone(),
+                            class: "w-5 h-5 rounded-full overflow-hidden shrink-0".to_string(),
+                            disc_class: "bg-muted text-[8px] font-semibold text-muted-foreground".to_string(),
+                            alt: display_name.clone(),
                         }
                         span { class: "text-xs text-muted-foreground truncate", "{display_name}" }
                     }

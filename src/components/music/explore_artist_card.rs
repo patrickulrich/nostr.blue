@@ -9,8 +9,10 @@ use crate::hooks::use_stale_guard::use_stale_guard;
 pub struct ExploreArtistCardProps {
     pub artist: ExploreArtist,
 }
-/// Vertical (circular avatar) card for the Explore "Artists" row. Handles
-/// Wavlake artists, Nostr pubkeys (async profile resolution) and RSS authors.
+
+/// Vertical (round avatar) card for the Explore "Artists" row: a Wavlake
+/// artist, a Nostr pubkey (its profile resolved on the way) or an RSS
+/// author.
 #[component]
 pub fn ExploreArtistCard(props: ExploreArtistCardProps) -> Element {
     // Nostr pubkeys need async profile resolution for name/avatar. Hooks must
@@ -36,93 +38,74 @@ pub fn ExploreArtistCard(props: ExploreArtistCardProps) -> Element {
             }
         });
     }));
-    match props.artist.clone() {
-        ExploreArtist::Wavlake { id, name, art_url } => {
-            let artist_id = id.clone();
-            rsx! {
-                Link {
-                    key: "wl-{id}",
-                    to: Route::MusicArtist { artist_id },
-                    class: "group block text-center",
-                    div { class: "aspect-square rounded-full overflow-hidden bg-muted relative mx-auto max-w-[160px]",
-                        if !art_url.is_empty() {
-                            img {
-                                src: "{art_url}",
-                                alt: "{name}",
-                                class: "w-full h-full object-cover group-hover:scale-105 transition-transform duration-300",
-                                loading: "lazy",
-                                referrerpolicy: "no-referrer",
-                            }
-                        } else {
-                            div { class: "w-full h-full bg-gradient-to-br from-purple-500/20 to-pink-500/20 flex items-center justify-center",
-                                UserIcon { class: "w-12 h-12 text-muted-foreground/50" }
-                            }
-                        }
-                    }
-                    h3 { class: "mt-2 font-medium text-sm truncate group-hover:text-primary transition", "{name}" }
-                    p { class: "text-xs text-muted-foreground", "Artist" }
-                }
-            }
-        }
+    // Where the card leads, what it shows, and the badge that says where the
+    // artist is from (a stand-in for a picture that is orange for a feed,
+    // purple otherwise).
+    let (key, route, art_url, name, badge, stand_in) = match props.artist.clone() {
+        ExploreArtist::Wavlake { id, name, art_url } => (
+            format!("wl-{id}"),
+            Route::MusicArtist { artist_id: id },
+            (!art_url.is_empty()).then_some(art_url),
+            name,
+            None,
+            "from-purple-500/20 to-pink-500/20",
+        ),
         ExploreArtist::Nostr { pubkey } => {
-            let route = Route::MusicArtist { artist_id: pubkey.clone() };
             let name = if display_name.read().is_empty() {
                 crate::utils::format::truncate_pubkey(&pubkey)
             } else {
                 display_name.read().clone()
             };
-            let avatar = (*avatar_url.read()).clone();
-            rsx! {
-                Link {
-                    key: "nostr-{pubkey}",
-                    to: route,
-                    class: "group block text-center",
-                    div { class: "aspect-square rounded-full overflow-hidden bg-muted relative mx-auto max-w-[160px]",
-                        if let Some(url) = avatar {
-                            img {
-                                src: "{url}",
-                                alt: "{name}",
-                                class: "w-full h-full object-cover group-hover:scale-105 transition-transform duration-300",
-                                loading: "lazy",
-                                referrerpolicy: "no-referrer",
-                            }
-                        } else {
-                            div { class: "w-full h-full bg-gradient-to-br from-purple-500/20 to-pink-500/20 flex items-center justify-center",
-                                UserIcon { class: "w-12 h-12 text-muted-foreground/50" }
-                            }
-                        }
-                        div { class: "absolute top-2 right-2 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-purple-500/20 text-purple-400",
-                            title: "Nostr",
-                            "N"
-                        }
-                    }
-                    h3 { class: "mt-2 font-medium text-sm truncate group-hover:text-primary transition", "{name}" }
-                    p { class: "text-xs text-muted-foreground", "Artist" }
-                }
-            }
+            (
+                format!("nostr-{pubkey}"),
+                Route::MusicArtist { artist_id: pubkey },
+                (*avatar_url.read()).clone(),
+                name,
+                Some(("Nostr", "N", "bg-purple-500/20 text-purple-400")),
+                "from-purple-500/20 to-pink-500/20",
+            )
         }
-        ExploreArtist::Rss { name } => {
-            rsx! {
-                Link {
-                    key: "rss-{name}",
-                    to: Route::MusicRssArtist { artist: name.clone() },
-                    class: "group block text-center",
-                    div { class: "aspect-square rounded-full overflow-hidden bg-muted relative mx-auto max-w-[160px]",
-                        div { class: "w-full h-full bg-gradient-to-br from-orange-500/20 to-red-500/20 flex items-center justify-center",
-                            UserIcon { class: "w-12 h-12 text-muted-foreground/50" }
-                        }
-                        div { class: "absolute top-2 right-2 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-orange-500/20 text-orange-400",
-                            title: "Podcasting 2.0",
-                            "RSS"
-                        }
+        ExploreArtist::Rss { name } => (
+            format!("rss-{name}"),
+            Route::MusicRssArtist { artist: name.clone() },
+            None,
+            name,
+            Some(("Podcasting 2.0", "RSS", "bg-orange-500/20 text-orange-400")),
+            "from-orange-500/20 to-red-500/20",
+        ),
+    };
+    rsx! {
+        Link {
+            key: "{key}",
+            to: route,
+            class: "group block text-center",
+            div { class: "aspect-square rounded-full overflow-hidden bg-muted relative mx-auto max-w-[160px]",
+                if let Some(url) = art_url {
+                    img {
+                        src: "{url}",
+                        alt: "{name}",
+                        class: "w-full h-full object-cover group-hover:scale-105 transition-transform duration-300",
+                        loading: "lazy",
+                        referrerpolicy: "no-referrer",
                     }
-                    h3 { class: "mt-2 font-medium text-sm truncate group-hover:text-primary transition", "{name}" }
-                    p { class: "text-xs text-muted-foreground", "Artist" }
+                } else {
+                    div { class: "w-full h-full bg-gradient-to-br {stand_in} flex items-center justify-center",
+                        UserIcon { class: "w-12 h-12 text-muted-foreground/50" }
+                    }
+                }
+                if let Some((title, label, badge_class)) = badge {
+                    div { class: "absolute top-2 right-2 px-1.5 py-0.5 rounded-full text-[10px] font-bold {badge_class}",
+                        title,
+                        "{label}"
+                    }
                 }
             }
+            h3 { class: "mt-2 font-medium text-sm truncate group-hover:text-primary transition", "{name}" }
+            p { class: "text-xs text-muted-foreground", "Artist" }
         }
     }
 }
+
 #[component]
 pub fn ExploreArtistCardSkeleton() -> Element {
     rsx! {

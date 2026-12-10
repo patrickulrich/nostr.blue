@@ -1,10 +1,12 @@
+use crate::components::SensitiveGuard;
+use crate::components::UserAvatar;
 use crate::components::icons::{
     BlueskyIcon, BookmarkIcon, ExternalLinkIcon, GlobeIcon, LockIcon, MastodonIcon, MessageCircleIcon,
     Repeat2Icon, RssIcon, ZapIcon,
 };
 use crate::components::{
     ConfirmModal, EditStatus, ExternalContentList, NoteMenu, ReactionButton, ReplyComposer,
-    RichContent, SensitiveContent, ZapModal,
+    RichContent, ZapModal,
 };
 use crate::hooks::use_reaction::reaction_emoji_from_counts;
 use crate::hooks::{use_reaction, ReactionEmoji, UseReaction};
@@ -485,20 +487,12 @@ pub fn NoteCard(
                                 address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                             },
                             onclick: move |e: MouseEvent| e.stop_propagation(),
-                            if let Some(picture_url) = profile_picture
-                                .as_ref()
-                                .filter(|url| !url.trim().is_empty() && crate::utils::validation::is_valid_http_url(url))
-                            {
-                                img {
-                                    class: "w-12 h-12 rounded-full object-cover",
-                                    src: "{picture_url}",
-                                    alt: "Profile picture",
-                                    loading: "lazy",
-                                }
-                            } else {
-                                div { class: "w-12 h-12 rounded-full bg-gradient-to-br from-blue-400 to-purple-500 flex items-center justify-center text-white font-bold text-lg",
-                                    "{display_name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_else(|| \"?\".to_string())}"
-                                }
+                            UserAvatar {
+                                picture: profile_picture.clone(),
+                                name: display_name.clone(),
+                                class: "w-12 h-12 rounded-full".to_string(),
+                                disc_class: "bg-gradient-to-br from-blue-400 to-purple-500 text-white font-bold text-lg".to_string(),
+                                alt: "Profile picture".to_string(),
                             }
                         }
                     }
@@ -582,16 +576,8 @@ pub fn NoteCard(
                             let content_warning = nip36::get_content_warning(&event.tags);
                             rsx! {
                                 div { class: "mb-3",
-                                    if let Some(reason) = content_warning {
-                                        SensitiveContent { reason,
-                                            RichContent {
-                                                content: display_content,
-                                                tags: event.tags.iter().cloned().collect(),
-                                                collapsible,
-                                                interactive_media: true,
-                                            }
-                                        }
-                                    } else {
+                                    SensitiveGuard {
+                                        reason: content_warning,
                                         RichContent {
                                             content: display_content,
                                             tags: event.tags.iter().cloned().collect(),

@@ -1,5 +1,7 @@
+use crate::components::SensitiveGuard;
+use crate::components::UserAvatar;
 use crate::components::icons::{BookmarkIcon, MessageCircleIcon, Repeat2Icon, ZapIcon};
-use crate::components::{ReactionButton, ReplyComposer, RichContent, SensitiveContent, ZapModal};
+use crate::components::{ReactionButton, ReplyComposer, RichContent, ZapModal};
 use crate::hooks::{use_author_metadata, use_reaction};
 use crate::hooks::use_global_interaction::{get_global_interaction, UseGlobalInteraction};
 use crate::routes::Route;
@@ -440,25 +442,17 @@ pub fn ThreadedComment(
                         },
                         onclick: move |e: MouseEvent| e.stop_propagation(),
                         if let Some(metadata) = author_metadata.read().as_ref() {
-                            if let Some(picture) = &metadata.picture {
-                                img {
-                                    class: "w-8 h-8 rounded-full shrink-0",
-                                    src: "{picture}",
-                                    alt: "Avatar",
-                                    loading: "lazy",
-                                }
-                            } else {
-                                div { class: "w-8 h-8 rounded-full bg-blue-500 flex items-center justify-center text-white text-xs font-bold shrink-0",
-                                    if let Some(name) = &metadata.name {
-                                        "{name.chars().next().unwrap_or('?').to_uppercase()}"
-                                    } else {
-                                        "?"
-                                    }
-                                }
+                            UserAvatar {
+                                picture: metadata.picture.clone(),
+                                name: metadata.name.clone().unwrap_or_default(),
+                                class: "w-8 h-8 rounded-full shrink-0".to_string(),
+                                disc_class: "bg-blue-500 text-white text-xs font-bold".to_string(),
                             }
                         } else {
-                            div { class: "w-8 h-8 rounded-full bg-gray-400 flex items-center justify-center text-white text-xs shrink-0",
-                                "?"
+                            UserAvatar {
+                                name: String::new(),
+                                class: "w-8 h-8 rounded-full shrink-0".to_string(),
+                                disc_class: "bg-gray-400 text-white text-xs".to_string(),
                             }
                         }
                     }
@@ -536,23 +530,16 @@ pub fn ThreadedComment(
                             } else {
                                 {
                                     let content_warning = nip36::get_content_warning(&event.tags);
-                                    if let Some(reason) = content_warning {
-                                        rsx! {
-                                            SensitiveContent { reason,
-                                                RichContent {
-                                                    content: event.content.clone(),
-                                                    tags: event.tags.clone().to_vec(),
-                                                    interactive_media: true,
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        rsx! {
+                                    rsx! {
+                                        SensitiveGuard {
+                                            reason: content_warning,
+
                                             RichContent {
                                                 content: event.content.clone(),
                                                 tags: event.tags.clone().to_vec(),
                                                 interactive_media: true,
                                             }
+
                                         }
                                     }
                                 }
