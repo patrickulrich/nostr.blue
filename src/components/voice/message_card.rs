@@ -345,7 +345,7 @@ pub fn VoiceMessageCard(
                 }
             }
             nav.push(Route::AddressViewer {
-                address: crate::utils::nip19_urls::note_route_id(&voice_id, Some(&author_pk)),
+                address: crate::utils::nips::nip19_urls::note_route_id(&voice_id, Some(&author_pk)),
             });
         }
     };
@@ -442,14 +442,14 @@ pub fn VoiceMessageCard(
                     }
                     evt.prevent_default();
                     nav.push(Route::AddressViewer {
-                        address: crate::utils::nip19_urls::note_route_id(&voice_id, Some(&author_pk)),
+                        address: crate::utils::nips::nip19_urls::note_route_id(&voice_id, Some(&author_pk)),
                     });
                 }
             },
             div { class: "flex items-start gap-3 mb-3",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                     },
                     class: "shrink-0",
                     onclick: |e: MouseEvent| e.stop_propagation(),
@@ -470,7 +470,7 @@ pub fn VoiceMessageCard(
                 div { class: "flex-1 min-w-0",
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                         },
                         class: "hover:underline",
                         onclick: |e: MouseEvent| e.stop_propagation(),

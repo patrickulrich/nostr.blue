@@ -144,7 +144,7 @@ pub fn CommunityPostCard(
                 div { class: "flex items-center gap-2",
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                         },
                         if let Some(ref pic) = author_picture.as_ref().filter(|u| is_valid_http_url(u)) {
                             img {
@@ -161,7 +161,7 @@ pub fn CommunityPostCard(
                     div {
                         Link {
                              to: Route::AddressViewer {
-                                 address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                                 address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                              },
                              class: "font-medium hover:underline",
                             "{author_name}"

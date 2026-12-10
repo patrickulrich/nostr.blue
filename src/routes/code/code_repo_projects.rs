@@ -62,10 +62,10 @@ impl BoardItem {
     fn detail_route(&self) -> Route {
         match self {
             Self::Issue(i) => Route::AddressViewer {
-                address: crate::utils::nip19_urls::note_route_id(&i.event_id, None),
+                address: crate::utils::nips::nip19_urls::note_route_id(&i.event_id, None),
             },
             Self::PullRequest(p) => Route::AddressViewer {
-                address: crate::utils::nip19_urls::note_route_id(&p.event_id, None),
+                address: crate::utils::nips::nip19_urls::note_route_id(&p.event_id, None),
             },
         }
     }

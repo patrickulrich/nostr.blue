@@ -269,13 +269,13 @@ pub fn PhotoCard(
             class: "border-b border-border bg-background mb-4 cursor-pointer hover:bg-accent/5 transition",
             onclick: move |_| {
                 nav.push(Route::AddressViewer {
-                    address: crate::utils::nip19_urls::note_route_id(&event_id_nav, None),
+                    address: crate::utils::nips::nip19_urls::note_route_id(&event_id_nav, None),
                 });
             },
             div { class: "p-3 flex items-center gap-3",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                     },
                     class: "shrink-0",
                     onclick: move |e: MouseEvent| e.stop_propagation(),
@@ -297,7 +297,7 @@ pub fn PhotoCard(
                 div { class: "flex-1 min-w-0",
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                         },
                         class: "font-semibold hover:underline text-sm",
                         onclick: move |e: MouseEvent| e.stop_propagation(),
@@ -410,7 +410,7 @@ pub fn PhotoCard(
                 }
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::note_route_id(&event_id_link, None),
+                        address: crate::utils::nips::nip19_urls::note_route_id(&event_id_link, None),
                     },
                     class: "flex items-center gap-1 hover:text-blue-500 transition",
                     onclick: move |e: MouseEvent| e.stop_propagation(),
@@ -575,7 +575,7 @@ pub fn PhotoCard(
             if *reply_count.read() > 0 {
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::note_route_id(&event_id_link, None),
+                        address: crate::utils::nips::nip19_urls::note_route_id(&event_id_link, None),
                     },
                     class: "px-3 pb-2 block text-sm text-muted-foreground hover:underline",
                     onclick: move |e: MouseEvent| e.stop_propagation(),

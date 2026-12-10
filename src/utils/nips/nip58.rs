@@ -306,7 +306,7 @@ pub fn parse_badge_naddr(naddr: &str) -> Result<(String, String), String> {
 }
 /// Fetch a badge definition by naddr
 pub async fn fetch_badge_definition(naddr: &str) -> Result<BadgeDefinition, String> {
-    let parsed = crate::utils::nip19::parse_naddr(naddr)?;
+    let parsed = crate::utils::nips::nip19::parse_naddr(naddr)?;
     if parsed.kind != KIND_BADGE_DEFINITION {
         return Err(format!(
             "Expected kind {}, got {}",
@@ -359,18 +359,13 @@ pub async fn fetch_badge_by_coordinate(coordinate: &str) -> Result<BadgeDefiniti
 /// an award that cannot be found, was not signed by the badge's issuer, or
 /// does not name this user is not a badge, and is not displayed.
 pub async fn fetch_profile_badges(pubkey: &str) -> Result<Vec<ProfileBadgeEntry>, String> {
-    let pk = parse_pubkey(pubkey)?;
+    let pk = crate::utils::nips::nip19::parse_pubkey(pubkey)
+        .ok_or_else(|| format!("Invalid pubkey: {pubkey}"))?;
     let events = fetch_profile_badges_events(&pk).await;
     let entries = newest_profile_badges_event(&events)
         .and_then(|event| parse_profile_badges(event).ok())
         .unwrap_or_default();
     Ok(verified_profile_badges(&pk, entries).await)
-}
-/// Parse a pubkey given as hex or bech32.
-fn parse_pubkey(pubkey: &str) -> Result<PublicKey, String> {
-    PublicKey::from_hex(pubkey)
-        .or_else(|_| PublicKey::from_bech32(pubkey))
-        .map_err(|e| format!("Invalid pubkey: {}", e))
 }
 /// The newest of a user's Profile Badges events across both forms. NIP-58
 /// says to treat the deprecated kind-30008 event as equivalent to kind
@@ -521,7 +516,8 @@ fn record_awards(
 /// in their `p` tags are returned. The relay's `#p` filter is checked again
 /// because relays are untrusted.
 pub async fn fetch_pending_badge_awards(pubkey: &str) -> Result<Vec<BadgeAward>, String> {
-    let pk = parse_pubkey(pubkey)?;
+    let pk = crate::utils::nips::nip19::parse_pubkey(pubkey)
+        .ok_or_else(|| format!("Invalid pubkey: {pubkey}"))?;
     let filter = Filter::new()
         .kind(Kind::from(KIND_BADGE_AWARD))
         .pubkey(pk)

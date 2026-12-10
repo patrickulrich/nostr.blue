@@ -582,7 +582,7 @@ fn bond_resolution_payload(slash: BondSlash) -> Option<Payload> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::nip06;
+    use crate::utils::nips::nip06;
 
     fn test_keys() -> MostroKeys {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";

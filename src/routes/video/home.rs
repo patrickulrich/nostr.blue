@@ -583,7 +583,7 @@ fn LandscapeVideoCard(event: Event, feed_type: FeedType) -> Element {
             onmouseleave: move |_| is_hovering.set(false),
             Link {
                 to: crate::routes::Route::AddressViewer {
-                    address: crate::utils::nip19_urls::note_route_id_with_kind(&video_id, None, Some(video_kind)),
+                    address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&video_id, None, Some(video_kind)),
                 },
                 div { class: "relative aspect-video bg-muted rounded-lg overflow-hidden mb-3",
                     if let Some(thumbnail) = &video_meta.thumbnail {
@@ -672,7 +672,7 @@ fn VertsVideoCard(event: Event, feed_type: FeedType) -> Element {
             onmouseleave: move |_| is_hovering.set(false),
             Link {
                 to: crate::routes::Route::AddressViewer {
-                    address: crate::utils::nip19_urls::note_route_id_with_kind(&video_id, None, Some(video_kind)),
+                    address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&video_id, None, Some(video_kind)),
                 },
                 div { class: "relative aspect-[9/16] bg-muted rounded-lg overflow-hidden mb-2",
                     if let Some(thumbnail) = &video_meta.thumbnail {

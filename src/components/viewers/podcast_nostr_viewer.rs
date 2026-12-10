@@ -467,7 +467,7 @@ fn PodcastDetailSkeleton() -> Element {
 async fn fetch_nostr_podcast_metadata(
     naddr: &str,
 ) -> std::result::Result<(PodcastMetadata, String), String> {
-    let parsed = crate::utils::nip19::parse_naddr(naddr)?;
+    let parsed = crate::utils::nips::nip19::parse_naddr(naddr)?;
     if parsed.kind == podcast::KIND_F4_PODCAST_META {
         let filter = Filter::new()
             .kind(Kind::from(podcast::KIND_F4_PODCAST_META))

@@ -111,13 +111,13 @@ pub fn Search(q: String) -> Element {
                 query_parser::SearchType::ProfileLookup { pubkey, .. } => {
                     last_redirected.set(q.clone());
                     navigator.push(crate::routes::Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&pubkey.to_hex()),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey.to_hex()),
                     });
                 }
                 query_parser::SearchType::NoteLookup { event_id, author, .. } => {
                     last_redirected.set(q.clone());
                     navigator.push(crate::routes::Route::Note {
-                        note_id: crate::utils::nip19_urls::note_route_id(
+                        note_id: crate::utils::nips::nip19_urls::note_route_id(
                             &event_id.to_hex(),
                             author.map(|pk| pk.to_hex()).as_deref(),
                         ),
@@ -612,7 +612,7 @@ fn render_people_results(profiles: &[ProfileSearchResult]) -> Element {
                                     profile_clone.get_display_name(),
                                 );
                                 navigator.push(crate::routes::Route::AddressViewer {
-                                    address: crate::utils::nip19_urls::profile_route_id(&pubkey_hex),
+                                    address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey_hex),
                                 });
                             },
                             div { class: "shrink-0",

@@ -592,7 +592,7 @@ fn render_note_minicard(event: &Event, note_id: &str) -> Element {
     rsx! {
         Link {
             to: Route::AddressViewer {
-                address: crate::utils::nip19_urls::note_route_id_with_kind(note_id, Some(&author_pk), Some(event.kind)),
+                address: crate::utils::nips::nip19_urls::note_route_id_with_kind(note_id, Some(&author_pk), Some(event.kind)),
             },
             class: "block p-3 bg-card border border-border rounded-lg hover:bg-accent/50 transition",
             div { class: "text-sm text-foreground line-clamp-3 whitespace-pre-wrap",
@@ -651,7 +651,7 @@ fn render_profile_minicard(
         rsx! {
             Link {
                 to: Route::AddressViewer {
-                    address: crate::utils::nip19_urls::profile_route_id(pubkey),
+                    address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
                 },
                 class: "flex items-center gap-3 p-3 bg-card border border-border rounded-lg hover:bg-accent/50 transition",
                 if let Some(ref pic) = picture.as_ref().filter(|u| is_valid_http_url(u)) {

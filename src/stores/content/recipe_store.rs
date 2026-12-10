@@ -340,7 +340,7 @@ pub async fn fetch_recipe_by_naddr(naddr: &str) -> StdResult<Option<CachedRecipe
     if let Some(cached) = get_cached_recipe_by_naddr(naddr) {
         return Ok(Some(cached));
     }
-    let parsed = crate::utils::nip19::parse_naddr(naddr)?;
+    let parsed = crate::utils::nips::nip19::parse_naddr(naddr)?;
     let event = crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
         parsed.kind,
         parsed.pubkey,

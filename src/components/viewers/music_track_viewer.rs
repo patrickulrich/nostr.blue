@@ -432,7 +432,7 @@ fn TrackDetailSkeleton() -> Element {
 pub(crate) async fn fetch_track(id: &str) -> Result<music_player::MusicTrack, String> {
     if id.starts_with("naddr1") {
         // Nostr track (kind 36787)
-        let parsed = crate::utils::nip19::parse_naddr(id)?;
+        let parsed = crate::utils::nips::nip19::parse_naddr(id)?;
         let nostr_track = nostr_music::fetch_nostr_track_by_coordinate(&parsed.pubkey, &parsed.identifier, parsed.relay_hints)
             .await?
             .ok_or("Track not found")?;
@@ -482,7 +482,7 @@ fn get_artist_route(track: &music_player::MusicTrack) -> Option<Route> {
             artist_id: artist_id.clone(),
         }),
         nostr_music::TrackSource::Nostr { pubkey, .. } => Some(Route::Profile {
-            pubkey: crate::utils::nip19_urls::profile_route_id(pubkey),
+            pubkey: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
         }),
         nostr_music::TrackSource::RssMusic { artist, .. } => artist.as_ref().map(|a| Route::MusicRssArtist {
             artist: a.clone(),

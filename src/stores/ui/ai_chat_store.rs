@@ -106,7 +106,7 @@ fn migrate_legacy_messages(messages: Vec<PersistedChatMessage>) -> PersistedChat
 
 pub fn account_key_for_pubkey(pubkey: Option<&str>) -> String {
     pubkey
-        .and_then(|value| crate::utils::nip19::normalize_pubkey(value).ok())
+        .and_then(|value| crate::utils::nips::nip19::normalize_pubkey(value).ok())
         .unwrap_or_else(|| ANONYMOUS_ACCOUNT_KEY.to_string())
 }
 

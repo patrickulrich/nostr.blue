@@ -133,7 +133,7 @@ pub fn PinCard(
                     naddr: naddr.clone(),
                 }),
                 PinContentType::Profile => parse_coordinate(address).map(|coord| Route::AddressViewer {
-                    address: crate::utils::nip19_urls::profile_route_id(&coord.public_key.to_hex()),
+                    address: crate::utils::nips::nip19_urls::profile_route_id(&coord.public_key.to_hex()),
                 }),
                 _ => None,
             };
@@ -493,7 +493,7 @@ pub fn PinCardMosaic(
                     naddr: naddr.clone(),
                 }),
                 PinContentType::Profile => parse_coordinate(address).map(|coord| Route::AddressViewer {
-                    address: crate::utils::nip19_urls::profile_route_id(&coord.public_key.to_hex()),
+                    address: crate::utils::nips::nip19_urls::profile_route_id(&coord.public_key.to_hex()),
                 }),
                 _ => None,
             };

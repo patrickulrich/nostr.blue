@@ -239,7 +239,7 @@ pub fn MentionRenderer(mention: String) -> Element {
         rsx! {
             Link {
                 to: Route::AddressViewer {
-                    address: crate::utils::nip19_urls::profile_route_id(&pubkey.to_hex()),
+                    address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey.to_hex()),
                 },
                 class: "text-foreground hover:text-foreground/70 font-medium hover:underline",
                 onclick: move |e: MouseEvent| e.stop_propagation(),
@@ -579,7 +579,7 @@ pub fn EventMentionRenderer(mention: String) -> Element {
             rsx! {
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::note_route_id_with_kind(
+                        address: crate::utils::nips::nip19_urls::note_route_id_with_kind(
                             &event_id.to_hex(),
                             author_hex.as_deref(),
                             kind_hint,
@@ -649,7 +649,7 @@ pub(super) fn render_embedded_note(event: &Event, metadata: Option<&Metadata>) -
                 }
                 evt.prevent_default();
                 navigator().push(Route::AddressViewer {
-                    address: crate::utils::nip19_urls::note_route_id_with_kind(&event_id_nav, Some(&pubkey_str), Some(kind_nav)),
+                    address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&event_id_nav, Some(&pubkey_str), Some(kind_nav)),
                 });
             },
             onclick: move |_evt: MouseEvent| {
@@ -665,7 +665,7 @@ pub(super) fn render_embedded_note(event: &Event, metadata: Option<&Metadata>) -
                     }
                 }
                 navigator().push(Route::AddressViewer {
-                    address: crate::utils::nip19_urls::note_route_id_with_kind(&event_id_click, Some(&pubkey_str_click), Some(kind_click)),
+                    address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&event_id_click, Some(&pubkey_str_click), Some(kind_click)),
                 });
             },
             div { class: "flex items-center gap-2 mb-2",
@@ -1145,7 +1145,7 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
         };
     }
     Route::AddressViewer {
-        address: crate::utils::nip19_urls::note_route_id_with_kind(hex, author_hex, Some(kind)),
+        address: crate::utils::nips::nip19_urls::note_route_id_with_kind(hex, author_hex, Some(kind)),
     }
  }
 
@@ -1261,7 +1261,7 @@ pub fn TextLinkMention(mention: String) -> Element {
         rsx! {
             Link {
                 to: Route::AddressViewer {
-                    address: crate::utils::nip19_urls::note_route_id(
+                    address: crate::utils::nips::nip19_urls::note_route_id(
                         &event_id_hex,
                         author_hex.as_deref(),
                     ),

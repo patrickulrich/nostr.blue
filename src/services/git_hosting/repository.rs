@@ -15,7 +15,7 @@ pub async fn fetch_repository(naddr: &str) -> Result<Repository, String> {
     if let Some(repo) = get_cached_repo(naddr) {
         return Ok(repo);
     }
-    let parsed = crate::utils::nip19::parse_naddr(naddr)
+    let parsed = crate::utils::nips::nip19::parse_naddr(naddr)
         .map_err(|e| format!("Invalid naddr: {}", e))?;
     let event = crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
         parsed.kind,

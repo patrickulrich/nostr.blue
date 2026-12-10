@@ -19,7 +19,8 @@
 //! batched profile pipeline in `stores::profiles`) instead.
 use super::eose;
 use super::error::Error;
-use super::fetching::{fetch_event_targeted, parse_event_id};
+use super::fetching::fetch_event_targeted;
+use crate::utils::nips::nip19::parse_event_id;
 use super::signals::NOSTR_CLIENT;
 use crate::stores::relay;
 use dioxus::prelude::ReadableExt;
@@ -227,7 +228,7 @@ pub async fn fetch(
 #[derive(Clone, Debug)]
 pub enum EventRef {
     /// By event id, with optional author + relay hints (from `nevent1`).
-    Id(super::fetching::ParsedEventId),
+    Id(crate::utils::nips::nip19::ParsedEventId),
     /// By coordinate (`naddr1`), with relay hints.
     Coordinate {
         kind: u16,

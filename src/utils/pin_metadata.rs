@@ -54,19 +54,9 @@ pub async fn fetch_address_preview(naddr: &str) -> Result<PinPreviewMetadata, St
 }
 /// Parse an event ID from various formats (note1, nevent1, hex)
 fn parse_event_id(input: &str) -> Result<EventId, String> {
-    let trimmed = input.trim();
-    let normalized = trimmed.strip_prefix("nostr:").unwrap_or(trimmed);
-    if normalized.starts_with("nevent1") {
-        let nip19 = Nip19::from_bech32(normalized).map_err(|e| format!("Invalid nevent: {}", e))?;
-        match nip19 {
-            Nip19::Event(nip19_event) => Ok(nip19_event.event_id),
-            _ => Err("Not an event reference".to_string()),
-        }
-    } else if normalized.starts_with("note1") {
-        EventId::from_bech32(normalized).map_err(|e| format!("Invalid note: {}", e))
-    } else {
-        EventId::from_hex(normalized).map_err(|e| format!("Invalid event ID: {}", e))
-    }
+    crate::utils::nips::nip19::parse_event_id(input)
+        .map(|parsed| parsed.event_id)
+        .ok_or_else(|| format!("Invalid event ID: {input}"))
 }
 /// Extract metadata from a regular note (Kind 1)
 fn extract_event_metadata(event: &Event) -> PinPreviewMetadata {

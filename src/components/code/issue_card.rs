@@ -13,7 +13,7 @@ pub fn CodeIssueCard(issue: Issue) -> Element {
     rsx! {
         Link {
             to: Route::AddressViewer {
-                address: crate::utils::nip19_urls::note_route_id(&issue.event_id, None),
+                address: crate::utils::nips::nip19_urls::note_route_id(&issue.event_id, None),
             },
             class: "block p-4 border border-border rounded-lg hover:bg-accent/50 transition",
             div { class: "flex items-start gap-3",
@@ -71,7 +71,7 @@ pub fn CodeIssueRow(issue: Issue) -> Element {
     rsx! {
         Link {
             to: Route::AddressViewer {
-                address: crate::utils::nip19_urls::note_route_id(&issue.event_id, None),
+                address: crate::utils::nips::nip19_urls::note_route_id(&issue.event_id, None),
             },
             class: "flex items-center gap-3 p-2 hover:bg-accent/50 transition rounded",
             div { class: format!("w-2 h-2 rounded-full {}", issue.status.bg_class()) }

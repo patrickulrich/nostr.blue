@@ -956,7 +956,7 @@ pub fn ProfileSection() -> Element {
                     if let Some(pubkey) = &auth.pubkey {
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nip19_urls::profile_route_id(pubkey),
+                                address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
                             },
                             class: "font-mono text-sm text-blue-600 dark:text-blue-400 hover:underline break-all",
                             "{pubkey}"

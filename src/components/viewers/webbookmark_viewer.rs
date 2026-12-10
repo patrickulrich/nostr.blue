@@ -21,7 +21,7 @@ pub fn WebBookmarkViewer(naddr: String) -> Element {
         spawn(async move {
             loading.set(true);
             error.set(None);
-            match crate::utils::nip19::parse_naddr(&addr) {
+            match crate::utils::nips::nip19::parse_naddr(&addr) {
                 Ok(parsed) => {
                     match nostr_client::fetch_event_by_coordinate_with_relays(
                         parsed.kind,

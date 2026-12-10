@@ -290,7 +290,7 @@ fn NostrWineHotPostCard(note: crate::services::trending::TrendingNote) -> Elemen
 
     rsx! {
         Link {
-            to: Route::AddressViewer { address: crate::utils::nip19_urls::note_route_id_with_kind(&note_bech32, Some(&author_pk), Some(Kind::from(note.event.kind))) },
+            to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&note_bech32, Some(&author_pk), Some(Kind::from(note.event.kind))) },
             class: "block rounded-lg border border-border/60 p-2.5 transition hover:bg-accent/40",
             div { class: "flex gap-3",
                 img {
@@ -318,7 +318,7 @@ fn DittoHotPostCard(event: Event) -> Element {
 
     rsx! {
         Link {
-            to: Route::AddressViewer { address: crate::utils::nip19_urls::note_route_id_with_kind(&note_bech32, Some(&pubkey_hex), Some(event.kind)) },
+            to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&note_bech32, Some(&pubkey_hex), Some(event.kind)) },
             class: "block rounded-lg border border-border/60 p-2.5 transition hover:bg-accent/40",
             div { class: "flex gap-3",
                 img {
@@ -349,7 +349,7 @@ fn NostrarchivesHotPostCard(note: NostrarchivesNote) -> Element {
 
     rsx! {
         Link {
-            to: Route::AddressViewer { address: crate::utils::nip19_urls::note_route_id_with_kind(&note_bech32, Some(&author_pk), Some(Kind::from(note.kind as u16))) },
+            to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&note_bech32, Some(&author_pk), Some(Kind::from(note.kind as u16))) },
             class: "block rounded-lg border border-border/60 p-2.5 transition hover:bg-accent/40",
             div { class: "flex gap-3",
                 img {

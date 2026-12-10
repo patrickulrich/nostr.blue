@@ -14,7 +14,7 @@ use crate::stores::nostr_client::{delete_repost, publish_repost, HAS_SIGNER};
 use crate::stores::workout_template_cache;
 use crate::utils::clipboard::copy_to_clipboard;
 use crate::utils::format::format_relative_time_or;
-use crate::utils::nip19_urls::note_route_id;
+use crate::utils::nips::nip19_urls::note_route_id;
 use crate::utils::nip36;
 use crate::utils::nips::nip101e::{self, format_duration_time, ExerciseSet, ExerciseGroup, ExerciseType, WorkoutRecord};
 use crate::utils::truncate_pubkey;
@@ -318,7 +318,7 @@ pub fn WorkoutCard(
             div { class: "flex items-center gap-2 mb-3",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&author_pubkey_for_link),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey_for_link),
                     },
                     class: "font-semibold hover:underline",
                     "{author_name}"

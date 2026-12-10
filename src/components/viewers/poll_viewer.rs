@@ -51,7 +51,7 @@ pub fn PollViewer(noteid: String) -> Element {
         spawn(async move {
             loading.set(true);
             error.set(None);
-            match nostr_client::parse_event_id(&noteid) {
+            match crate::utils::nips::nip19::parse_event_id(&noteid) {
                 Some(parsed) => {
                     let event_id = parsed.event_id;
                     match fetch_poll_by_id(event_id).await {

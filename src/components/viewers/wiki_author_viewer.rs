@@ -3,7 +3,8 @@ use crate::components::{WikiCardSkeleton, WikiGrid};
 use crate::hooks::{NostrResourceState, use_nostr_resource_public_for};
 use crate::routes::Route;
 use crate::stores::{profiles, wiki_store};
-use crate::utils::nip19_urls::{parse_profile_id, profile_route_id};
+use crate::utils::nips::nip19::parse_pubkey;
+use crate::utils::nips::nip19_urls::profile_route_id;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 
@@ -14,7 +15,7 @@ use dioxus::prelude::*;
 pub fn WikiAuthorViewer(pubkey: String) -> Element {
     let nav = use_navigator();
     let pages = use_nostr_resource_public_for(&pubkey, |pubkey: String| async move {
-        match parse_profile_id(&pubkey) {
+        match parse_pubkey(&pubkey) {
             Some(author) => wiki_store::fetch_wiki_pages_by_author(&author.to_hex(), 50).await,
             None => Err("Invalid npub".to_string()),
         }
@@ -24,7 +25,7 @@ pub fn WikiAuthorViewer(pubkey: String) -> Element {
         NostrResourceState::Loaded(pages) => pages.len(),
         _ => 0,
     };
-    let pubkey_hex = parse_profile_id(&pubkey).map(|author| author.to_hex());
+    let pubkey_hex = parse_pubkey(&pubkey).map(|author| author.to_hex());
     let author_profile = pubkey_hex.as_deref().and_then(profiles::get_profile);
     let author_name = author_profile
         .as_ref()

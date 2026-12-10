@@ -14,7 +14,8 @@ use crate::services::aggregation::{
 };
 use crate::stores::back_navigation;
 use crate::stores::nostr_client;
-use crate::stores::nostr_client::fetching::{fetch_event_targeted, parse_event_id};
+use crate::stores::nostr_client::fetching::fetch_event_targeted;
+use crate::utils::nips::nip19::parse_event_id;
 use crate::stores::relay;
 use crate::stores::relay::coverage::RelayPurpose;
 use crate::utils::{

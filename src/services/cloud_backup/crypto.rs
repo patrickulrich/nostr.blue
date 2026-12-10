@@ -25,7 +25,7 @@ use super::types::ZeroizeString;
 use super::types::{
     BackupBundle, BackupBundleV2, BackupEnvelope, KdfParams, BACKUP_FORMAT_VERSION,
 };
-use crate::utils::nip06;
+use crate::utils::nips::nip06;
 
 /// Shortest passphrase accepted. Mirrors the NIP-49 password policy
 /// (`crate::utils::nips::nip49::validate_password`) so one rule covers both.

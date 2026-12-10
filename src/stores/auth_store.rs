@@ -122,7 +122,7 @@ pub fn init_auth() {
             "extension" => {
                 log::info!("Found extension login method");
                 if let Ok(npub) = crate::platform::storage::get::<String>(STORAGE_KEY_NPUB) {
-                    match crate::utils::nip19::normalize_pubkey(&npub) {
+                    match crate::utils::nips::nip19::normalize_pubkey(&npub) {
                         Ok(pubkey_hex) => {
                             write_auth_state(AuthState {
                                 pubkey: Some(pubkey_hex),
@@ -141,7 +141,7 @@ pub fn init_auth() {
             "private_key" => {
                 if let Ok(npub) = crate::platform::storage::get::<String>(STORAGE_KEY_NPUB) {
                     log::info!("Found stored private key session");
-                    match crate::utils::nip19::normalize_pubkey(&npub) {
+                    match crate::utils::nips::nip19::normalize_pubkey(&npub) {
                         Ok(pubkey_hex) => {
                             write_auth_state(AuthState {
                                 pubkey: Some(pubkey_hex),
@@ -160,7 +160,7 @@ pub fn init_auth() {
             "read_only" => {
                 if let Ok(npub) = crate::platform::storage::get::<String>(STORAGE_KEY_NPUB) {
                     log::info!("Found stored read-only session");
-                    match crate::utils::nip19::normalize_pubkey(&npub) {
+                    match crate::utils::nips::nip19::normalize_pubkey(&npub) {
                         Ok(pubkey_hex) => {
                             write_auth_state(AuthState {
                                 pubkey: Some(pubkey_hex),
@@ -180,7 +180,7 @@ pub fn init_auth() {
                 if let Ok(stored_pubkey) = crate::platform::storage::get::<String>(STORAGE_KEY_NPUB)
                 {
                     log::info!("Found stored remote signer session");
-                    match crate::utils::nip19::normalize_pubkey(&stored_pubkey) {
+                    match crate::utils::nips::nip19::normalize_pubkey(&stored_pubkey) {
                         Ok(pubkey_hex) => {
                             write_auth_state(AuthState {
                                 pubkey: Some(pubkey_hex),
@@ -202,7 +202,7 @@ pub fn init_auth() {
             "android_signer" => {
                 if let Ok(npub) = crate::platform::storage::get::<String>(STORAGE_KEY_NPUB) {
                     log::info!("Found stored Android signer session");
-                    match crate::utils::nip19::normalize_pubkey(&npub) {
+                    match crate::utils::nips::nip19::normalize_pubkey(&npub) {
                         Ok(pubkey_hex) => {
                             write_auth_state(AuthState {
                                 pubkey: Some(pubkey_hex),

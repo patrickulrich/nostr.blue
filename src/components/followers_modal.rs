@@ -65,7 +65,7 @@ pub fn FollowersModal(props: FollowersModalProps) -> Element {
     let mut error = use_signal(|| None::<String>);
 
     let hex_pubkey = {
-        crate::utils::nip19_urls::parse_profile_id(&props.pubkey)
+        crate::utils::nips::nip19::parse_pubkey(&props.pubkey)
             .map(|pk| pk.to_hex())
             .unwrap_or_else(|| props.pubkey.clone())
     };
@@ -94,7 +94,7 @@ pub fn FollowersModal(props: FollowersModalProps) -> Element {
         followers_loaded.set(0);
         error.set(None);
 
-        let hex = crate::utils::nip19_urls::parse_profile_id(&pubkey_for_effect)
+        let hex = crate::utils::nips::nip19::parse_pubkey(&pubkey_for_effect)
             .map(|pk| pk.to_hex())
             .unwrap_or_else(|| pubkey_for_effect.clone());
         let tab = *active_tab.read();

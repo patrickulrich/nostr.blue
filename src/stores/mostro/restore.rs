@@ -1414,7 +1414,7 @@ mod tests {
     /// trade_index high enough that indices 1..=3 are "used".
     fn test_keys(privacy_mode: bool) -> keys::MostroKeys {
         let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let id = crate::utils::nip06::derive_at(words, None, keys::MOSTRO_ACCOUNT, 0, 0).unwrap();
+        let id = crate::utils::nips::nip06::derive_at(words, None, keys::MOSTRO_ACCOUNT, 0, 0).unwrap();
         keys::MostroKeys {
             mnemonic: crate::utils::zeroize_string::ZeroizeString(words.to_string()),
             trade_index: 5,

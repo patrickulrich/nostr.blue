@@ -12,7 +12,7 @@ use crate::stores::nest_room_store::{self, NEST_ROOM};
 use crate::stores::nostr_client::{self, CLIENT_INITIALIZED};
 use crate::stores::profiles;
 use crate::stores::relay::effective_room_relays;
-use crate::utils::nip19::parse_naddr;
+use crate::utils::nips::nip19::parse_naddr;
 
 use crate::utils::nips::nip53::{
     is_joinable, parse_meeting_space, parse_room_presence, rebuild_meeting_space_tags,

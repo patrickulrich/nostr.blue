@@ -15,7 +15,7 @@ pub fn PlaylistViewer(naddr: String) -> Element {
         loading.set(true);
         error_msg.set(None);
         spawn(async move {
-            let parsed = match crate::utils::nip19::parse_naddr(&naddr_clone) {
+            let parsed = match crate::utils::nips::nip19::parse_naddr(&naddr_clone) {
                 Ok(result) => result,
                 Err(e) => {
                     error_msg.set(Some(e));

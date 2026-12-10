@@ -67,9 +67,8 @@ pub fn parse_identities(event: &Event) -> Vec<ExternalIdentityInfo> {
 }
 
 pub async fn fetch_external_identities(pubkey: &str) -> Result<Vec<ExternalIdentityInfo>, String> {
-    let pk = PublicKey::from_hex(pubkey)
-        .or_else(|_| PublicKey::from_bech32(pubkey))
-        .map_err(|e| format!("Invalid pubkey: {}", e))?;
+    let pk = crate::utils::nips::nip19::parse_pubkey(pubkey)
+        .ok_or_else(|| format!("Invalid pubkey: {pubkey}"))?;
 
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_EXTERNAL_IDENTITIES))

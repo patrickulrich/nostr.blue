@@ -62,7 +62,7 @@ pub fn WorkoutViewer(note_id: String) -> Element {
         spawn(async move {
             loading.set(true);
             error.set(None);
-            match nostr_client::parse_event_id(&note_id) {
+            match crate::utils::nips::nip19::parse_event_id(&note_id) {
                 Some(parsed) => {
                     let event_id = parsed.event_id;
                     match fetch_workout_by_id(event_id).await {

@@ -6,7 +6,7 @@ use crate::stores::{nostr_client, relay};
 use crate::utils::format_bytes;
 use crate::utils::is_valid_http_url;
 use crate::utils::safe_slice;
-use crate::utils::nip66;
+use crate::utils::nips::nip66;
 use crate::utils::relay::{
     build_known_relay_set, decode_relay_route_id, fetch_nip11_body, normalize_known_relay_url,
     relay_http_url,
@@ -326,7 +326,7 @@ pub fn RelayDetail(relay_id: String) -> Element {
                                             div {
                                                 h3 { class: "text-sm font-semibold uppercase tracking-wide text-muted-foreground mb-2", "Admin Pubkey" }
                                                 Link {
-                                                    to: Route::AddressViewer { address: crate::utils::nip19_urls::profile_route_id(&pubkey.to_string()) },
+                                                    to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey.to_string()) },
                                                     class: "text-sm font-mono text-blue-600 dark:text-blue-400 hover:underline break-all",
                                                     "{pubkey}"
                                                 }

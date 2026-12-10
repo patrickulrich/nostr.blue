@@ -56,11 +56,8 @@ pub fn cant_do_message(reason: &mostro_core::prelude::CantDoReason) -> String {
 }
 
 pub fn parse_node_pubkey(input: &str) -> Result<PublicKey, String> {
-    if input.starts_with("npub1") {
-        PublicKey::from_bech32(input).map_err(|e| format!("invalid npub: {e}"))
-    } else {
-        PublicKey::from_hex(input).map_err(|e| format!("invalid pubkey hex: {e}"))
-    }
+    crate::utils::nips::nip19::parse_pubkey(input)
+        .ok_or_else(|| format!("invalid pubkey (hex or npub): {input}"))
 }
 
 /// Extract a peer's trade pubkey from a `Payload::Peer`.

@@ -1765,46 +1765,6 @@ pub async fn fetch_events_ndb_first(
     fetch_events_from_connected_relays(filter, timeout).await
 }
 
-/// Parsed event ID with optional author pubkey and relay hints from nevent decoding.
-#[derive(Clone, Debug)]
-pub struct ParsedEventId {
-    pub event_id: EventId,
-    pub author: Option<PublicKey>,
-    pub relay_hints: Vec<String>,
-}
-
-/// Parse an event ID from various formats (nevent, note, hex) with author and relay hints.
-pub fn parse_event_id(id: &str) -> Option<ParsedEventId> {
-    use nostr::nips::nip19::Nip19;
-    let trimmed = id.trim();
-    let normalized = trimmed
-        .strip_prefix("nostr:")
-        .or_else(|| trimmed.strip_prefix("NOSTR:"))
-        .unwrap_or(trimmed);
-
-    if let Ok(event_id) = EventId::from_hex(normalized) {
-        return Some(ParsedEventId {
-            event_id,
-            author: None,
-            relay_hints: vec![],
-        });
-    }
-
-    Nip19::from_bech32(normalized).ok().and_then(|n| match n {
-        Nip19::Event(e) => Some(ParsedEventId {
-            event_id: e.event_id,
-            author: e.author,
-            relay_hints: e.relays.iter().map(|r| r.to_string()).collect(),
-        }),
-        Nip19::EventId(id) => Some(ParsedEventId {
-            event_id: id,
-            author: None,
-            relay_hints: vec![],
-        }),
-        _ => None,
-    })
-}
-
 /// Targeted event fetch with hybrid broadcast+targeted strategy.
 ///
 /// 1. Bridge cache check (instant, native only — bridges nostrdb async ingestion gap)
@@ -1814,7 +1774,7 @@ pub fn parse_event_id(id: &str) -> Option<ParsedEventId> {
 /// 5. Relay hints from nevent (if available)
 /// 6. Fallback — gossip/outbox model
 pub async fn fetch_event_targeted(
-    parsed: ParsedEventId,
+    parsed: crate::utils::nips::nip19::ParsedEventId,
     timeout: Duration,
 ) -> std::result::Result<Option<nostr::event::Event>, String> {
     let client = get_client().ok_or("Client not initialized")?;

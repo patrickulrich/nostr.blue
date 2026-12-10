@@ -1,7 +1,8 @@
 use crate::components::client_initializing::ClientInitializing;
 use crate::components::viewers::*;
 use crate::routes::Route;
-use crate::stores::nostr_client::fetching::{fetch_event_targeted, parse_event_id};
+use crate::stores::nostr_client::fetching::fetch_event_targeted;
+use crate::utils::nips::nip19::parse_event_id;
 use crate::stores::nostr_client::CLIENT_INITIALIZED;
 use crate::utils::route_for_kind::content_label_for_kind;
 use dioxus::prelude::*;
@@ -288,7 +289,7 @@ fn LongFormResolver(naddr: String) -> Element {
         let gen = generation.bump();
         let naddr_str = naddr.clone();
         spawn(async move {
-            let state = match crate::utils::nip19::parse_naddr(&naddr_str) {
+            let state = match crate::utils::nips::nip19::parse_naddr(&naddr_str) {
                 Ok(parsed) => {
                     match crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
                         parsed.kind,
@@ -467,7 +468,7 @@ async fn dispatch_raw_coordinate(
     address: &str,
     bech32_err: nostr::error::Error,
 ) -> std::result::Result<AddressState, String> {
-    match crate::utils::nip19::parse_naddr(address) {
+    match crate::utils::nips::nip19::parse_naddr(address) {
         Ok(parsed) => {
             let pubkey = PublicKey::from_hex(&parsed.pubkey)
                 .map_err(|e| format!("Invalid pubkey in coordinate: {}", e))?;
@@ -762,7 +763,7 @@ mod tests {
         let state = dispatch_by_event_kind(30023, "nevent1placeholder", Some(event)).unwrap();
         assert!(matches!(state, AddressState::Recipe { .. }));
         if let AddressState::Recipe { naddr } = state {
-            let parsed = crate::utils::nip19::parse_naddr(&naddr).unwrap();
+            let parsed = crate::utils::nips::nip19::parse_naddr(&naddr).unwrap();
             assert_eq!(parsed.kind, 30023);
             assert_eq!(parsed.identifier, "grandmas-pie");
         }
@@ -781,7 +782,7 @@ mod tests {
         let state = dispatch_by_event_kind(30023, "nevent1placeholder", Some(event)).unwrap();
         assert!(matches!(state, AddressState::Article { .. }));
         if let AddressState::Article { naddr } = state {
-            let parsed = crate::utils::nip19::parse_naddr(&naddr).unwrap();
+            let parsed = crate::utils::nips::nip19::parse_naddr(&naddr).unwrap();
             assert_eq!(parsed.identifier, "my-article");
         }
     }
@@ -827,7 +828,7 @@ mod tests {
         let state = dispatch_by_event_kind(39701, "nevent1placeholder", Some(event)).unwrap();
         match state {
             AddressState::WebBookmark { naddr } => {
-                let parsed = crate::utils::nip19::parse_naddr(&naddr).unwrap();
+                let parsed = crate::utils::nips::nip19::parse_naddr(&naddr).unwrap();
                 assert_eq!(parsed.kind, 39701);
                 assert_eq!(parsed.identifier, "alice.blog/post");
             }

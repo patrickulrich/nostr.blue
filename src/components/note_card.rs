@@ -445,7 +445,7 @@ pub fn NoteCard(
                 }
                 if !is_hidden {
                     nav.push(Route::AddressViewer {
-                        address: crate::utils::nip19_urls::note_route_id(&event_id_nav, Some(&author_pubkey)),
+                        address: crate::utils::nips::nip19_urls::note_route_id(&event_id_nav, Some(&author_pubkey)),
                     });
                 }
             },
@@ -475,7 +475,7 @@ pub fn NoteCard(
                         Repeat2Icon { class: "w-4 h-4" }
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nip19_urls::profile_route_id(reposter_pubkey_str),
+                                address: crate::utils::nips::nip19_urls::profile_route_id(reposter_pubkey_str),
                             },
                             onclick: move |e: MouseEvent| e.stop_propagation(),
                             class: "hover:underline font-medium text-muted-foreground",
@@ -489,7 +489,7 @@ pub fn NoteCard(
                     div { class: "shrink-0",
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                             },
                             onclick: move |e: MouseEvent| e.stop_propagation(),
                             if let Some(picture_url) = profile_picture
@@ -514,7 +514,7 @@ pub fn NoteCard(
                             div { class: "flex items-center gap-2 flex-wrap",
                                 Link {
                                     to: Route::AddressViewer {
-                                        address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                                     },
                                     onclick: move |e: MouseEvent| e.stop_propagation(),
                                     class: "font-bold hover:underline",

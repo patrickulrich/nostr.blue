@@ -176,7 +176,7 @@ fn refuse_protected_rebroadcast(event: &nostr::event::Event) -> std::result::Res
 
 fn current_user_hex() -> Option<String> {
     let pubkey = crate::stores::auth_store::get_pubkey()?;
-    crate::utils::nip19::normalize_pubkey(&pubkey).ok()
+    crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok()
 }
 
 /// Send a pre-signed event to specific relays

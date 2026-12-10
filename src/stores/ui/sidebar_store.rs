@@ -211,7 +211,7 @@ impl SidebarItem {
             SidebarItem::Messages => Some(Route::DMs {}),
             SidebarItem::Bookmarks => Some(Route::Bookmarks {}),
             SidebarItem::Profile => pubkey.map(|pk| Route::AddressViewer {
-                address: crate::utils::nip19_urls::profile_route_id(pk),
+                address: crate::utils::nips::nip19_urls::profile_route_id(pk),
             }),
             SidebarItem::Settings => Some(Route::Settings {}),
             SidebarItem::VoiceMessages => Some(Route::VoiceMessages {}),

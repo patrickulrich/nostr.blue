@@ -180,7 +180,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
     let pubkey_for_info = pubkey.clone();
     let pubkey_for_pinned = pubkey.clone();
     let pubkey_for_list = pubkey.clone();
-    let parsed_pubkey = crate::utils::nip19_urls::parse_profile_id(&pubkey);
+    let parsed_pubkey = crate::utils::nips::nip19::parse_pubkey(&pubkey);
     let auth = auth_store::AUTH_STATE.read();
     let is_own_profile = auth
         .pubkey
@@ -311,7 +311,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                 }
                 loading.set(true);
                 metadata_error.set(None);
-                let public_key = match crate::utils::nip19_urls::parse_profile_id(&pubkey_str) {
+                let public_key = match crate::utils::nips::nip19::parse_pubkey(&pubkey_str) {
                     Some(pk) => pk,
                     None => {
                         error.set(Some("Invalid public key".to_string()));
@@ -663,7 +663,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         loading_events.set(false);
                         return;
                     }
-                    let public_key_for_relay = match crate::utils::nip19_urls::parse_profile_id(&pubkey_for_relay) {
+                    let public_key_for_relay = match crate::utils::nips::nip19::parse_pubkey(&pubkey_for_relay) {
                         Some(pk) => pk,
                         None => {
                             loading_events.set(false);
@@ -1006,7 +1006,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         let my_pubkey = auth_store::get_pubkey();
         let current_id = request_id.current();
         let rid = request_id;
-        let hex_pubkey = match crate::utils::nip19_urls::parse_profile_id(&pubkey_str) {
+        let hex_pubkey = match crate::utils::nips::nip19::parse_pubkey(&pubkey_str) {
             Some(pk) => pk.to_hex(),
             None => return,
         };
@@ -1066,7 +1066,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         let live_filter: Option<Filter> =
             if live_loaded && *nostr_client::CLIENT_INITIALIZED.read() && is_simple_tab {
                 live_since.and_then(|since| {
-                    crate::utils::nip19_urls::parse_profile_id(&pubkey)
+                    crate::utils::nips::nip19::parse_pubkey(&pubkey)
                         .map(|pk| build_tab_filter(pk, &live_tab, None, 10).since(since))
                 })
             } else {
@@ -1242,7 +1242,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
             if let Some(metadata) = profile_data.read().as_ref() {
                 if let Some(nip05_str) = &metadata.nip05 {
                     if !nip05_str.is_empty() {
-                        let pk_hex = crate::utils::nip19_urls::parse_profile_id(&pubkey_for_nip05)
+                        let pk_hex = crate::utils::nips::nip19::parse_pubkey(&pubkey_for_nip05)
                             .map(|p| p.to_hex())
                             .unwrap_or_else(|| pubkey_for_nip05.clone());
                         nip05::verify_nip05(&pk_hex, nip05_str);
@@ -1276,7 +1276,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         } else {
                             h2 { class: "text-xl font-bold",
                                 {
-                                    if let Some(pk) = crate::utils::nip19_urls::parse_profile_id(&pubkey_for_display) {
+                                    if let Some(pk) = crate::utils::nips::nip19::parse_pubkey(&pubkey_for_display) {
                                         let npub = pk.to_bech32().unwrap_or_else(|_| pubkey_for_display.clone());
                                         if npub.len() > 16 {
                                             format!("{}...{}", &npub[..12], &npub[npub.len() - 4..])
@@ -1392,7 +1392,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                 let pubkey_clone = pubkey_for_button.clone();
                                 follow_loading.set(true);
                                 spawn(async move {
-                                    let hex_pubkey = match crate::utils::nip19_urls::parse_profile_id(&pubkey_clone) {
+                                    let hex_pubkey = match crate::utils::nips::nip19::parse_pubkey(&pubkey_clone) {
                                         Some(pk) => pk.to_hex(),
                                         None => { follow_loading.set(false); return; }
                                     };
@@ -1477,7 +1477,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         if let Some(nip05_str) = &metadata.nip05 {
                             if !nip05_str.is_empty() {
                                 Nip05Badge {
-                                    pubkey: crate::utils::nip19_urls::parse_profile_id(&pubkey_for_display)
+                                    pubkey: crate::utils::nips::nip19::parse_pubkey(&pubkey_for_display)
                                         .map(|pk| pk.to_hex())
                                         .unwrap_or_else(|| pubkey_for_display.clone()),
                                     nip05: nip05_str.clone(),
@@ -1583,7 +1583,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                 } else {
                     h1 { class: "text-2xl font-bold",
                         {
-                            if let Some(pk) = crate::utils::nip19_urls::parse_profile_id(&pubkey_for_display) {
+                            if let Some(pk) = crate::utils::nips::nip19::parse_pubkey(&pubkey_for_display) {
                                 let npub = pk.to_bech32().unwrap_or_else(|_| pubkey_for_display.clone());
                                 if npub.len() > 16 {
                                     format!("{}...{}", &npub[..12], &npub[npub.len() - 4..])
@@ -1597,7 +1597,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     }
                     p { class: "text-muted-foreground",
                         {
-                            if let Some(pk) = crate::utils::nip19_urls::parse_profile_id(&pubkey_for_display) {
+                            if let Some(pk) = crate::utils::nips::nip19::parse_pubkey(&pubkey_for_display) {
                                 let npub = pk.to_bech32().unwrap_or_else(|_| pubkey_for_display.clone());
                                 if npub.len() > 18 {
                                     format!("@{}...{}", &npub[..12], &npub[npub.len() - 6..])
@@ -1960,7 +1960,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         dm_sending.set(true);
                         dm_error.set(None);
                         spawn(async move {
-                            let hex_pubkey = match crate::utils::nip19_urls::parse_profile_id(&recipient) {
+                            let hex_pubkey = match crate::utils::nips::nip19::parse_pubkey(&recipient) {
                                 Some(pk) => pk.to_hex(),
                                 None => {
                                     dm_error.set(Some("Invalid public key".to_string()));
@@ -2014,11 +2014,11 @@ fn ProfileInfoDialog(
     let toast = consume_toast();
     let payto_targets = crate::hooks::use_payto_targets(&pubkey);
 
-    let npub = crate::utils::nip19_urls::parse_profile_id(&pubkey)
+    let npub = crate::utils::nips::nip19::parse_pubkey(&pubkey)
         .and_then(|pk| pk.to_bech32().ok())
         .unwrap_or_else(|| pubkey.clone());
 
-    let route_id = crate::utils::nip19_urls::profile_route_id(&pubkey);
+    let route_id = crate::utils::nips::nip19_urls::profile_route_id(&pubkey);
     let profile_link = format!("{}/{}", get_canonical_external_origin(), route_id);
 
     // Encode a NIP-21 URI (nostr:nprofile1...) so phone cameras route

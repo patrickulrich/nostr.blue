@@ -632,13 +632,13 @@ fn note_back_target(current_route: &Route) -> Option<Route> {
 
     let note_context = crate::stores::back_navigation::ACTIVE_NOTE_BACK_CONTEXT.read();
     let note_matches = note_context.note_id.as_deref().is_some_and(|ctx_id| {
-        crate::stores::nostr_client::parse_event_id(ctx_id).map(|p| p.event_id)
-            == crate::stores::nostr_client::parse_event_id(note_id).map(|p| p.event_id)
+        crate::utils::nips::nip19::parse_event_id(ctx_id).map(|p| p.event_id)
+            == crate::utils::nips::nip19::parse_event_id(note_id).map(|p| p.event_id)
     });
     if note_matches {
         if let Some(parent_note_id) = note_context.parent_note_ids.last() {
             return Some(Route::AddressViewer {
-                address: crate::utils::nip19_urls::note_route_id(parent_note_id, None),
+                address: crate::utils::nips::nip19_urls::note_route_id(parent_note_id, None),
             });
         }
 
@@ -660,7 +660,7 @@ fn note_back_target(current_route: &Route) -> Option<Route> {
 /// (NIP-53 Meeting Space / Nests room). [`Route::fallback_route`] uses it
 /// to send Back to Nests when a room is viewed through `/:address`.
 fn is_nest_naddr(address: &str) -> bool {
-    crate::utils::nip19::parse_naddr(address)
+    crate::utils::nips::nip19::parse_naddr(address)
         .ok()
         .map(|p| p.kind == 30312)
         .unwrap_or(false)
@@ -1617,7 +1617,7 @@ fn SidebarNav(mobile: bool) -> Element {
                                         onclick: move |_| choose(),
                                         NavLink {
                                             to: Route::AddressViewer {
-                                                address: crate::utils::nip19_urls::profile_route_id(pubkey),
+                                                address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
                                             },
                                             icon: render_sidebar_icon(&SidebarItem::Profile, "w-7 h-7"),
                                             label: "Profile",

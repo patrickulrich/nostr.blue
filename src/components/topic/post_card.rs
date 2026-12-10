@@ -125,9 +125,9 @@ pub fn TopicPostCard(
     let time_ago = format_relative_time_or(post.created_at, "just now");
     let counts = vote_counts.unwrap_or_default();
     let topic_for_link = post.topic.clone();
-    let post_nevent_for_link = crate::utils::nip19_urls::note_route_id(&post.id, Some(&post.pubkey));
+    let post_nevent_for_link = crate::utils::nips::nip19_urls::note_route_id(&post.id, Some(&post.pubkey));
     let topic_for_key = post.topic.clone();
-    let post_nevent_for_key = crate::utils::nip19_urls::note_route_id(&post.id, Some(&post.pubkey));
+    let post_nevent_for_key = crate::utils::nips::nip19_urls::note_route_id(&post.id, Some(&post.pubkey));
     let post_for_vote = post.clone();
     let post_for_menu = post.clone();
     let topic_for_menu = post.topic.clone();
@@ -181,7 +181,7 @@ pub fn TopicPostCard(
                             TopicBadge { topic: post.topic.clone() }
                         }
                         Link {
-                            to: Route::AddressViewer { address: crate::utils::nip19_urls::profile_route_id(&post.pubkey) },
+                            to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::profile_route_id(&post.pubkey) },
                             class: "flex items-center gap-1.5 hover:text-foreground transition",
                             if let Some(pic) = author_picture
                                 .as_ref()

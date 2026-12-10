@@ -1,7 +1,7 @@
 use crate::components::RttBadge;
 use crate::routes::Route;
 use crate::stores::{nostr_client, relay};
-use crate::utils::nip66::RelayDiscoveryData;
+use crate::utils::nips::nip66::RelayDiscoveryData;
 use dioxus::prelude::*;
 
 #[derive(Props, Clone, PartialEq)]

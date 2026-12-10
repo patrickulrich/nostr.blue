@@ -16,7 +16,7 @@ use crate::stores::emoji_store::{
     fetch_emoji_set_by_naddr, is_pack_installed, toggle_emoji_pack, EmojiSet,
 };
 use crate::stores::{auth_store, nostr_client, profiles};
-use crate::utils::nip19_urls::profile_route_id;
+use crate::utils::nips::nip19_urls::profile_route_id;
 use crate::utils::truncate_pubkey;
 use crate::utils::validation::is_valid_http_url;
 use crate::hooks::use_stale_guard::use_stale_guard;

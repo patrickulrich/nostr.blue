@@ -18,7 +18,7 @@ use std::time::Duration;
 ///   Use `fresh=false` for read-only operations where cache is acceptable.
 async fn fetch_mute_list(fresh: bool) -> std::result::Result<Option<nostr::event::Event>, String> {
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    let pubkey_hex = crate::utils::nip19::normalize_pubkey(&current_pubkey)?;
+    let pubkey_hex = crate::utils::nips::nip19::normalize_pubkey(&current_pubkey)?;
     let pubkey =
         nostr::key::PublicKey::from_hex(&pubkey_hex).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let filter = nostr::filter::Filter::new()
@@ -235,12 +235,12 @@ pub fn is_user_blocked_cached(
     pubkey: &str,
     blocked_users: &HashSet<String>,
 ) -> Result<bool, String> {
-    let normalized_pubkey = crate::utils::nip19::normalize_pubkey(pubkey)?;
+    let normalized_pubkey = crate::utils::nips::nip19::normalize_pubkey(pubkey)?;
     Ok(blocked_users.contains(&normalized_pubkey))
 }
 /// Check if a user is blocked (async fallback, fetches from relays)
 pub async fn is_user_blocked(pubkey: String) -> std::result::Result<bool, String> {
-    let normalized_pubkey = crate::utils::nip19::normalize_pubkey(&pubkey)?;
+    let normalized_pubkey = crate::utils::nips::nip19::normalize_pubkey(&pubkey)?;
     let blocked_users = get_blocked_users().await?;
     Ok(blocked_users.contains(&normalized_pubkey))
 }
@@ -249,7 +249,7 @@ pub async fn block_user(pubkey: String) -> std::result::Result<(), String> {
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
-    let normalized_pubkey = crate::utils::nip19::normalize_pubkey(&pubkey)?;
+    let normalized_pubkey = crate::utils::nips::nip19::normalize_pubkey(&pubkey)?;
     log::info!("Blocking user: {}", normalized_pubkey);
     let target_pubkey = nostr::key::PublicKey::from_hex(&normalized_pubkey)
         .map_err(|e| format!("Invalid pubkey: {}", e))?;
@@ -260,7 +260,7 @@ pub async fn unblock_user(pubkey: String) -> std::result::Result<(), String> {
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
     }
-    let normalized_pubkey = crate::utils::nip19::normalize_pubkey(&pubkey)?;
+    let normalized_pubkey = crate::utils::nips::nip19::normalize_pubkey(&pubkey)?;
     log::info!("Unblocking user: {}", normalized_pubkey);
     let target_pubkey = nostr::key::PublicKey::from_hex(&normalized_pubkey)
         .map_err(|e| format!("Invalid pubkey: {}", e))?;

@@ -92,7 +92,7 @@ impl EnrichedContact {
 /// `run_post_login_init` and the home feed loader race this without firing
 /// multiple relays.
 pub async fn fetch_contacts(pubkey_str: String) -> std::result::Result<Vec<String>, String> {
-    let normalized_pubkey = crate::utils::nip19::normalize_pubkey(&pubkey_str)?;
+    let normalized_pubkey = crate::utils::nips::nip19::normalize_pubkey(&pubkey_str)?;
     {
         let mut cache = get_contacts_cache()
             .lock()
@@ -173,7 +173,7 @@ async fn fetch_enriched_contacts_from_relay_impl(
     pubkey_str: String,
     start_gen: Option<u64>,
 ) -> std::result::Result<Vec<EnrichedContact>, String> {
-    let normalized_pubkey = crate::utils::nip19::normalize_pubkey(&pubkey_str)?;
+    let normalized_pubkey = crate::utils::nips::nip19::normalize_pubkey(&pubkey_str)?;
     debug_assert!(
         pubkey_str.eq_ignore_ascii_case(&normalized_pubkey) || pubkey_str.starts_with("npub"),
         "Unexpected pubkey format: input '{}' normalized to '{}'",
@@ -440,7 +440,7 @@ async fn mutate_contacts(mutation: ListMutation) -> std::result::Result<Publishe
 /// Follow a user (adds to contact list and publishes)
 /// Preserves relay hints and petnames of existing contacts
 pub async fn follow_user(pubkey_to_follow: String) -> std::result::Result<(), String> {
-    let normalized_pubkey = crate::utils::nip19::normalize_pubkey(&pubkey_to_follow)?;
+    let normalized_pubkey = crate::utils::nips::nip19::normalize_pubkey(&pubkey_to_follow)?;
     let target = nostr::key::PublicKey::from_hex(&normalized_pubkey)
         .map_err(|e| format!("Invalid pubkey: {}", e))?;
     log::info!("Following user: {}", normalized_pubkey);
@@ -462,7 +462,7 @@ pub async fn follow_user(pubkey_to_follow: String) -> std::result::Result<(), St
 /// Unfollow a user (removes from contact list and publishes)
 /// Preserves relay hints and petnames of remaining contacts
 pub async fn unfollow_user(pubkey_to_unfollow: String) -> std::result::Result<(), String> {
-    let normalized_pubkey = crate::utils::nip19::normalize_pubkey(&pubkey_to_unfollow)?;
+    let normalized_pubkey = crate::utils::nips::nip19::normalize_pubkey(&pubkey_to_unfollow)?;
     let target = nostr::key::PublicKey::from_hex(&normalized_pubkey)
         .map_err(|e| format!("Invalid pubkey: {}", e))?;
     let published = mutate_contacts(ListMutation::remove_where(move |tag| {
@@ -491,7 +491,7 @@ pub async fn unfollow_user(pubkey_to_unfollow: String) -> std::result::Result<()
 /// - `Ok(false)` if the user is not following the pubkey
 /// - `Err(...)` if not logged in or pubkey is invalid
 pub async fn is_following(pubkey: String) -> std::result::Result<bool, String> {
-    let normalized_pubkey = crate::utils::nip19::normalize_pubkey(&pubkey)?;
+    let normalized_pubkey = crate::utils::nips::nip19::normalize_pubkey(&pubkey)?;
     let current_pubkey = crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
     let contacts = fetch_contacts(current_pubkey).await?;
     Ok(contacts.contains(&normalized_pubkey))
@@ -507,7 +507,7 @@ pub async fn follow_users_batch(
     // One publish for the whole batch: every key is added unless present.
     let mut targets: Vec<nostr::key::PublicKey> = Vec::new();
     for pk in &pubkeys_to_follow {
-        match crate::utils::nip19::normalize_pubkey(pk)
+        match crate::utils::nips::nip19::normalize_pubkey(pk)
             .and_then(|normalized| nostr::key::PublicKey::from_hex(&normalized).map_err(|e| e.to_string()))
         {
             Ok(target) => targets.push(target),

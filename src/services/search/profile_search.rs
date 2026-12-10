@@ -4,7 +4,7 @@ use crate::stores::subscription_manager::{ReqWatcher, SubTarget};
 use crate::stores::profiles::{
     cache_profile, cache_profile_search_result, get_cached_profile, PROFILE_CACHE,
 };
-use crate::utils::nip19_urls::parse_profile_id;
+use crate::utils::nips::nip19::parse_pubkey;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use std::collections::HashSet;
@@ -332,7 +332,7 @@ pub async fn stream_profile_search(
 /// Search profiles by query string (async, includes relay queries)
 ///
 /// Tracks, in order:
-/// 1. Identifier short-circuit: npub/nprofile/hex via `parse_profile_id`
+/// 1. Identifier short-circuit: npub/nprofile/hex via `parse_pubkey`
 /// 2. Cached profiles from `PROFILE_CACHE`
 /// 3. NIP-50 relay search on the search relays (results are written back
 ///    into `PROFILE_CACHE`)
@@ -347,7 +347,7 @@ pub async fn search_profiles(
         return Ok(Vec::new());
     }
 
-    if let Some(pk) = parse_profile_id(query) {
+    if let Some(pk) = parse_pubkey(query) {
         // Sanctioned profile pipeline (cache → DB → indexers); the old
         // sdk_compat::fetch_metadata path could not reach indexers.
         if let Ok(profile) = crate::stores::profiles::fetch_profile(pk.to_hex()).await {

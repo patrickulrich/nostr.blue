@@ -2,7 +2,7 @@ use crate::components::icons::{ExternalLinkIcon, ShareIcon, UsersIcon};
 use crate::platform::clipboard::copy_to_clipboard;
 use crate::routes::Route;
 use crate::stores::profiles;
-use crate::utils::nip19_urls::profile_route_id;
+use crate::utils::nips::nip19_urls::profile_route_id;
 use crate::utils::nips::nip53::{MeetingSpace, RoomStatus};
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;

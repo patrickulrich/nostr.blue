@@ -164,7 +164,7 @@ pub fn init_for_room(naddr: &str) {
             t.cancel();
         }
     }
-    let parsed = crate::utils::nip19::parse_naddr(naddr).ok();
+    let parsed = crate::utils::nips::nip19::parse_naddr(naddr).ok();
     let coordinate = parsed
         .as_ref()
         .map(|p| format!("{}:{}:{}", p.kind, p.pubkey, p.identifier))

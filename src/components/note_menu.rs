@@ -11,7 +11,7 @@ use crate::stores::{ai_chat_store, auth_store, nostr_client, relay};
 use crate::utils::clipboard::copy_to_clipboard;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
-use nostr::nips::nip19::{FromBech32, ToBech32};
+use nostr::nips::nip19::ToBech32;
 use nostr_sdk::prelude::*;
 use std::time::Duration;
 use crate::hooks::use_stale_guard::use_stale_guard;
@@ -76,9 +76,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let toast = consume_toast();
     let event = props.event.clone();
     let parsed_author = PublicKey::parse(&props.author_pubkey).ok();
-    let parsed_event_id = EventId::from_hex(&props.event_id)
-        .ok()
-        .or_else(|| EventId::from_bech32(&props.event_id).ok());
+    let parsed_event_id = crate::utils::nips::nip19::parse_event_id(&props.event_id)
+        .map(|parsed| parsed.event_id);
     let identities_match = parsed_author == Some(event.pubkey) && parsed_event_id == Some(event.id);
     if !identities_match {
         log::error!(
@@ -318,13 +317,13 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                             let event_id = event_id_copy.clone();
                             let toast_api = toast;
                             let event_for_nevent = event_nevent_copy.clone();
-                            let event_id_parsed = EventId::from_hex(&event_id)
-                                .or_else(|_| EventId::from_bech32(&event_id));
-                            if let Ok(eid) = event_id_parsed {
+                            let event_id_parsed = crate::utils::nips::nip19::parse_event_id(&event_id)
+                                .map(|parsed| parsed.event_id);
+                            if let Some(eid) = event_id_parsed {
                                 // nevent (author + kind + relay hints) so receiving
                                 // clients can resolve the note without a lookup;
                                 // falls back to note1/hex inside the helper.
-                                let nevent = crate::utils::nip19_urls::note_route_id_with_kind(
+                                let nevent = crate::utils::nips::nip19_urls::note_route_id_with_kind(
                                     &eid.to_hex(),
                                     Some(&event_for_nevent.pubkey.to_hex()),
                                     Some(event_for_nevent.kind),
@@ -685,15 +684,15 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                     spawn(async move {
                         use nostr::nips::nip09::EventDeletionRequest;
                         use nostr::prelude::Tag;
-                        let eid = EventId::from_hex(&event_id)
-                            .or_else(|_| EventId::from_bech32(&event_id));
-                        let event_id_parsed = match eid {
-                            Ok(id) => id,
-                            Err(e) => {
+                        let event_id_parsed = match crate::utils::nips::nip19::parse_event_id(&event_id)
+                            .map(|parsed| parsed.event_id)
+                        {
+                            Some(id) => id,
+                            None => {
                                 toast_api.error(
                                     "Error".to_string(),
                                     ToastOptions::new()
-                                        .description(format!("Invalid event ID: {e}"))
+                                        .description("Invalid event ID".to_string())
                                         .duration(Duration::from_secs(3))
                                         .permanent(false),
                                 );

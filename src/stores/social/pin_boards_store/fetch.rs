@@ -235,7 +235,7 @@ pub async fn fetch_pinboard_by_naddr(naddr: &str) -> std::result::Result<Option<
     if let Some(cached) = get_cached_pinboard_by_naddr(naddr) {
         return Ok(Some(cached));
     }
-    let parsed = crate::utils::nip19::parse_naddr(naddr)?;
+    let parsed = crate::utils::nips::nip19::parse_naddr(naddr)?;
     let current_user = crate::stores::auth_store::get_pubkey();
     let event = nostr_client::fetch_event_by_coordinate_with_relays(
         parsed.kind,

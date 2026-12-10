@@ -12,7 +12,8 @@ use crate::stores::citation_store::{
     cache_citation, fetch_citations_by_author, get_cached_citation, parse_citation_event,
     search_citations, CachedCitation, CitationGroup, USER_CITATIONS,
 };
-use crate::stores::nostr_client::fetching::{fetch_event_targeted, parse_event_id};
+use crate::stores::nostr_client::fetching::fetch_event_targeted;
+use crate::utils::nips::nip19::parse_event_id;
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use crate::hooks::use_stale_guard::use_stale_guard;

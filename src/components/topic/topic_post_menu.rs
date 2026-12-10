@@ -28,7 +28,7 @@ pub fn TopicPostMenu(
     let post_url = format!(
         "/topics/t/{}/post/{}",
         topic,
-        crate::utils::nip19_urls::note_route_id(&post.id, Some(&post.pubkey))
+        crate::utils::nips::nip19_urls::note_route_id(&post.id, Some(&post.pubkey))
     );
 
     rsx! {

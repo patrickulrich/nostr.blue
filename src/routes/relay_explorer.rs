@@ -1,7 +1,7 @@
 use crate::components::RelayDiscoveryCard;
 use crate::routes::Route;
 use crate::stores::nostr_client;
-use crate::utils::nip66;
+use crate::utils::nips::nip66;
 use dioxus::prelude::*;
 use std::time::Duration;
 use crate::hooks::use_stale_guard::use_stale_guard;

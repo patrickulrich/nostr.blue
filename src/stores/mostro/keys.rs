@@ -25,7 +25,7 @@ use nostr::key::Keys;
 use serde::{Deserialize, Serialize};
 
 use crate::platform::storage;
-use crate::utils::nip06;
+use crate::utils::nips::nip06;
 
 /// NIP-06 account index used by the Mostro protocol convention.
 /// 38383 = `NOSTR_ORDER_EVENT_KIND`, used as the "account" branch in derivation.

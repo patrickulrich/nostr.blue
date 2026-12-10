@@ -226,7 +226,7 @@ async fn create_localstore() -> Result<crate::stores::wallet_database::SharedLoc
         // shared device never opens one account's wallet under another.
         let data_dir = crate::platform::storage::data_dir();
         let pubkey_hex = auth_store::get_pubkey()
-            .and_then(|pubkey| crate::utils::nip19::normalize_pubkey(&pubkey).ok());
+            .and_then(|pubkey| crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok());
         let path = account_redb_path(&data_dir, pubkey_hex.as_deref());
         migrate_legacy_redb(&data_dir, &path);
         if let Some(parent) = path.parent() {

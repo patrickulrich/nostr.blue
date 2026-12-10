@@ -1,26 +1,9 @@
-use nostr::nips::nip19::{Nip19, Nip19Event, Nip19Profile};
-use nostr_sdk::prelude::{EventId, FromBech32, Kind, PublicKey, RelayUrl, ToBech32};
-
-pub fn parse_profile_id(input: &str) -> Option<PublicKey> {
-    let trimmed = input.trim();
-    let normalized = trimmed
-        .strip_prefix("nostr:")
-        .or_else(|| trimmed.strip_prefix("NOSTR:"))
-        .unwrap_or(trimmed);
-
-    if let Ok(nip19) = Nip19::from_bech32(normalized) {
-        match nip19 {
-            Nip19::Pubkey(pk) => return Some(pk),
-            Nip19::Profile(p) => return Some(p.public_key),
-            _ => {}
-        }
-    }
-
-    PublicKey::from_hex(normalized).ok()
-}
+use crate::utils::nips::nip19::parse_pubkey;
+use nostr::nips::nip19::{Nip19Event, Nip19Profile};
+use nostr_sdk::prelude::{EventId, Kind, PublicKey, RelayUrl, ToBech32};
 
 pub fn profile_route_id(pubkey: &str) -> String {
-    let pk = match parse_profile_id(pubkey) {
+    let pk = match parse_pubkey(pubkey) {
         Some(pk) => pk,
         None => return pubkey.to_string(),
     };
@@ -53,7 +36,7 @@ pub fn note_route_id_with_kind(
     author_pubkey: Option<&str>,
     kind: Option<Kind>,
 ) -> String {
-    let id = match crate::stores::nostr_client::parse_event_id(event_id) {
+    let id = match crate::utils::nips::nip19::parse_event_id(event_id) {
         Some(parsed) => parsed.event_id,
         None => match EventId::from_hex(event_id) {
             Ok(id) => id,

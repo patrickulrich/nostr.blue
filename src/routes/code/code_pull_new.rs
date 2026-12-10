@@ -245,7 +245,7 @@ ApiAuthRequiredState {
                 .await
                 {
                     Ok(event_id) => {
-                        nav.push(Route::AddressViewer { address: crate::utils::nip19_urls::note_route_id(&event_id, None) });
+                        nav.push(Route::AddressViewer { address: crate::utils::nips::nip19_urls::note_route_id(&event_id, None) });
                     }
                     Err(e) => {
                         error_message.set(Some(e));

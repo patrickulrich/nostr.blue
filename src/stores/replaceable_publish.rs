@@ -433,7 +433,7 @@ pub async fn reconcile_rebased_mutations() -> Vec<RebaseConflict> {
 
 fn current_pubkey() -> Option<PublicKey> {
     crate::stores::auth_store::get_pubkey()
-        .and_then(|pubkey| crate::utils::nip19::normalize_pubkey(&pubkey).ok())
+        .and_then(|pubkey| crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok())
         .and_then(|hex| PublicKey::parse(&hex).ok())
 }
 
@@ -547,7 +547,7 @@ pub async fn publish_verified_replaceable(
     }
     let client = nostr_client::get_client().ok_or(VerifiedPublishError::NotSignedIn)?;
     let pubkey_hex = crate::stores::auth_store::get_pubkey()
-        .and_then(|pubkey| crate::utils::nip19::normalize_pubkey(&pubkey).ok())
+        .and_then(|pubkey| crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok())
         .ok_or(VerifiedPublishError::NotSignedIn)?;
     let pubkey = PublicKey::parse(&pubkey_hex).map_err(|_| VerifiedPublishError::NotSignedIn)?;
 

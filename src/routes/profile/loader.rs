@@ -94,7 +94,7 @@ pub async fn load_tab_events_db(
     tab: &ProfileTab,
     until: Option<u64>,
 ) -> std::result::Result<LoadOutcome, String> {
-    let public_key = crate::utils::nip19_urls::parse_profile_id(pubkey)
+    let public_key = crate::utils::nips::nip19::parse_pubkey(pubkey)
         .ok_or_else(|| format!("Invalid public key: {}", pubkey))?;
     if matches!(tab, ProfileTab::Likes) {
         return load_likes_db(public_key, until).await;
@@ -242,7 +242,7 @@ pub async fn load_tab_events(
     tab: &ProfileTab,
     until: Option<u64>,
 ) -> std::result::Result<LoadOutcome, String> {
-    let public_key = crate::utils::nip19_urls::parse_profile_id(pubkey)
+    let public_key = crate::utils::nips::nip19::parse_pubkey(pubkey)
         .ok_or_else(|| format!("Invalid public key: {}", pubkey))?;
     const TARGET_COUNT: usize = 50;
     match tab {

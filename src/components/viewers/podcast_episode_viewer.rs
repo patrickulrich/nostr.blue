@@ -544,7 +544,7 @@ async fn fetch_nostr_episode(addr: &str) -> Result<(DisplayEpisode, PodcastMetad
         }
         _ => {
             // nevent / note / hex (NIP-F4 kind 54)
-            let parsed = crate::stores::nostr_client::fetching::parse_event_id(addr)
+            let parsed = crate::utils::nips::nip19::parse_event_id(addr)
                 .ok_or_else(|| format!("Invalid episode address: {}", addr))?;
             crate::stores::nostr_client::fetching::fetch_event_targeted(
                 parsed,

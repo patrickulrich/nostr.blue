@@ -74,7 +74,7 @@ pub fn SearchInput() -> Element {
                                 profile.get_display_name(),
                             );
                             navigator.push(Route::AddressViewer {
-                                address: crate::utils::nip19_urls::profile_route_id(&pubkey_hex),
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey_hex),
                             });
                             query.set(String::new());
                             show_dropdown.set(false);
@@ -214,7 +214,7 @@ fn render_dropdown(
                                                     }
                                                     search_history::RecentSearchItem::Profile { pubkey, .. } => {
                                                         navigator.push(Route::AddressViewer {
-                                                            address: crate::utils::nip19_urls::profile_route_id(pubkey),
+                                                            address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
                                                         });
                                                     }
                                                 }
@@ -320,7 +320,7 @@ fn render_dropdown(
                                         );
                                         navigator
                                             .push(Route::AddressViewer {
-                                                address: crate::utils::nip19_urls::profile_route_id(&pubkey_hex),
+                                                address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey_hex),
                                             });
                                         query.set(String::new());
                                         show_dropdown.set(false);

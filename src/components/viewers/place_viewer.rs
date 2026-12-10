@@ -8,7 +8,7 @@ use crate::stores::nostr_client::{self, CLIENT_INITIALIZED};
 use crate::stores::profiles;
 use crate::utils::clipboard::copy_to_clipboard;
 use crate::utils::validation::is_valid_http_url;
-use crate::utils::nip19::parse_naddr;
+use crate::utils::nips::nip19::parse_naddr;
 use crate::utils::time::format_relative_time;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
@@ -306,7 +306,7 @@ fn PlaceContent(place: Place, creator_name: String, naddr: String) -> Element {
                     span { class: "text-muted-foreground text-sm", "Created by" }
                     Link {
                         to: Route::Profile {
-                            pubkey: crate::utils::nip19_urls::profile_route_id(&place.pubkey),
+                            pubkey: crate::utils::nips::nip19_urls::profile_route_id(&place.pubkey),
                         },
                         class: "flex items-center gap-2 text-primary hover:underline",
                         span { class: "font-medium text-sm", "@{creator_name}" }

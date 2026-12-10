@@ -1,5 +1,4 @@
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{FromBech32, PublicKey};
 
 use crate::routes::Route;
 use crate::stores::chess::types::ChessColor;
@@ -91,7 +90,7 @@ pub fn ChessGameNew() -> Element {
                             let opponent_pk = if opponent_str.is_empty() {
                                 None
                             } else {
-                                parse_pubkey(&opponent_str)
+                                crate::utils::nips::nip19::parse_pubkey(&opponent_str)
                             };
 
                             if !opponent_str.is_empty() && opponent_pk.is_none() {
@@ -122,13 +121,5 @@ pub fn ChessGameNew() -> Element {
                 }
             }
         }
-    }
-}
-
-fn parse_pubkey(input: &str) -> Option<PublicKey> {
-    if input.starts_with("npub1") {
-        PublicKey::from_bech32(input).ok()
-    } else {
-        PublicKey::from_hex(input).ok()
     }
 }

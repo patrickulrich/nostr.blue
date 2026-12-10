@@ -380,22 +380,21 @@ pub async fn execute_nostr_tool(name: &str, arguments: &str) -> String {
 }
 
 fn parse_pubkey(input: &str) -> Result<PublicKey, String> {
-    PublicKey::parse(input.trim()).map_err(|e| format!("Invalid pubkey '{}': {}", input.trim(), e))
+    let trimmed = input.trim();
+    crate::utils::nips::nip19::parse_pubkey(trimmed)
+        .ok_or_else(|| format!("Invalid pubkey '{}': not hex, npub or nprofile", trimmed))
 }
 
 fn parse_event_id(input: &str) -> Result<EventId, String> {
     let trimmed = input.trim();
-    if let Ok(id) = EventId::parse(trimmed) {
-        return Ok(id);
-    }
-    match Nip19::from_bech32(trimmed) {
-        Ok(Nip19::Event(nevent)) => Ok(nevent.event_id),
-        Ok(Nip19::EventId(id)) => Ok(id),
-        _ => Err(format!(
-            "Invalid event ID '{}'. Expected hex, note1..., or nevent1...",
-            trimmed
-        )),
-    }
+    crate::utils::nips::nip19::parse_event_id(trimmed)
+        .map(|parsed| parsed.event_id)
+        .ok_or_else(|| {
+            format!(
+                "Invalid event ID '{}'. Expected hex, note1..., or nevent1...",
+                trimmed
+            )
+        })
 }
 
 fn format_event_summary(event: &Event) -> serde_json::Value {

@@ -51,7 +51,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
 
         let lg = load_generation;
         spawn(async move {
-            match crate::utils::nip19::parse_naddr(&naddr_str) {
+            match crate::utils::nips::nip19::parse_naddr(&naddr_str) {
                 Ok(parsed) => {
                     let author_pubkey_for_meta = parsed.pubkey.clone();
                     match nostr_client::fetch_event_by_coordinate_with_relays(
@@ -297,7 +297,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                 div { class: "flex items-center justify-between py-4 border-y border-border",
                                     Link {
                                         to: Route::Profile {
-                                            pubkey: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                                            pubkey: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                                         },
                                         class: "flex items-center gap-3 hover:opacity-80 transition",
                                         div { class: "w-12 h-12 rounded-full overflow-hidden bg-muted flex items-center justify-center",

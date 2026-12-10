@@ -4,14 +4,14 @@ use crate::components::{LiveChat, LiveStreamPlayer, StreamStatus, ZapModal};
 use crate::routes::Route;
 use crate::stores::nostr_client::{fetch_event_by_coordinate_with_relays, CLIENT_INITIALIZED, HAS_SIGNER};
 use crate::stores::profiles;
-use crate::utils::nip19::ParsedNaddr;
+use crate::utils::nips::nip19::ParsedNaddr;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use crate::components::{ShareModal, ShareTarget};
 #[component]
 pub fn LiveStreamViewer(note_id: String) -> Element {
     let parsed_naddr = use_memo(move || {
-        crate::utils::nip19::parse_naddr(&note_id).ok()
+        crate::utils::nips::nip19::parse_naddr(&note_id).ok()
     });
     let mut stream_event = use_signal(|| None::<nostr::event::Event>);
     let mut stream_meta = use_signal(|| None::<LiveStreamMeta>);

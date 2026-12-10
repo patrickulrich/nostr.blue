@@ -114,7 +114,7 @@ pub use fetching::{
     fetch_page_per_relay, fetch_profile_events_db, fetch_profile_events_from_relays,
     fetch_profile_events_from_relays_direct, fetch_profile_events_targeted,
     fetch_radio_events, fetch_radio_events_multi, fetch_nest_events, fetch_topic_events,
-    parse_event_id, parse_metadata_content, query_nest_db_cache, ParsedEventId, RelayPageResult,
+    parse_metadata_content, query_nest_db_cache, RelayPageResult,
 };
 pub(crate) use fetching::fetch_events_from_connected_relays_with_client;
 #[cfg(feature = "native")]

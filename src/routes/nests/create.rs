@@ -3,7 +3,7 @@ use crate::components::ConfirmModal;
 use crate::routes::Route;
 use crate::stores::auth_store;
 use crate::stores::nostr_client::{self, CLIENT_INITIALIZED};
-use crate::utils::nip19::parse_naddr;
+use crate::utils::nips::nip19::parse_naddr;
 use crate::utils::nips::nip53::{
     add_meeting_space_optional_tags, build_meeting_space_tags, parse_meeting_space,
     parse_nests_servers, rebuild_meeting_space_tags, MeetingSpace, RoomStatus,

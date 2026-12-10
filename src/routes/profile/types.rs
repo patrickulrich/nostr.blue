@@ -99,7 +99,7 @@ pub fn dedupe_articles_by_address(articles: Vec<NostrEvent>) -> Vec<NostrEvent> 
 
 pub fn get_display_name(metadata: &nostr::nips::nip01::Metadata, pubkey: &str) -> String {
     crate::stores::profiles::display_name_or_name(metadata).unwrap_or_else(|| {
-        if let Some(pk) = crate::utils::nip19_urls::parse_profile_id(pubkey) {
+        if let Some(pk) = crate::utils::nips::nip19::parse_pubkey(pubkey) {
             let hex = pk.to_hex();
             format!("{}...{}", &hex[..8], &hex[hex.len() - 4..])
         } else {
@@ -115,7 +115,7 @@ pub fn get_username(metadata: &nostr::nips::nip01::Metadata, pubkey: &str) -> St
         .filter(|n| !n.trim().is_empty())
         .cloned()
         .unwrap_or_else(|| {
-            if let Some(pk) = crate::utils::nip19_urls::parse_profile_id(pubkey) {
+            if let Some(pk) = crate::utils::nips::nip19::parse_pubkey(pubkey) {
                 let npub = pk.to_bech32().expect("to_bech32 is infallible");
                 if npub.len() > 18 {
                     format!("{}...{}", &npub[..12], &npub[npub.len() - 6..])

@@ -827,7 +827,7 @@ pub async fn fetch_publication_by_naddr(
     if let Some(pub_) = get_cached_publication_by_naddr(naddr) {
         return Ok(Some(pub_));
     }
-    let parsed = crate::utils::nip19::parse_naddr(naddr)?;
+    let parsed = crate::utils::nips::nip19::parse_naddr(naddr)?;
     let identifier = parsed.identifier;
     if identifier.is_empty() {
         return Err("No identifier in naddr".to_string());

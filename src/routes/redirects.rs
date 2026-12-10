@@ -4,7 +4,7 @@
 //! them keep working — as one entry each here, where they used to be a file.
 
 use super::Route;
-use crate::utils::nip19_urls;
+use crate::utils::nips::nip19_urls;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Coordinate, ToBech32};
 

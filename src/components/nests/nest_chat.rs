@@ -359,7 +359,7 @@ fn NestChatMessage(event: nostr::event::Event) -> Element {
         div { class: "flex gap-3",
             Link {
                 to: Route::AddressViewer {
-                    address: crate::utils::nip19_urls::profile_route_id(
+                    address: crate::utils::nips::nip19_urls::profile_route_id(
                         &author_pk_for_display,
                     ),
                 },
@@ -390,7 +390,7 @@ fn NestChatMessage(event: nostr::event::Event) -> Element {
                 div { class: "flex items-baseline gap-2",
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nip19_urls::profile_route_id(
+                            address: crate::utils::nips::nip19_urls::profile_route_id(
                                 &author_pk_for_display,
                             ),
                         },

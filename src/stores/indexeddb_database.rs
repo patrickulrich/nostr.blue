@@ -820,7 +820,7 @@ impl IndexedDbDatabase {
     /// name is kept — the wallet is only opened for a signed-in user.
     pub async fn new() -> Result<Self, database::Error> {
         let account = crate::stores::auth_store::get_pubkey()
-            .and_then(|pubkey| crate::utils::nip19::normalize_pubkey(&pubkey).ok())
+            .and_then(|pubkey| crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok())
             .filter(|hex| hex.len() >= 16);
         match account {
             Some(hex) => {

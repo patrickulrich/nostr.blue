@@ -284,7 +284,7 @@ pub fn PollCard(
                     }
                 }
                 nav.push(Route::AddressViewer {
-                    address: crate::utils::nip19_urls::note_route_id(
+                    address: crate::utils::nips::nip19_urls::note_route_id(
                         &event_id_for_nav,
                         Some(&author_for_nav),
                     ),
@@ -293,7 +293,7 @@ pub fn PollCard(
             div { class: "flex items-center gap-2 mb-3",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&author_pubkey_for_link),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey_for_link),
                     },
                     class: "font-semibold hover:underline",
                     "{author_name}"

@@ -546,7 +546,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                                 // View social profile link
                                 div { class: "mt-3",
                                     Link {
-                                        to: Route::Profile { pubkey: crate::utils::nip19_urls::profile_route_id(&pubkey_for_load) },
+                                        to: Route::Profile { pubkey: crate::utils::nips::nip19_urls::profile_route_id(&pubkey_for_load) },
                                         class: "inline-flex items-center gap-1 text-sm text-primary hover:underline",
                                         "View Social Profile"
                                         svg {

@@ -124,7 +124,7 @@ pub fn ExploreTrackCard(props: ExploreTrackCardProps) -> Element {
             artist_id: pubkey.clone(),
         }),
         TrackSource::NostrPodcast { pubkey, .. } => Some(Route::AddressViewer {
-            address: crate::utils::nip19_urls::profile_route_id(pubkey),
+            address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
         }),
         TrackSource::RssPodcast { podcast_id, .. } => {
             podcast_id.map(|id| Route::PodcastRssFeedDetail { podcast_id: id.to_string() })
@@ -133,7 +133,7 @@ pub fn ExploreTrackCard(props: ExploreTrackCardProps) -> Element {
             artist.as_ref().map(|a| Route::MusicRssArtist { artist: a.clone() })
         }
         TrackSource::Radio { pubkey, .. } => Some(Route::AddressViewer {
-            address: crate::utils::nip19_urls::profile_route_id(pubkey),
+            address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
         }),
         TrackSource::Bible { .. } | TrackSource::Quran { .. } => None,
     };

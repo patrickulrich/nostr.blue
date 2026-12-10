@@ -21,7 +21,7 @@ pub fn use_payto_targets(pubkey_id: &str) -> Memo<Vec<PayToTarget>> {
 
     let id = pubkey_id.to_string();
     use_effect(use_reactive(&id, move |id| {
-        let parsed = crate::utils::nip19_urls::parse_profile_id(&id)
+        let parsed = crate::utils::nips::nip19::parse_pubkey(&id)
             .map(|pk| pk.to_hex())
             .unwrap_or_default();
         pubkey_hex.set(parsed);

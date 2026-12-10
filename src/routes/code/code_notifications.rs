@@ -199,13 +199,13 @@ fn NotificationCard(notification: CodeNotification) -> Element {
     };
     let route = match notification.notification_type {
         CodeNotificationType::IssueOpened => Route::AddressViewer {
-            address: crate::utils::nip19_urls::note_route_id(&notification.event_id, None),
+            address: crate::utils::nips::nip19_urls::note_route_id(&notification.event_id, None),
         },
         CodeNotificationType::PullRequestOpened => Route::AddressViewer {
-            address: crate::utils::nip19_urls::note_route_id(&notification.event_id, None),
+            address: crate::utils::nips::nip19_urls::note_route_id(&notification.event_id, None),
         },
         CodeNotificationType::ReviewReceived => Route::AddressViewer {
-            address: crate::utils::nip19_urls::note_route_id(
+            address: crate::utils::nips::nip19_urls::note_route_id(
                 &notification
                     .parent_event_id
                     .clone()
@@ -218,11 +218,11 @@ fn NotificationCard(notification: CodeNotification) -> Element {
         | CodeNotificationType::StatusChanged => {
             if let Some(ref parent_id) = notification.parent_event_id {
                 Route::AddressViewer {
-                    address: crate::utils::nip19_urls::note_route_id(parent_id, None),
+                    address: crate::utils::nips::nip19_urls::note_route_id(parent_id, None),
                 }
             } else {
                 Route::AddressViewer {
-                    address: crate::utils::nip19_urls::note_route_id(&notification.event_id, None),
+                    address: crate::utils::nips::nip19_urls::note_route_id(&notification.event_id, None),
                 }
             }
         }

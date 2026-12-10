@@ -121,7 +121,7 @@ pub fn MobileSearchSlideout(show: bool, on_close: EventHandler<()>) -> Element {
                                     profile.get_display_name(),
                                 );
                                 navigator.push(Route::AddressViewer {
-                                    address: crate::utils::nip19_urls::profile_route_id(&pubkey_hex),
+                                    address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey_hex),
                                 });
                                 on_close.call(());
                             }
@@ -253,7 +253,7 @@ fn render_mobile_results(
                                             }
                                             search_history::RecentSearchItem::Profile { pubkey, .. } => {
                                                 navigator.push(Route::AddressViewer {
-                                                    address: crate::utils::nip19_urls::profile_route_id(pubkey),
+                                                    address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
                                                 });
                                             }
                                         }
@@ -364,7 +364,7 @@ fn render_mobile_results(
                                     pubkey_hex.clone(),
                                     profile_clone.get_display_name(),
                                 );
-                                navigator.push(Route::AddressViewer { address: crate::utils::nip19_urls::profile_route_id(&pubkey_hex) });
+                                navigator.push(Route::AddressViewer { address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey_hex) });
                                 query.set(String::new());
                                 on_close.call(());
                             },
