@@ -2,11 +2,13 @@ use crate::components::{
     BookmarkModalMode, ClientInitializing, WebBookmarkCard, WebBookmarkCardSkeleton,
     WebBookmarkModal,
 };
-use crate::hooks::use_infinite_scroll_with_generation;
+use crate::hooks::{use_paginated_feed, FeedPage, Paint};
 use crate::stores::{nostr_client, webbookmarks};
 use dioxus::prelude::*;
 use nostr::event::Event;
-use crate::hooks::use_stale_guard::use_stale_guard;
+/// How many bookmarks a page holds, in both feeds.
+const PAGE_SIZE: usize = 50;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum FeedType {
     Following,
@@ -53,10 +55,6 @@ impl SortOrder {
 }
 #[component]
 pub fn WebBookmarks() -> Element {
-    let mut bookmarks = use_signal(Vec::<Event>::new);
-    let mut loading = use_signal(|| false);
-    let mut error = use_signal(|| None::<String>);
-    let mut refresh_trigger = use_signal(|| 0);
     let mut feed_type = use_signal(|| FeedType::Following);
     let mut show_dropdown = use_signal(|| false);
     let mut filter_tab = use_signal(|| FilterTab::All);
@@ -68,9 +66,29 @@ pub fn WebBookmarks() -> Element {
     let mut editing_event = use_signal(|| Option::<Event>::None);
     let mut quick_url = use_signal(String::new);
     let mut quick_adding = use_signal(|| false);
-    let mut has_more = use_signal(|| true);
-    let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let feed_reset_generation = use_stale_guard();
+
+    // The bookmarks of the chosen feed, fifty to a page; the next page
+    // starts at the last one's time.
+    let current_type = *feed_type.read();
+    let feed = use_paginated_feed(
+        current_type,
+        || true,
+        |current: FeedType, until: Option<u64>, _paint: Paint<Event>| async move {
+            let page = match current {
+                FeedType::Following => {
+                    webbookmarks::load_following_webbookmarks(until, PAGE_SIZE).await
+                }
+                FeedType::Global => webbookmarks::load_global_webbookmarks(until, PAGE_SIZE).await,
+            };
+            Ok(FeedPage::sized(
+                page?,
+                |bookmark: &Event| bookmark.created_at.as_secs(),
+                PAGE_SIZE,
+            ))
+        },
+        |bookmark: &Event| bookmark.id,
+    );
+    let list_generation = feed.list_generation;
     // The sentinel only renders inside the non-empty filtered branch; a
     // filter/tab/search/tag selection that empties the filtered view unmounts
     // it while feed-level `has_more` stays true. Bump the generation to
@@ -79,106 +97,15 @@ pub fn WebBookmarks() -> Element {
         let _ = *filter_tab.read();
         let _ = search_query.read();
         let _ = selected_tag.read();
-        feed_reset_generation.bump();
+        list_generation.bump();
     });
-    use_effect(move || {
-        let _ = refresh_trigger.read();
-        let current_feed_type = *feed_type.read();
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            return;
-        }
-        loading.set(true);
-        error.set(None);
-        // Covers "Try Again" after an empty-list error: the sentinel mounts
-        // only when fresh data arrives, so re-attach the observer then.
-        feed_reset_generation.bump();
-        oldest_timestamp.set(None);
-        has_more.set(true);
-        spawn(async move {
-            let result = match current_feed_type {
-                FeedType::Following => webbookmarks::load_following_webbookmarks(None, 50).await,
-                FeedType::Global => webbookmarks::load_global_webbookmarks(None, 50).await,
-            };
-            match result {
-                Ok(feed_events) => {
-                    if *feed_type.read() != current_feed_type {
-                        loading.set(false);
-                        return;
-                    }
-                    if let Some(last_event) = feed_events.last() {
-                        oldest_timestamp.set(Some(last_event.created_at.as_secs()));
-                    }
-                    has_more.set(feed_events.len() >= 50);
-                    bookmarks.set(feed_events);
-                    loading.set(false);
-                }
-                Err(e) => {
-                    if *feed_type.read() != current_feed_type {
-                        loading.set(false);
-                        return;
-                    }
-                    error.set(Some(e));
-                    loading.set(false);
-                }
-            }
-        });
-    });
-    let load_more = move || {
-        if *loading.read() || !*has_more.read() {
-            return;
-        }
-        let until = *oldest_timestamp.read();
-        let current_feed_type = *feed_type.read();
-        loading.set(true);
-        spawn(async move {
-            let result = match current_feed_type {
-                FeedType::Following => webbookmarks::load_following_webbookmarks(until, 50).await,
-                FeedType::Global => webbookmarks::load_global_webbookmarks(until, 50).await,
-            };
-            match result {
-                Ok(new_bookmarks) => {
-                    if *feed_type.read() != current_feed_type {
-                        loading.set(false);
-                        return;
-                    }
-                    let returned_count = new_bookmarks.len();
-                    let last_event_in_batch = new_bookmarks.last().cloned();
-                    let current = bookmarks.read().clone();
-                    let existing_ids: std::collections::HashSet<_> =
-                        current.iter().map(|e| e.id).collect();
-                    let filtered_bookmarks: Vec<_> = new_bookmarks
-                        .into_iter()
-                        .filter(|bookmark| !existing_ids.contains(&bookmark.id))
-                        .collect();
-                    if let Some(last_event) = filtered_bookmarks.last() {
-                        oldest_timestamp.set(Some(last_event.created_at.as_secs()));
-                    } else if let Some(last_event) = last_event_in_batch {
-                        oldest_timestamp.set(Some(last_event.created_at.as_secs()));
-                    }
-                    if returned_count == 0 {
-                        has_more.set(false);
-                    } else {
-                        has_more.set(returned_count >= 50);
-                    }
-                    let mut updated = current;
-                    updated.extend(filtered_bookmarks);
-                    bookmarks.set(updated);
-                    loading.set(false);
-                }
-                Err(e) => {
-                    if *feed_type.read() != current_feed_type {
-                        loading.set(false);
-                        return;
-                    }
-                    log::error!("Failed to load more bookmarks: {}", e);
-                    loading.set(false);
-                }
-            }
-        });
-    };
-    let sentinel_id =
-        use_infinite_scroll_with_generation(load_more, has_more, loading, feed_reset_generation);
+    let refresh = feed.refresh;
+    let bookmarks = feed.items;
+    let loading = feed.loading;
+    let error = feed.error;
+    let has_more = feed.has_more;
+    let sentinel_id = feed.sentinel_id.clone();
+
     let handle_quick_add = move |_| {
         let url = quick_url.read().trim().to_string();
         if url.is_empty() {
@@ -191,8 +118,7 @@ pub fn WebBookmarks() -> Element {
                     log::info!("Quick bookmark added successfully");
                     quick_url.set(String::new());
                     quick_adding.set(false);
-                    let current = *refresh_trigger.peek();
-                    refresh_trigger.set(current + 1);
+                    refresh.call(());
                 }
                 Err(e) => {
                     log::error!("Failed to quick add bookmark: {}", e);
@@ -341,8 +267,7 @@ pub fn WebBookmarks() -> Element {
                             button {
                                 class: "text-sm px-3 py-1 rounded-lg hover:bg-accent transition",
                                 onclick: move |_| {
-                                    let current = *refresh_trigger.peek();
-                                    refresh_trigger.set(current + 1);
+                                    refresh.call(());
                                 },
                                 "↻ Refresh"
                             }
@@ -465,8 +390,7 @@ pub fn WebBookmarks() -> Element {
                     button {
                         class: "mt-2 px-3 py-1 bg-destructive text-destructive-foreground rounded-lg",
                         onclick: move |_| {
-                            let current = *refresh_trigger.peek();
-                            refresh_trigger.set(current + 1);
+                            refresh.call(());
                         },
                         "Try Again"
                     }
@@ -533,8 +457,7 @@ pub fn WebBookmarks() -> Element {
                 event: None,
                 on_close: move |_| {
                     show_add_modal.set(false);
-                    let current = *refresh_trigger.peek();
-                    refresh_trigger.set(current + 1);
+                    refresh.call(());
                 },
             }
         }
@@ -545,8 +468,7 @@ pub fn WebBookmarks() -> Element {
                 on_close: move |_| {
                     show_edit_modal.set(false);
                     editing_event.set(None);
-                    let current = *refresh_trigger.peek();
-                    refresh_trigger.set(current + 1);
+                    refresh.call(());
                 },
             }
         }

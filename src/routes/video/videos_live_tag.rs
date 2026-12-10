@@ -1,142 +1,33 @@
 use crate::components::{ClientInitializing, MiniLiveStreamCard};
+use crate::hooks::{use_paginated_feed, FeedPage, Paint};
 use crate::routes::Route;
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, Filter, Kind, Timestamp};
 use std::time::Duration;
-#[cfg(feature = "web")]
-use wasm_bindgen::JsCast;
-use crate::hooks::use_stale_guard::use_stale_guard;
-use crate::hooks::use_stale_guard::StaleGuard;
+
+/// How many live streams a page holds.
+const PAGE_SIZE: usize = 50;
+
 #[component]
 pub fn VideosLiveTag(tag: String) -> Element {
-    let mut stream_events = use_signal(Vec::<Event>::new);
-    let mut loading = use_signal(|| false);
-    let mut refresh_trigger = use_signal(|| 0);
-    let mut has_more = use_signal(|| true);
-    let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut error = use_signal(|| None::<String>);
-    let fetch_gen = use_stale_guard();
-    use_effect(use_reactive(
-        (&tag, &*refresh_trigger.read()),
-        move |(current_tag, _)| {
-            let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-            if !client_initialized {
-                return;
-            }
-            loading.set(true);
-            error.set(None);
-            oldest_timestamp.set(None);
-            has_more.set(true);
-            let gen = fetch_gen.bump();
-            spawn(async move {
-                match load_streams_by_tag(&current_tag, None).await {
-                    Ok((events, _hit_limit)) => {
-                        // Verify generation before updating state
-                        if fetch_gen.current() != gen {
-                            log::debug!("Stale fetch detected, discarding results");
-                            return;
-                        }
-                        if let Some(last_event) = events.last() {
-                            oldest_timestamp.set(Some(last_event.created_at.as_secs()));
-                        }
-                        #[cfg(feature = "web")]
-                        has_more.set(_hit_limit);
-                        #[cfg(not(feature = "web"))]
-                        has_more.set(false);
-                        stream_events.set(events);
-                        loading.set(false);
-                    }
-                    Err(e) => {
-                        // Verify generation before updating state
-                        if fetch_gen.current() != gen {
-                            log::debug!("Stale fetch detected, discarding results");
-                            return;
-                        }
-                        error.set(Some(e));
-                        loading.set(false);
-                    }
-                }
-            });
+    // The live streams tagged `#tag`, newest first; the next page starts at
+    // the last one's time. The reader reaching the end of the list asks for
+    // it, on every platform.
+    let feed = use_paginated_feed(
+        tag.clone(),
+        || true,
+        |tag: String, until: Option<u64>, _paint: Paint<Event>| async move {
+            let events = load_streams_by_tag(&tag, until).await?;
+            Ok(FeedPage::sized(
+                events,
+                |event: &Event| event.created_at.as_secs(),
+                PAGE_SIZE,
+            ))
         },
-    ));
-    #[cfg(feature = "web")]
-    {
-        let tag_for_scroll = tag.clone();
-        let mut scroll_callback =
-            use_signal(|| None::<wasm_bindgen::closure::Closure<dyn FnMut()>>);
-        use_effect(use_reactive(&tag_for_scroll, move |current_tag| {
-            if let Some(old_callback) = scroll_callback.write().take() {
-                if let Some(window) = web_sys::window() {
-                    window
-                        .remove_event_listener_with_callback(
-                            "scroll",
-                            old_callback.as_ref().unchecked_ref(),
-                        )
-                        .ok();
-                }
-            }
-            let Some(window) = web_sys::window() else {
-                return;
-            };
-            let tag_for_callback = current_tag.clone();
-            let callback = wasm_bindgen::closure::Closure::wrap(Box::new(move || {
-                let Some(window) = web_sys::window() else {
-                    return;
-                };
-                let scroll_y = window.scroll_y().unwrap_or(0.0);
-                let inner_height = window
-                    .inner_height()
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                let Some(document) = window.document() else {
-                    return;
-                };
-                let Some(body) = document.body() else {
-                    return;
-                };
-                let scroll_height = body.scroll_height() as f64;
-                if scroll_y + inner_height >= scroll_height - 1000.0 {
-                    if *loading.read() || !*has_more.read() {
-                        return;
-                    }
-                    let until = *oldest_timestamp.read();
-                    let current_tag = tag_for_callback.clone();
-                    loading.set(true);
-                    let this_gen = fetch_gen.bump();
-                    spawn(async move {
-                        trigger_load_more_for_tag(
-                            current_tag,
-                            until,
-                            this_gen,
-                            fetch_gen,
-                            &mut loading,
-                            &mut has_more,
-                            &mut error,
-                            &mut oldest_timestamp,
-                            &mut stream_events,
-                        )
-                        .await;
-                    });
-                }
-            }) as Box<dyn FnMut()>);
-            window
-                .add_event_listener_with_callback("scroll", callback.as_ref().unchecked_ref())
-                .ok();
-            scroll_callback.set(Some(callback));
-        }));
-        use_drop(move || {
-            if let Some(callback) = scroll_callback.write().take() {
-                if let Some(window) = web_sys::window() {
-                    let _ = window.remove_event_listener_with_callback(
-                        "scroll",
-                        callback.as_ref().unchecked_ref(),
-                    );
-                }
-            }
-        });
-    }
+        |event: &Event| event.id,
+    );
+
     rsx! {
         div { class: "min-h-screen bg-background",
             div { class: "sticky top-0 z-20 bg-background/95 backdrop-blur-sm border-b border-border",
@@ -151,13 +42,10 @@ pub fn VideosLiveTag(tag: String) -> Element {
                     }
                     button {
                         class: "p-2 hover:bg-accent rounded-full transition disabled:opacity-50",
-                        disabled: *loading.read(),
-                        onclick: move |_| {
-                            let current = *refresh_trigger.read();
-                            refresh_trigger.set(current + 1);
-                        },
+                        disabled: *feed.loading.read() || *feed.loading_more.read(),
+                        onclick: move |_| feed.refresh.call(()),
                         title: "Refresh",
-                        if *loading.read() {
+                        if *feed.loading.read() || *feed.loading_more.read() {
                             span { class: "inline-block w-5 h-5 border-2 border-foreground border-t-transparent rounded-full animate-spin" }
                         } else {
                             crate::components::icons::RefreshIcon { class: "w-5 h-5" }
@@ -168,34 +56,35 @@ pub fn VideosLiveTag(tag: String) -> Element {
             div { class: "max-w-[1600px] mx-auto px-6 py-6",
                 if !*nostr_client::CLIENT_INITIALIZED.read() {
                     ClientInitializing {}
+                } else if *feed.loading.read() && feed.items.read().is_empty() {
+                    div { class: "flex items-center justify-center py-20",
+                        div { class: "w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" }
+                    }
+                } else if let Some(err) = feed.error.read().as_ref() {
+                    div { class: "text-center py-20 text-muted-foreground",
+                        "Error loading streams: {err}"
+                    }
+                } else if feed.items.read().is_empty() {
+                    div { class: "text-center py-20 text-muted-foreground",
+                        "No streams found with tag #{tag}"
+                    }
                 } else {
-                    if *loading.read() && stream_events.read().is_empty() {
-                        div { class: "flex items-center justify-center py-20",
-                            div { class: "w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" }
+                    div { class: "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4",
+                        for event in feed.items.read().iter() {
+                            MiniLiveStreamCard { key: "{event.id}", event: event.clone() }
                         }
-                    } else if let Some(err) = error.read().as_ref() {
-                        div { class: "text-center py-20 text-muted-foreground",
-                            "Error loading streams: {err}"
+                    }
+                    if *feed.has_more.read() {
+                        div { id: "{feed.sentinel_id}", class: "h-8" }
+                    }
+                    if *feed.loading.read() || *feed.loading_more.read() {
+                        div { class: "flex items-center justify-center py-8",
+                            div { class: "w-6 h-6 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" }
                         }
-                    } else if stream_events.read().is_empty() {
-                        div { class: "text-center py-20 text-muted-foreground",
-                            "No streams found with tag #{tag}"
-                        }
-                    } else {
-                        div { class: "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4",
-                            for event in stream_events.read().iter() {
-                                MiniLiveStreamCard { key: "{event.id}", event: event.clone() }
-                            }
-                        }
-                        if *loading.read() {
-                            div { class: "flex items-center justify-center py-8",
-                                div { class: "w-6 h-6 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" }
-                            }
-                        }
-                        if !*has_more.read() && !*loading.read() {
-                            div { class: "text-center py-8 text-muted-foreground",
-                                "No more streams to load"
-                            }
+                    }
+                    if !*feed.has_more.read() && !*feed.loading.read() && !*feed.loading_more.read() {
+                        div { class: "text-center py-8 text-muted-foreground",
+                            "No more streams to load"
                         }
                     }
                 }
@@ -204,117 +93,23 @@ pub fn VideosLiveTag(tag: String) -> Element {
     }
 }
 
-#[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
-async fn trigger_load_more_for_tag(
-    tag: String,
-    until: Option<u64>,
-    expected_gen: u64,
-    fetch_gen: StaleGuard,
-    loading: &mut Signal<bool>,
-    has_more: &mut Signal<bool>,
-    error: &mut Signal<Option<String>>,
-    oldest_timestamp: &mut Signal<Option<u64>>,
-    stream_events: &mut Signal<Vec<Event>>,
-) {
-    match load_streams_by_tag(&tag, until).await {
-        Ok((new_events, _hit_limit)) => {
-            if fetch_gen.current() != expected_gen {
-                log::debug!("Stale fetch detected, discarding results");
-                return;
-            }
-            let existing_ids: std::collections::HashSet<_> = {
-                let current = stream_events.read();
-                current.iter().map(|e| e.id).collect()
-            };
-            let unique_events: Vec<_> = new_events
-                .into_iter()
-                .filter(|e| !existing_ids.contains(&e.id))
-                .collect();
-            if unique_events.is_empty() {
-                has_more.set(false);
-                loading.set(false);
-                return;
-            }
-            error.set(None);
-            if let Some(last_event) = unique_events.last() {
-                oldest_timestamp.set(Some(last_event.created_at.as_secs()));
-            }
-            #[cfg(feature = "web")]
-            has_more.set(_hit_limit);
-            #[cfg(not(feature = "web"))]
-            has_more.set(false);
-            stream_events.write().extend(unique_events);
-            loading.set(false);
-        }
-        Err(e) => {
-            if fetch_gen.current() != expected_gen {
-                log::debug!("Stale fetch detected, discarding results");
-                return;
-            }
-            log::error!("Failed to load more streams: {}", e);
-            error.set(Some(e));
-            loading.set(false);
-        }
-    }
-}
-
-#[cfg(not(feature = "web"))]
-#[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
-fn trigger_load_more_for_platform(
-    tag: String,
-    until: Option<u64>,
-    fetch_gen: StaleGuard,
-    loading: &Signal<bool>,
-    has_more: &Signal<bool>,
-    error: &Signal<Option<String>>,
-    oldest_timestamp: &Signal<Option<u64>>,
-    stream_events: &Signal<Vec<Event>>,
-) {
-    if *loading.read() || !*has_more.read() {
-        return;
-    }
-    let mut loading_sig = *loading;
-    let mut has_more_sig = *has_more;
-    let mut error_sig = *error;
-    let mut oldest_timestamp_sig = *oldest_timestamp;
-    let mut stream_events_sig = *stream_events;
-    let fetch_gen_sig = fetch_gen;
-    loading_sig.set(true);
-    let this_gen = fetch_gen_sig.bump();
-    spawn(async move {
-        trigger_load_more_for_tag(
-            tag,
-            until,
-            this_gen,
-            fetch_gen_sig,
-            &mut loading_sig,
-            &mut has_more_sig,
-            &mut error_sig,
-            &mut oldest_timestamp_sig,
-            &mut stream_events_sig,
-        )
-        .await;
-    });
-}
-
-async fn load_streams_by_tag(tag: &str, until: Option<u64>) -> Result<(Vec<Event>, bool), String> {
+/// One page of the live streams tagged `#tag`: the `PAGE_SIZE` before
+/// `until`, newest first.
+async fn load_streams_by_tag(tag: &str, until: Option<u64>) -> Result<Vec<Event>, String> {
     let mut filter = Filter::new()
         .kind(Kind::from(30311))
         .custom_tag(
             nostr::filter::SingleLetterTag::LOWERCASE_T,
             tag,
         )
-        .limit(50);
+        .limit(PAGE_SIZE);
     if let Some(until_ts) = until {
         filter = filter.until(Timestamp::from(until_ts));
     }
     let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
         .await
         .map_err(|e| format!("Failed to fetch streams: {}", e))?;
-    let mut sorted_events: Vec<Event> = events.into_iter().collect();
-    sorted_events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    let hit_limit = sorted_events.len() >= 50;
-    Ok((sorted_events, hit_limit))
+    let mut page: Vec<Event> = events.into_iter().collect();
+    page.sort_by_key(|event| std::cmp::Reverse(event.created_at));
+    Ok(page)
 }

@@ -229,6 +229,17 @@ pub fn Polls() -> Element {
             }
         });
     });
+    // The interaction streams outlive a reload — the effect above retires
+    // the previous ones — but not the page.
+    use_drop(move || {
+        let handles = std::mem::take(&mut *interaction_stream_handles.write());
+        crate::platform::spawn::spawn_forever_catch_unwind("polls_unmount", async move {
+            for handle in handles {
+                handle.unsubscribe().await;
+            }
+        });
+    });
+
     let load_more = move || {
         if *loading.read() || !*has_more.read() {
             return;

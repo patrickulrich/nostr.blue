@@ -17,6 +17,7 @@ pub mod use_relay_subscription;
 pub mod use_unsaved_changes;
 pub mod use_viewport_engagement;
 pub mod use_nostr_resource;
+pub mod use_paginated_feed;
 pub mod use_file_picker;
 pub mod use_mostro_chat_channel;
 pub mod use_provider_state_sync;
@@ -50,6 +51,7 @@ pub use use_unsaved_changes::{
 pub use use_nostr_resource::{
     use_nostr_resource, use_nostr_resource_public, use_nostr_resource_public_for, NostrResourceState,
 };
+pub use use_paginated_feed::{use_paginated_feed, FeedPage, Paint};
 pub use use_file_picker::{use_file_picker, FilePicked, FileSpec, PickedFile};
 pub use use_mostro_chat_channel::use_mostro_chat_channel;
 pub use use_provider_state_sync::{use_provider_state_sync, ProviderStateSync};

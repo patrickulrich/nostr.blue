@@ -169,26 +169,27 @@ pub fn VideosLive() -> Element {
     });
 
     {
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         // Also wait for user relays (None→Some transition, AGENTS.md pattern):
         // the hook (re)subscribes when the filter flips Some, so the realtime
         // sub targets the user's NIP-65 relays rather than the boot pool.
-        let relays_ready = if *nostr_client::HAS_SIGNER.read() {
-            *crate::stores::relay::USER_RELAYS_APPLIED.read()
-        } else {
-            true
-        };
-        let stream_filter = if client_initialized && relays_ready {
-            Some(
+        // The filter is made when the gates pass, not on every render: a
+        // `since` of "now" read in the render body moved it every second,
+        // and the feed resubscribed.
+        let stream_filter = use_memo(move || {
+            let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+            let relays_ready = if *nostr_client::HAS_SIGNER.read() {
+                *crate::stores::relay::USER_RELAYS_APPLIED.read()
+            } else {
+                true
+            };
+            (client_initialized && relays_ready).then(|| {
                 Filter::new()
                     .kind(Kind::Custom(30311))
-                    .since(Timestamp::now())
-                    .limit(0),
-            )
-        } else {
-            None
-        };
-        use_relay_subscription(stream_filter, move |event: &nostr::event::Event| {
+                    .since(Timestamp::from(crate::platform::timestamp::now_secs()))
+                    .limit(0)
+            })
+        });
+        use_relay_subscription(stream_filter.read().clone(), move |event: &nostr::event::Event| {
             let current_filter = *status_filter.peek();
             let followed = followed_pubkeys_cache.peek().clone();
 
