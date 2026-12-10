@@ -8,7 +8,7 @@ use crate::components::{CitationMetadata, PublicationProgress, PublicationSectio
 use crate::routes::Route;
 use crate::stores::publication_store::{self, PublicationSection, PublicationTree};
 use crate::stores::{auth_store, nostr_client};
-use crate::utils::clipboard::copy_formatted_content;
+use crate::utils::asciidoc::copy_formatted_content;
 use crate::utils::nkbip08::extract_book_wikilinks;
 use dioxus::prelude::*;
 use lru::LruCache;

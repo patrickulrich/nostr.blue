@@ -1,3 +1,4 @@
+use crate::components::{ActionMenuPanel, ActionMenuTrigger};
 use crate::components::icons::BookmarkIcon;
 use crate::components::SensitiveContent;
 use crate::stores::webbookmarks::{
@@ -196,19 +197,20 @@ pub fn WebBookmarkCard(event: NostrEvent, on_edit: Option<EventHandler<NostrEven
                         span { class: "truncate", "{domain}" }
                     }
                     div { class: "relative",
-                        button {
-                            class: "p-1 hover:bg-accent rounded transition opacity-0 group-hover:opacity-100",
-                            onclick: move |e| {
-                                e.stop_propagation();
-                                let current = *show_actions.read();
-                                show_actions.set(!current);
-                            },
-                            "⋮"
+                        ActionMenuTrigger {
+                            label: "Bookmark actions".to_string(),
+                            is_open: show_actions,
+                            class: "p-1 hover:bg-accent rounded transition opacity-0 group-hover:opacity-100".to_string(),
+                            icon_class: "h-4 w-4".to_string(),
                         }
                         if *show_actions.read() {
-                            div { class: "absolute right-0 top-full mt-1 bg-card border border-border rounded-lg shadow-lg min-w-[150px] z-20",
+                            ActionMenuPanel {
+                                label: "Bookmark actions".to_string(),
+                                is_open: show_actions,
+                                class: "absolute right-0 top-full mt-1 bg-card border border-border rounded-lg shadow-lg min-w-[150px] z-20".to_string(),
                                 button {
                                     class: "w-full px-4 py-2 text-left text-sm hover:bg-accent transition flex items-center gap-2",
+                                    "role": "menuitem",
                                     onclick: handle_open,
                                     span { "🔗" }
                                     "Open URL"
@@ -216,6 +218,7 @@ pub fn WebBookmarkCard(event: NostrEvent, on_edit: Option<EventHandler<NostrEven
                                 if on_edit.is_some() {
                                     button {
                                         class: "w-full px-4 py-2 text-left text-sm hover:bg-accent transition flex items-center gap-2 border-t border-border",
+                                        "role": "menuitem",
                                         onclick: handle_edit,
                                         span { "✏️" }
                                         "Edit"
@@ -223,6 +226,7 @@ pub fn WebBookmarkCard(event: NostrEvent, on_edit: Option<EventHandler<NostrEven
                                 }
                                 button {
                                     class: "w-full px-4 py-2 text-left text-sm hover:bg-accent transition flex items-center gap-2 border-t border-border",
+                                    "role": "menuitem",
                                     onclick: handle_toggle_favorite,
                                     disabled: *toggling_favorite.read(),
                                     span {
@@ -240,6 +244,7 @@ pub fn WebBookmarkCard(event: NostrEvent, on_edit: Option<EventHandler<NostrEven
                                 }
                                 button {
                                     class: "w-full px-4 py-2 text-left text-sm hover:bg-destructive/10 text-destructive transition flex items-center gap-2 border-t border-border",
+                                    "role": "menuitem",
                                     onclick: handle_delete,
                                     span { "🗑️" }
                                     "Delete"

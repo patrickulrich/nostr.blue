@@ -1,3 +1,4 @@
+use crate::components::{ActionMenuPanel, ActionMenuTrigger};
 use crate::components::ReportModal;
 use crate::stores::nostr_client;
 use crate::stores::topic_store::{pin_post, unpin_post, MAX_PINS};
@@ -34,26 +35,11 @@ pub fn TopicPostMenu(
     rsx! {
         div {
             class: "relative",
-            button {
-                class: "p-1.5 rounded-full hover:bg-accent transition-colors text-muted-foreground hover:text-foreground",
-                onclick: move |e: MouseEvent| {
-                    e.stop_propagation();
-                    is_open.set(!is_open());
-                },
-                svg {
-                    "aria-hidden": "true",
-                    class: "w-4 h-4",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "1" }
-                    circle { cx: "19", cy: "12", r: "1" }
-                    circle { cx: "5", cy: "12", r: "1" }
-                }
+            ActionMenuTrigger {
+                label: "Post actions".to_string(),
+                is_open,
+                class: "p-1.5 rounded-full hover:bg-accent transition-colors text-muted-foreground hover:text-foreground".to_string(),
+                icon_class: "w-4 h-4".to_string(),
             }
             if *is_open.read() {
                 {
@@ -63,16 +49,17 @@ pub fn TopicPostMenu(
                     let post_id_for_mute = post.id.clone();
                     let pubkey_for_block = post.pubkey.clone();
                     rsx! {
-                        div {
-                            class: "fixed inset-0 z-40",
-                            onclick: move |_| is_open.set(false),
-                        }
-                        div {
-                            class: "absolute right-0 mt-1 w-48 bg-background border border-border rounded-lg shadow-lg z-50 py-1",
-                            onclick: move |e| e.stop_propagation(),
+                        ActionMenuPanel {
+
+                            label: "Post actions".to_string(),
+
+                            is_open,
+
+                            class: "absolute right-0 mt-1 w-48 bg-background border border-border rounded-lg shadow-lg z-50 py-1".to_string(),
                             // Copy link
                             button {
                                 class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2 text-sm",
+                                "role": "menuitem",
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
                                     let value = post_url.clone();
@@ -91,6 +78,7 @@ pub fn TopicPostMenu(
                                     rsx! {
                                         button {
                                             class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2 text-sm disabled:opacity-50",
+                                            "role": "menuitem",
                                             disabled: *pin_loading.read() || (!is_pinned && is_at_limit),
                                             onclick: move |e: MouseEvent| {
                                                 e.stop_propagation();
@@ -132,6 +120,7 @@ pub fn TopicPostMenu(
                             // Mute post
                             button {
                                 class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2 text-sm",
+                                "role": "menuitem",
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
                                     let id = post_id_for_mute.clone();
@@ -148,6 +137,7 @@ pub fn TopicPostMenu(
                             // Block user
                             button {
                                 class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2 text-sm",
+                                "role": "menuitem",
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
                                     let pk = pubkey_for_block.clone();
@@ -165,6 +155,7 @@ pub fn TopicPostMenu(
                             // Report
                             button {
                                 class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2 text-sm text-red-500 hover:text-red-600",
+                                "role": "menuitem",
                                 onclick: move |e: MouseEvent| {
                                     e.stop_propagation();
                                     show_report.set(true);

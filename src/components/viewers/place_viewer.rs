@@ -6,7 +6,7 @@ use crate::routes::Route;
 use crate::services::places::{self, OsmEnrichment, Place};
 use crate::stores::nostr_client::{self, CLIENT_INITIALIZED};
 use crate::stores::profiles;
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use crate::utils::validation::is_valid_http_url;
 use crate::utils::nips::nip19::parse_naddr;
 use crate::utils::time::format_relative_time;

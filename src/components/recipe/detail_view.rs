@@ -119,19 +119,18 @@ pub fn RecipeDetailView(recipe: CachedRecipe) -> Element {
                         r#type: "button",
                         class: "flex items-center gap-2 px-4 py-2 bg-muted hover:bg-muted/80 rounded-lg transition text-sm font-medium",
                         onclick: move |_| {
-                            #[cfg(feature = "web")]
-                            {
-                                let share_url = format!("nostr:{}", naddr_for_share);
-                                if let Some(window) = web_sys::window() {
-                                    let clipboard = window.navigator().clipboard();
-                                    let _ = clipboard.write_text(&share_url);
-                                    share_copied.set(true);
-                                    spawn(async move {
-                                        crate::platform::timer::sleep_ms(2000).await;
-                                        share_copied.set(false);
-                                    });
+                            let share_url = format!("nostr:{}", naddr_for_share);
+                            spawn(async move {
+                                if crate::platform::clipboard::copy_to_clipboard(&share_url)
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
                                 }
-                            }
+                                share_copied.set(true);
+                                crate::platform::timer::sleep_ms(2000).await;
+                                share_copied.set(false);
+                            });
                         },
                         if *share_copied.read() {
                             crate::components::icons::CheckMarkAltIcon { class: "w-4 h-4 text-green-500".to_string() }

@@ -1066,28 +1066,18 @@ fn render_account_info() -> Element {
     #[cfg_attr(not(feature = "web"), allow(unused_mut))]
     let mut copy_status = use_signal(|| None::<String>);
     let mut logout_error = use_signal(|| None::<String>);
-    let copy_to_clipboard = move |_text: String, _label: &str| {
-        #[cfg(feature = "web")]
-        {
-            use web_sys::window;
-            if let Some(window) = window() {
-                let clipboard = window.navigator().clipboard();
-                let promise = clipboard.write_text(&_text);
-                let label_str = _label.to_string();
-                wasm_bindgen_futures::spawn_local(async move {
-                    match wasm_bindgen_futures::JsFuture::from(promise).await {
-                        Ok(_) => {
-                            copy_status.set(Some(format!("{} copied!", label_str)));
-                            crate::platform::timer::sleep_ms(2000).await;
-                            copy_status.set(None);
-                        }
-                        Err(_) => {
-                            copy_status.set(Some("Failed to copy".to_string()));
-                        }
-                    }
-                });
+    let copy_to_clipboard = move |text: String, label: &str| {
+        let label = label.to_string();
+        spawn(async move {
+            match crate::platform::clipboard::copy_to_clipboard(&text).await {
+                Ok(()) => {
+                    copy_status.set(Some(format!("{} copied!", label)));
+                    crate::platform::timer::sleep_ms(2000).await;
+                    copy_status.set(None);
+                }
+                Err(_) => copy_status.set(Some("Failed to copy".to_string())),
             }
-        }
+        });
     };
     rsx! {
         div { class: "space-y-4",

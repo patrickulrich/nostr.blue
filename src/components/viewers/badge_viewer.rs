@@ -275,7 +275,7 @@ pub fn BadgeViewer(naddr: String) -> Element {
                                 move |_| {
                                     let uri = format!("nostr:{}", naddr);
                                     spawn(async move {
-                                        if let Err(e) = crate::utils::clipboard::copy_to_clipboard(&uri).await {
+                                        if let Err(e) = crate::platform::clipboard::copy_to_clipboard(&uri).await {
                                             log::error!("Failed to copy to clipboard: {:?}", e);
                                         }
                                     });

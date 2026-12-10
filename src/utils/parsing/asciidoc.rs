@@ -585,6 +585,12 @@ pub fn asciidoc_to_text(content: &str) -> String {
     text = HR_REGEX.replace_all(&text, " ").to_string();
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+/// Copy `content` to the clipboard as its readers see it: rendered, and
+/// styled ([`render_content_styled`]).
+pub async fn copy_formatted_content(content: &str) -> Result<(), String> {
+    crate::platform::clipboard::copy_to_clipboard(&render_content_styled(content)).await
+}
+
 /// Wrap rendered HTML in a styled container
 #[allow(dead_code)]
 pub fn wrap_with_prose_styles(html: &str) -> String {

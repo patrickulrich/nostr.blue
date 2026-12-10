@@ -517,30 +517,19 @@ fn FileDetailModal(
     #[allow(unused_mut)]
     let mut copied = use_signal(|| false);
     let mut confirm_delete = use_signal(|| false);
-    #[allow(unused_variables)]
     let handle_copy = {
         let url_for_copy = item.url.clone();
         move |_| {
-            #[cfg(feature = "web")]
-            {
-                let url = url_for_copy.clone();
-                spawn(async move {
-                    if let Some(window) = web_sys::window() {
-                        let clipboard = window.navigator().clipboard();
-                        match wasm_bindgen_futures::JsFuture::from(clipboard.write_text(&url)).await
-                        {
-                            Ok(_) => {
-                                copied.set(true);
-                                crate::platform::timer::sleep_ms(2000).await;
-                                copied.set(false);
-                            }
-                            Err(e) => {
-                                log::warn!("Failed to copy to clipboard: {:?}", e);
-                            }
-                        }
-                    }
-                });
-            }
+            let url = url_for_copy.clone();
+            spawn(async move {
+                if let Err(e) = crate::platform::clipboard::copy_to_clipboard(&url).await {
+                    log::warn!("Failed to copy to clipboard: {}", e);
+                    return;
+                }
+                copied.set(true);
+                crate::platform::timer::sleep_ms(2000).await;
+                copied.set(false);
+            });
         }
     };
     rsx! {

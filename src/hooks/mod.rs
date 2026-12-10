@@ -1,3 +1,5 @@
+pub mod use_follow_action;
+pub use use_follow_action::{use_follow_action, FollowMenuItem};
 pub mod use_author_metadata;
 pub mod use_code_item_list;
 pub mod use_code_repo;

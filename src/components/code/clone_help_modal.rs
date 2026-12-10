@@ -1,7 +1,7 @@
 //! Clone Help Modal Component
 //!
 //! Shows tabbed clone instructions for SSH, HTTP(S), and Nostr protocols.
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use crate::components::modal::DialogTitle;

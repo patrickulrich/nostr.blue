@@ -1048,7 +1048,7 @@ fn LightningInvoiceDisplay(
                         onclick: move |_| {
                             let inv = invoice_for_copy.clone();
                             spawn(async move {
-                                if crate::utils::clipboard::copy_to_clipboard(&inv).await.is_ok() {
+                                if crate::platform::clipboard::copy_to_clipboard(&inv).await.is_ok() {
                                     copied.set(true);
                                     crate::platform::timer::sleep_ms(2000).await;
                                     copied.set(false);
@@ -1227,7 +1227,7 @@ fn MultiMerchantPaymentDisplay(
                                     onclick: move |_| {
                                         let inv = invoice_for_copy.clone();
                                         spawn(async move {
-                                            if crate::utils::clipboard::copy_to_clipboard(&inv).await.is_ok() {
+                                            if crate::platform::clipboard::copy_to_clipboard(&inv).await.is_ok() {
                                                 copied.set(true);
                                                 crate::platform::timer::sleep_ms(2000).await;
                                                 copied.set(false);

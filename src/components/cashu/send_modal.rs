@@ -1,5 +1,5 @@
 use crate::stores::cashu;
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use crate::utils::{format::truncate_pubkey, shorten_url};
 use dioxus::prelude::*;
 use dioxus_core::use_drop;

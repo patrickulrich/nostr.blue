@@ -15,7 +15,7 @@ use crate::services::profile_stats;
 use crate::stores::ui::settings_store::get_canonical_external_origin;
 use crate::stores::{auth_store, dms, nostr_client, pinned_notes, profiles};
 use crate::utils::article_meta::get_published_at;
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use crate::utils::content_parser::{parse_content, ContentToken};
 use crate::utils::pagination::{clamped_cursor, is_likely_future, merge_page_events};
 use crate::utils::repost::{expand_events_for_prefetch, extract_reposted_event, repost_original_ref};
@@ -2216,15 +2216,9 @@ fn render_cashu_p2pk_section(is_own_profile: bool) -> Element {
                 div { class: "flex-1 p-2 bg-muted rounded border border-border text-xs font-mono break-all",
                     "{p2pk_pubkey}"
                 }
-                button {
-                    class: "px-3 py-2 bg-purple-500 text-white rounded hover:bg-purple-600 transition",
-                    onclick: move |_| {
-                        #[cfg(feature = "web")]
-                        if let Some(window) = web_sys::window() {
-                            let _ = window.navigator().clipboard().write_text(&pubkey_for_copy);
-                        }
-                    },
-                    "Copy"
+                crate::components::CopyButton {
+                    value: pubkey_for_copy,
+                    class: "px-3 py-2 bg-purple-500 text-white rounded hover:bg-purple-600 transition".to_string(),
                 }
             }
         }

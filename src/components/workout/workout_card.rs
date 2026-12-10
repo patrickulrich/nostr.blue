@@ -12,7 +12,7 @@ use crate::stores::bookmarks;
 use crate::stores::profiles;
 use crate::stores::nostr_client::{delete_repost, publish_repost, HAS_SIGNER};
 use crate::stores::workout_template_cache;
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use crate::utils::format::format_relative_time_or;
 use crate::utils::nips::nip19_urls::note_route_id;
 use crate::utils::nip36;

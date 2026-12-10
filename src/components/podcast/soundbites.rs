@@ -296,14 +296,11 @@ fn share_soundbite(soundbite: &Soundbite, episode_title: Option<&str>) {
         title
     };
     log::info!("Sharing soundbite: {}", text);
-    #[cfg(feature = "web")]
-    {
-        use web_sys::window;
-        if let Some(window) = window() {
-            let clipboard = window.navigator().clipboard();
-            let _ = clipboard.write_text(&text);
+    spawn(async move {
+        if let Err(e) = crate::platform::clipboard::copy_to_clipboard(&text).await {
+            log::warn!("Failed to copy the soundbite text: {}", e);
         }
-    }
+    });
 }
 #[derive(Props, Clone, PartialEq)]
 pub struct FeaturedSoundbiteProps {

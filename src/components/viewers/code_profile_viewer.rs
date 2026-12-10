@@ -10,7 +10,7 @@ use crate::services::git_hosting::{
     fetch_user_issues, fetch_user_prs, fetch_user_repositories, fetch_user_snippets,
 };
 use crate::stores::{auth_store, nostr_client, profiles};
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use crate::utils::nip34::{DisplaySnippet, Issue, PullRequest, Repository};
 use dioxus::prelude::*;
 use nostr::nips::nip19::ToBech32;

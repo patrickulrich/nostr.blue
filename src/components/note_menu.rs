@@ -1,3 +1,5 @@
+use crate::components::{ActionMenuPanel, ActionMenuTrigger};
+use crate::hooks::{use_follow_action, FollowMenuItem};
 use crate::components::board::item_selector::PinToBoardModal;
 use crate::components::edit_post::EditPostView;
 use crate::components::icons::MoreHorizontalIcon;
@@ -8,13 +10,12 @@ use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::pin_boards_store::{PinContentType, PinReference};
 use crate::stores::pinned_notes;
 use crate::stores::{ai_chat_store, auth_store, nostr_client, relay};
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr::nips::nip19::ToBech32;
 use nostr_sdk::prelude::*;
 use std::time::Duration;
-use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::{ShareModal, ShareTarget};
 
 const NOTE_AI_CONTENT_CHAR_LIMIT: usize = 2_000;
@@ -57,9 +58,6 @@ pub struct NoteMenuProps {
 pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let navigator = navigator();
     let mut is_open = use_signal(|| false);
-    let mut is_following = use_signal(|| false);
-    let mut is_loading_follow_state = use_signal(|| true);
-    let mut is_updating_follow = use_signal(|| false);
     let mut show_report_modal = use_signal(|| false);
     let mut show_share_modal = use_signal(|| false);
     let mut show_add_to_list_modal = use_signal(|| false);
@@ -100,8 +98,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     }
     let author_pubkey = props.author_pubkey.clone();
     let event_id = props.event_id.clone();
-    let author_pubkey_follow_check = author_pubkey.clone();
-    let author_pubkey_follow_action = author_pubkey.clone();
+    let follow = use_follow_action(author_pubkey.clone());
     let author_pubkey_block = author_pubkey.clone();
     let author_pubkey_modal = author_pubkey.clone();
     let author_pubkey_modal_list = author_pubkey.clone();
@@ -122,119 +119,28 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let event_broadcast = event.clone();
     let event_edit = event.clone();
     let event_id_delete = event_id.clone();
-    let follow_state_gen = use_stale_guard();
     let is_own_note = auth_store::get_pubkey()
         .and_then(|pubkey| PublicKey::parse(&pubkey).ok())
         .map(|pubkey| pubkey == event.pubkey)
         .unwrap_or(false);
-    use_effect(use_reactive(
-        (&author_pubkey_follow_check, &*HAS_SIGNER.read()),
-        move |(pubkey, signer)| {
-            let gen = follow_state_gen.bump();
-            if !signer {
-                is_following.set(false);
-                is_loading_follow_state.set(false);
-                return;
-            }
-            is_loading_follow_state.set(true);
-            spawn(async move {
-                match nostr_client::is_following(pubkey).await {
-                    Ok(following) => {
-                        if follow_state_gen.current() == gen {
-                            is_following.set(following);
-                            is_loading_follow_state.set(false);
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("Failed to check follow status: {}", e);
-                        if follow_state_gen.current() == gen {
-                            is_loading_follow_state.set(false);
-                        }
-                    }
-                }
-            });
-        },
-    ));
     use_effect(use_reactive(&event_id_pin_check, move |eid| {
         let pinned = pinned_notes::is_pinned(&eid);
         is_pinned.set(pinned);
     }));
     rsx! {
         div { class: "relative",
-            button {
-                class: "p-2 rounded-full hover:bg-accent transition-colors text-muted-foreground hover:text-foreground",
-                onclick: move |e: MouseEvent| {
-                    e.stop_propagation();
-                    is_open.set(!is_open());
-                },
-                MoreHorizontalIcon { class: "h-5 w-5".to_string(), filled: false }
+            ActionMenuTrigger {
+                label: "Note actions".to_string(),
+                is_open,
             }
             if *is_open.read() {
-                div {
-                    class: "fixed inset-0 z-40",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
-                        is_open.set(false);
-                    },
-                }
-                div { class: "absolute right-0 mt-2 w-48 bg-background border border-border rounded-lg shadow-lg z-50 py-1",
+                ActionMenuPanel {
+                    label: "Note actions".to_string(),
+                    is_open,
+                    FollowMenuItem { follow, who: "user", is_open }
                     button {
-                        class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
-                        disabled: *is_loading_follow_state.read() || *is_updating_follow.read() || !*HAS_SIGNER.read(),
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            if !*HAS_SIGNER.read() {
-                                log::warn!("Cannot follow/unfollow user: No signer connected");
-                                return;
-                            }
-                            let pubkey = author_pubkey_follow_action.clone();
-                            let currently_following = *is_following.read();
-                            is_updating_follow.set(true);
-                            is_open.set(false);
-                            spawn(async move {
-                                let result = if currently_following {
-                                    nostr_client::unfollow_user(pubkey.clone()).await
-                                } else {
-                                    nostr_client::follow_user(pubkey.clone()).await
-                                };
-                                match result {
-                                    Ok(_) => {
-                                        is_following.set(!currently_following);
-                                        log::info!(
-                                            "{} user: {}", if currently_following { "Unfollowed" } else {
-                                            "Followed" }, pubkey
-                                        );
-                                    }
-                                    Err(e) => {
-                                        log::error!(
-                                            "Failed to {} user: {}", if currently_following { "unfollow" }
-                                            else { "follow" }, e
-                                        );
-                                    }
-                                }
-                                is_updating_follow.set(false);
-                            });
-                        },
-                        span { class: "text-sm",
-                            {
-                                if *is_loading_follow_state.read() {
-                                    "Loading...".to_string()
-                                } else if *is_updating_follow.read() {
-                                    if *is_following.read() {
-                                        "Unfollowing...".to_string()
-                                    } else {
-                                        "Following...".to_string()
-                                    }
-                                } else if *is_following.read() {
-                                    "Unfollow user".to_string()
-                                } else {
-                                    "Follow user".to_string()
-                                }
-                            }
-                        }
-                    }
-                    button {
-                        class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                        class: crate::components::action_menu::MENU_ITEM_CLASS,
+                        "role": "menuitem",
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
                             log::info!("Add to list: {}", event_id_list);
@@ -245,7 +151,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                     }
                     if *HAS_SIGNER.read() {
                         button {
-                            class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
                                 show_pin_to_board_modal.set(true);
@@ -255,7 +162,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                         }
                     }
                     button {
-                        class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                        class: crate::components::action_menu::MENU_ITEM_CLASS,
+                        "role": "menuitem",
                         disabled: !*HAS_SIGNER.read() || *is_updating_pin.read(),
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
@@ -310,7 +218,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                         }
                     }
                     button {
-                        class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                        class: crate::components::action_menu::MENU_ITEM_CLASS,
+                        "role": "menuitem",
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
                             is_open.set(false);
@@ -367,7 +276,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                         span { class: "text-sm", "Copy Note ID" }
                     }
                     button {
-                        class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                        class: crate::components::action_menu::MENU_ITEM_CLASS,
+                        "role": "menuitem",
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
                             is_open.set(false);
@@ -401,7 +311,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                         span { class: "text-sm", "Copy Note" }
                     }
                     button {
-                        class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                        class: crate::components::action_menu::MENU_ITEM_CLASS,
+                        "role": "menuitem",
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
                             show_share_modal.set(true);
@@ -410,7 +321,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                         span { class: "text-sm", "Share..." }
                     }
                     button {
-                        class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                        class: crate::components::action_menu::MENU_ITEM_CLASS,
+                        "role": "menuitem",
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
                             is_open.set(false);
@@ -454,7 +366,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                      }
                      if is_own_note {
                         button {
-                            class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
                             disabled: *is_broadcasting.read(),
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
@@ -525,7 +438,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                     div { class: "h-px bg-border my-1" }
                     if is_own_note && event.kind == Kind::TextNote {
                         button {
-                            class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
                                 show_edit_modal.set(true);
@@ -534,7 +448,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                             span { class: "text-sm", "Edit Post" }
                         }
                         button {
-                            class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
                             disabled: *is_deleting.read(),
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
@@ -548,7 +463,8 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                     }
                     if !is_own_note && event.kind == Kind::TextNote {
                         button {
-                            class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
                                 show_propose_modal.set(true);

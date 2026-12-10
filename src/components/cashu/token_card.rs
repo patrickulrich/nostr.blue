@@ -66,7 +66,7 @@ fn extract_mint_hostname(url: &str) -> String {
         .unwrap_or(url)
         .to_string()
 }
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 /// Parsed token information
 #[derive(Clone, PartialEq)]
 struct ParsedTokenInfo {

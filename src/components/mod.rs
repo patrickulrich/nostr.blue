@@ -1,3 +1,5 @@
+pub mod action_menu;
+pub use action_menu::{ActionMenuPanel, ActionMenuTrigger};
 pub mod ai_settings_panel;
 #[cfg(feature = "cashu")]
 pub mod animated_qr;

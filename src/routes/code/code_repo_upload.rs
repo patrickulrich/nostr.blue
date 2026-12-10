@@ -5,7 +5,7 @@
 use crate::components::icons;
 use crate::routes::Route;
 use crate::stores::{auth_store, blossom_store};
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use crate::utils::format::display_server_url;
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;

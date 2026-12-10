@@ -1,4 +1,4 @@
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::components::CopyButton;
 use dioxus::prelude::*;
 use std::time::Duration;
 use crate::components::QrCodeSvg;
@@ -15,7 +15,6 @@ pub struct HoldInvoicePanelProps {
 
 #[component]
 pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
-    let mut copied = use_signal(|| false);
     let mut nwc_paying = use_signal(|| false);
     let mut nwc_error = use_signal(|| Option::<String>::None);
 
@@ -173,20 +172,9 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                             }
                         }
                     }
-                    button {
-                        class: "px-3 py-2 border border-border rounded-lg text-sm",
-                        onclick: {
-                            let invoice = props.invoice.clone();
-                            move |_| {
-                                let inv = invoice.clone();
-                                spawn(async move {
-                                    if copy_to_clipboard(&inv).await.is_ok() {
-                                        copied.set(true);
-                                    }
-                                });
-                            }
-                        },
-                        if *copied.read() { "Copied!" } else { "Copy" }
+                    CopyButton {
+                        value: props.invoice.clone(),
+                        class: "px-3 py-2 border border-border rounded-lg text-sm".to_string(),
                     }
                 }
                 p { class: "text-xs text-muted-foreground text-center break-all mt-1",

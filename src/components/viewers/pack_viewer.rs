@@ -2,6 +2,7 @@
 //!
 //! Full view of a starter pack with follow-all, edit, delete, and share actions.
 
+use crate::components::CopyButton;
 use std::time::Duration;
 
 use dioxus::prelude::*;
@@ -35,7 +36,6 @@ pub fn PackViewer(naddr: String) -> Element {
     let mut deleting = use_signal(|| false);
     let mut show_delete_confirm = use_signal(|| false);
     let mut delete_error = use_signal(|| None::<String>);
-    let mut copied = use_signal(|| false);
     let mut active_tab = use_signal(|| DetailTab::People);
     let mut posts: Signal<Vec<FeedItem>> = use_signal(Vec::new);
     let mut posts_loading = use_signal(|| false);
@@ -342,27 +342,10 @@ pub fn PackViewer(naddr: String) -> Element {
                             }
 
                             // Share
-                            button {
-                                class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition text-sm flex items-center gap-2",
-                                onclick: {
-                                    let naddr_str = p.naddr.clone();
-                                    move |_| {
-                                        let uri = format!("nostr:{}", naddr_str);
-                                        spawn(async move {
-                                            match crate::utils::clipboard::copy_to_clipboard(&uri).await {
-                                                Ok(()) => {
-                                                    copied.set(true);
-                                                    crate::platform::timer::sleep_ms(2000).await;
-                                                    copied.set(false);
-                                                }
-                                                Err(e) => {
-                                                    log::error!("Failed to copy: {:?}", e);
-                                                }
-                                            }
-                                        });
-                                    }
-                                },
-                                if *copied.read() { "Copied!" } else { "Share" }
+                            CopyButton {
+                                value: format!("nostr:{}", p.naddr),
+                                label: "Share".to_string(),
+                                class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition text-sm flex items-center gap-2".to_string(),
                             }
                         }
 

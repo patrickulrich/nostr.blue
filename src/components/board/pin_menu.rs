@@ -1,11 +1,11 @@
 //! Pin Menu Component
 //! 3-dot menu for pin cards with actions like delete, copy link, pin to board, etc.
+use crate::components::{ActionMenuPanel, ActionMenuTrigger};
 use super::item_selector::PinToBoardModal;
-use crate::components::icons::MoreHorizontalIcon;
 use crate::components::{ConfirmModal, ReportModal};
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::pin_boards_store::{delete_pin, Pin, PinReference};
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::*;
@@ -51,26 +51,20 @@ pub fn PinMenu(props: PinMenuProps) -> Element {
     let author_pubkey = pin.pubkey.clone();
     rsx! {
         div { class: "relative",
-            button {
-                class: "p-1.5 rounded-full hover:bg-accent transition-colors text-muted-foreground hover:text-foreground",
-                onclick: move |e: MouseEvent| {
-                    e.stop_propagation();
-                    is_open.set(!is_open());
-                },
-                MoreHorizontalIcon { class: "h-4 w-4".to_string(), filled: false }
+            ActionMenuTrigger {
+                label: "Pin actions".to_string(),
+                is_open,
+                class: "p-1.5 rounded-full hover:bg-accent transition-colors text-muted-foreground hover:text-foreground".to_string(),
+                icon_class: "h-4 w-4".to_string(),
             }
             if *is_open.read() {
-                div {
-                    class: "fixed inset-0 z-40",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
-                        is_open.set(false);
-                    },
-                }
-                div { class: "absolute right-0 mt-2 w-48 bg-background border border-border rounded-lg shadow-lg z-50 py-1",
+                ActionMenuPanel {
+                    label: "Pin actions".to_string(),
+                    is_open,
                     if *HAS_SIGNER.read() {
                         button {
-                            class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
                             onclick: {
                                 let pin_ref = pin_for_modal.reference.clone();
                                 let pin_title = pin_for_modal.title.clone();
@@ -180,7 +174,8 @@ pub fn PinMenu(props: PinMenuProps) -> Element {
                         }
                     }
                     button {
-                        class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                        class: crate::components::action_menu::MENU_ITEM_CLASS,
+                        "role": "menuitem",
                         onclick: {
                             let pin = pin_for_copy.clone();
                             let toast_api = toast;

@@ -1,5 +1,6 @@
 //! Wiki Content Component
 //! Renders wiki page content with wikilinks (NIP-54 Kind 30818)
+use crate::utils::asciidoc::copy_formatted_content;
 use crate::components::icons::{
     AlertTriangleIcon, ArrowLeftIcon, CheckIcon, CopyIcon, ExternalLinkIcon, PenSquareIcon,
     Repeat2Icon,
@@ -7,7 +8,6 @@ use crate::components::icons::{
 use crate::components::{AsciiDocContent, CitationMetadata};
 use crate::routes::Route;
 use crate::stores::wiki_store::CachedWikiPage;
-use crate::utils::clipboard::copy_formatted_content;
 use dioxus::prelude::*;
 use nostr::nips::nip19::ToBech32;
 /// Wiki page content renderer
