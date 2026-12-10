@@ -470,6 +470,7 @@ pub fn ArticleNew() -> Element {
                                 DraftStatus::Saving => rsx! {
                                     span { class: "text-xs text-blue-500 flex items-center gap-1",
                                         svg { class: "w-3 h-3 animate-spin", fill: "none", view_box: "0 0 24 24",
+                                            "aria-hidden": "true",
                                             circle {
                                                 class: "opacity-25",
                                                 cx: "12",
