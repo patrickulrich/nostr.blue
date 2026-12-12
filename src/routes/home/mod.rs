@@ -1427,7 +1427,7 @@ pub fn Home(list: String) -> Element {
     let mut pagination_loading = use_signal(|| false);
     let interaction_counts = use_signal(HashMap::<String, InteractionCounts>::new);
     let mut interactions_loaded = use_signal(|| false);
-    let (cached_muted_posts, cached_blocked_users, _cached_muted_words) = use_mute_block_cache();
+    let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     let mut pending_posts = use_signal(Vec::<FeedItem>::new);
     let pending_count = use_memo(move || pending_posts.read().len());
     // Page-wake staleness epoch: bumped by the web visibility/focus/online
@@ -3594,6 +3594,7 @@ pub fn Home(list: String) -> Element {
                             counts_signal: interaction_counts,
                             cached_muted_posts: cached_muted_posts.read().clone(),
                             cached_blocked_users: cached_blocked_users.read().clone(),
+                            cached_muted_words: cached_muted_words.read().clone(),
                         }
                         if *has_more.read() {
                             div {

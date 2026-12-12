@@ -127,20 +127,55 @@ pub fn use_content_filter(
                 is_word_filtered.set(Some(false));
             }
         }
-        if cached_muted_posts.is_none() || cached_blocked_users.is_none() {
+        if cached_muted_posts.is_none()
+            || cached_blocked_users.is_none()
+            || cached_muted_words.is_none()
+        {
             let need_muted = cached_muted_posts.is_none();
             let need_blocked = cached_blocked_users.is_none();
+            let need_words = cached_muted_words.is_none();
+            let my_pubkey = my_pubkey_for_filter.clone();
+            let content = content_for_word_filter.clone();
+            let hashtags = hashtags_for_word_filter.clone();
             spawn(async move {
-                if need_muted {
-                    match nostr_client::is_post_muted(event_id.clone()).await {
-                        Ok(muted) => is_muted.set(Some(muted)),
-                        Err(_) => is_muted.set(Some(false)),
+                match nostr_client::get_mute_list_data().await {
+                    Ok(data) => {
+                        if need_muted {
+                            let muted = nostr_client::is_post_muted_cached(
+                                &event_id,
+                                &data.muted_posts,
+                            )
+                            .unwrap_or(false);
+                            is_muted.set(Some(muted));
+                        }
+                        if need_blocked {
+                            let blocked = nostr_client::is_user_blocked_cached(
+                                &author_pubkey,
+                                &data.blocked_users,
+                            )
+                            .unwrap_or(false);
+                            is_author_blocked.set(Some(blocked));
+                        }
+                        if need_words {
+                            let word_filtered = author_pubkey != my_pubkey
+                                && crate::utils::content_filter::contains_muted_word(
+                                    &content,
+                                    &hashtags,
+                                    &data.muted_words,
+                                );
+                            is_word_filtered.set(Some(word_filtered));
+                        }
                     }
-                }
-                if need_blocked {
-                    match nostr_client::is_user_blocked(author_pubkey).await {
-                        Ok(blocked) => is_author_blocked.set(Some(blocked)),
-                        Err(_) => is_author_blocked.set(Some(false)),
+                    Err(_) => {
+                        if need_muted {
+                            is_muted.set(Some(false));
+                        }
+                        if need_blocked {
+                            is_author_blocked.set(Some(false));
+                        }
+                        if need_words {
+                            is_word_filtered.set(Some(false));
+                        }
                     }
                 }
             });
