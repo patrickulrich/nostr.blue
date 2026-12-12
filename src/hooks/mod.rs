@@ -46,7 +46,7 @@ pub use use_global_interaction::{
     enqueue_interaction_fetch, get_global_interaction, GlobalInteractionProcessor,
     UseGlobalInteraction,
 };
-pub use use_infinite_scroll::{use_infinite_scroll, use_infinite_scroll_with_generation};
+pub use use_infinite_scroll::use_infinite_scroll_with_generation;
 pub use use_lists::{delete_list, use_user_lists, UserList};
 pub use payto_targets::use_payto_targets;
 pub use use_long_press::{use_long_press, DEFAULT_LONG_PRESS_MS};

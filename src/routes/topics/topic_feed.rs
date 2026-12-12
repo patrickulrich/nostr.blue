@@ -1,6 +1,6 @@
 use crate::components::{TopicPostCard, TopicPostComposer};
 use crate::components::topic::TopicInfoCard;
-use crate::hooks::{use_infinite_scroll, use_stale_guard};
+use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
 use crate::stores::auth_store;
 use crate::stores::nostr_client::{self, CLIENT_INITIALIZED, HAS_SIGNER};
 use crate::stores::profiles::prefetch_profiles;
@@ -36,6 +36,7 @@ pub fn TopicFeed(topic: String) -> Element {
     let pending_count = use_memo(move || pending_posts.read().len());
     let mut subscription_ids = use_signal(Vec::<subscription_manager::SpawnedSubscription>::new);
     let stale = use_stale_guard();
+    let list_generation = use_stale_guard();
     let mut topic_metadata = use_signal(|| None::<TopicMetadata>);
     let mut pinned_ids = use_signal(Vec::<String>::new);
     let pin_refresh = use_signal(|| 0u32);
@@ -87,6 +88,7 @@ pub fn TopicFeed(topic: String) -> Element {
                 vote_counts.write().extend(db_votes);
                 has_more.set(db_posts.len() >= 30);
                 posts.set(db_posts);
+                list_generation.bump();
                 loading.set(false);
                 loading_new.set(true);
             }
@@ -112,6 +114,7 @@ pub fn TopicFeed(topic: String) -> Element {
                 }
                 has_more.set(fetched.len() >= 30);
                 posts.set(fetched);
+                list_generation.bump();
             }
             loading.set(false);
             loading_new.set(false);
@@ -276,7 +279,8 @@ pub fn TopicFeed(topic: String) -> Element {
         });
     };
 
-    let sentinel_id = use_infinite_scroll(load_more, has_more, pagination_loading);
+    let sentinel_id =
+        use_infinite_scroll_with_generation(load_more, has_more, pagination_loading, list_generation);
     let topic_val = topic_sig.read().clone();
     let my_pubkey = crate::stores::auth_store::get_pubkey();
     let is_creator = topic_metadata

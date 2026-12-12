@@ -5,51 +5,25 @@ use dioxus_core::{use_drop, Task};
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
+#[cfg(not(feature = "web"))]
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::use_stale_guard::StaleGuard;
-/// Infinite scroll hook that automatically triggers loading when sentinel element enters viewport
-///
-/// Returns a unique ID that should be assigned to a sentinel element at the bottom of your scrollable content.
-/// When this element comes into view, the callback will be triggered to load more content.
-///
-/// # Arguments
-/// * `callback` - Function to call when more content should be loaded
-/// * `has_more` - Signal indicating whether there's more content to load
-/// * `loading` - Signal indicating whether content is currently loading
-///
-/// # Example
-/// ```
-/// let sentinel_id = use_infinite_scroll(
-///     move || load_more(),
-///     has_more,
-///     loading
-/// );
-///
-/// // In your rsx:
-/// div { id: "{sentinel_id}", class: "h-4" }
-/// ```
-pub fn use_infinite_scroll<F>(callback: F, has_more: Signal<bool>, loading: Signal<bool>) -> String
-where
-    F: FnMut() + 'static,
-{
-    // A private, never-bumped generation signal: behavior is identical to the
-    // pre-generation hook (observer attaches once per has_more cycle).
-    let list_generation = use_stale_guard();
-    use_infinite_scroll_with_generation(callback, has_more, loading, list_generation)
-}
 
 /// Infinite scroll with list-generation tracking.
+///
+/// Returns a unique ID that should be assigned to a sentinel element at the
+/// bottom of your scrollable content. When this element comes into view,
+/// `callback` is triggered to load more content.
 ///
 /// On web, the IntersectionObserver is bound to whichever sentinel element exists
 /// when setup runs. If the consumer resets its list (unmounting the sentinel)
 /// without toggling `has_more` to `false` first, the observer would keep watching
 /// the detached node and infinite scroll would silently die.
 ///
-/// Consumers that reset their list (feed-type switch, refresh, filter change,
-/// tab switch, ...) should pass a generation signal here and bump it on every
-/// reset: the hook tears down the observer and re-attaches it to the new
-/// sentinel once it mounts. Consumers that never reset their list can keep
-/// using [`use_infinite_scroll`].
+/// Consumers pass a generation signal (`use_stale_guard()`) and bump it after
+/// every write that replaces the list (initial load, feed-type switch, refresh,
+/// filter change, tab switch, retry): the hook tears down the observer and
+/// re-attaches it to the new sentinel once it mounts.
 ///
 /// The web branch additionally re-triggers a load when a completed page leaves
 /// the sentinel inside the root margin (short-page stall): a page of photo

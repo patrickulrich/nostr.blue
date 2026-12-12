@@ -7,7 +7,7 @@
 //! - Follow/subscribe functionality
 use crate::components::viewers::ViewerHeader;
 use crate::components::{icons, DisplayEpisode, PodcastEpisodeList};
-use crate::hooks::use_infinite_scroll;
+use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
 use crate::routes::Route;
 use crate::stores::{auth_store, nostr_client, podcast_subscription};
 use crate::utils::pagination::{is_likely_future_secs, safe_cursor_from_timestamps};
@@ -36,6 +36,7 @@ pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
     let mut error = use_signal(|| None::<String>);
     // NIP-F4 authorship verification: (author pubkey hex, verified?) pairs.
     let mut verified_authors: Signal<Vec<(String, bool)>> = use_signal(Vec::new);
+    let list_generation = use_stale_guard();
 
     // Initial load - metadata then first batch of episodes
     use_effect(move || {
@@ -71,6 +72,7 @@ pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
                             }
                             has_more.set(eps.len() >= 30);
                             episodes.set(eps);
+                            list_generation.bump();
                         }
                         Err(e) => log::error!("Failed to load episodes: {}", e),
                     }
@@ -133,7 +135,8 @@ pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
         });
     };
 
-    let sentinel_id = use_infinite_scroll(load_more, has_more, loading_more);
+    let sentinel_id =
+        use_infinite_scroll_with_generation(load_more, has_more, loading_more, list_generation);
 
     rsx! {
         div { class: "min-h-screen",

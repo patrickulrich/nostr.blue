@@ -6,7 +6,7 @@
 //! - Code snippets
 //! - Navigation to explore, import, etc.
 use crate::components::{icons, CodeRepoCard, CodeSnippetCard};
-use crate::hooks::use_infinite_scroll::use_infinite_scroll;
+use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
 use crate::routes::Route;
 use crate::services::git_hosting::activity::{
     fetch_platform_stats, fetch_recent_global_activity, fetch_top_developers,
@@ -157,6 +157,7 @@ fn RepositoriesTab() -> Element {
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut seen_ids = use_signal(HashSet::<String>::new);
     let mut fetch_error = use_signal(|| None::<String>);
+    let list_generation = use_stale_guard();
     // Initial fetch
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -174,6 +175,7 @@ fn RepositoriesTab() -> Element {
                     has_more.set(raw_count >= PAGE_SIZE);
                     seen_ids.set(fetched.iter().map(|r| r.event_id.clone()).collect());
                     repos.set(fetched);
+                    list_generation.bump();
                 }
                 Err(e) => {
                     log::error!("Failed to fetch repos: {}", e);
@@ -218,7 +220,8 @@ fn RepositoriesTab() -> Element {
             pagination_loading.set(false);
         });
     };
-    let sentinel_id = use_infinite_scroll(load_more, has_more, pagination_loading);
+    let sentinel_id =
+        use_infinite_scroll_with_generation(load_more, has_more, pagination_loading, list_generation);
     rsx! {
         div { class: "space-y-6",
             div { class: "bg-gradient-to-r from-blue-500/10 to-purple-500/10 rounded-lg p-4 border border-border",
@@ -308,6 +311,7 @@ fn RepositoriesTab() -> Element {
                                         has_more.set(raw_count >= PAGE_SIZE);
                                         seen_ids.set(fetched.iter().map(|r| r.event_id.clone()).collect());
                                         repos.set(fetched);
+                                        list_generation.bump();
                                     }
                                     Err(e) => {
                                         log::error!("Failed to fetch repos: {}", e);

@@ -1,5 +1,5 @@
 use crate::components::{PlaylistCard, PlaylistCardSkeleton};
-use crate::hooks::use_infinite_scroll;
+use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
 use crate::routes::Route;
 use crate::services::music_explore;
 use crate::stores::nostr_music::NostrPlaylist;
@@ -19,10 +19,12 @@ pub fn MusicPlaylists() -> Element {
     let mut has_more = use_signal(|| true);
     let mut oldest_ts = use_signal(|| None::<u64>);
     let mut req_id = use_signal(|| 0u32);
+    let list_generation = use_stale_guard();
 
     // Page-1 load.
     use_effect(move || {
         playlists.set(Vec::new());
+        list_generation.bump();
         oldest_ts.set(None);
         has_more.set(true);
         loading.set(true);
@@ -40,6 +42,7 @@ pub fn MusicPlaylists() -> Element {
             oldest_ts.set(safe_cursor_from_timestamps(&ts));
             has_more.set(result.len() >= PAGE_SIZE);
             playlists.set(result);
+            list_generation.bump();
             loading.set(false);
         });
     });
@@ -85,7 +88,8 @@ pub fn MusicPlaylists() -> Element {
         });
     };
 
-    let sentinel_id = use_infinite_scroll(load_more, has_more, loading);
+    let sentinel_id =
+        use_infinite_scroll_with_generation(load_more, has_more, loading, list_generation);
 
     rsx! {
         div { class: "max-w-5xl mx-auto p-4 space-y-6",

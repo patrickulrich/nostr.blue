@@ -6,7 +6,7 @@
 //! - V4V payment support (if available)
 //! - Chapters, transcripts, soundbites
 use crate::components::{icons, DisplayEpisode, PodcastEpisodeList};
-use crate::hooks::use_infinite_scroll;
+use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
 use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::podcast_index::{self, PodcastFeed};
@@ -114,6 +114,7 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
     let mut has_more = use_signal(|| true);
     let mut initial_load_started = use_signal(|| false);
     let mut initial_load_complete = use_signal(|| false);
+    let list_generation = use_stale_guard();
 
     // Initial episode load
     {
@@ -151,6 +152,7 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                             }
                         }
                         episodes.set(display_eps);
+                        list_generation.bump();
                     }
                     Err(e) => log::error!("Failed to load episodes: {}", e),
                 }
@@ -201,7 +203,8 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
             }
         };
 
-    let sentinel_id = use_infinite_scroll(load_more, has_more, loading_more);
+    let sentinel_id =
+        use_infinite_scroll_with_generation(load_more, has_more, loading_more, list_generation);
 
     let image_url = feed.get_image().map(|s| s.to_string()).unwrap_or_else(|| {
         format!(
