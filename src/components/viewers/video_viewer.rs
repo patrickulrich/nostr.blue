@@ -880,12 +880,11 @@ fn VideoInfo(
 ) -> Element {
     let open = use_signal(|| true);
     let author_pubkey = event.pubkey.to_string();
-    let author_pubkey_for_fetch = author_pubkey.clone();
     let event_id = event.id.to_string();
     let event_id_counts = event_id.clone();
     let event_id_for_comments = event_id.clone();
     let event_id_parsed = event.id;
-    let mut author_metadata = use_signal(|| None::<nostr::nips::nip01::Metadata>);
+    let author_metadata = crate::hooks::use_author_metadata(author_pubkey);
     let mut reply_count = use_signal(|| 0usize);
     let mut like_count = use_signal(|| 0usize);
     let mut zap_amount_sats = use_signal(|| 0u64);
@@ -988,25 +987,6 @@ fn VideoInfo(
             }
         });
     }));
-    // Author metadata: derived from PROFILE_CACHE, re-evaluated on either a
-    // cache version bump or a pubkey change. If the profile is missing,
-    // enqueue it for the app-shell batch drain (single REQ for the whole
-    // batch instead of N per-card REQs). The version is read into a local
-    // *before* `use_memo` so the `ReadRef` is dropped at the end of the
-    // `let` line — otherwise it would still be alive when the memo polls
-    // the closure synchronously, and the inner `queue_profile_request` ->
-    // `bump_cache_version` -> `with_mut` would panic with `AlreadyBorrowed`.
-    let author_version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
-    let _ = use_memo(use_reactive(
-        (&author_version, &author_pubkey_for_fetch),
-        move |(_v, pk): (u64, String)| {
-            if let Some(p) = crate::stores::profiles::get_profile(&pk) {
-                author_metadata.set(Some(p));
-            } else {
-                crate::stores::profiles::queue_profile_request(pk);
-            }
-        },
-    ));
     use_effect(use_reactive(&event_id_for_comments, move |event_id_str| {
         let event_id_clone = event_id_str.to_string();
         spawn(async move {
@@ -1062,7 +1042,8 @@ fn VideoInfo(
     let profile_image = author_metadata
         .read()
         .as_ref()
-        .and_then(|m| m.picture.clone());
+        .and_then(|m| m.picture.clone())
+        .filter(|u| crate::utils::validation::is_valid_http_url(u));
     rsx! {
         div { class: "absolute bottom-0 left-0 right-0 p-6 pb-20 bg-gradient-to-t from-black/80 to-transparent",
             div { class: "flex items-end justify-between",
@@ -1486,27 +1467,7 @@ fn VideoInteractions(event: Event, is_muted: bool, on_mute_toggle: EventHandler<
 }
 #[component]
 fn AuthorInfo(pubkey: String) -> Element {
-    let mut author_metadata = use_signal(|| None::<nostr::nips::nip01::Metadata>);
-    // Author metadata: derived from PROFILE_CACHE, re-evaluated on either a
-    // cache version bump or a pubkey change. If the profile is missing,
-    // enqueue it for the app-shell batch drain (single REQ for the whole
-    // batch instead of N per-comment REQs). The version is read into a
-    // local *before* `use_memo` so the `ReadRef` is dropped at the end of
-    // the `let` line — otherwise it would still be alive when the memo
-    // polls the closure synchronously, and the inner
-    // `queue_profile_request` -> `bump_cache_version` -> `with_mut` would
-    // panic with `AlreadyBorrowed`.
-    let author_version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
-    let _ = use_memo(use_reactive(
-        (&author_version, &pubkey),
-        move |(_v, pk): (u64, String)| {
-            if let Some(p) = crate::stores::profiles::get_profile(&pk) {
-                author_metadata.set(Some(p));
-            } else {
-                crate::stores::profiles::queue_profile_request(pk);
-            }
-        },
-    ));
+    let author_metadata = crate::hooks::use_author_metadata(pubkey.clone());
     let display_name = author_metadata
         .read()
         .as_ref()
@@ -1515,7 +1476,8 @@ fn AuthorInfo(pubkey: String) -> Element {
     let profile_image = author_metadata
         .read()
         .as_ref()
-        .and_then(|m| m.picture.clone());
+        .and_then(|m| m.picture.clone())
+        .filter(|u| crate::utils::validation::is_valid_http_url(u));
     rsx! {
         Link {
             to: crate::routes::Route::Profile {

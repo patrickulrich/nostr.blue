@@ -37,16 +37,10 @@ pub fn AddressViewer(address: String) -> Element {
         },
     ));
 
-    let client_initialized = *CLIENT_INITIALIZED.read();
-    if !client_initialized {
-        return rsx! { ClientInitializing {} };
-    }
-
-    {
+    use_effect(move || {
         use crate::stores::ui::back_navigation::ADDRESS_WIDE_MODE;
-        let s = state.cloned();
         *ADDRESS_WIDE_MODE.write() = matches!(
-            s,
+            &*state.read(),
             AddressState::Video { .. }
                 | AddressState::LiveStream { .. }
                 | AddressState::Nest { .. }
@@ -69,6 +63,11 @@ pub fn AddressViewer(address: String) -> Element {
                 | AddressState::Photo { .. }
                 | AddressState::Place { .. }
         );
+    });
+
+    let client_initialized = *CLIENT_INITIALIZED.read();
+    if !client_initialized {
+        return rsx! { ClientInitializing {} };
     }
 
     let current_state = state.cloned();

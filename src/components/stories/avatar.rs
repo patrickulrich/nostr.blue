@@ -9,33 +9,15 @@ use dioxus::prelude::*;
 /// with the initial. Re-renders when the profile cache changes.
 #[component]
 pub fn StoryAvatar(pubkey: String, #[props(default = 48)] size: u32) -> Element {
-    let version = *profiles::PROFILE_CACHE_VERSION.read();
-    let metadata = use_memo(use_reactive(
-        (&version, &pubkey),
-        |(version, pubkey): (u64, String)| {
-            let _ = version; // reactive key only
-            match profiles::get_profile(&pubkey) {
-                Some(p) => {
-                    if !profiles::metadata_has_identity(&p) {
-                        profiles::queue_profile_request(pubkey);
-                    }
-                    Some(p)
-                }
-                None => {
-                    profiles::queue_profile_request(pubkey);
-                    None
-                }
-            }
-        },
-    ));
+    let metadata = crate::hooks::use_author_metadata(pubkey.clone());
     let px = format!("{size}px");
     let font_px = format!("{}px", (f64::from(size) * 0.42).round());
-    let initial = author_initial(&metadata.read().clone(), &pubkey);
+    let initial = author_initial(&metadata.read(), &pubkey);
     let picture = metadata
         .read()
-        .clone()
+        .as_ref()
         .and_then(|m| m.picture.clone())
-        .filter(|u| u.starts_with("http"));
+        .filter(|u| crate::utils::validation::is_valid_http_url(u));
     rsx! {
         if let Some(url) = picture {
             img {
@@ -61,20 +43,13 @@ pub fn StoryAvatar(pubkey: String, #[props(default = 48)] size: u32) -> Element 
 /// re-rendered when the profile cache changes.
 #[component]
 pub fn StoryAuthorName(pubkey: String) -> Element {
-    let version = *profiles::PROFILE_CACHE_VERSION.read();
-    let name = use_memo(use_reactive(
-        (&version, &pubkey),
-        |(version, pubkey): (u64, String)| {
-            let _ = version;
-            match profiles::get_profile(&pubkey) {
-                Some(p) => {
-                    profiles::display_name_or_name(&p).unwrap_or_else(|| short_key(&pubkey))
-                }
-                None => short_key(&pubkey),
-            }
-        },
-    ));
-    rsx! { span { {name.read().clone()} } }
+    let metadata = crate::hooks::use_author_metadata(pubkey.clone());
+    let name = metadata
+        .read()
+        .as_ref()
+        .and_then(profiles::display_name_or_name)
+        .unwrap_or_else(|| short_key(&pubkey));
+    rsx! { span { "{name}" } }
 }
 
 pub fn short_key(pubkey: &str) -> String {
