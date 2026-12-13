@@ -1,8 +1,8 @@
 //! Experimental zap polls (kind 6969): wire-format parsing and bounds/status checks.
 
 use crate::utils::event::{tag_lists, tag_value};
-use nostr::event::Event;
-use std::collections::HashSet;
+use nostr::event::{Event, EventId};
+use std::collections::{HashMap, HashSet};
 
 /// Event kind for zap polls.
 pub const KIND_ZAP_POLL: u16 = 6969;
@@ -15,6 +15,33 @@ const CLOSED_AT_MILLIS_THRESHOLD: u64 = 3_000_000_000;
 pub struct ZapPollOption {
     pub index: u32,
     pub label: String,
+}
+
+/// One NIP-57-verified vote extracted from a kind-9735 receipt by `services::aggregation`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZapPollVote {
+    pub receipt_id: EventId,
+    pub amount_msats: u64,
+    pub option: u32,
+}
+
+/// Verified millisatoshi total for one declared option.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptionTally {
+    pub index: u32,
+    pub amount_msats: u64,
+}
+
+/// Pure reduction of verified zap votes against a [`ZapPoll`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZapPollTally {
+    pub options: Vec<OptionTally>,
+    pub total_msats: u64,
+    pub invalid_option_msats: u64,
+    pub out_of_bounds_msats: u64,
+    pub rejected: usize,
+    pub pending: usize,
+    pub truncated: bool,
 }
 
 /// Parsed zap poll metadata. The poll question is `event.content`.
@@ -102,7 +129,6 @@ impl ZapPoll {
 
     /// Whether a vote of `amount_msats` is strictly positive and within the
     /// poll's `[value_minimum, value_maximum]` bounds.
-    #[allow(dead_code)]
     pub fn accepts_msats(&self, amount_msats: u64) -> bool {
         if amount_msats == 0 {
             return false;
@@ -139,6 +165,92 @@ impl ZapPoll {
             }
         }
         true
+    }
+
+    /// Reduce NIP-57-verified votes into per-option totals in millisatoshis.
+    ///
+    /// Deduplicates by `receipt_id`, excludes undeclared options into
+    /// `invalid_option_msats`, and excludes out-of-bounds amounts into
+    /// `out_of_bounds_msats`. Repeat verified zaps from one voter accumulate,
+    /// and votes after `closed_at` remain counted.
+    pub fn tally(
+        &self,
+        votes: impl Iterator<Item = ZapPollVote>,
+        rejected: usize,
+        pending: usize,
+        truncated: bool,
+    ) -> ZapPollTally {
+        let mut seen_receipts: HashSet<EventId> = HashSet::new();
+        let mut per_option: HashMap<u32, u64> = self
+            .options
+            .iter()
+            .map(|opt| (opt.index, 0u64))
+            .collect();
+        let mut total_msats = 0u64;
+        let mut invalid_option_msats = 0u64;
+        let mut out_of_bounds_msats = 0u64;
+
+        for vote in votes {
+            if !seen_receipts.insert(vote.receipt_id) {
+                continue;
+            }
+            if !per_option.contains_key(&vote.option) {
+                invalid_option_msats = invalid_option_msats.saturating_add(vote.amount_msats);
+                continue;
+            }
+            if !self.accepts_msats(vote.amount_msats) {
+                out_of_bounds_msats = out_of_bounds_msats.saturating_add(vote.amount_msats);
+                continue;
+            }
+            if let Some(bucket) = per_option.get_mut(&vote.option) {
+                *bucket = bucket.saturating_add(vote.amount_msats);
+            }
+            total_msats = total_msats.saturating_add(vote.amount_msats);
+        }
+
+        let options = self
+            .options
+            .iter()
+            .map(|opt| OptionTally {
+                index: opt.index,
+                amount_msats: per_option.get(&opt.index).copied().unwrap_or(0),
+            })
+            .collect();
+
+        ZapPollTally {
+            options,
+            total_msats,
+            invalid_option_msats,
+            out_of_bounds_msats,
+            rejected,
+            pending,
+            truncated,
+        }
+    }
+
+    /// Unrounded percentage share of `total_msats` for declared option `index`.
+    /// Returns `None` when `total_msats == 0` or `index` is undeclared.
+    pub fn share_percent(&self, tally: &ZapPollTally, index: u32) -> Option<f64> {
+        if tally.total_msats == 0 {
+            return None;
+        }
+        let option = tally.options.iter().find(|o| o.index == index)?;
+        Some((option.amount_msats as f64) * 100.0 / (tally.total_msats as f64))
+    }
+
+    /// Exact `u128` consensus-threshold check: `option_msats * 100 >= total_msats * threshold`.
+    /// Returns `None` when `consensus_threshold` is absent, `index` is
+    /// undeclared, or `total_msats == 0`.
+    pub fn reached_threshold(&self, tally: &ZapPollTally, index: u32) -> Option<bool> {
+        let threshold = self.consensus_threshold?;
+        if tally.total_msats == 0 {
+            return None;
+        }
+        let option = tally.options.iter().find(|o| o.index == index)?;
+        Some(
+            u128::from(option.amount_msats) * 100
+                >= u128::from(tally.total_msats) * u128::from(threshold),
+        )
     }
 }
 
@@ -404,5 +516,208 @@ mod tests {
             ZapPoll::from_event(&exact).unwrap().consensus_threshold,
             Some(100)
         );
+    }
+
+    fn receipt_id(byte: u8) -> EventId {
+        EventId::from_byte_array([byte; 32])
+    }
+
+    fn two_option_poll(
+        min: Option<u64>,
+        max: Option<u64>,
+        consensus_threshold: Option<u8>,
+    ) -> ZapPoll {
+        ZapPoll {
+            options: vec![
+                ZapPollOption {
+                    index: 0,
+                    label: "Yes".to_string(),
+                },
+                ZapPollOption {
+                    index: 1,
+                    label: "No".to_string(),
+                },
+            ],
+            value_minimum: min,
+            value_maximum: max,
+            consensus_threshold,
+            closed_at: None,
+        }
+    }
+
+    /// T4: `tally` enforces all four bound cases at exact millisat edges and
+    /// tracks excluded out-of-bounds amounts in `out_of_bounds_msats`.
+    #[test]
+    fn t4_tally_bound_edges_and_out_of_bounds() {
+        // Neither bound (must still be > 0)
+        let unbounded = two_option_poll(None, None, None);
+        let t = unbounded.tally(
+            vec![
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 0, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 1, option: 0 },
+            ]
+            .into_iter(),
+            0,
+            0,
+            false,
+        );
+        assert_eq!(t.total_msats, 1);
+        assert_eq!(t.out_of_bounds_msats, 0);
+
+        // Min only (21 sats = 21_000 msats)
+        let min_only = two_option_poll(Some(21), None, None);
+        let t = min_only.tally(
+            vec![
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 20_999, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 21_000, option: 0 },
+            ]
+            .into_iter(),
+            0,
+            0,
+            false,
+        );
+        assert_eq!(t.total_msats, 21_000);
+        assert_eq!(t.out_of_bounds_msats, 20_999);
+
+        // Max only (100 sats = 100_000 msats)
+        let max_only = two_option_poll(None, Some(100), None);
+        let t = max_only.tally(
+            vec![
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 100_000, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 100_001, option: 1 },
+            ]
+            .into_iter(),
+            0,
+            0,
+            false,
+        );
+        assert_eq!(t.total_msats, 100_000);
+        assert_eq!(t.out_of_bounds_msats, 100_001);
+
+        // Both bounds (21..=100 sats)
+        let both = two_option_poll(Some(21), Some(100), None);
+        let t = both.tally(
+            vec![
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 20_999, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 21_000, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(3), amount_msats: 100_000, option: 1 },
+                ZapPollVote { receipt_id: receipt_id(4), amount_msats: 100_001, option: 1 },
+            ]
+            .into_iter(),
+            1,
+            2,
+            true,
+        );
+        assert_eq!(t.total_msats, 121_000);
+        assert_eq!(t.out_of_bounds_msats, 121_000);
+        assert_eq!(t.options[0].amount_msats, 21_000);
+        assert_eq!(t.options[1].amount_msats, 100_000);
+        assert_eq!((t.rejected, t.pending, t.truncated), (1, 2, true));
+    }
+
+    /// T5: Undeclared option is excluded from `total_msats` and recorded in `invalid_option_msats`.
+    #[test]
+    fn t5_tally_excludes_undeclared_option() {
+        let poll = two_option_poll(None, None, None);
+        let t = poll.tally(
+            vec![
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 50_000, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 75_000, option: 99 },
+            ]
+            .into_iter(),
+            0,
+            0,
+            false,
+        );
+        assert_eq!(t.total_msats, 50_000);
+        assert_eq!(t.invalid_option_msats, 75_000);
+    }
+
+    /// T6: Repeated `receipt_id` counts once; two distinct receipts accumulate.
+    #[test]
+    fn t6_tally_dedups_receipt_id_and_accumulates_distinct_receipts() {
+        let poll = two_option_poll(Some(21), Some(21), None);
+        let t = poll.tally(
+            vec![
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 21_000, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 21_000, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 21_000, option: 0 },
+            ]
+            .into_iter(),
+            0,
+            0,
+            false,
+        );
+        assert_eq!(t.total_msats, 42_000);
+        assert_eq!(t.options[0].amount_msats, 42_000);
+    }
+
+    /// T7: `share_percent` returns `None` when `total_msats == 0` or undeclared
+    /// index, and exact raw `f64` otherwise.
+    #[test]
+    fn t7_share_percent_cases() {
+        let poll = two_option_poll(None, None, None);
+        let empty = poll.tally(std::iter::empty(), 0, 0, false);
+        assert_eq!(poll.share_percent(&empty, 0), None);
+
+        let t = poll.tally(
+            vec![
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 25_000, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 75_000, option: 1 },
+            ]
+            .into_iter(),
+            0,
+            0,
+            false,
+        );
+        assert_eq!(poll.share_percent(&t, 0), Some(25.0));
+        assert_eq!(poll.share_percent(&t, 1), Some(75.0));
+        assert_eq!(poll.share_percent(&t, 42), None);
+    }
+
+    /// T8: `reached_threshold` performs exact `u128` boundary comparisons and
+    /// returns `None` when threshold is absent, index undeclared, or total is 0.
+    #[test]
+    fn t8_reached_threshold_exact_boundaries() {
+        let no_thresh = two_option_poll(None, None, None);
+        let t0 = no_thresh.tally(
+            vec![ZapPollVote { receipt_id: receipt_id(1), amount_msats: 100_000, option: 0 }].into_iter(),
+            0,
+            0,
+            false,
+        );
+        assert_eq!(no_thresh.reached_threshold(&t0, 0), None);
+
+        let half = two_option_poll(None, None, Some(50));
+        let empty = half.tally(std::iter::empty(), 0, 0, false);
+        assert_eq!(half.reached_threshold(&empty, 0), None);
+
+        // 49_996 / 100_000 = 49.996% < 50% -> Some(false); 50_004 / 100_000 > 50% -> Some(true)
+        let just_below = half.tally(
+            vec![
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 49_996, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 50_004, option: 1 },
+            ]
+            .into_iter(),
+            0,
+            0,
+            false,
+        );
+        assert_eq!(half.reached_threshold(&just_below, 0), Some(false));
+        assert_eq!(half.reached_threshold(&just_below, 1), Some(true));
+        assert_eq!(half.reached_threshold(&just_below, 9), None);
+
+        // Exact 50% boundary -> Some(true)
+        let exact = half.tally(
+            vec![
+                ZapPollVote { receipt_id: receipt_id(1), amount_msats: 50_000, option: 0 },
+                ZapPollVote { receipt_id: receipt_id(2), amount_msats: 50_000, option: 1 },
+            ]
+            .into_iter(),
+            0,
+            0,
+            false,
+        );
+        assert_eq!(half.reached_threshold(&exact, 0), Some(true));
     }
 }

@@ -1,8 +1,7 @@
 use crate::stores::nostr_client::{self, PublishResult};
 use crate::stores::profiles;
-use crate::services::aggregation::prime_zap_recipient_keys;
-use crate::services::payments::lnurl;
-use crate::utils::nips::nip57_verify::{self, VerifiedZap, ZapError, ZapExpectation};
+use crate::services::aggregation::{prime_zap_recipient_keys, verified_zap_to};
+use crate::utils::nips::nip57_verify::{VerifiedZap, ZapError};
 use ::url::Url;
 use chrono::{DateTime, Utc};
 use nostr_sdk::prelude::*;
@@ -433,17 +432,7 @@ fn verify_goal_receipt(
     goal_event_id: &EventId,
     goal_author: &PublicKey,
 ) -> Result<VerifiedZap, ZapError> {
-    let expectation = ZapExpectation {
-        target_event: Some(goal_event_id),
-        target_pubkey: Some(goal_author),
-    };
-    let result = nip57_verify::verify_zap_receipt(receipt, &expectation);
-    if let Err(ZapError::UnboundSigner) = &result {
-        if let Some(recipient) = nip57_verify::zap_receipt_recipient(receipt) {
-            lnurl::request_lnurl_pubkey_resolution(&recipient);
-        }
-    }
-    result
+    verified_zap_to(receipt, goal_event_id, goal_author)
 }
 
 pub async fn fetch_goal_progress(goal: &ZapGoal) -> Result<ZapGoalProgress, String> {

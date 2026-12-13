@@ -75,6 +75,18 @@ pub fn format_bytes(bytes: usize) -> String {
         format!("{value:.1} {}", units[unit_index])
     }
 }
+/// Format a millisatoshi amount as satoshis with at most three decimal places
+/// and no trailing zeros (e.g., `0` -> `"0"`, `500` -> `"0.5"`, `1_250` -> `"1.25"`, `21_000` -> `"21"`).
+pub fn msats_to_sats_string(msats: u64) -> String {
+    let whole = msats / 1_000;
+    let frac = msats % 1_000;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let frac_str = format!("{frac:03}");
+    let trimmed = frac_str.trim_end_matches('0');
+    format!("{whole}.{trimmed}")
+}
 /// Format satoshi amount with thousands separator (e.g., 1,234,567)
 pub fn format_sats_with_separator(sats: u64) -> String {
     let s = sats.to_string();
@@ -342,6 +354,18 @@ mod tests {
         assert_eq!(truncate_commit("abc1234"), "abc1234");
         assert_eq!(truncate_commit("abc"), "abc");
         assert_eq!(truncate_commit(""), "");
+    }
+
+    /// T9: `msats_to_sats_string` formats exact millisatoshis with up to 3 decimals and no trailing zeros.
+    #[test]
+    fn t9_msats_to_sats_string_formatting() {
+        assert_eq!(msats_to_sats_string(0), "0");
+        assert_eq!(msats_to_sats_string(500), "0.5");
+        assert_eq!(msats_to_sats_string(1_000), "1");
+        assert_eq!(msats_to_sats_string(1_250), "1.25");
+        assert_eq!(msats_to_sats_string(21_000), "21");
+        assert_eq!(msats_to_sats_string(1), "0.001");
+        assert_eq!(msats_to_sats_string(1_005), "1.005");
     }
 
     #[test]

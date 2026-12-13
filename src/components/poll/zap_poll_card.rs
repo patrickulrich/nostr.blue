@@ -1,15 +1,21 @@
-//! Read-side card for experimental zap polls.
+//! Read-side card for experimental zap polls with NIP-57-verified tallies.
 
 use crate::components::{AuthorHeader, RichContent, SensitiveGuard};
-use crate::hooks::use_author_metadata;
+use crate::hooks::{use_author_metadata, use_stale_guard};
 use crate::routes::Route;
-use crate::services::aggregation::InteractionCounts;
-use crate::utils::format::{format_relative_time_or, format_sats_compact, truncate_pubkey};
+use crate::services::aggregation::{
+    fetch_zap_poll_votes, InteractionCounts, ZapPollVoteReport,
+};
+use crate::services::payments::lnurl::{self, LnurlPubkeyLookup, LNURL_PUBKEY_VERSION};
+use crate::utils::format::{
+    format_relative_time_or, msats_to_sats_string, truncate_pubkey,
+};
 use crate::utils::nips::{nip36, zap_poll::ZapPoll};
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
-use nostr_sdk::prelude::Event;
+use nostr_sdk::prelude::{Event, EventId};
+use std::time::Duration;
 
 fn bounds_hint(min: Option<u64>, max: Option<u64>) -> String {
     match (min, max) {
@@ -21,10 +27,20 @@ fn bounds_hint(min: Option<u64>, max: Option<u64>) -> String {
     }
 }
 
+fn format_tally_sats(msats: u64, truncated: bool) -> String {
+    let sats = msats_to_sats_string(msats);
+    if truncated {
+        format!("at least {sats} sats")
+    } else {
+        format!("{sats} sats")
+    }
+}
+
 #[component]
 pub fn ZapPollCard(
     event: Event,
     #[props(default = None)] precomputed_counts: Option<InteractionCounts>,
+    #[props(default = None)] precomputed_tally: Option<ZapPollVoteReport>,
     #[props(default = None)] replies_count: Option<usize>,
 ) -> Element {
     let nav = use_navigator();
@@ -53,9 +69,113 @@ pub fn ZapPollCard(
     let parsed_poll = ZapPoll::from_event(&event);
     let now_secs = crate::platform::timestamp::now_secs();
 
-    let replies = replies_count.unwrap_or_else(|| precomputed_counts.as_ref().map_or(0, |c| c.replies));
+    // Standalone tally fetch (used when mounted outside `/polls`, e.g. `PollViewer`).
+    let mut fetched_tally: Signal<Option<Result<ZapPollVoteReport, String>>> = use_signal(|| None);
+    let mut loading_tally = use_signal(|| false);
+    let mut reverified_tally: Signal<Option<(EventId, ZapPollVoteReport)>> = use_signal(|| None);
+    let tally_stale = use_stale_guard();
+
+    let has_precomputed = precomputed_tally.is_some();
+    let is_parseable = parsed_poll.is_some();
+    let event_for_fetch = event.clone();
+    use_effect(use_reactive(
+        (&event.id, &has_precomputed, &is_parseable),
+        move |(_id, has_precomputed, is_parseable)| {
+            let stamp = tally_stale.bump();
+            reverified_tally.set(None);
+            if has_precomputed || !is_parseable {
+                loading_tally.set(false);
+                return;
+            }
+            loading_tally.set(true);
+            fetched_tally.set(None);
+            let ev = event_for_fetch.clone();
+            spawn(async move {
+                let result = fetch_zap_poll_votes(&ev, Duration::from_secs(10)).await;
+                if tally_stale.is_stale(stamp) {
+                    return;
+                }
+                fetched_tally.set(Some(result));
+                loading_tally.set(false);
+            });
+        },
+    ));
+
+    // Resolve the currently displayed report (preferring an in-memory
+    // reverification when it belongs to this event).
+    let base_report: Option<ZapPollVoteReport> = precomputed_tally.clone().or_else(|| {
+        fetched_tally
+            .read()
+            .as_ref()
+            .and_then(|res| res.as_ref().ok().cloned())
+    });
+    let active_report: Option<ZapPollVoteReport> = {
+        let rev = reverified_tally.read();
+        match (rev.as_ref(), base_report) {
+            (Some((rev_id, rev_report)), Some(base)) if *rev_id == event.id => {
+                if rev_report.pending < base.pending
+                    || rev_report.votes.len() >= base.votes.len()
+                {
+                    Some(rev_report.clone())
+                } else {
+                    Some(base)
+                }
+            }
+            (Some((rev_id, rev_report)), None) if *rev_id == event.id => {
+                Some(rev_report.clone())
+            }
+            (_, base) => base,
+        }
+    };
+
+    // Re-verify pending receipts in memory once the poll author's LNURL
+    // provider key resolves (subscribing to `LNURL_PUBKEY_VERSION` only while
+    // `pending > 0`).
+    let pending_report = active_report
+        .as_ref()
+        .filter(|report| report.pending > 0)
+        .cloned();
+    let has_pending = pending_report.is_some();
+    let event_for_reverify = event.clone();
+    use_effect(use_reactive(
+        (&event.id, &has_pending),
+        move |(_id, has_pending)| {
+            if !has_pending {
+                return;
+            }
+            let _ = *LNURL_PUBKEY_VERSION.read();
+            if !matches!(
+                lnurl::cached_lnurl_pubkey(&event_for_reverify.pubkey),
+                LnurlPubkeyLookup::Known(_)
+            ) {
+                return;
+            }
+            if let Some(ref current) = pending_report {
+                let updated = current.pending_receipts.reverify(&event_for_reverify, current);
+                if updated.pending < current.pending || updated.votes.len() != current.votes.len() {
+                    reverified_tally.set(Some((event_for_reverify.id, updated)));
+                }
+            }
+        },
+    ));
+
+    let tally_failed = !has_precomputed && matches!(&*fetched_tally.read(), Some(Err(_)));
+    let tally_loading = !has_precomputed && *loading_tally.read();
+
+    let computed_tally = parsed_poll.as_ref().and_then(|poll| {
+        active_report.as_ref().map(|report| {
+            poll.tally(
+                report.votes.iter().cloned(),
+                report.rejected,
+                report.pending,
+                report.truncated,
+            )
+        })
+    });
+
+    let replies =
+        replies_count.unwrap_or_else(|| precomputed_counts.as_ref().map_or(0, |c| c.replies));
     let reposts = precomputed_counts.as_ref().map_or(0, |c| c.reposts);
-    let zap_sats = precomputed_counts.as_ref().map_or(0, |c| c.zap_amount_sats);
 
     rsx! {
         div {
@@ -128,16 +248,63 @@ pub fn ZapPollCard(
                                     }
                                 }
                             }
+                            if tally_loading {
+                                p { class: "text-xs text-muted-foreground mb-2", "Counting votes" }
+                            } else if tally_failed {
+                                p { class: "text-xs text-muted-foreground mb-2", "Tallies unavailable" }
+                            }
                             div { class: "space-y-2 mb-3",
                                 for option in poll.options.iter() {
-                                    div {
-                                        key: "{option.index}",
-                                        class: "p-3 rounded-lg border border-border bg-card/50 flex items-center justify-between gap-3",
-                                        div { class: "flex items-center gap-2 min-w-0",
-                                            span { class: "text-xs font-mono text-muted-foreground shrink-0",
-                                                "#{option.index}"
+                                    {
+                                        let opt_msats = computed_tally
+                                            .as_ref()
+                                            .and_then(|t| t.options.iter().find(|o| o.index == option.index))
+                                            .map_or(0, |o| o.amount_msats);
+                                        let share = computed_tally
+                                            .as_ref()
+                                            .and_then(|t| poll.share_percent(t, option.index));
+                                        let pct_width = share.unwrap_or(0.0).clamp(0.0, 100.0);
+                                        let pct_text = match share {
+                                            Some(pct) => format!("{pct:.2}%"),
+                                            None => "0.00%".to_string(),
+                                        };
+                                        let reached = computed_tally
+                                            .as_ref()
+                                            .and_then(|t| poll.reached_threshold(t, option.index))
+                                            == Some(true);
+                                        let truncated = computed_tally
+                                            .as_ref()
+                                            .is_some_and(|t| t.truncated);
+                                        let sats_label = format_tally_sats(opt_msats, truncated);
+                                        rsx! {
+                                            div {
+                                                key: "{option.index}",
+                                                class: "relative overflow-hidden p-3 rounded-lg border border-border bg-card/50",
+                                                if computed_tally.is_some() && pct_width > 0.0 {
+                                                    div {
+                                                        class: "absolute inset-y-0 left-0 bg-amber-500/15 pointer-events-none",
+                                                        style: "width: {pct_width:.2}%;",
+                                                    }
+                                                }
+                                                div { class: "relative flex items-center justify-between gap-3",
+                                                    div { class: "flex items-center gap-2 min-w-0",
+                                                        span { class: "text-xs font-mono text-muted-foreground shrink-0",
+                                                            "#{option.index}"
+                                                        }
+                                                        span { class: "break-words", "{option.label}" }
+                                                        if reached {
+                                                            span { class: "px-1.5 py-0.5 rounded bg-green-500/15 text-green-600 dark:text-green-400 text-xs font-medium shrink-0",
+                                                                "reached"
+                                                            }
+                                                        }
+                                                    }
+                                                    if computed_tally.is_some() {
+                                                        div { class: "text-xs text-muted-foreground font-medium shrink-0 text-right",
+                                                            span { "{sats_label} ({pct_text})" }
+                                                        }
+                                                    }
+                                                }
                                             }
-                                            span { class: "break-words", "{option.label}" }
                                         }
                                     }
                                 }
@@ -161,10 +328,21 @@ pub fn ZapPollCard(
                     },
                 }
             }
-            div { class: "flex items-center gap-4 text-xs text-muted-foreground mt-2",
+            div { class: "flex flex-wrap items-center gap-4 text-xs text-muted-foreground mt-2",
                 span { "{replies} replies" }
                 span { "{reposts} reposts" }
-                span { "{format_sats_compact(zap_sats)} sats" }
+                if let Some(ref tally) = computed_tally {
+                    span { "{format_tally_sats(tally.total_msats, tally.truncated)}" }
+                    if tally.pending > 0 {
+                        span { "({tally.pending} pending)" }
+                    }
+                } else if tally_loading {
+                    span { "Counting votes" }
+                } else if tally_failed {
+                    span { "Tallies unavailable" }
+                } else {
+                    span { "0 sats" }
+                }
             }
         }
     }

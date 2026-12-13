@@ -2,12 +2,15 @@ use crate::components::{ClientInitializing, LoadMoreNotice, NewItemsNotice, Poll
 use crate::hooks::{use_new_feed_items, use_paginated_feed, LiveSubscriptionFilter, Paint};
 use crate::routes::polls::poll_feed::{self, FeedType, PollFeedParams, PollFeedSide, PollTab};
 use crate::services::aggregation::{
-    fetch_interaction_counts_batch, stream_interaction_counts, InteractionCounts,
-    InteractionStreamHandle,
+    fetch_interaction_counts_batch, fetch_interaction_counts_batch_without_zaps,
+    fetch_zap_poll_votes_batch, stream_interaction_counts,
+    stream_interaction_counts_without_zaps, InteractionCounts, InteractionStreamHandle,
+    ZapPollVoteReport,
 };
 use crate::stores::nostr_client;
+use crate::utils::nips::zap_poll::KIND_ZAP_POLL;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{Event, EventId, Filter, PublicKey};
+use nostr_sdk::prelude::{Event, EventId, Filter, Kind, PublicKey};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -67,14 +70,18 @@ pub fn Polls() -> Element {
     let mut interaction_counts = use_signal(HashMap::<String, InteractionCounts>::new);
     let mut interaction_stream_handles: Signal<Vec<InteractionStreamHandle>> = use_signal(Vec::new);
     let mut all_streamed_ids = use_signal(HashSet::<EventId>::new);
+    let mut zap_poll_tallies = use_signal(HashMap::<EventId, ZapPollVoteReport>::new);
+    let mut all_tallied_ids = use_signal(HashSet::<EventId>::new);
     let list_gen = feed.list_generation;
 
-    // Effect 1: tear down old interaction streams and clear counts when the list resets.
+    // Effect 1: tear down old interaction streams and clear counts/tallies when the list resets.
     use_effect(move || {
         let _ = list_gen.track();
         let old_handles = std::mem::take(&mut *interaction_stream_handles.write());
         interaction_counts.set(HashMap::new());
         all_streamed_ids.set(HashSet::new());
+        zap_poll_tallies.set(HashMap::new());
+        all_tallied_ids.set(HashSet::new());
         if !old_handles.is_empty() {
             spawn(async move {
                 for handle in old_handles {
@@ -84,7 +91,8 @@ pub fn Polls() -> Element {
         }
     });
 
-    // Effect 2: once a page settles, fetch counts and open streams for newly listed polls.
+    // Effect 2: once a page settles, fetch counts (excluding kind-9735 for zap
+    // polls) and batch-fetch verified tallies for newly listed zap polls.
     use_effect(move || {
         let loading = *feed.loading.read();
         let loading_more = *feed.loading_more.read();
@@ -92,45 +100,126 @@ pub fn Polls() -> Element {
         if loading || loading_more || items.is_empty() {
             return;
         }
-        let ids: Vec<EventId> = items
-            .iter()
-            .map(|e| e.id)
-            .filter(|id| !all_streamed_ids.peek().contains(id))
-            .collect();
-        drop(items);
-        if ids.is_empty() {
-            return;
+        let zap_poll_kind = Kind::Custom(KIND_ZAP_POLL);
+        let mut nip88_ids: Vec<EventId> = Vec::new();
+        let mut zap_poll_ids: Vec<EventId> = Vec::new();
+        let mut zap_polls_to_tally: Vec<Event> = Vec::new();
+
+        for event in items.iter() {
+            if !all_streamed_ids.peek().contains(&event.id) {
+                if event.kind == zap_poll_kind {
+                    zap_poll_ids.push(event.id);
+                } else {
+                    nip88_ids.push(event.id);
+                }
+            }
+            if event.kind == zap_poll_kind && !all_tallied_ids.peek().contains(&event.id) {
+                zap_polls_to_tally.push(event.clone());
+            }
         }
-        all_streamed_ids.with_mut(|set| set.extend(ids.iter().copied()));
+        drop(items);
+
         let gen = list_gen.current();
-        spawn(async move {
-            match fetch_interaction_counts_batch(ids.clone(), Duration::from_secs(5)).await {
-                Ok(counts) => {
-                    if list_gen.is_stale(gen) {
-                        return;
+
+        if !nip88_ids.is_empty() {
+            all_streamed_ids.with_mut(|set| set.extend(nip88_ids.iter().copied()));
+            spawn(async move {
+                match fetch_interaction_counts_batch(nip88_ids.clone(), Duration::from_secs(5))
+                    .await
+                {
+                    Ok(counts) => {
+                        if list_gen.is_stale(gen) {
+                            return;
+                        }
+                        interaction_counts.with_mut(|existing| existing.extend(counts));
                     }
-                    interaction_counts.with_mut(|existing| existing.extend(counts));
-                }
-                Err(e) => {
-                    log::warn!("Failed to fetch interaction counts for polls: {e}");
-                }
-            }
-            if list_gen.is_stale(gen) {
-                return;
-            }
-            match stream_interaction_counts(ids, interaction_counts, Some(600)).await {
-                Ok(handle) => {
-                    if list_gen.is_stale(gen) {
-                        handle.unsubscribe().await;
-                        return;
+                    Err(e) => {
+                        log::warn!("Failed to fetch interaction counts for polls: {e}");
                     }
-                    interaction_stream_handles.with_mut(|handles| handles.push(handle));
                 }
-                Err(e) => {
-                    log::error!("Failed to start interaction stream for polls: {}", e);
+                if list_gen.is_stale(gen) {
+                    return;
                 }
-            }
-        });
+                match stream_interaction_counts(nip88_ids, interaction_counts, Some(600)).await {
+                    Ok(handle) => {
+                        if list_gen.is_stale(gen) {
+                            handle.unsubscribe().await;
+                            return;
+                        }
+                        interaction_stream_handles.with_mut(|handles| handles.push(handle));
+                    }
+                    Err(e) => {
+                        log::error!("Failed to start interaction stream for polls: {}", e);
+                    }
+                }
+            });
+        }
+
+        if !zap_poll_ids.is_empty() {
+            all_streamed_ids.with_mut(|set| set.extend(zap_poll_ids.iter().copied()));
+            spawn(async move {
+                match fetch_interaction_counts_batch_without_zaps(
+                    zap_poll_ids.clone(),
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    Ok(counts) => {
+                        if list_gen.is_stale(gen) {
+                            return;
+                        }
+                        interaction_counts.with_mut(|existing| existing.extend(counts));
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Failed to fetch non-zap interaction counts for zap polls: {e}"
+                        );
+                    }
+                }
+                if list_gen.is_stale(gen) {
+                    return;
+                }
+                match stream_interaction_counts_without_zaps(
+                    zap_poll_ids,
+                    interaction_counts,
+                    Some(600),
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        if list_gen.is_stale(gen) {
+                            handle.unsubscribe().await;
+                            return;
+                        }
+                        interaction_stream_handles.with_mut(|handles| handles.push(handle));
+                    }
+                    Err(e) => {
+                        log::error!(
+                            "Failed to start non-zap interaction stream for zap polls: {}",
+                            e
+                        );
+                    }
+                }
+            });
+        }
+
+        if !zap_polls_to_tally.is_empty() {
+            all_tallied_ids.with_mut(|set| set.extend(zap_polls_to_tally.iter().map(|e| e.id)));
+            spawn(async move {
+                match fetch_zap_poll_votes_batch(&zap_polls_to_tally, Duration::from_secs(10)).await
+                {
+                    Ok(reports) => {
+                        if list_gen.is_stale(gen) {
+                            return;
+                        }
+                        zap_poll_tallies.with_mut(|existing| existing.extend(reports));
+                    }
+                    Err(e) => {
+                        log::warn!("Failed to fetch zap poll tallies: {e}");
+                    }
+                }
+            });
+        }
     });
 
     // The interaction streams outlive a reload — Effect 1 retires the previous
@@ -338,17 +427,17 @@ pub fn Polls() -> Element {
                 } else {
                     div { class: "divide-y divide-border",
                         for event in feed.items.read().iter() {
-                            if event.kind
-                                == nostr_sdk::prelude::Kind::Custom(
-                                    crate::utils::nips::zap_poll::KIND_ZAP_POLL,
-                                )
-                            {
+                            if event.kind == Kind::Custom(KIND_ZAP_POLL) {
                                 ZapPollCard {
                                     key: "{event.id}",
                                     event: event.clone(),
                                     precomputed_counts: interaction_counts
                                         .read()
                                         .get(&event.id.to_hex())
+                                        .cloned(),
+                                    precomputed_tally: zap_poll_tallies
+                                        .read()
+                                        .get(&event.id)
                                         .cloned(),
                                 }
                             } else {

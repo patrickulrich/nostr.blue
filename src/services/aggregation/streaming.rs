@@ -246,12 +246,32 @@ pub async fn stream_interaction_counts(
     interaction_counts: Signal<HashMap<String, InteractionCounts>>,
     post_eose_timeout_secs: Option<u64>,
 ) -> Result<InteractionStreamHandle, String> {
-    stream_interaction_counts_since(
+    stream_interaction_counts_since_inner(
         event_ids,
         interaction_counts,
         post_eose_timeout_secs,
         None,
         None,
+        true,
+    )
+    .await
+}
+
+/// Stream replies, reactions, reposts, and edits for `event_ids` while
+/// excluding kind-9735 zap receipts (used for zap polls whose tallies are
+/// fetched separately via [`fetch_zap_poll_votes_batch`]).
+pub async fn stream_interaction_counts_without_zaps(
+    event_ids: Vec<EventId>,
+    interaction_counts: Signal<HashMap<String, InteractionCounts>>,
+    post_eose_timeout_secs: Option<u64>,
+) -> Result<InteractionStreamHandle, String> {
+    stream_interaction_counts_since_inner(
+        event_ids,
+        interaction_counts,
+        post_eose_timeout_secs,
+        None,
+        None,
+        false,
     )
     .await
 }
@@ -273,10 +293,29 @@ pub async fn stream_interaction_counts(
 /// partition's ledger.
 pub async fn stream_interaction_counts_since(
     event_ids: Vec<EventId>,
+    interaction_counts: Signal<HashMap<String, InteractionCounts>>,
+    post_eose_timeout_secs: Option<u64>,
+    since_override: Option<Timestamp>,
+    delta_ledger: Option<StreamDeltaRecorder>,
+) -> Result<InteractionStreamHandle, String> {
+    stream_interaction_counts_since_inner(
+        event_ids,
+        interaction_counts,
+        post_eose_timeout_secs,
+        since_override,
+        delta_ledger,
+        true,
+    )
+    .await
+}
+
+async fn stream_interaction_counts_since_inner(
+    event_ids: Vec<EventId>,
     mut interaction_counts: Signal<HashMap<String, InteractionCounts>>,
     post_eose_timeout_secs: Option<u64>,
     since_override: Option<Timestamp>,
     delta_ledger: Option<StreamDeltaRecorder>,
+    include_zaps: bool,
 ) -> Result<InteractionStreamHandle, String> {
     use nostr_sdk::relay::{RelayStatus as PoolRelayStatus, ReqExitPolicy, SubscribeAutoCloseOptions};
     if event_ids.is_empty() {
@@ -286,16 +325,19 @@ pub async fn stream_interaction_counts_since(
     let tracked_ids: HashSet<String> = event_ids.iter().map(|id| id.to_hex()).collect();
     let since = since_override.unwrap_or_else(Timestamp::now);
     let anchor_hexes: Vec<String> = event_ids.iter().map(|id| id.to_hex()).collect();
+    let mut kinds = vec![
+        Kind::TextNote,
+        Kind::Comment,
+        Kind::Reaction,
+        Kind::Repost,
+        Kind::GenericRepost,
+        Kind::Custom(1010),
+    ];
+    if include_zaps {
+        kinds.push(Kind::ZapReceipt);
+    }
     let interaction_filter = Filter::new()
-        .kinds(vec![
-            Kind::TextNote,
-            Kind::Comment,
-            Kind::Reaction,
-            Kind::Repost,
-            Kind::GenericRepost,
-            Kind::ZapReceipt,
-            Kind::Custom(1010),
-        ])
+        .kinds(kinds)
         .events(event_ids)
         .since(since);
     // NIP-18 quote arm: `q`-tag quotes are reshares the

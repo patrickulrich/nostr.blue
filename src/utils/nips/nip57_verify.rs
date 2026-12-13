@@ -289,6 +289,24 @@ pub(crate) mod fixtures {
             .finalize(zapper)
             .unwrap()
     }
+
+    /// A zap request carrying `["poll_option", "<option>"]` for a zap poll.
+    pub(crate) fn zap_request_for_option(
+        zapper: &Keys,
+        recipient: &PublicKey,
+        note: EventId,
+        option: u32,
+        msats: u64,
+    ) -> Event {
+        let relay = RelayUrl::parse("wss://relay.example").unwrap();
+        ZapRequestData::new(*recipient, [relay])
+            .amount(msats)
+            .event_id(note)
+            .into_event_builder()
+            .tag(Tag::custom("poll_option", [option.to_string()]))
+            .finalize(zapper)
+            .unwrap()
+    }
 }
 
 #[cfg(test)]
