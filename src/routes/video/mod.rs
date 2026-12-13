@@ -1,6 +1,7 @@
 pub mod home;
 pub mod live_discovery;
 pub mod live_stream_new;
+pub mod video_feed;
 pub mod videos_live;
 pub mod videos_live_tag;
 pub mod videos_verts;

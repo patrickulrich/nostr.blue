@@ -1,32 +1,19 @@
 use crate::utils::video_kinds::video_event_meta;
-use crate::components::{ClientInitializing, MiniLiveStreamCard};
+use crate::components::{ClientInitializing, LoadMoreNotice, MiniLiveStreamCard};
+use crate::hooks::{use_paginated_feed_with_mode, PagingMode, Paint};
 use crate::routes::video::live_discovery::{
     load_following_live_streams, load_global_live_streams, LiveStreamStatusFilter,
 };
-use crate::stores::feed_cache::FeedCacheKey;
-use crate::stores::{auth_store, feed_cache, nostr_client};
+use crate::routes::video::video_feed::{self, FeedType, VideoFeedParams, VideoFeedSide};
+use crate::stores::{auth_store, nostr_client};
 use crate::utils::format::{format_relative_time_or, truncate_pubkey};
 use crate::utils::video_kinds::{
     dedupe_videos_by_url, horizontal_kinds, is_horizontal_video, vertical_kinds,
 };
-use crate::utils::FeedItem;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{Event, Filter, PublicKey, Timestamp};
+use nostr_sdk::prelude::{Event, Filter, PublicKey};
 use std::time::Duration;
-use crate::hooks::use_stale_guard::use_stale_guard;
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum FeedType {
-    Following,
-    Global,
-}
-impl FeedType {
-    fn label(&self) -> &'static str {
-        match self {
-            FeedType::Following => "Following",
-            FeedType::Global => "Global",
-        }
-    }
-}
+
 #[component]
 pub fn Videos() -> Element {
     let mut featured_landscape = use_signal(Vec::<Event>::new);
@@ -35,16 +22,14 @@ pub fn Videos() -> Element {
     let mut loading_recent_verts = use_signal(|| false);
     let mut recent_live_streams = use_signal(Vec::<Event>::new);
     let mut loading_recent_live_streams = use_signal(|| false);
-    let mut feed_events = use_signal(Vec::<Event>::new);
-    let mut loading_feed = use_signal(|| false);
-    let mut feed_type = use_signal(|| FeedType::Following);
+    let mut requested_feed = use_signal(|| FeedType::Following);
+    let mut effective_feed = use_signal(|| FeedType::Following);
+    let followed: Signal<Option<Vec<PublicKey>>> = use_signal(|| None);
+    let side = VideoFeedSide {
+        effective_feed,
+        followed,
+    };
     let mut show_dropdown = use_signal(|| false);
-    let mut refresh_trigger = use_signal(|| 0);
-    let mut has_more = use_signal(|| true);
-    let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut error = use_signal(|| None::<String>);
-    let request_id = use_stale_guard();
-    let mut last_loaded_trigger = use_signal(|| (0u32, FeedType::Following));
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
@@ -112,225 +97,20 @@ pub fn Videos() -> Element {
             }
         });
     });
-    use_effect(move || {
-        let refresh = *refresh_trigger.read();
-        let current_feed_type = *feed_type.read();
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        let has_signer = *nostr_client::HAS_SIGNER.read();
-        let auth_state = auth_store::AUTH_STATE.read();
-        let is_authenticated = auth_state.is_authenticated;
-        let login_method = auth_state.login_method.clone();
-        drop(auth_state); // Release lock before async operations
 
-        // Wait for client initialization
-        if !client_initialized {
-            return;
-        }
-        // For authenticated users with signing capability, wait for signer restoration
-        // This prevents race condition where CLIENT_INITIALIZED is true but
-        // restore_session_async() hasn't attached the signer yet
-        // ReadOnly (npub) users don't need a signer and should bypass this guard
-        let requires_signer = matches!(
-            login_method,
-            Some(auth_store::LoginMethod::BrowserExtension)
-                | Some(auth_store::LoginMethod::PrivateKey)
-                | Some(auth_store::LoginMethod::RemoteSigner)
-        ) || {
-            #[cfg(feature = "mobile_platform")]
-            {
-                matches!(login_method, Some(auth_store::LoginMethod::AndroidSigner))
-            }
-            #[cfg(not(feature = "mobile_platform"))]
-            {
-                false
-            }
-        };
-        if is_authenticated && requires_signer && !has_signer {
-            log::debug!("Waiting for signer restoration before loading video feed...");
-            return;
-        }
-        let (last_refresh, last_feed) = *last_loaded_trigger.peek();
-        let has_data = !feed_events.peek().is_empty();
-        let feed_type_changed = current_feed_type != last_feed;
-        let refresh_changed = refresh != last_refresh;
-        if has_data && !feed_type_changed && !refresh_changed {
-            log::debug!(
-                "Skipping videos feed re-load: data already present, no intentional change"
-            );
-            return;
-        }
-        last_loaded_trigger.set((refresh, current_feed_type));
-        let current_id = request_id.bump();
-        loading_feed.set(true);
-        if feed_type_changed {
-            feed_events.set(Vec::new());
-        }
-        error.set(None);
-        oldest_timestamp.set(None);
-        has_more.set(true);
-        spawn(async move {
-            if request_id.current() != current_id {
-                log::debug!("Discarding stale videos feed request {}", current_id);
-                return;
-            }
-            let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
-            let cache_key = match current_feed_type {
-                FeedType::Following => FeedCacheKey::Videos { pubkey: pubkey_str },
-                FeedType::Global => FeedCacheKey::VideosGlobal,
-            };
-            let cached_items = feed_cache::load_cached_feed(&cache_key, 100)
-                .await
-                .unwrap_or_default();
-            if request_id.current() != current_id {
-                log::debug!(
-                    "Discarding stale videos feed request {} after cache load",
-                    current_id
-                );
-                return;
-            }
-            if !cached_items.is_empty() {
-                log::info!("Loaded {} videos from cache", cached_items.len());
-                let cached_events: Vec<Event> = cached_items
-                    .iter()
-                    .map(|i| i.event().clone())
-                    .filter(|event| is_horizontal_video(event.kind.as_u16()))
-                    .collect();
-                if let Some(oldest) = cached_events.iter().map(|e| e.created_at).min() {
-                    oldest_timestamp.set(Some(oldest.as_secs().saturating_sub(1)));
-                }
-                feed_events.set(cached_events);
-            }
-            let result = match current_feed_type {
-                FeedType::Following => {
-                    load_following_horizontal_videos(None, |batch| {
-                        if request_id.current() != current_id {
-                            return;
-                        }
-                        let mut current = feed_events.cloned();
-                        current.extend(batch);
-                        current.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-                        let deduped = dedupe_videos_by_url(current);
-                        feed_events.set(deduped);
-                        loading_feed.set(false);
-                    })
-                    .await
-                }
-                FeedType::Global => load_global_horizontal_videos(None, |batch| {
-                    if request_id.current() != current_id {
-                        return;
-                    }
-                    let mut current = feed_events.cloned();
-                    current.extend(batch);
-                    current.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-                    let deduped = dedupe_videos_by_url(current);
-                    feed_events.set(deduped);
-                    loading_feed.set(false);
-                })
-                .await
-                .map(|(e, h)| (e, h, false)),
-            };
-            if request_id.current() != current_id {
-                log::debug!(
-                    "Discarding stale videos feed request {} after network load",
-                    current_id
-                );
-                return;
-            }
-            match result {
-                Ok((video_events, page_has_more, did_fallback)) => {
-                    let effective_cache_key = if did_fallback {
-                        log::info!("No contacts, switched to Global videos feed");
-                        feed_type.set(FeedType::Global);
-                        FeedCacheKey::VideosGlobal
-                    } else {
-                        cache_key.clone()
-                    };
-                    if let Some(last_event) = video_events.last() {
-                        oldest_timestamp.set(Some(last_event.created_at.as_secs()));
-                    }
-                    let feed_items: Vec<FeedItem> = video_events
-                        .iter()
-                        .map(|e| FeedItem::OriginalPost(e.clone()))
-                        .collect();
-                    let cache_key_for_store = effective_cache_key;
-                    spawn(async move {
-                        let _ =
-                            feed_cache::store_feed_items(&cache_key_for_store, &feed_items).await;
-                        let _ = feed_cache::run_eviction_if_needed().await;
-                    });
-                    has_more.set(page_has_more);
-                    feed_events.set(video_events);
-                    loading_feed.set(false);
-                }
-                Err(e) => {
-                    if cached_items.is_empty() {
-                        error.set(Some(e));
-                    } else {
-                        log::warn!("Network error but showing cached videos: {}", e);
-                    }
-                    loading_feed.set(false);
-                }
-            }
-        });
-    });
-    let mut load_more = move || {
-        if *loading_feed.read() || !*has_more.read() {
-            return;
-        }
-        let until = match *oldest_timestamp.read() {
-            Some(ts) => Some(ts),
-            None => return,
-        };
-        let current_feed_type = *feed_type.read();
-        loading_feed.set(true);
-        spawn(async move {
-            let result = match current_feed_type {
-                FeedType::Following => load_following_horizontal_videos(until, |_| {})
-                    .await
-                    .map(|(e, h, _)| (e, h)),
-                FeedType::Global => load_global_horizontal_videos(until, |_| {}).await,
-            };
-            match result {
-                Ok((new_events, page_has_more)) => {
-                    // Capture oldest timestamp from new page BEFORE merge (for cursor advancement)
-                    // This ensures the cursor advances past duplicates even if they get deduped
-                    let oldest_new_ts = new_events
-                        .iter()
-                        .min_by_key(|e| e.created_at)
-                        .map(|e| e.created_at.as_secs());
-
-                    // Merge existing feed with new events, then dedupe
-                    // This allows addressable kinds to replace non-addressable across pages
-                    let current = feed_events.cloned();
-                    let merged: Vec<_> = current.clone().into_iter().chain(new_events).collect();
-                    let deduped = dedupe_videos_by_url(merged);
-
-                    // Always advance cursor based on fetched page (not deduped list)
-                    // This prevents getting stuck when a page contains only duplicates
-                    if let Some(ts) = oldest_new_ts {
-                        oldest_timestamp.set(Some(ts));
-                    }
-
-                    // Always trust API for pagination state
-                    has_more.set(page_has_more);
-
-                    // Only update UI when content actually changed
-                    if deduped != current {
-                        feed_events.set(deduped);
-                    } else {
-                        log::info!(
-                            "Page contained only duplicates, cursor advanced to continue discovery"
-                        );
-                    }
-                    loading_feed.set(false);
-                }
-                Err(e) => {
-                    log::error!("Failed to load more videos: {}", e);
-                    loading_feed.set(false);
-                }
-            }
-        });
+    let params = VideoFeedParams {
+        feed_type: *requested_feed.read(),
     };
+    let feed = use_paginated_feed_with_mode(
+        params,
+        || true,
+        move |params: VideoFeedParams, until: Option<u64>, paint: Paint<Event>| async move {
+            video_feed::page(params, until, paint, side).await
+        },
+        video_feed::feed_key,
+        PagingMode::Manual,
+    );
+
     rsx! {
         div { class: "min-h-screen bg-background",
             div { class: "sticky top-0 z-20 bg-background/95 backdrop-blur-sm border-b border-border",
@@ -344,16 +124,17 @@ pub fn Videos() -> Element {
                         disabled: *loading_featured.read()
                             || *loading_recent_verts.read()
                             || *loading_recent_live_streams.read()
-                            || *loading_feed.read(),
+                            || *feed.loading.read()
+                            || *feed.loading_more.read(),
                         onclick: move |_| {
-                            let current = *refresh_trigger.read();
-                            refresh_trigger.set(current + 1);
+                            feed.refresh.call(());
                         },
                         title: "Refresh",
                         if *loading_featured.read()
                             || *loading_recent_verts.read()
                             || *loading_recent_live_streams.read()
-                            || *loading_feed.read()
+                            || *feed.loading.read()
+                            || *feed.loading_more.read()
                         {
                             span { class: "inline-block w-5 h-5 border-2 border-foreground border-t-transparent rounded-full animate-spin" }
                         } else {
@@ -374,7 +155,7 @@ pub fn Videos() -> Element {
                                     LandscapeVideoCard {
                                         key: "{event.id}",
                                         event: event.clone(),
-                                        feed_type: *feed_type.read(),
+                                        feed_type: *effective_feed.read(),
                                     }
                                 }
                             }
@@ -428,7 +209,7 @@ pub fn Videos() -> Element {
                                         let current = *show_dropdown.read();
                                         show_dropdown.set(!current);
                                     },
-                                    span { "{feed_type.read().label()}" }
+                                    span { "{effective_feed.read().label()}" }
                                     if *show_dropdown.read() {
                                         crate::components::icons::ChevronUpIcon { class: "w-4 h-4" }
                                     } else {
@@ -440,7 +221,8 @@ pub fn Videos() -> Element {
                                         button {
                                             class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
                                             onclick: move |_| {
-                                                feed_type.set(FeedType::Following);
+                                                requested_feed.set(FeedType::Following);
+                                                effective_feed.set(FeedType::Following);
                                                 show_dropdown.set(false);
                                             },
                                             div {
@@ -449,7 +231,7 @@ pub fn Videos() -> Element {
                                                     "Videos from people you follow"
                                                 }
                                             }
-                                            if *feed_type.read() == FeedType::Following {
+                                            if *effective_feed.read() == FeedType::Following {
                                                 crate::components::icons::CheckIcon { class: "w-5 h-5" }
                                             }
                                         }
@@ -457,7 +239,8 @@ pub fn Videos() -> Element {
                                         button {
                                             class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
                                             onclick: move |_| {
-                                                feed_type.set(FeedType::Global);
+                                                requested_feed.set(FeedType::Global);
+                                                effective_feed.set(FeedType::Global);
                                                 show_dropdown.set(false);
                                             },
                                             div {
@@ -466,7 +249,7 @@ pub fn Videos() -> Element {
                                                     "Videos from everyone"
                                                 }
                                             }
-                                            if *feed_type.read() == FeedType::Global {
+                                            if *effective_feed.read() == FeedType::Global {
                                                 crate::components::icons::CheckIcon { class: "w-5 h-5" }
                                             }
                                         }
@@ -474,11 +257,11 @@ pub fn Videos() -> Element {
                                 }
                             }
                         }
-                        if let Some(err) = error.read().as_ref() {
+                        if let Some(err) = feed.error.read().as_ref() {
                             div { class: "text-center py-12",
                                 div { class: "text-destructive mb-2", "Error: {err}" }
                             }
-                        } else if feed_events.read().is_empty() && !*loading_feed.read() {
+                        } else if feed.items.read().is_empty() && !*feed.loading.read() {
                             div { class: "text-center py-12",
                                 div { class: "mb-4 flex justify-center",
                                     crate::components::icons::VideoIcon { class: "w-24 h-24 text-muted-foreground" }
@@ -488,23 +271,28 @@ pub fn Videos() -> Element {
                             }
                         } else {
                             div { class: "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4",
-                                for event in feed_events.read().iter() {
+                                for event in feed.items.read().iter() {
                                     if is_horizontal_video(event.kind.as_u16()) {
                                         LandscapeVideoCard {
                                             key: "{event.id}",
                                             event: event.clone(),
-                                            feed_type: *feed_type.read(),
+                                            feed_type: *effective_feed.read(),
                                         }
                                     }
                                 }
                             }
-                            if *has_more.read() {
+                            if feed.load_more_error.read().is_some() {
+                                LoadMoreNotice {
+                                    on_retry: move |_| feed.retry_load_more.call(()),
+                                }
+                            }
+                            if *feed.has_more.read() {
                                 div { class: "flex justify-center mt-8",
                                     button {
                                         class: "px-6 py-3 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50",
-                                        disabled: *loading_feed.read(),
-                                        onclick: move |_| load_more(),
-                                        if *loading_feed.read() {
+                                        disabled: *feed.loading_more.read(),
+                                        onclick: move |_| feed.load_more.call(()),
+                                        if *feed.loading_more.read() {
                                             span { class: "inline-block w-5 h-5 border-2 border-primary-foreground border-t-transparent rounded-full animate-spin mr-2" }
                                             "Loading..."
                                         } else {
@@ -815,123 +603,4 @@ async fn load_recent_live_streams() -> Result<Vec<Event>, String> {
 
     let (global_live, _, _) = load_global_live_streams(None, LiveStreamStatusFilter::Live).await?;
     Ok(global_live.into_iter().take(4).collect())
-}
-
-/// Load following horizontal videos from followed users.
-/// Returns (events, has_more, did_fallback).
-async fn load_following_horizontal_videos<F>(
-    until: Option<u64>,
-    mut on_batch: F,
-) -> Result<(Vec<Event>, bool, bool), String>
-where
-    F: FnMut(Vec<Event>),
-{
-    let Some(pubkey_str) = auth_store::get_pubkey() else {
-        let (events, has_more) = load_global_horizontal_videos(until, |_| {}).await?;
-        return Ok((events, has_more, true));
-    };
-    log::info!(
-        "Loading following horizontal videos feed for {} (until: {:?})",
-        pubkey_str,
-        until
-    );
-    let contacts = match nostr_client::fetch_contacts(pubkey_str.clone()).await {
-        Ok(contacts) => contacts,
-        Err(e) => {
-            log::warn!(
-                "Failed to fetch contacts: {}, falling back to global feed",
-                e
-            );
-            let (events, has_more) = load_global_horizontal_videos(until, |_| {}).await?;
-            return Ok((events, has_more, true));
-        }
-    };
-    if contacts.is_empty() {
-        log::info!("User doesn't follow anyone, showing global horizontal videos");
-        let (events, has_more) = load_global_horizontal_videos(until, |_| {}).await?;
-        return Ok((events, has_more, true));
-    }
-    log::info!("User follows {} accounts", contacts.len());
-    let mut authors = Vec::new();
-    for contact in contacts.iter() {
-        if let Ok(pk) = PublicKey::parse(contact) {
-            authors.push(pk);
-        }
-    }
-    if authors.is_empty() {
-        log::warn!("No valid contact pubkeys, falling back to global feed");
-        let (events, has_more) = load_global_horizontal_videos(until, |_| {}).await?;
-        return Ok((events, has_more, true));
-    }
-    let mut filter = Filter::new()
-        .kinds(horizontal_kinds())
-        .authors(authors)
-        .limit(50);
-    if let Some(until_ts) = until {
-        filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
-    }
-    let mut events = Vec::new();
-    let count = nostr_client::stream_video_events_from_connected_relays_batched(
-        filter,
-        Duration::from_secs(10),
-        10,
-        |batch| {
-            events.extend(batch.clone());
-            on_batch(batch);
-        },
-    )
-    .await
-    .map_err(|e| format!("Failed to stream following horizontal videos: {}", e))?;
-    if events.is_empty() {
-        log::info!("No horizontal videos from followed users");
-        return Ok((Vec::new(), false, false));
-    }
-    events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    let deduped = dedupe_videos_by_url(events);
-    log::info!(
-        "Loaded {} horizontal video events from following (after dedup)",
-        deduped.len()
-    );
-    let has_more = count >= 50;
-    Ok((deduped, has_more, false))
-}
-
-async fn load_global_horizontal_videos<F>(
-    until: Option<u64>,
-    mut on_batch: F,
-) -> Result<(Vec<Event>, bool), String>
-where
-    F: FnMut(Vec<Event>),
-{
-    log::info!(
-        "Loading global horizontal videos feed (until: {:?})...",
-        until
-    );
-    let mut filter = Filter::new().kinds(horizontal_kinds()).limit(50);
-    if let Some(until_ts) = until {
-        filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
-    }
-    let mut events = Vec::new();
-    let count = nostr_client::stream_video_events_from_connected_relays_batched(
-        filter,
-        Duration::from_secs(10),
-        10,
-        |batch| {
-            events.extend(batch.clone());
-            on_batch(batch);
-        },
-    )
-    .await
-    .map_err(|e| format!("Failed to stream global horizontal videos: {}", e))?;
-    if events.is_empty() {
-        return Err("Failed to load any content".to_string());
-    }
-    events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    let deduped = dedupe_videos_by_url(events);
-    log::info!(
-        "Loaded {} global horizontal video events (after dedup)",
-        deduped.len()
-    );
-    let has_more = count >= 50;
-    Ok((deduped, has_more))
 }
