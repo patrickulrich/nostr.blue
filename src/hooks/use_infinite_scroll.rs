@@ -34,7 +34,7 @@ pub fn use_infinite_scroll_with_generation<F>(
     callback: F,
     has_more: Signal<bool>,
     loading: Signal<bool>,
-    #[cfg_attr(not(feature = "web"), allow(unused_variables))] list_generation: StaleGuard,
+    #[allow(unused_variables)] list_generation: StaleGuard,
 ) -> String
 where
     F: FnMut() + 'static,
@@ -48,8 +48,6 @@ where
     let id_for_effect = sentinel_id.clone();
     #[allow(unused_variables)]
     let id_for_settle = sentinel_id.clone();
-    #[allow(unused_variables)]
-    let list_generation = list_generation;
     use_effect(move || {
         let trigger_value = *trigger.read();
         log::debug!(
