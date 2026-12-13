@@ -1,5 +1,4 @@
 use crate::hooks::UserList;
-use crate::stores::auth_store;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum FeedType {
@@ -64,10 +63,4 @@ pub enum Nip55State {
     Idle,
     Checking,
     Error(String),
-}
-
-/// Whether a feed must wait for a signer under `login_method`: there is one
-/// to wait for only when the method has a signer at all.
-pub fn login_method_requires_signer(login_method: Option<&auth_store::LoginMethod>) -> bool {
-    login_method.is_some_and(auth_store::LoginMethod::requires_signer)
 }

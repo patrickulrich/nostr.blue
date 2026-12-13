@@ -39,7 +39,7 @@ use nostr_sdk::prelude::{EventId, Filter, Kind, PublicKey, Timestamp};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use types::{login_method_requires_signer, FeedType};
+use types::FeedType;
 use crate::hooks::use_stale_guard::StaleGuard;
 
 /// Clamp for live-subscription `since` values (global + follows paths): a
@@ -1672,7 +1672,9 @@ pub fn Home(list: String) -> Element {
         if has_signer && !user_relays_applied {
             return;
         }
-        let requires_signer = login_method_requires_signer(login_method.as_ref());
+        let requires_signer = login_method
+            .as_ref()
+            .is_some_and(auth_store::LoginMethod::requires_signer);
         let signer_available = !requires_signer || has_signer;
         let cache_only = is_authenticated && requires_signer && !has_signer;
         let (
@@ -1928,7 +1930,9 @@ pub fn Home(list: String) -> Element {
         if !client_initialized {
             return;
         }
-        let requires_signer = login_method_requires_signer(login_method.as_ref());
+        let requires_signer = login_method
+            .as_ref()
+            .is_some_and(auth_store::LoginMethod::requires_signer);
         if is_authenticated && requires_signer && !has_signer {
             log::debug!("Waiting for signer restoration before starting realtime...");
             return;

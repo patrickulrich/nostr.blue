@@ -2,7 +2,6 @@ use crate::utils::video_kinds::{video_event_meta, VideoEventMeta};
 use crate::components::{icons::MessageCircleIcon, ClientInitializing, ReplyComposer, ThreadedComment};
 use crate::error::NostrBlueError;
 use crate::hooks::{use_mute_block_cache, use_relay_subscription};
-use crate::routes::home::types::login_method_requires_signer;
 use crate::stores::feed_cache::{self, FeedCacheKey};
 use crate::stores::signer::SIGNER_INFO;
 use crate::stores::{auth_store, nostr_client};
@@ -457,7 +456,9 @@ pub(crate) fn VertsPlayer(
                 return;
             }
 
-            let requires_signer = login_method_requires_signer(login_method.as_ref());
+            let requires_signer = login_method
+                .as_ref()
+                .is_some_and(auth_store::LoginMethod::requires_signer);
             let cache_only = requires_signer && !has_signer;
 
             let initial_evt = initial_event.clone();

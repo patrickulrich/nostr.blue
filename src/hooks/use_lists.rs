@@ -96,24 +96,10 @@ pub fn use_user_lists() -> (
         }
         // Wait for signer before fetching lists (needed for private list decryption)
         // ReadOnly (npub) users don't need a signer - they can still see public list info
-        let requires_signer = matches!(
-            auth.login_method,
-            Some(auth_store::LoginMethod::BrowserExtension)
-                | Some(auth_store::LoginMethod::PrivateKey)
-                | Some(auth_store::LoginMethod::RemoteSigner)
-        ) || {
-            #[cfg(feature = "mobile_platform")]
-            {
-                matches!(
-                    auth.login_method,
-                    Some(auth_store::LoginMethod::AndroidSigner)
-                )
-            }
-            #[cfg(not(feature = "mobile_platform"))]
-            {
-                false
-            }
-        };
+        let requires_signer = auth
+            .login_method
+            .as_ref()
+            .is_some_and(auth_store::LoginMethod::requires_signer);
         if requires_signer && !has_signer {
             log::debug!("Waiting for signer before fetching lists...");
             return;
