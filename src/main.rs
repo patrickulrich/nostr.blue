@@ -23,6 +23,7 @@ fn main() {
     {
         install_web_panic_hook();
         crate::platform::logging::init();
+        crate::stores::relay::e2e_override::init_from_location();
     }
     #[cfg(feature = "native")]
     {

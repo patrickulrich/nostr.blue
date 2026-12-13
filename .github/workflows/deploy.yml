@@ -82,6 +82,13 @@ jobs:
       - name: Install Dioxus CLI
         run: cargo install dioxus-cli --version "$DX_VERSION" --locked --force
 
+      - name: Verify e2e feature is never enabled in production
+        run: |
+          if grep -qE 'default\s*=.*"e2e"' Cargo.toml; then
+            echo "ERROR: e2e feature must never be in default features" >&2
+            exit 1
+          fi
+
       - name: Build with Dioxus
         # --debug-symbols=false: dx 0.7.11 defaults it to true, which makes
         # wasm-opt run with --debuginfo; binaryen then aborts parsing

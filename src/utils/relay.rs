@@ -17,6 +17,9 @@ pub fn default_relay_urls() -> Vec<RelayUrl> {
 /// canonical ones in [`crate::utils::validation::is_public_host`] (the union
 /// of the two blocklists that used to live here and there).
 pub fn is_public_relay_url(url: &str) -> bool {
+    if crate::stores::relay::e2e_override::is_active_e2e_relay_url(url) {
+        return true;
+    }
     Url::parse(url).is_ok_and(|parsed| crate::utils::validation::is_public_host(&parsed))
 }
 

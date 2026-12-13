@@ -269,6 +269,9 @@ async fn refresh_10002_from_network(pubkey: &str) -> Option<Vec<String>> {
 /// coverage record funnels keeps doomed URLs out of sync targets, ephemeral
 /// fetches and coverage ranking.
 pub fn is_connectable_relay_url(url: &str) -> bool {
+    if crate::stores::relay::e2e_override::is_active_e2e_relay_url(url) {
+        return true;
+    }
     match nostr::types::url::RelayUrl::parse(url) {
         Ok(parsed) => !parsed.is_onion() && parsed.scheme().is_secure(),
         Err(_) => false,

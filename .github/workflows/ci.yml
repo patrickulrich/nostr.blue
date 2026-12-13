@@ -449,3 +449,63 @@ jobs:
         with:
           name: nostrblue-debug-apk
           path: nostrblue-debug.apk
+
+  web-e2e:
+    name: Web E2E (Local Relay)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-e2e-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-e2e-cargo-
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Install Dioxus CLI
+        run: cargo install dioxus-cli --version 0.7.11 --locked --force
+
+      - name: Install desktop libs for e2e_relay example
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config cmake libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libayatana-appindicator3-dev libxdo-dev libasound2-dev libopus-dev libudev-dev libatk1.0-dev libcairo2-dev libpango1.0-dev libgdk-pixbuf-2.0-dev
+
+      - name: Build local E2E relay and web+e2e bundle
+        run: |
+          npm run e2e:relay
+          npm run e2e:build
+
+      - name: Run Playwright E2E suite
+        run: npm run e2e
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-e2e-report
+          path: |
+            playwright-report/
+            test-results/

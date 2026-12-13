@@ -19,8 +19,17 @@ authors = ["Patrick Ulrich"]
 description = "A decentralized social network client built on the Nostr protocol using Rust and Dioxus"
 license = "MIT"
 
+[[example]]
+name = "e2e_relay"
+path = "examples/e2e_relay.rs"
+required-features = ["native"]
+
 [features]
 default = ["web"]
+# Opt-in E2E test harness override: allows pointing the web client at a local
+# ws://127.0.0.1:<port> MockRelay via `?e2e_relay=...`. MUST NEVER be enabled
+# in default, desktop, mobile, playstore, or production deploy builds.
+e2e = []
 cashu = ["dep:cdk", "dep:cdk-common", "nostr/nip60", "nostrblue-protocol/cashu"]
 cashu_native = ["cashu", "dep:cdk-redb"]
 mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform"]

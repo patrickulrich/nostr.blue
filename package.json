@@ -11,10 +11,14 @@
     "git-worker:build": "esbuild src/js/git-worker.js --bundle --outfile=public/git-worker.js --format=esm --platform=browser --target=es2020 --minify",
     "git-worker:watch": "esbuild src/js/git-worker.js --bundle --outfile=public/git-worker.js --format=esm --platform=browser --target=es2020 --watch",
     "moq:build": "esbuild node_modules/@moq/net/index.js --bundle --outfile=public/vendor/moq-net.esm.js --format=esm --platform=browser --target=es2020 --minify",
-    "build:all": "npm run build:assets"
+    "build:all": "npm run build:assets",
+    "e2e:relay": "cargo build --example e2e_relay --no-default-features --features desktop",
+    "e2e:build": "npm run build:assets && dx build --platform web --features e2e",
+    "e2e": "playwright test"
   },
   "devDependencies": {
     "@moq/net": "0.1.2",
+    "@playwright/test": "^1.66.0",
     "@tailwindcss/cli": "^4.1.18",
     "@tailwindcss/typography": "^0.5.19",
     "esbuild": "^0.27.2",

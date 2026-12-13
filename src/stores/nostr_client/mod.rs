@@ -814,6 +814,7 @@ fn base_client_builder(
                 // `without_tls: false`.
                 .allowed(GossipAllowedRelays {
                     onion: false,
+                    without_tls: crate::stores::relay::e2e_override::active_e2e_relay().is_some(),
                     ..Default::default()
                 }),
         )
@@ -848,6 +849,31 @@ fn base_client_builder(
 /// client.
 async fn bootstrap_relay_pool(client: &Client) {
     let relay_opts = relay_options_default();
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        log::info!("E2E mode active: routing all bootstrap + discovery traffic to {e2e_url}");
+        let status = match client
+            .add_relay(&e2e_url)
+            .opts(relay_opts)
+            .capabilities(
+                nostr_sdk::relay::RelayCapabilities::READ
+                    | nostr_sdk::relay::RelayCapabilities::WRITE
+                    | nostr_sdk::relay::RelayCapabilities::DISCOVERY,
+            )
+            .await
+        {
+            Ok(_) => RelayStatus::Connecting,
+            Err(e) => {
+                log::error!("Failed to add E2E relay {e2e_url}: {e}");
+                RelayStatus::Disconnected
+            }
+        };
+        RELAY_POOL
+            .read()
+            .data()
+            .write()
+            .clone_from(&vec![RelayInfo::new(e2e_url, status)]);
+        return;
+    }
     let relay_futures: Vec<_> = DEFAULT_RELAYS
         .iter()
         .filter_map(|relay_url| {

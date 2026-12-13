@@ -49,8 +49,10 @@ yarn-error.log*
 # OpenCode
 .opencode/
 
-# Playwright MCP
+# Playwright MCP & E2E artifacts
 .playwright-mcp/
+/playwright-report/
+/test-results/
 
 # Screenshots
 *.png

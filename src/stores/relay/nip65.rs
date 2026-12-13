@@ -118,6 +118,9 @@ pub fn default_favorite_relays() -> Vec<String> {
     DEFAULT_FAVORITE_RELAYS.iter().map(|s| s.to_string()).collect()
 }
 pub fn get_indexer_relay_urls() -> Vec<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        return vec![e2e_url];
+    }
     let relays = INDEXER_RELAYS.peek().clone();
     if relays.is_empty() {
         default_indexer_relays()

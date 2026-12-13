@@ -32,6 +32,7 @@
 pub mod connection;
 pub mod coverage;
 pub mod display;
+pub mod e2e_override;
 pub mod health;
 pub mod hints;
 pub mod nip11_info;
