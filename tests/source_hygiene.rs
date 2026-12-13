@@ -65,7 +65,7 @@ fn shown(violations: &[Violation]) -> BTreeSet<String> {
 fn source(root: &Path) -> Vec<(String, String)> {
     let mut files = Vec::new();
     collect_files(root, &mut files);
-    files
+    let mut out: Vec<(String, String)> = files
         .iter()
         .filter_map(|file| {
             let rel = file
@@ -81,7 +81,41 @@ fn source(root: &Path) -> Vec<(String, String)> {
             let text = std::fs::read_to_string(file).unwrap_or_default();
             Some((path, text))
         })
-        .collect()
+        .collect();
+    // When scanning the real `src/` root, also include workspace member crates
+    // under sibling `crates/*/src/` so rules cannot be bypassed by moving code
+    // into a workspace subcrate.
+    if root.file_name().and_then(|n| n.to_str()) == Some("src") {
+        if let Some(workspace_root) = root.parent() {
+            let crates_dir = workspace_root.join("crates");
+            if let Ok(entries) = std::fs::read_dir(&crates_dir) {
+                let mut crate_dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                crate_dirs.sort();
+                for crate_dir in crate_dirs {
+                    let member_src = crate_dir.join("src");
+                    if !member_src.is_dir() {
+                        continue;
+                    }
+                    let mut member_files = Vec::new();
+                    collect_rust_files(&member_src, &mut member_files);
+                    for file in member_files {
+                        let rel = file
+                            .strip_prefix(workspace_root)
+                            .unwrap_or(&file)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        let text = std::fs::read_to_string(&file).unwrap_or_default();
+                        out.push((rel, text));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Every file under `dir`, in a stable order.
@@ -349,7 +383,7 @@ fn platform_imports_upward(root: &Path) -> Vec<Violation> {
     const LATERAL: &str = "src/platform imports a utils module that is not a sanctioned lateral leaf (text, format, nips::nip101e, workout_merger)";
     let mut found = Vec::new();
     for (path, text) in &source(root) {
-        if !path.starts_with("platform/") {
+        if !path.starts_with("platform/") && !path.starts_with("crates/platform/src/") {
             continue;
         }
         let lines: Vec<&str> = text.lines().map(without_comment).collect();
@@ -523,13 +557,13 @@ fn dangerous_inner_html_outside_sanctioned(root: &Path) -> Vec<Violation> {
 // download on Safari and Firefox, a preview that never paints). Both are
 // mistakes in the lifetime, so the lifetime has one owner.
 
-const OBJECT_URL_OWNER: &str = "platform/download.rs";
+const OBJECT_URL_OWNERS: &[&str] = &["platform/download.rs", "crates/platform/src/download.rs"];
 
 fn object_url_calls_outside_platform(root: &Path) -> Vec<Violation> {
     const REASON: &str = "a raw object-URL call: create and release object URLs through platform::download";
     let mut found = Vec::new();
     for (path, text) in &source(root) {
-        if path == OBJECT_URL_OWNER {
+        if OBJECT_URL_OWNERS.contains(&path.as_str()) {
             continue;
         }
         for needle in ["web_sys::Url::create_object_url", "web_sys::Url::revoke_object_url"] {
@@ -914,4 +948,144 @@ fn a_placeholder_is_not_an_escaped_brace() {
 fn a_bracketed_body_stops_at_its_own_close() {
     assert_eq!(delimited("f(a, (b)) + 1", 1), "a, (b)");
     assert_eq!(delimited("{ x: \"}\" }", 0), " x: \"}\" ");
+}
+
+// ─── rule 8: no std clock outside the sanctioned sites ──────────────────
+//
+// `std::time::Instant`/`SystemTime` panic on wasm32-unknown-unknown. Every
+// sanctioned site sits behind a cfg that excludes `wasm32`.
+
+const STD_CLOCK_SANCTIONED_FILES: &[&str] = &[
+    "crates/platform/src/timestamp.rs",
+    "src/stores/nostr_client/fetching.rs",
+    "src/stores/audio/radio_cache.rs",
+    "src/stores/mostro/chat.rs",
+];
+
+fn spells_std_clock(code: &str) -> Option<&'static str> {
+    if code.contains("std::time::Instant") || code.contains("std::time::SystemTime") {
+        return Some("std::time::Instant/SystemTime");
+    }
+    if let Some(rest) = code.trim_start().strip_prefix("use std::time::") {
+        if rest.contains("Instant") || rest.contains("SystemTime") {
+            return Some("use std::time::…Instant/SystemTime");
+        }
+    }
+    None
+}
+
+fn test_module_lines(lines: &[&str]) -> Vec<bool> {
+    let mut in_test = vec![false; lines.len()];
+    let is_cfg_test = |line: &str| {
+        let t = line.trim_start();
+        t.starts_with("#[cfg(test") || t.starts_with("#[cfg(all(test")
+    };
+    let mut i = 0;
+    while i < lines.len() {
+        if !is_cfg_test(lines[i]) {
+            i += 1;
+            continue;
+        }
+        in_test[i] = true;
+        let mut j = i;
+        let mut header = lines[i];
+        while !header.contains('{') && j + 1 < lines.len() && !is_cfg_test(lines[j + 1]) {
+            j += 1;
+            header = lines[j];
+            in_test[j] = true;
+        }
+        if !header.contains("mod ") {
+            i = j + 1;
+            continue;
+        }
+        let mut depth = header.matches('{').count() as i32 - header.matches('}').count() as i32;
+        let mut k = j + 1;
+        while depth > 0 && k < lines.len() {
+            in_test[k] = true;
+            depth += lines[k].matches('{').count() as i32 - lines[k].matches('}').count() as i32;
+            k += 1;
+        }
+        i = k;
+    }
+    in_test
+}
+
+#[test]
+fn no_std_clock_outside_the_sanctioned_sites() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut offenders = Vec::new();
+    let mut stack = vec![manifest.join("src")];
+    if let Ok(entries) = std::fs::read_dir(manifest.join("crates")) {
+        let mut crate_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        crate_dirs.sort();
+        for crate_dir in crate_dirs {
+            let member_src = crate_dir.join("src");
+            if member_src.is_dir() {
+                stack.push(member_src);
+            }
+        }
+    }
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read source dir")
+            .map(|entry| entry.expect("directory entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(manifest)
+                .expect("source under workspace root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let sanctioned = STD_CLOCK_SANCTIONED_FILES.contains(&rel.as_str());
+            let text = std::fs::read_to_string(&path).expect("read source");
+            let lines: Vec<&str> = text.lines().collect();
+            let in_test = test_module_lines(&lines);
+            for (i, line) in lines.iter().enumerate() {
+                if in_test[i] {
+                    continue;
+                }
+                if let Some(what) = spells_std_clock(without_comment(line)) {
+                    offenders.push(format!(
+                        "{rel}:{}: {what}{}: {}",
+                        i + 1,
+                        if sanctioned { " (sanctioned)" } else { "" },
+                        line.trim()
+                    ));
+                }
+            }
+        }
+    }
+    let unsanctioned: Vec<String> = offenders
+        .iter()
+        .filter(|o| !o.contains("(sanctioned)"))
+        .cloned()
+        .collect();
+    assert!(
+        unsanctioned.is_empty(),
+        "std clock spelled outside the sanctioned sites — it panics on wasm32-unknown-unknown; \
+         use `instant::Instant` (a monotonic clock) or `platform::timestamp` (wall clock):\n{}",
+        unsanctioned.join("\n")
+    );
+    let mut seen = BTreeSet::new();
+    for o in &offenders {
+        seen.insert(o.split(':').next().unwrap_or("").to_string());
+    }
+    for file in STD_CLOCK_SANCTIONED_FILES {
+        assert!(
+            seen.contains(*file),
+            "`{file}` is on STD_CLOCK_SANCTIONED_FILES but no longer spells a std clock — remove it"
+        );
+    }
 }

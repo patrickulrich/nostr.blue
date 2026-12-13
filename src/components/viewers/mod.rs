@@ -27,6 +27,7 @@ pub mod playlist_viewer;
 pub mod podcast_episode_viewer;
 pub mod podcast_nostr_viewer;
 pub mod poll_viewer;
+pub mod profile;
 pub mod profile_viewer;
 pub mod publication_viewer;
 pub mod radio_viewer;

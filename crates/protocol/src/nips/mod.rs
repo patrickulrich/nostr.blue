@@ -1,0 +1,13 @@
+pub mod chess;
+pub mod nip06;
+pub mod nip101e;
+pub mod nip19;
+pub mod nip36;
+pub mod nip48;
+pub mod nip49;
+pub mod nip52;
+pub mod nip54;
+pub mod nip57_private;
+pub mod nip66;
+pub mod nip73;
+pub mod zap_poll;

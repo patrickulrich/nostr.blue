@@ -1,6 +1,6 @@
 use crate::components::{ArticleContent, ClientInitializing, ReplyComposer, ThreadedComment};
 use crate::hooks::{use_author_metadata, use_mute_block_cache, use_relay_subscription};
-use crate::routes::nips::registry;
+use crate::utils::nips_registry::registry;
 use crate::routes::Route;
 use crate::stores::nostr_client;
 use crate::utils::{build_thread_tree, truncate_pubkey};

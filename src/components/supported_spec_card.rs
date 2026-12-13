@@ -1,4 +1,4 @@
-use crate::routes::nips::registry::SupportedSpec;
+use crate::utils::nips_registry::registry::SupportedSpec;
 use crate::routes::Route;
 use dioxus::prelude::*;
 

@@ -98,7 +98,7 @@ async fn sync_show(
     let mut newest_date = existing.as_ref().and_then(|e| e.last_episode_date).unwrap_or(0);
     let mut episodes: Vec<MusicTrack> = Vec::new();
     for episode in feed.episodes.iter().take(EPISODES_PER_SHOW) {
-        let display = crate::components::podcast::episode_card::DisplayEpisode::from_rss_episode(
+        let display = crate::stores::audio::podcast_episode::DisplayEpisode::from_rss_episode(
             episode, feed,
         );
         let track = display.to_music_track();
@@ -266,7 +266,7 @@ pub async fn toggle_show_auto_download(
             .iter()
             .take(EPISODES_PER_SHOW)
             .map(|episode| {
-                crate::components::podcast::episode_card::DisplayEpisode::from_rss_episode(
+                crate::stores::audio::podcast_episode::DisplayEpisode::from_rss_episode(
                     episode, &feed,
                 )
                 .to_music_track()
@@ -425,7 +425,7 @@ async fn mirror_show_browse_cache(
             .iter()
             .take(50)
             .map(|episode| {
-                crate::components::podcast::episode_card::DisplayEpisode::from_rss_episode(
+                crate::stores::audio::podcast_episode::DisplayEpisode::from_rss_episode(
                     episode, feed,
                 )
                 .to_music_track()

@@ -1,6 +1,5 @@
 pub mod types;
 mod feed_loaders;
-pub mod login;
 mod engagement;
 mod feed_list;
 
@@ -32,7 +31,7 @@ use feed_loaders::{
     load_paginated_global_feed, load_people_list_feed, load_people_list_feed_per_relay,
     load_relay_feed, sync_following_feed_page, FeedPage, PerRelayPage, FEED_LIMIT,
 };
-use login::LoginSection;
+use crate::components::login_section::LoginSection;
 use nostr_sdk::prelude::{EventId, Filter, Kind, PublicKey, Timestamp};
 
 

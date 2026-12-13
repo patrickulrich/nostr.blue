@@ -2,7 +2,7 @@ use crate::components::{
     ClientInitializing, CustomNipCard, MarkdownEditor, NipCardSkeleton, SupportedSpecCard,
 };
 use crate::hooks::use_infinite_scroll_with_generation;
-use crate::routes::nips::registry::{self, SpecType};
+use crate::utils::nips_registry::registry::{self, SpecType};
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use nostr::event::Event;

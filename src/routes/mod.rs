@@ -49,7 +49,6 @@ pub mod podcast;
 pub mod polls;
 pub mod publish_queue;
 pub mod privacy;
-pub mod profile;
 pub mod workouts;
 pub mod radio;
 pub mod recipes;

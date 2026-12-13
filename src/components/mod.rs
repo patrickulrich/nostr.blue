@@ -57,6 +57,7 @@ pub mod gif_upload_modal;
 pub mod icons;
 pub mod live;
 pub mod login_modal;
+pub mod login_section;
 pub mod markdown_editor;
 pub mod media;
 pub mod media_uploader;

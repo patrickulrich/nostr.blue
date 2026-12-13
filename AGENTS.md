@@ -28,9 +28,14 @@ cargo clippy --no-default-features --features mobile -- -D warnings
 cargo check --no-default-features --features playstore
 cargo clippy --no-default-features --features playstore -- -D warnings
 
-# Tests (360+ inline #[cfg(test)] test modules across the codebase; ~1,930 #[test] fns —
-# count with: grep -rc '#\[test\]' src | awk -F: '{s+=$2} END {print s}')
-cargo test
+# Tests (~1,940+ #[test] fns across root + workspace crates —
+# count with: grep -rc '#\[test\]' src crates | awk -F: '{s+=$2} END {print s}')
+cargo test --workspace
+
+# Fast per-crate test shortcuts while iterating on lower layers:
+cargo test -p nostrblue-protocol --all-features
+cargo test -p nostrblue-platform
+cargo test -p nostrblue-services-api
 ```
 
 **Validation priority order:** a task is not finished until the code type-checks and builds. Treat the order as: `dx check --platform web` / `cargo check` (compile) → `cargo clippy -D warnings` (lint) → `cargo test` (correctness). A failure at any level blocks the next. Code that compiles but fails clippy is not done.
@@ -79,7 +84,7 @@ Don't assert a diagnosis you haven't reproduced. This repo gives you cheap verif
 
 ### Repository Naming Rule
 
-No third-party client names anywhere in the repository — not in code, comments, identifiers, commit messages, README, this file, or shipped docs (`public/docs`). Describe a rule by its standard or by the idea behind it ("the NIP-18 quote rule", "a per-relay loading cursor"), never by the client that inspired it. Protocol wire values are not names and stay as they are (`mialuna.story` is a label value, not a reference), and standards sources may be cited. Check with `git grep -niE "amethyst|mia ?luna|gc-alexandria" -- src AGENTS.md README.md public/docs | grep -vi 'mialuna\.story'`, which must print nothing.
+No third-party client names anywhere in the repository — not in code, comments, identifiers, commit messages, README, this file, or shipped docs (`public/docs`). Describe a rule by its standard or by the idea behind it ("the NIP-18 quote rule", "a per-relay loading cursor"), never by the client that inspired it. Protocol wire values are not names and stay as they are (`mialuna.story` is a label value, not a reference), and standards sources may be cited. Check with `git grep -niE "amethyst|mia ?luna|gc-alexandria" -- src crates AGENTS.md README.md public/docs | grep -vi 'mialuna\.story'`, which must print nothing.
 
 ## Project Overview
 
@@ -136,7 +141,7 @@ No third-party client names anywhere in the repository — not in code, comments
 | Blossom Media | `/blossom` | `routes/blossom/`, `stores/media/blossom_store.rs` |
 | Zap Goals (NIP-75) | `/zapgoals` | `routes/zapgoals.rs`, `stores/content/zap_goals_store.rs` |
 | Web Bookmarks | `/webbookmarks` | `routes/webbookmarks.rs`, `stores/webbookmarks.rs` |
-| Profile | `/profile/:pubkey` | `routes/profile/` |
+| Profile | `/profile/:pubkey` | `components/viewers/profile_viewer.rs`, `components/viewers/profile/` |
 | Settings | `/settings` | `routes/settings/` |
 | NIPs Browser | `/nips` | `routes/nips/` |
 | Static Sites (NIP-5A) | (internal) | `services/pages.rs` |
@@ -144,8 +149,13 @@ No third-party client names anywhere in the repository — not in code, comments
 ## Architecture
 
 ```
+crates/                   # Workspace library crates (lower layers, fast isolated compile/test)
+├── protocol/             # nostrblue-protocol: pure Rust NIPs, NKBIPs, parsing, recipes, stories, validation (0 Dioxus)
+├── platform/             # nostrblue-platform: platform abstraction (clipboard, download, storage, timer, spawn, http, timestamp, dom, indexeddb, mpris, android_*)
+└── services-api/         # nostrblue-services-api: stateless external HTTP/API clients (weather, bible/quran/offline sqlite, wavlake, podcast RSS, ppq, routstr, geocoding, openlibrary, social_graph, profile_stats, mempool, cloud_backup, git_types/git_native/github_import, query_parser)
+
 src/
-├── main.rs               # Entry point: feature gating, service init, Router<Route>
+├── main.rs               # Entry point: feature gating, service init, Router<Route>, re-exports nostrblue_platform as platform
 ├── error.rs              # NostrBlueError enum
 ├── components/           # 1,000 components across 38 directories
 │   ├── icons.rs          # All SVG icon components
@@ -239,42 +249,18 @@ src/
 │   ├── use_new_feed_items.rs  # Counts arrivals since a feed loaded; show refreshes
 │   ├── use_comment_thread.rs  # The comments on an event, as a viewer shows them
 │   └── ...
-├── utils/                # Helpers + NIP implementations
-│   ├── nips/             # NIP parsers/builders (chess, nip34, nip36, nip39, nip48,
-│   │                     #   nip49, nip52, nip53, nip54, nip58, nip5a, nip69, nip73,
-│   │                     #   nip84, nip89, nip98, nip99, nip_bb, zap_poll; and the NIP-19
-│   │                     #   readers nip06, nip19, nip19_urls, nip66)
-│   ├── nkbips/           # implementations of the external NKBIP specs (nkbip03, nkbip06, nkbip08)
+├── utils/                # Helpers + NIP implementations (re-exports nostrblue-protocol)
+│   ├── nips/             # NIP parsers/builders (pure NIPs live in crates/protocol; SDK-coupled ones stay here)
+│   ├── nips_registry/    # Hardcoded supported-spec registry + cross-spec link rewriter
+│   ├── nkbips/           # Re-exported from crates/protocol (nkbip03, nkbip06, nkbip08)
 │   ├── parsing/          # Content parsing (markdown, asciidoc, mentions, thread tree)
 │   ├── audio/            # Audio utilities (podcast, radio, v4v payment)
-│   ├── recipes/          # Recipe data types and tag parsing
-│   ├── format.rs         # Text formatting (bytes, relative time, sats, pubkey)
-│   ├── event.rs          # Tag, naddr and imeta readers for every event
+│   ├── recipes/          # Re-exported from crates/protocol
+│   ├── format.rs         # Text formatting (pure helpers re-exported from crates/protocol)
 │   ├── time.rs           # Relative time on the sanctioned clock
 │   ├── repost.rs         # FeedItem extraction, feed processing
 │   ├── route_for_kind.rs # Maps Nostr event kinds to app routes
-│   ├── stories.rs        # Stories wire format: labels, kinds 20/22, `story-text` stickers
 │   └── ...
-├── platform/             # Platform abstraction layer
-│   ├── clipboard.rs      # Clipboard (web: navigator.clipboard, native: arboard)
-│   ├── download.rs       # File downloads (web: blob URL, native: reqwest)
-│   ├── geolocation.rs    # Geolocation API
-│   ├── lightning.rs      # Lightning invoice handling
-│   ├── mpris.rs          # Linux MPRIS media player integration
-│   ├── pip.rs            # Picture-in-Picture (mobile)
-│   ├── storage.rs        # LocalStorage / native filesystem
-│   ├── timer.rs          # Platform-specific timers
-│   ├── spawn.rs          # Async task spawning
-│   ├── http.rs           # HTTP client (web: gloo, native: reqwest)
-│   ├── future.rs         # Future utilities (with_timeout_ms)
-│   ├── timestamp.rs      # The clock (now_secs / now_millis)
-│   ├── dom.rs            # What a pointer event landed on; a video's frame; focus
-│   ├── indexeddb.rs      # IdbKvDb: the key-value stores on IndexedDB
-│   ├── android_jni.rs    # The one JNI call wrapper
-│   ├── media_session.rs  # Media Session API (metadata, playback state, position)
-│   ├── android_media.rs  # Android media (mobile_platform feature)
-│   ├── android_signer.rs # NIP-55 Android signer (mobile_platform feature)
-│   └── mobile.rs         # Mobile-specific utilities (mobile_platform feature)
 ├── context/
 │   └── app_context.rs    # AppContext facade + app_context!() macro
 └── js/

@@ -1,3 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/protocol",
+    "crates/platform",
+    "crates/services-api",
+]
+exclude = [
+    "vendor/*",
+]
+
 [package]
 name = "nostrblue"
 version = "0.8.24"
@@ -9,11 +21,13 @@ license = "MIT"
 
 [features]
 default = ["web"]
-cashu = ["dep:cdk", "dep:cdk-common", "nostr/nip60"]
+cashu = ["dep:cdk", "dep:cdk-common", "nostr/nip60", "nostrblue-protocol/cashu"]
 cashu_native = ["cashu", "dep:cdk-redb"]
-mobile_platform = []
-playstore = ["dioxus/mobile", "dioxus-motion/desktop", "native", "dep:jni", "dep:ndk-context", "mobile_platform"]
+mobile_platform = ["nostrblue-platform/mobile_platform", "nostrblue-services-api/mobile_platform"]
+playstore = ["dioxus/mobile", "dioxus-motion/desktop", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "nostrblue-platform/playstore", "nostrblue-services-api/playstore"]
 web = [
+    "nostrblue-platform/web",
+    "nostrblue-services-api/web",
     "dioxus/web",
     "dioxus-motion/web",
     "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys",
@@ -28,9 +42,11 @@ web = [
     "dep:getrandom_04",
     "cashu",
 ]
-desktop = ["dioxus/desktop", "dioxus-motion/desktop", "native", "dep:arboard", "dep:rfd", "dep:webbrowser", "dep:notify-rust", "cashu_native", "dep:moq-lite", "dep:web-transport-quinn", "dep:cpal", "dep:opus"]
-mobile = ["dioxus/mobile", "dioxus-motion/desktop", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "cashu", "cashu_native"]
+desktop = ["nostrblue-platform/desktop", "nostrblue-services-api/desktop", "dioxus/desktop", "dioxus-motion/desktop", "native", "dep:arboard", "dep:rfd", "dep:webbrowser", "dep:notify-rust", "cashu_native", "dep:moq-lite", "dep:web-transport-quinn", "dep:cpal", "dep:opus"]
+mobile = ["nostrblue-platform/mobile", "nostrblue-services-api/mobile", "dioxus/mobile", "dioxus-motion/desktop", "native", "dep:jni", "dep:ndk-context", "mobile_platform", "cashu", "cashu_native"]
 native = [
+    "nostrblue-platform/native",
+    "nostrblue-services-api/native",
     "dep:nostr-ndb", "dep:nostrdb", "dep:git2",
     "dep:nostr-gossip-sqlite", "nostr-gossip-sqlite/bundled",
     "dep:dirs", "dep:env_logger", "dep:rusqlite",
@@ -59,6 +75,9 @@ nostr-sdk = { version = "0.45.4", features = ["local-relay"] }
 wasm-bindgen-test = "0.3"
 
 [dependencies]
+nostrblue-protocol = { path = "crates/protocol" }
+nostrblue-platform = { path = "crates/platform", default-features = false }
+nostrblue-services-api = { path = "crates/services-api", default-features = false }
 zeroize = "1.8"
 
 # Chess engine

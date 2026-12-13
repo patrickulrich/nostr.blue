@@ -11,7 +11,7 @@ mod context;
 mod error;
 mod feeds;
 mod hooks;
-pub mod platform;
+pub use nostrblue_platform as platform;
 mod routes;
 mod services;
 mod stores;

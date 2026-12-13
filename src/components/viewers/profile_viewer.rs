@@ -9,7 +9,7 @@ use crate::components::{
     ZapModal,
 };
 use crate::hooks::{use_infinite_scroll_with_generation, use_mute_block_cache};
-use crate::routes::profile::{MediaSubTab, ProfileTab, ZapSubTab};
+use crate::components::viewers::profile::{MediaSubTab, ProfileTab, ZapSubTab};
 use crate::services::nip05;
 use crate::services::profile_stats;
 use crate::stores::ui::settings_store::get_canonical_external_origin;
@@ -26,8 +26,8 @@ use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
 use std::time::Duration;
 
-use crate::routes::profile::loader::{load_tab_events_db, load_tab_events, prefetch_author_metadata, build_tab_filter, process_tab_events, load_likes_relays};
-use crate::routes::profile::types::{TabData, default_tab_data_map, dedupe_articles_by_address, get_display_name, get_username, get_avatar_initial, strip_https, get_empty_state_message, get_empty_state_icon, format_timestamp};
+use crate::components::viewers::profile::loader::{load_tab_events_db, load_tab_events, prefetch_author_metadata, build_tab_filter, process_tab_events, load_likes_relays};
+use crate::components::viewers::profile::types::{TabData, default_tab_data_map, dedupe_articles_by_address, get_display_name, get_username, get_avatar_initial, strip_https, get_empty_state_message, get_empty_state_icon, format_timestamp};
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::components::modal::ModalSize;
 use crate::components::QrCodeSvg;

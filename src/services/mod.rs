@@ -16,37 +16,29 @@ pub mod payments;
 pub use payments::btc_price;
 pub use payments::lnurl;
 pub use payments::mempool;
-pub mod ppq;
-pub mod routstr;
 
+pub use nostrblue_services_api::{
+    bible_api, geocoding, git_types, openlibrary, ppq, profile_stats, quran_api,
+    routstr, scripture_offline, social_graph, wavlake, weather,
+};
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-pub mod cloud_backup;
+pub use nostrblue_services_api::cloud_backup;
+#[cfg(any(feature = "desktop", feature = "mobile_platform"))]
+#[allow(unused_imports)]
+pub use nostrblue_services_api::git_native;
+
 pub mod nests_audio;
 pub mod admission_policy;
 pub mod aggregation;
 pub mod ai_chat;
 pub mod ai_tools;
-pub mod bible_api;
-pub mod geocoding;
-pub mod http_json;
 pub mod git_hosting;
-#[cfg(any(feature = "desktop", feature = "mobile_platform"))]
-#[allow(dead_code)]
-pub mod git_native;
-pub mod git_types;
 #[cfg(feature = "web")]
 pub mod git_worker;
-pub mod openlibrary;
 pub mod pages;
 pub mod nip05;
-pub mod profile_stats;
-pub mod social_graph;
 pub mod scheduler;
-pub mod scripture_offline;
 pub mod sync;
-pub mod wavlake;
-pub mod quran_api;
-pub mod weather;
 pub mod places;
 pub mod deflock;
 pub mod mostro_push;

@@ -1,27 +1,18 @@
-pub mod chess;
+pub use nostrblue_protocol::nips::{
+    chess, nip06, nip101e, nip19, nip36, nip48, nip49, nip52, nip54, nip57_private, nip66, nip73,
+    zap_poll,
+};
 pub mod dip03;
-pub mod nip06;
-pub mod nip19;
 pub mod nip19_urls;
-pub mod nip57_private;
-pub mod nip57_verify;
 pub mod nip34;
-pub mod nip36;
 pub mod nip39;
-pub mod nip48;
-pub mod nip49;
-pub mod nip52;
 pub mod nip53;
-pub mod nip54;
+pub mod nip57_verify;
 pub mod nip58;
 pub mod nip5a;
-pub mod nip66;
 pub mod nip69;
-pub mod nip73;
 pub mod nip84;
 pub mod nip89;
 pub mod nip98;
 pub mod nip99;
-pub mod nip101e;
 pub mod nipa3;
-pub mod zap_poll;

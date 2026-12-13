@@ -593,7 +593,7 @@ mod tests {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
         collect_rust_files(&manifest.join("src"), &mut files);
-        let sources: Vec<(String, String)> = files
+        let mut sources: Vec<(String, String)> = files
             .iter()
             .map(|file| {
                 let path = file
@@ -605,6 +605,32 @@ mod tests {
                 (path, without_test_items(&text))
             })
             .collect();
+        let crates_dir = manifest.join("crates");
+        if let Ok(entries) = std::fs::read_dir(&crates_dir) {
+            let mut crate_dirs: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            crate_dirs.sort();
+            for crate_dir in crate_dirs {
+                let member_src = crate_dir.join("src");
+                if !member_src.is_dir() {
+                    continue;
+                }
+                let mut member_files = Vec::new();
+                collect_rust_files(&member_src, &mut member_files);
+                for file in member_files {
+                    let path = file
+                        .strip_prefix(manifest)
+                        .expect("source under workspace root")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let text = std::fs::read_to_string(&file).expect("read source");
+                    sources.push((path, without_test_items(&text)));
+                }
+            }
+        }
 
         // The universe: every `static NAME: … Signal::global(…)`.
         let universe: std::collections::BTreeSet<(String, String)> = sources

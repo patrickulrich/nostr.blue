@@ -50,10 +50,10 @@ jobs:
         run: npm run build:all
 
       - name: Cargo check
-        run: cargo check --target wasm32-unknown-unknown
+        run: cargo check --workspace --target wasm32-unknown-unknown
 
       - name: Clippy
-        run: cargo clippy --target wasm32-unknown-unknown -- -D warnings
+        run: cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
 
   wasm-conformance:
     name: Wasm IndexedDB Conformance
@@ -297,13 +297,21 @@ jobs:
       # --all-targets: dependency test-targets (mio/notify family) do not
       # compile for wasm32 — 0 of those errors are in our source.
       - name: Clippy host
-        run: cargo clippy --no-default-features --features desktop --all-targets -- -D warnings
+        run: |
+          cargo clippy -p nostrblue-protocol --all-features --all-targets -- -D warnings
+          cargo clippy -p nostrblue-platform --no-default-features --features desktop --all-targets -- -D warnings
+          cargo clippy -p nostrblue-services-api --no-default-features --features desktop --all-targets -- -D warnings
+          cargo clippy --no-default-features --features desktop --all-targets -- -D warnings
 
       - name: Clippy wasm
-        run: cargo clippy --target wasm32-unknown-unknown --no-default-features --features web -- -D warnings
+        run: cargo clippy --workspace --target wasm32-unknown-unknown -- -D warnings
 
       - name: Cargo test
         run: |
+          # Run fast workspace library crate test suites first.
+          cargo test -p nostrblue-protocol --all-features
+          cargo test -p nostrblue-platform --no-default-features --features desktop
+          cargo test -p nostrblue-services-api --no-default-features --features desktop
           # A fully-parallel `cargo test` runs the crate's big rustc units
           # (lib rlib + lib test binary) side by side: the SUMMED resident
           # peak is ~21.4 GB (measured; single-process peak ~15.3 GB),

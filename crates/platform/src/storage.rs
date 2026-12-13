@@ -1,0 +1,329 @@
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+
+#[cfg(feature = "native")]
+static STORAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Get a value from persistent key-value storage.
+#[allow(clippy::disallowed_methods, reason = "this module is the storage layer every other module goes through")]
+pub fn get<T: DeserializeOwned>(key: &str) -> Result<T, String> {
+    #[cfg(feature = "web")]
+    {
+        use gloo_storage::Storage;
+        gloo_storage::LocalStorage::get::<T>(key).map_err(|e| e.to_string())
+    }
+    #[cfg(feature = "native")]
+    {
+        let store = load_store()?;
+        let value = store
+            .get(key)
+            .ok_or_else(|| format!("key not found: {key}"))?;
+        serde_json::from_value(value.clone()).map_err(|e| e.to_string())
+    }
+}
+
+/// Set a value in persistent key-value storage.
+#[allow(clippy::disallowed_methods, reason = "this module is the storage layer every other module goes through")]
+pub fn set<T: Serialize + ?Sized>(key: &str, value: &T) -> Result<(), String> {
+    #[cfg(feature = "web")]
+    {
+        use gloo_storage::Storage;
+        gloo_storage::LocalStorage::set(key, value).map_err(|e| e.to_string())
+    }
+    #[cfg(feature = "native")]
+    {
+        let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = load_store()?;
+        let json_value = serde_json::to_value(value).map_err(|e| e.to_string())?;
+        store.insert(key.to_string(), json_value);
+        save_store(&store)
+    }
+}
+
+/// Delete a key from persistent storage.
+#[allow(clippy::result_unit_err)]
+#[allow(clippy::disallowed_methods, reason = "this module is the storage layer every other module goes through")]
+pub fn delete(key: &str) -> Result<(), String> {
+    #[cfg(feature = "web")]
+    {
+        use gloo_storage::Storage;
+        gloo_storage::LocalStorage::delete(key);
+        Ok(())
+    }
+    #[cfg(feature = "native")]
+    {
+        let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = load_store()?;
+        store.remove(key);
+        save_store(&store)
+    }
+}
+
+/// Get a raw string value from storage (convenience for String values).
+pub fn get_string(key: &str) -> Option<String> {
+    get::<String>(key).ok()
+}
+
+/// Set a raw string value in storage (convenience for String values).
+pub fn set_string(key: &str, value: &str) -> Result<(), String> {
+    set(key, value)
+}
+
+// --- Native file-based storage backend ---
+
+/// Get the platform-appropriate data directory.
+///
+/// On Android, uses JNI to call `context.getFilesDir()` since `dirs::data_dir()` returns `None`.
+/// On desktop, delegates to `dirs::data_dir()` with a fallback to the current directory.
+///
+/// Resolved once per process and cached: the directory cannot change while
+/// the app runs, and on Android every call re-attached the calling thread
+/// to the JVM and issued two JNI method calls — a dozen call sites, some
+/// on per-download paths.
+#[cfg(feature = "native")]
+pub fn data_dir() -> std::path::PathBuf {
+    static DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DATA_DIR
+        .get_or_init(|| {
+            #[cfg(all(target_os = "android", feature = "mobile_platform"))]
+            {
+                get_android_files_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("/data/data/dev.dioxus.main/files"))
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                dirs::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."))
+            }
+        })
+        .clone()
+}
+
+#[cfg(all(target_os = "android", feature = "mobile_platform"))]
+fn get_android_files_dir() -> Option<std::path::PathBuf> {
+    use crate::android_jni::{app_context, get_jvm, jni_err, LOCAL_FRAME_CAPACITY};
+
+    let vm = get_jvm()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let context = app_context();
+
+    // Call context.getFilesDir().getAbsolutePath() directly through JNI. No
+    // app-class lookup here: `find_class` uses the system classloader on
+    // native threads, which cannot see app classes. This can run before any
+    // other JNI call in the process, so it takes nothing for granted: one
+    // frame for the references it creates, and every failed call clears the
+    // exception it left pending (JNI on a thread with a pending exception is
+    // undefined) before degrading to `None`.
+    let path: Result<Option<std::path::PathBuf>, jni::errors::Error> = env.with_local_frame(
+        LOCAL_FRAME_CAPACITY,
+        |env| {
+            let files_dir = match env.call_method(&context, "getFilesDir", "()Ljava/io/File;", &[]) {
+                Ok(value) => match value.l() {
+                    Ok(dir) if !dir.is_null() => dir,
+                    Ok(_) => return Ok(None),
+                    Err(e) => {
+                        log::debug!("JNI: getFilesDir result: {}", jni_err(env, e));
+                        return Ok(None);
+                    }
+                },
+                Err(e) => {
+                    log::debug!("JNI: getFilesDir failed: {}", jni_err(env, e));
+                    return Ok(None);
+                }
+            };
+            let abs_path = match env.call_method(
+                &files_dir,
+                "getAbsolutePath",
+                "()Ljava/lang/String;",
+                &[],
+            ) {
+                Ok(value) => match value.l() {
+                    Ok(path) if !path.is_null() => path,
+                    Ok(_) => return Ok(None),
+                    Err(e) => {
+                        log::debug!("JNI: getAbsolutePath result: {}", jni_err(env, e));
+                        return Ok(None);
+                    }
+                },
+                Err(e) => {
+                    log::debug!("JNI: getAbsolutePath failed: {}", jni_err(env, e));
+                    return Ok(None);
+                }
+            };
+            match crate::android_jni::read_optional_java_string(env, &abs_path) {
+                Ok(Some(path)) => Ok(Some(std::path::PathBuf::from(path))),
+                Ok(None) => Ok(None),
+                Err(e) => {
+                    log::debug!("JNI: reading the files dir path failed: {}", e);
+                    Ok(None)
+                }
+            }
+        },
+    );
+    path.unwrap_or_else(|e| {
+        log::debug!("JNI: files dir lookup frame failed: {}", jni_err(&env, e));
+        None
+    })
+}
+
+#[cfg(feature = "native")]
+fn storage_path() -> std::path::PathBuf {
+    data_dir().join("nostr-blue").join("settings.json")
+}
+
+#[cfg(feature = "native")]
+fn load_store() -> Result<std::collections::HashMap<String, serde_json::Value>, String> {
+    let path = storage_path();
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => serde_json::from_str(&contents).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(std::collections::HashMap::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(feature = "native")]
+fn save_store(store: &std::collections::HashMap<String, serde_json::Value>) -> Result<(), String> {
+    save_store_to(&storage_path(), store)
+}
+
+/// Atomic, owner-only write of the settings store to `path`.
+///
+/// Temp file + rename, with the temp file created `0o600` by
+/// [`write_private_file`]: the store holds nsec/ncryptsec, NWC URIs and API
+/// keys, so it must never exist on disk with default permissions — not
+/// even for the write→rename window.
+#[cfg(feature = "native")]
+fn save_store_to(
+    path: &std::path::Path,
+    store: &std::collections::HashMap<String, serde_json::Value>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp_path = path.with_extension("json.tmp");
+    let contents = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
+    write_private_file(&tmp_path, contents.as_bytes()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Create (or replace) `path` with `contents` so that the file is
+/// owner-only from its very first byte.
+///
+/// On unix the file is opened with `mode(0o600)` — applied by the kernel at
+/// creation, so there is no window in which the secret exists with default
+/// permissions (the umask can only narrow the mode further). A pre-existing
+/// file is removed and recreated rather than truncated, because `mode` is
+/// ignored when opening an existing file and a stale temp file (or a file
+/// written by an older build with looser permissions) would otherwise keep
+/// its old mode. Non-unix targets fall back to a plain exclusive create.
+#[cfg(feature = "native")]
+pub fn write_private_file(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    fn open_exclusive(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(path)
+    }
+
+    let mut file = match open_exclusive(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(path)?;
+            open_exclusive(path)?
+        }
+        Err(e) => return Err(e),
+    };
+    file.write_all(contents)
+}
+
+#[cfg(all(test, feature = "native", unix))]
+#[allow(clippy::disallowed_methods, reason = "test-only: runs on the host, where std has a clock")]
+mod tests {
+    use super::*;
+
+    /// Fresh, unique directory per test; removed on drop.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!("{label}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            TempDir(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn write_private_file_creates_owner_only_file() {
+        let dir = TempDir::new("nostr-blue-storage-mode");
+        let path = dir.path().join("secret.txt");
+        write_private_file(&path, b"top-secret").expect("write");
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "top-secret");
+        let mode = mode_of(&path);
+        assert_eq!(mode & 0o077, 0, "no group/other access: mode {mode:o}");
+        assert_eq!(mode & 0o600, 0o600, "owner read+write: mode {mode:o}");
+    }
+
+    /// A stale file with loose permissions (left by an older build or an
+    /// interrupted write) must be replaced, not truncated in place —
+    /// truncation would keep the loose mode.
+    #[test]
+    fn write_private_file_replaces_stale_file_and_tightens_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("nostr-blue-storage-replace");
+        let path = dir.path().join("settings.json.tmp");
+        std::fs::write(&path, b"stale").expect("stale write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
+            .expect("loosen stale mode");
+        assert_ne!(mode_of(&path) & 0o077, 0, "precondition: stale file is world-readable");
+
+        write_private_file(&path, b"fresh").expect("replace");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh");
+        assert_eq!(mode_of(&path) & 0o077, 0, "replacement must be owner-only");
+    }
+
+    /// The settings store writer must leave an owner-only file behind —
+    /// both the temp file (if the rename were interrupted) and the final
+    /// renamed store.
+    #[test]
+    fn save_store_writes_owner_only_file_atomically() {
+        let dir = TempDir::new("nostr-blue-storage-save");
+        let target = dir.path().join("settings.json");
+
+        let mut store = std::collections::HashMap::new();
+        store.insert("nsec".to_string(), serde_json::Value::String("x".repeat(64)));
+        save_store_to(&target, &store).expect("save");
+
+        assert!(!target.with_extension("json.tmp").exists(), "temp file renamed away");
+        let parsed: std::collections::HashMap<String, serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert!(parsed.contains_key("nsec"));
+        assert_eq!(mode_of(&target) & 0o077, 0, "renamed store must be owner-only");
+    }
+}

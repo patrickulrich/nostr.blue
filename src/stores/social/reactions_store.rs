@@ -1,4 +1,3 @@
-use crate::hooks::ReactionEmoji;
 use crate::platform::storage;
 use crate::stores::sidebar_store::Nip78LoadState;
 use crate::stores::relay::USER_RELAYS_APPLIED;
@@ -10,6 +9,36 @@ use nostr_sdk::prelude::{EventBuilder, Filter, FromBech32, Kind, Tag};
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+/// Represents an emoji for reactions (standard or custom per NIP-30).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReactionEmoji {
+    /// Standard unicode emoji (e.g., "❤️", "👍")
+    Standard(String),
+    /// Custom emoji with shortcode and URL (NIP-30)
+    Custom { shortcode: String, url: String },
+    /// Simple like (+)
+    Like,
+    /// Unlike (-)
+    Unlike,
+}
+impl ReactionEmoji {
+    /// Get the content string for the reaction event
+    pub fn content(&self) -> String {
+        match self {
+            Self::Standard(emoji) => emoji.clone(),
+            Self::Custom { shortcode, .. } => format!(":{}:", shortcode),
+            Self::Like => "+".to_string(),
+            Self::Unlike => "-".to_string(),
+        }
+    }
+    /// Get emoji tag data if this is a custom emoji (shortcode, url)
+    pub fn emoji_tag(&self) -> Option<(String, String)> {
+        match self {
+            Self::Custom { shortcode, url } => Some((shortcode.clone(), url.clone())),
+            _ => None,
+        }
+    }
+}
 /// A user's preferred reaction - either a standard unicode emoji or a custom NIP-30 emoji
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]

@@ -1,0 +1,73 @@
+[package]
+name = "nostrblue-services-api"
+version = "0.8.24"
+edition = "2021"
+rust-version = "1.95"
+authors = ["Patrick Ulrich"]
+description = "Stateless external API clients, weather, scripture, RSS, cloud backup crypto, and pure search/git services for nostr.blue"
+license = "MIT"
+
+[features]
+default = ["web"]
+mobile_platform = ["nostrblue-platform/mobile_platform"]
+web = [
+    "nostrblue-platform/web",
+    "dep:serde-wasm-bindgen",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:web-sys",
+]
+desktop = [
+    "nostrblue-platform/desktop",
+    "native",
+]
+mobile = [
+    "nostrblue-platform/mobile",
+    "native",
+    "mobile_platform",
+]
+playstore = [
+    "nostrblue-platform/playstore",
+    "native",
+    "mobile_platform",
+]
+native = [
+    "nostrblue-platform/native",
+    "dep:git2",
+    "dep:rusqlite",
+]
+
+[dependencies]
+nostrblue-protocol = { path = "../protocol" }
+nostrblue-platform = { path = "../platform", default-features = false }
+base64 = "0.22"
+bitcoin_hashes = "0.14"
+chacha20poly1305 = "0.10"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+instant = "0.1"
+log = { version = "0.4", features = ["std"] }
+nostr = { version = "0.45.5", default-features = false, features = ["std", "nip04", "nip06", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
+once_cell = "1.19"
+quick-xml = "0.39"
+rand = { version = "0.8", features = ["getrandom"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+scrypt = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["sync", "macros", "time"], default-features = false }
+url = "2.5"
+urlencoding = "2.1"
+zeroize = "1.8"
+
+# Web-only dependencies (cloud_backup/web.rs, profile_stats.rs, social_graph.rs)
+serde-wasm-bindgen = { version = "0.6", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+web-sys = { version = "0.3", optional = true, features = ["Window", "Request", "RequestInit", "RequestMode", "Response", "Headers"] }
+
+# Native-only dependencies (scripture_offline SQLite + git_native libgit2)
+git2 = { version = "0.19", optional = true }
+rusqlite = { version = "0.38", features = ["bundled"], optional = true }
+
+[dev-dependencies]
+uuid = { version = "1.0", features = ["v4"] }

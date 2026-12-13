@@ -57,10 +57,3 @@ impl FeedType {
         }
     }
 }
-
-#[derive(Clone, PartialEq, Debug)]
-pub enum Nip55State {
-    Idle,
-    Checking,
-    Error(String),
-}

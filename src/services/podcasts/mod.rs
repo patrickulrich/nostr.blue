@@ -1,3 +1,3 @@
 pub mod boost_scan;
 pub mod podcast_index;
-pub mod podcast_rss;
+pub use nostrblue_services_api::podcast_rss;

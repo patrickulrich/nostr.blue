@@ -3,6 +3,7 @@
 
 /* Source paths - Dioxus scans these for class names */
 @source "./src/**/*.rs";
+@source "./crates/**/*.rs";
 @source "./index.html";
 
 /* Typography plugin */

@@ -1,7 +1,7 @@
 use crate::components::SensitiveGuard;
 use crate::components::rich_content::NostrUriRenderer;
-use crate::routes::nips::registry::SpecType;
-use crate::routes::nips::spec_links::rewrite_spec_link_html;
+use crate::utils::nips_registry::registry::SpecType;
+use crate::utils::nips_registry::spec_links::rewrite_spec_link_html;
 use crate::utils::markdown::{extract_nostr_uris, render_markdown};
 use dioxus::prelude::*;
 

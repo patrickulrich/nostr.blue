@@ -1,4 +1,4 @@
-use crate::routes::home::login::LoginSection;
+use crate::components::login_section::LoginSection;
 use dioxus::prelude::*;
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;

@@ -1,0 +1,26 @@
+//! Stateless external API clients, weather, scripture, RSS, cloud backup crypto,
+//! and pure search/git services for nostr.blue (depends only on
+//! `nostrblue-protocol` and `nostrblue-platform`).
+
+pub mod bible_api;
+pub mod cloud_backup;
+pub mod geocoding;
+#[cfg(any(feature = "desktop", feature = "mobile_platform"))]
+#[allow(dead_code)]
+pub mod git_native;
+pub mod git_types;
+pub mod github_import;
+pub mod http_json;
+pub mod mempool;
+pub mod milestones;
+pub mod openlibrary;
+pub mod podcast_rss;
+pub mod ppq;
+pub mod profile_stats;
+pub mod query_parser;
+pub mod quran_api;
+pub mod routstr;
+pub mod scripture_offline;
+pub mod social_graph;
+pub mod wavlake;
+pub mod weather;
