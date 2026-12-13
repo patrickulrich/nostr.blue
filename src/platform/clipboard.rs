@@ -5,7 +5,9 @@ pub async fn copy_to_clipboard(text: &str) -> Result<(), String> {
         let window = web_sys::window().ok_or_else(|| "No window".to_string())?;
         let navigator = window.navigator();
         let clipboard = navigator.clipboard();
-        wasm_bindgen_futures::JsFuture::from(clipboard.write_text(text))
+        #[allow(clippy::disallowed_methods)] // platform::clipboard is the sanctioned wrapper
+        let promise = clipboard.write_text(text);
+        wasm_bindgen_futures::JsFuture::from(promise)
             .await
             .map(|_| ())
             .map_err(|e| format!("{e:?}"))

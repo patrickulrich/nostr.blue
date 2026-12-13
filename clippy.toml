@@ -35,11 +35,7 @@
 #   [x] gloo_storage (Storage::get/set/delete/clear) — platform::storage
 #   [x] gloo_timers (future::sleep, TimeoutFuture::new, callback::Timeout::new)
 #                        — platform::timer
-#
-# Still open — switch on when the count outside the platform layer reaches
-# zero (count: `git grep -n 'write_text(' -- src | grep -v '^src/platform/'`):
-#   [ ] web_sys::Clipboard::write_text — the raw copy buttons; lands with
-#                        the shared CopyButton.
+#   [x] web_sys::Clipboard::write_text — platform::clipboard (the shared CopyButton)
 disallowed-methods = [
   { path = "nostr_sdk::client::Client::fetch_events", reason = "use nostr_client::fetch / fetch_with_client / fetch_event_by_id (raw access allowed only in stores/nostr_client, stores/relay, sdk45 tests)" },
   # std has no clock on wasm32-unknown-unknown: `SystemTime::now()` panics
@@ -64,4 +60,5 @@ disallowed-methods = [
   { path = "gloo_timers::future::sleep", reason = "use platform::timer::sleep / sleep_ms" },
   { path = "gloo_timers::future::TimeoutFuture::new", reason = "use platform::timer::sleep / sleep_ms" },
   { path = "gloo_timers::callback::Timeout::new", reason = "use a platform::timer future; a callback-style timer needs an inline allow with its reason" },
+  { path = "web_sys::Clipboard::write_text", reason = "use platform::clipboard (the shared CopyButton goes through it)" },
 ]
