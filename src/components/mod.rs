@@ -39,6 +39,8 @@ pub mod zap_visibility_selector;
 pub mod lightning_invoice_panel;
 pub mod load_more_notice;
 pub use load_more_notice::LoadMoreNotice;
+pub mod new_items_notice;
+pub use new_items_notice::NewItemsNotice;
 pub mod terms_acceptance_modal;
 pub mod content_menu;
 pub mod dvm_selector_modal;

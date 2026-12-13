@@ -1,6 +1,8 @@
 use crate::utils::video_kinds::video_event_meta;
-use crate::components::{ClientInitializing, LoadMoreNotice, MiniLiveStreamCard};
-use crate::hooks::{use_paginated_feed_with_mode, PagingMode, Paint};
+use crate::components::{ClientInitializing, LoadMoreNotice, MiniLiveStreamCard, NewItemsNotice};
+use crate::hooks::{
+    use_new_feed_items, use_paginated_feed_with_mode, LiveSubscriptionFilter, PagingMode, Paint,
+};
 use crate::routes::video::live_discovery::{
     load_following_live_streams, load_global_live_streams, LiveStreamStatusFilter,
 };
@@ -109,6 +111,38 @@ pub fn Videos() -> Element {
         },
         video_feed::feed_key,
         PagingMode::Manual,
+    );
+
+    let live_filter = match *effective_feed.read() {
+        FeedType::Following => match side.followed.read().as_ref() {
+            Some(authors) if !authors.is_empty() => Some(LiveSubscriptionFilter::Following {
+                base: Filter::new().kinds(horizontal_kinds()),
+                authors: authors.clone(),
+            }),
+            _ => None,
+        },
+        FeedType::Global => Some(LiveSubscriptionFilter::Global(
+            Filter::new().kinds(horizontal_kinds()),
+        )),
+    };
+    let new_items = use_new_feed_items(
+        &feed,
+        live_filter,
+        *requested_feed.read(),
+        video_feed::feed_key,
+        move |event: &Event| {
+            if !is_horizontal_video(event.kind.as_u16()) {
+                return false;
+            }
+            if *effective_feed.peek() == FeedType::Following {
+                side.followed
+                    .peek()
+                    .as_ref()
+                    .is_some_and(|authors| authors.contains(&event.pubkey))
+            } else {
+                true
+            }
+        },
     );
 
     rsx! {
@@ -256,6 +290,13 @@ pub fn Videos() -> Element {
                                     }
                                 }
                             }
+                        }
+                        NewItemsNotice {
+                            count: *new_items.count.read(),
+                            singular: "video",
+                            plural: "videos",
+                            sticky_top_class: None,
+                            on_show: move |_| new_items.show.call(()),
                         }
                         if let Some(err) = feed.error.read().as_ref() {
                             div { class: "text-center py-12",

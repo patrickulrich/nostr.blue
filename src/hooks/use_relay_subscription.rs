@@ -66,7 +66,7 @@ pub fn use_relay_subscription(
     filter: Option<Filter>,
     on_event: impl FnMut(&nostr::event::Event) + 'static,
 ) {
-    use_relay_subscription_opts(filter, None, on_event);
+    use_relay_subscription_inner(filter, None, None, on_event);
 }
 
 #[allow(dead_code, clippy::arc_with_non_send_sync)]
@@ -75,7 +75,7 @@ pub fn use_relay_subscription_opts(
     close_opts: Option<SubscribeAutoCloseOptions>,
     on_event: impl FnMut(&nostr::event::Event) + 'static,
 ) {
-    use_relay_subscription_to(filter, close_opts, Vec::<String>::new(), on_event);
+    use_relay_subscription_inner(filter, close_opts, None, on_event);
 }
 
 #[allow(clippy::arc_with_non_send_sync)]
@@ -85,8 +85,27 @@ pub fn use_relay_subscription_to(
     relay_urls: Vec<String>,
     on_event: impl FnMut(&nostr::event::Event) + 'static,
 ) {
+    use_relay_subscription_inner(filter, close_opts, Some(relay_urls), on_event);
+}
+
+#[allow(clippy::arc_with_non_send_sync)]
+fn use_relay_subscription_inner(
+    filter: Option<Filter>,
+    close_opts: Option<SubscribeAutoCloseOptions>,
+    relay_urls: Option<Vec<String>>,
+    on_event: impl FnMut(&nostr::event::Event) + 'static,
+) {
     let mut sub_state: Signal<Option<Arc<SubState>>> = use_signal(|| None);
-    let on_event: OnEvent = Arc::new(Mutex::new(Box::new(on_event)));
+    // Keep the callback slot stable across renders and refresh the inner
+    // closure on every render so handlers never capture stale component state.
+    let on_event_slot: OnEvent = use_hook(|| {
+        Arc::new(Mutex::new(
+            Box::new(|_: &nostr::event::Event| {}) as Box<dyn FnMut(&nostr::event::Event)>,
+        ))
+    });
+    if let Ok(mut cb) = on_event_slot.lock() {
+        *cb = Box::new(on_event);
+    }
     let cancelled = use_hook(|| Arc::new(AtomicBool::new(false)));
     let cancelled_drop = cancelled.clone();
     // Every effect run gets its own generation; a subscribe task that
@@ -94,124 +113,132 @@ pub fn use_relay_subscription_to(
     let generation = use_hook(|| Arc::new(AtomicU64::new(0)));
     let generation_drop = generation.clone();
 
-    use_effect(use_reactive!(|filter, relay_urls| {
-        let on_event = on_event.clone();
-        let cancelled = cancelled.clone();
-        let generation = generation.clone();
-        spawn(async move {
-            let my_generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
-            let stale = {
-                let cancelled = cancelled.clone();
-                move || {
-                    cancelled.load(Ordering::Relaxed)
-                        || generation.load(Ordering::SeqCst) != my_generation
-                }
-            };
-            let old_sub = sub_state.peek().clone();
-            sub_state.set(None);
+    // Track `NOSTR_CLIENT` + `client_generation()` so client rebuilds re-arm
+    // active subscriptions on the new pool.
+    let _client_watch = nostr_client::NOSTR_CLIENT.read().is_some();
+    let client_gen = nostr_client::client_generation();
 
-            if let Some(old) = old_sub {
-                match Arc::try_unwrap(old) {
-                    Ok(s) => {
-                        if let Some(handle) = s.handle {
-                            handle.unregister().await;
-                        } else {
-                            let _ = s.client.unsubscribe(&s.sub_id).await;
+    use_effect(use_reactive(
+        (&filter, &relay_urls, &client_gen),
+        move |(filter, relay_urls, _client_gen)| {
+            let on_event = on_event_slot.clone();
+            let cancelled = cancelled.clone();
+            let generation = generation.clone();
+            spawn(async move {
+                let my_generation = generation.fetch_add(1, Ordering::SeqCst) + 1;
+                let stale = {
+                    let cancelled = cancelled.clone();
+                    move || {
+                        cancelled.load(Ordering::Relaxed)
+                            || generation.load(Ordering::SeqCst) != my_generation
+                    }
+                };
+                let old_sub = sub_state.peek().clone();
+                sub_state.set(None);
+
+                if let Some(old) = old_sub {
+                    match Arc::try_unwrap(old) {
+                        Ok(s) => {
+                            if let Some(handle) = s.handle {
+                                handle.unregister().await;
+                            } else {
+                                let _ = s.client.unsubscribe(&s.sub_id).await;
+                            }
+                        }
+                        Err(arc) => {
+                            let _ = arc.client.unsubscribe(&arc.sub_id).await;
                         }
                     }
-                    Err(arc) => {
-                        let _ = arc.client.unsubscribe(&arc.sub_id).await;
-                    }
                 }
-            }
 
-            if stale() {
-                return;
-            }
+                if stale() {
+                    return;
+                }
 
-            let filter = match filter {
-                Some(f) => f,
-                None => return,
-            };
+                let filter = match filter {
+                    Some(f) => f,
+                    None => return,
+                };
 
-            let client = match nostr_client::get_client() {
-                Some(c) => c,
-                None => return,
-            };
+                let client = match nostr_client::get_client() {
+                    Some(c) => c,
+                    None => return,
+                };
 
-            let urls: Vec<RelayUrl> = relay_urls
-                .iter()
-                .filter_map(|u| RelayUrl::parse(u).ok())
-                .collect();
-
-            // A targeted subscription with no targets subscribes nowhere —
-            // it used to degrade to a pool-wide subscription of the filter
-            // (DM and trade filters included) on every connected relay.
-            let result = if urls.is_empty() {
-                log::debug!("use_relay_subscription_to: no target relays, not subscribing");
-                return;
-            } else {
-                match subscribe_with_close_opts(
-                    &client,
-                    &filter,
-                    Some(urls.clone()),
-                    close_opts,
-                )
-                .await
-                {
-                    Ok(output) => Ok(output),
-                    Err(e) => {
-                        // Targeted subscriptions hard-fail the ENTIRE call if
-                        // any URL is not a pool member (`RelayNotFound` — see
-                        // nostr-relay-pool subscribe_targeted). One unknown
-                        // room-relay URL (e.g. the host's outbox on an
-                        // a host's own relay) would otherwise silently kill
-                        // the whole REQ. Intersect with pool membership and
-                        // retry; degrade to the global pool if nothing
-                        // survives.
-                        let members: std::collections::HashSet<String> = client
-                            .relays()
-                            .all()
-                            .await
-                            .keys()
-                            .map(|u| u.as_str().to_string())
-                            .collect();
-                        let member_urls: Vec<RelayUrl> = urls
+                let result = match relay_urls {
+                    None => subscribe_with_close_opts(&client, &filter, None, close_opts).await,
+                    Some(raw_urls) => {
+                        let urls: Vec<RelayUrl> = raw_urls
                             .iter()
-                            .filter(|u| members.contains(u.as_str()))
-                            .cloned()
+                            .filter_map(|u| RelayUrl::parse(u).ok())
                             .collect();
-                        let dropped: Vec<&str> = urls
-                            .iter()
-                            .filter(|u| !members.contains(u.as_str()))
-                            .map(|u| u.as_str())
-                            .collect();
-                        if !dropped.is_empty() {
-                            log::warn!(
-                                "use_relay_subscription: {} not in pool ({}), retrying with {}/{} member relays",
-                                dropped.join(", "),
-                                e,
-                                member_urls.len(),
-                                urls.len()
-                            );
-                        }
-                        if member_urls.is_empty() {
-                            log::warn!(
-                                "use_relay_subscription: no target relay is in the pool, not subscribing"
+
+                        // A targeted subscription with no targets subscribes nowhere —
+                        // it must never degrade to a pool-wide subscription of a
+                        // private/targeted filter.
+                        if urls.is_empty() {
+                            log::debug!(
+                                "use_relay_subscription_to: no target relays, not subscribing"
                             );
                             return;
-                        } else {
-                            subscribe_with_close_opts(
-                                &client,
-                                &filter,
-                                Some(member_urls),
-                                close_opts,
-                            )
-                            .await
+                        }
+                        match subscribe_with_close_opts(
+                            &client,
+                            &filter,
+                            Some(urls.clone()),
+                            close_opts,
+                        )
+                        .await
+                        {
+                            Ok(output) => Ok(output),
+                            Err(e) => {
+                                // Targeted subscriptions hard-fail the ENTIRE call if
+                                // any URL is not a pool member (`RelayNotFound` — see
+                                // nostr-relay-pool subscribe_targeted). Intersect with
+                                // pool membership and retry.
+                                let members: std::collections::HashSet<String> = client
+                                    .relays()
+                                    .all()
+                                    .await
+                                    .keys()
+                                    .map(|u| u.as_str().to_string())
+                                    .collect();
+                                let member_urls: Vec<RelayUrl> = urls
+                                    .iter()
+                                    .filter(|u| members.contains(u.as_str()))
+                                    .cloned()
+                                    .collect();
+                                let dropped: Vec<&str> = urls
+                                    .iter()
+                                    .filter(|u| !members.contains(u.as_str()))
+                                    .map(|u| u.as_str())
+                                    .collect();
+                                if !dropped.is_empty() {
+                                    log::warn!(
+                                        "use_relay_subscription: {} not in pool ({}), retrying with {}/{} member relays",
+                                        dropped.join(", "),
+                                        e,
+                                        member_urls.len(),
+                                        urls.len()
+                                    );
+                                }
+                                if member_urls.is_empty() {
+                                    log::warn!(
+                                        "use_relay_subscription: no target relay is in the pool, not subscribing"
+                                    );
+                                    return;
+                                }
+                                subscribe_with_close_opts(
+                                    &client,
+                                    &filter,
+                                    Some(member_urls),
+                                    close_opts,
+                                )
+                                .await
+                            }
                         }
                     }
-                }
-            };
+                };
 
             if stale() {
                 if let Ok(output) = result {

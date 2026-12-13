@@ -236,6 +236,7 @@ src/
 │   ├── use_mute_block_cache.rs  # Mute/block cache with auto-invalidation
 │   ├── use_unsaved_changes.rs  # Form dirty tracking with beforeunload
 │   ├── use_paginated_feed.rs  # A page that scrolls back through time: gates, stale guard, dedup, sentinel
+│   ├── use_new_feed_items.rs  # Counts arrivals since a feed loaded; show refreshes
 │   ├── use_comment_thread.rs  # The comments on an event, as a viewer shows them
 │   └── ...
 ├── utils/                # Helpers + NIP implementations

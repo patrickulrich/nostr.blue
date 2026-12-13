@@ -27,6 +27,7 @@ pub mod use_relay_subscription;
 pub mod use_unsaved_changes;
 pub mod use_viewport_engagement;
 pub mod use_nostr_resource;
+pub mod use_new_feed_items;
 pub mod use_paginated_feed;
 pub mod use_file_picker;
 pub mod use_mostro_chat_channel;
@@ -61,6 +62,8 @@ pub use use_unsaved_changes::{
 pub use use_nostr_resource::{
     use_nostr_resource, use_nostr_resource_public, use_nostr_resource_public_for, NostrResourceState,
 };
+#[allow(unused_imports)]
+pub use use_new_feed_items::{use_new_feed_items, LiveSubscriptionFilter, NewFeedItems};
 #[allow(unused_imports)]
 pub use use_paginated_feed::{
     use_paginated_feed, use_paginated_feed_with_mode, FeedPage, PagingMode, Paint,

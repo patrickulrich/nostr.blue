@@ -1,5 +1,5 @@
-use crate::components::{ClientInitializing, LoadMoreNotice, PollCard};
-use crate::hooks::{use_paginated_feed, Paint};
+use crate::components::{ClientInitializing, LoadMoreNotice, NewItemsNotice, PollCard};
+use crate::hooks::{use_new_feed_items, use_paginated_feed, LiveSubscriptionFilter, Paint};
 use crate::routes::polls::poll_feed::{self, FeedType, PollFeedParams, PollFeedSide, PollTab};
 use crate::services::aggregation::{
     fetch_interaction_counts_batch, stream_interaction_counts, InteractionCounts,
@@ -7,7 +7,7 @@ use crate::services::aggregation::{
 };
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{Event, EventId, PublicKey};
+use nostr_sdk::prelude::{Event, EventId, Filter, PublicKey};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
@@ -30,6 +30,38 @@ pub fn Polls() -> Element {
             poll_feed::page(params, until, paint, side).await
         },
         poll_feed::feed_key,
+    );
+
+    let live_filter = match *feed_type.read() {
+        FeedType::Following => match side.followed.read().as_ref() {
+            Some(authors) if !authors.is_empty() => Some(LiveSubscriptionFilter::Following {
+                base: Filter::new().kinds(poll_feed::poll_kinds()),
+                authors: authors.clone(),
+            }),
+            _ => None,
+        },
+        FeedType::Global => Some(LiveSubscriptionFilter::Global(
+            Filter::new().kinds(poll_feed::poll_kinds()),
+        )),
+    };
+    let new_items = use_new_feed_items(
+        &feed,
+        live_filter,
+        (*feed_type.read(), *tab.read()),
+        poll_feed::feed_key,
+        move |event: &Event| {
+            if !poll_feed::keep(event, *tab.peek(), crate::platform::timestamp::now_secs()) {
+                return false;
+            }
+            if *feed_type.peek() == FeedType::Following {
+                side.followed
+                    .peek()
+                    .as_ref()
+                    .is_some_and(|authors| authors.contains(&event.pubkey))
+            } else {
+                true
+            }
+        },
     );
 
     let mut interaction_counts = use_signal(HashMap::<String, InteractionCounts>::new);
@@ -217,6 +249,13 @@ pub fn Polls() -> Element {
                 }
             }
             div { class: "max-w-2xl mx-auto",
+                NewItemsNotice {
+                    count: *new_items.count.read(),
+                    singular: "poll",
+                    plural: "polls",
+                    sticky_top_class: None,
+                    on_show: move |_| new_items.show.call(()),
+                }
                 if !*nostr_client::CLIENT_INITIALIZED.read()
                     || (*nostr_client::HAS_SIGNER.read()
                         && !*crate::stores::relay::USER_RELAYS_APPLIED.read())

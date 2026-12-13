@@ -4,7 +4,7 @@ pub mod login;
 mod engagement;
 mod feed_list;
 
-use crate::components::{ClientInitializing, NoteCardSkeleton, NoteComposer};
+use crate::components::{ClientInitializing, NewItemsNotice, NoteCardSkeleton, NoteComposer};
 use crate::components::note_composer::NoteMode;
 use crate::error::NostrBlueError;
 use crate::feeds::classify::classify_event;
@@ -3572,20 +3572,12 @@ pub fn Home(list: String) -> Element {
                             }
                         }
                     } else {
-                        if *pending_count.read() > 0 {
-                            {
-                                let count = *pending_count.read();
-                                let post_text = if count == 1 { "post" } else { "posts" };
-                                rsx! {
-                                    div {
-                                        class: "sticky top-[57px] z-10 border-b border-border bg-blue-500 hover:bg-blue-600 transition-colors cursor-pointer",
-                                        onclick: move |_| accept_pending_posts(),
-                                        div { class: "px-4 py-3 text-center",
-                                            span { class: "text-white font-medium", "Show {count} new {post_text}" }
-                                        }
-                                    }
-                                }
-                            }
+                        NewItemsNotice {
+                            count: *pending_count.read(),
+                            singular: "post",
+                            plural: "posts",
+                            sticky_top_class: Some("top-[57px]"),
+                            on_show: move |_| accept_pending_posts(),
                         }
                         // Isolated list body (plan wave B2 + R3a): the
                         // counts signal is passed through unread — each
