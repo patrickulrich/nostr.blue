@@ -116,6 +116,17 @@ fn without_repeats<T: Clone, Q: std::hash::Hash + Eq>(
         .collect()
 }
 
+/// How a paginated feed triggers subsequent pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagingMode {
+    /// Automatically load the next page when the sentinel element enters view.
+    Sentinel,
+    /// Load subsequent pages only when the page calls `feed.load_more`; keeps
+    /// scroll observers and polling inactive.
+    #[allow(dead_code)]
+    Manual,
+}
+
 /// A feed paging backwards: its items, its state, and what asks for more.
 pub struct PaginatedFeed<T: 'static> {
     pub items: Signal<Vec<T>>,
@@ -124,9 +135,17 @@ pub struct PaginatedFeed<T: 'static> {
     /// The next page is on its way.
     pub loading_more: Signal<bool>,
     pub error: Signal<Option<String>>,
+    /// Error from the most recent later-page load; pauses sentinel auto-loads
+    /// until cleared by `retry_load_more` or a reload.
+    pub load_more_error: Signal<Option<String>>,
     pub has_more: Signal<bool>,
     /// Load the first page again.
     pub refresh: Callback<()>,
+    /// Load the next page (used by manual paging buttons or sentinel triggers).
+    #[allow(dead_code)]
+    pub load_more: Callback<()>,
+    /// Clear `load_more_error` and retry loading the failed page at the same cursor.
+    pub retry_load_more: Callback<()>,
     /// The id of the sentinel element at the end of the list.
     pub sentinel_id: String,
     /// The list's generation: bump it after replacing the list from outside
@@ -135,6 +154,8 @@ pub struct PaginatedFeed<T: 'static> {
     pub list_generation: StaleGuard,
     #[cfg(test)]
     next_cursor: Signal<Option<u64>>,
+    #[cfg(test)]
+    scroll_active: Signal<bool>,
 }
 
 /// The feed whose pages `fetch` reads: the first page when `params` — a
@@ -142,14 +163,7 @@ pub struct PaginatedFeed<T: 'static> {
 /// signed-in account, `nostr_client::client_generation()`, or a refresh
 /// changes, and the next when the reader reaches the end of the list.
 ///
-/// The hook enforces the canonical readiness triple-gate (`CLIENT_INITIALIZED`,
-/// signer restoration when the login method requires a signer, and
-/// `USER_RELAYS_APPLIED` when a signer is attached); `ready` carries only extra
-/// page-specific predicates. `fetch` must not mutate `params` on fallback — use
-/// a separate page-owned display signal. Every first-page `Ok(page)` replaces
-/// `items` uniformly unless `page.keep_painted` is `true`. `key` tells two
-/// items apart, so a page never repeats what the list holds. An answer that
-/// lands after the question was superseded is dropped.
+/// Delegates to [`use_paginated_feed_with_mode`] with [`PagingMode::Sentinel`].
 pub fn use_paginated_feed<T, Q, P, RF, F, Fut, K>(
     params: P,
     ready: RF,
@@ -165,10 +179,41 @@ where
     Fut: Future<Output = Result<FeedPage<T>, String>> + 'static,
     K: Fn(&T) -> Q + Copy + 'static,
 {
+    use_paginated_feed_with_mode(params, ready, fetch, key, PagingMode::Sentinel)
+}
+
+/// The feed whose pages `fetch` reads, with an explicit [`PagingMode`].
+///
+/// The hook enforces the canonical readiness triple-gate (`CLIENT_INITIALIZED`,
+/// signer restoration when the login method requires a signer, and
+/// `USER_RELAYS_APPLIED` when a signer is attached); `ready` carries only extra
+/// page-specific predicates. `fetch` must not mutate `params` on fallback — use
+/// a separate page-owned display signal. Every first-page `Ok(page)` replaces
+/// `items` uniformly unless `page.keep_painted` is `true`. Under
+/// [`PagingMode::Manual`], scroll observers and polling stay inactive and pages
+/// call `feed.load_more`. Failed later pages land in `load_more_error` (pausing
+/// sentinel auto-loads) and retry at the same cursor via `retry_load_more`.
+pub fn use_paginated_feed_with_mode<T, Q, P, RF, F, Fut, K>(
+    params: P,
+    ready: RF,
+    fetch: F,
+    key: K,
+    mode: PagingMode,
+) -> PaginatedFeed<T>
+where
+    T: Clone + PartialEq + 'static,
+    Q: std::hash::Hash + Eq + 'static,
+    P: PartialEq + Clone + 'static,
+    RF: Fn() -> bool + Copy + 'static,
+    F: Fn(P, Option<u64>, Paint<T>) -> Fut + Clone + 'static,
+    Fut: Future<Output = Result<FeedPage<T>, String>> + 'static,
+    K: Fn(&T) -> Q + Copy + 'static,
+{
     let items = use_signal(Vec::<T>::new);
     let loading = use_signal(|| false);
     let loading_more = use_signal(|| false);
     let error = use_signal(|| None::<String>);
+    let load_more_error = use_signal(|| None::<String>);
     let has_more = use_signal(|| true);
     let next = use_signal(|| None::<u64>);
     let request = use_stale_guard();
@@ -211,7 +256,8 @@ where
             // Written through copies: this closure runs again.
             let (mut items_sig, mut loaded_for, mut loading, mut loading_more) =
                 (items, loaded_for, loading, loading_more);
-            let (mut error, mut has_more, mut next) = (error, has_more, next);
+            let (mut error, mut load_more_error, mut has_more, mut next) =
+                (error, load_more_error, has_more, next);
 
             let prev = loaded_for.peek().clone();
             let account_changed = prev
@@ -224,6 +270,7 @@ where
                 loading.set(false);
                 loading_more.set(false);
                 error.set(None);
+                load_more_error.set(None);
                 has_more.set(true);
                 next.set(None);
                 loaded_for.set(None);
@@ -250,6 +297,7 @@ where
             loaded_for.set(Some((params.clone(), refreshed, account, client_gen)));
             loading.set(true);
             error.set(None);
+            load_more_error.set(None);
             has_more.set(true);
             next.set(None);
             loading_more.set(false);
@@ -295,7 +343,11 @@ where
     ));
 
     let load_more = use_callback(move |()| {
-        if *loading.peek() || *loading_more.peek() || !*has_more.peek() {
+        if *loading.peek()
+            || *loading_more.peek()
+            || !*has_more.peek()
+            || load_more_error.peek().is_some()
+        {
             return;
         }
         let Some(cursor) = *next.peek() else {
@@ -307,8 +359,8 @@ where
             return;
         };
         // Copies for the task: a callback is called again.
-        let (mut items, mut has_more, mut next, mut loading_more) =
-            (items, has_more, next, loading_more);
+        let (mut items, mut has_more, mut next, mut loading_more, mut load_more_error) =
+            (items, has_more, next, loading_more, load_more_error);
         loading_more.set(true);
         let current = request.bump();
         let fetch = fetch.clone();
@@ -339,18 +391,38 @@ where
                     next.set(page_next);
                     items.write().extend(fresh);
                 }
-                Err(e) => log::error!("Failed to load the next page: {}", e),
+                Err(e) => {
+                    log::error!("Failed to load the next page: {}", e);
+                    load_more_error.set(Some(e));
+                }
             }
             loading_more.set(false);
         });
     });
 
+    let retry_load_more = use_callback(move |()| {
+        let mut load_more_error = load_more_error;
+        load_more_error.set(None);
+        load_more.call(());
+    });
+
     let refresh = use_callback(move |()| {
         refresh_request.bump();
     });
+
+    let mut scroll_active = use_signal(move || mode == PagingMode::Sentinel);
+    use_effect(move || {
+        let active = mode == PagingMode::Sentinel
+            && *has_more.read()
+            && load_more_error.read().is_none();
+        if *scroll_active.peek() != active {
+            scroll_active.set(active);
+        }
+    });
+
     let sentinel_id = use_infinite_scroll_with_generation(
         move || load_more.call(()),
-        has_more,
+        scroll_active,
         loading_more,
         list_generation,
     );
@@ -360,12 +432,17 @@ where
         loading,
         loading_more,
         error,
+        load_more_error,
         has_more,
         refresh,
+        load_more,
+        retry_load_more,
         sentinel_id,
         list_generation,
         #[cfg(test)]
         next_cursor: next,
+        #[cfg(test)]
+        scroll_active,
     }
 }
 
@@ -842,5 +919,216 @@ mod hook_tests {
         // Release reload and verify replacement.
         gate.notify_one();
         assert!(drive_until(&mut vdom, || !loading() && items() == vec!["gen2"]).await);
+    }
+
+    /// H2.1: A failed later page sets `load_more_error`, leaves `items`
+    /// unchanged, and `retry_load_more` clears the error and requests the
+    /// same cursor.
+    #[tokio::test]
+    async fn h2_1_failed_later_page_sets_error_and_retries_same_cursor() {
+        let _guard = HOOK_TEST_LOCK.lock().await;
+
+        thread_local! {
+            static ITEMS: RefCell<Option<Signal<Vec<&'static str>>>> = const { RefCell::new(None) };
+            static LOADING: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static LOADING_MORE: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static LOAD_MORE_ERROR: RefCell<Option<Signal<Option<String>>>> = const { RefCell::new(None) };
+            static LOAD_MORE: RefCell<Option<Callback<()>>> = const { RefCell::new(None) };
+            static RETRY: RefCell<Option<Callback<()>>> = const { RefCell::new(None) };
+            static CURSORS: RefCell<Option<Arc<std::sync::Mutex<Vec<Option<u64>>>>>> = const { RefCell::new(None) };
+        }
+        let cursors = Arc::new(std::sync::Mutex::new(Vec::<Option<u64>>::new()));
+        CURSORS.with(|c| *c.borrow_mut() = Some(cursors.clone()));
+
+        #[component]
+        fn RetryApp() -> Element {
+            let feed = use_paginated_feed(
+                "feed",
+                || true,
+                move |_p, until: Option<u64>, _paint: Paint<&'static str>| {
+                    let cursors = CURSORS.with(|c| c.borrow().clone().unwrap());
+                    async move {
+                        let n = {
+                            let mut log = cursors.lock().unwrap();
+                            log.push(until);
+                            log.len()
+                        };
+                        match n {
+                            1 => Ok(FeedPage::ending_at(vec!["a1", "a2"], |_| 100, Some(true))),
+                            2 => Err("temporary relay timeout".to_string()),
+                            _ => Ok(FeedPage::ending_at(vec!["a3"], |_| 50, Some(false))),
+                        }
+                    }
+                },
+                |item: &&'static str| *item,
+            );
+            ITEMS.with(|s| *s.borrow_mut() = Some(feed.items));
+            LOADING.with(|s| *s.borrow_mut() = Some(feed.loading));
+            LOADING_MORE.with(|s| *s.borrow_mut() = Some(feed.loading_more));
+            LOAD_MORE_ERROR.with(|s| *s.borrow_mut() = Some(feed.load_more_error));
+            LOAD_MORE.with(|s| *s.borrow_mut() = Some(feed.load_more));
+            RETRY.with(|s| *s.borrow_mut() = Some(feed.retry_load_more));
+            rsx! { div {} }
+        }
+
+        let mut vdom = VirtualDom::new(RetryApp);
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, reset_globals);
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+
+        let items = || ITEMS.with(|s| s.borrow().unwrap().peek().clone());
+        let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
+        let loading_more = || LOADING_MORE.with(|s| *s.borrow().unwrap().peek());
+        let load_more_error = || LOAD_MORE_ERROR.with(|s| s.borrow().unwrap().peek().clone());
+
+        assert!(drive_until(&mut vdom, || !loading() && items() == vec!["a1", "a2"]).await);
+
+        // Request page 2 -> fails.
+        runtime.in_scope(ScopeId::ROOT, || {
+            LOAD_MORE.with(|s| s.borrow().unwrap().call(()));
+        });
+        assert!(drive_until(&mut vdom, || !loading_more() && load_more_error().is_some()).await);
+        assert_eq!(load_more_error().as_deref(), Some("temporary relay timeout"));
+        assert_eq!(items(), vec!["a1", "a2"]);
+
+        // Retry -> clears error, requests same cursor `Some(100)`, appends `a3`.
+        runtime.in_scope(ScopeId::ROOT, || {
+            RETRY.with(|s| s.borrow().unwrap().call(()));
+        });
+        assert!(drive_until(&mut vdom, || !loading_more() && items() == vec!["a1", "a2", "a3"]).await);
+        assert!(load_more_error().is_none());
+        assert_eq!(
+            *cursors.lock().unwrap(),
+            vec![None, Some(100), Some(100)]
+        );
+    }
+
+    /// H2.2: `PagingMode::Manual` keeps `scroll_active == false`; under
+    /// `PagingMode::Sentinel`, setting `load_more_error` flips `scroll_active`
+    /// to `false` and `load_more` returns early until `retry_load_more` runs.
+    #[tokio::test]
+    async fn h2_2_manual_mode_and_error_paused_sentinel() {
+        let _guard = HOOK_TEST_LOCK.lock().await;
+
+        // Part A: PagingMode::Manual keeps scroll_active == false.
+        thread_local! {
+            static MANUAL_SCROLL: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static MANUAL_LOADING: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn ManualApp() -> Element {
+            let feed = use_paginated_feed_with_mode(
+                "feed",
+                || true,
+                move |_p, _until, _paint: Paint<&'static str>| async move {
+                    Ok(FeedPage::ending_at(vec!["m1"], |_| 10, Some(true)))
+                },
+                |item: &&'static str| *item,
+                PagingMode::Manual,
+            );
+            MANUAL_SCROLL.with(|s| *s.borrow_mut() = Some(feed.scroll_active));
+            MANUAL_LOADING.with(|s| *s.borrow_mut() = Some(feed.loading));
+            rsx! { div {} }
+        }
+
+        let mut manual_vdom = VirtualDom::new(ManualApp);
+        let manual_rt = manual_vdom.runtime();
+        let _manual_rt_guard = dioxus_core::RuntimeGuard::new(manual_rt.clone());
+        manual_rt.in_scope(ScopeId::ROOT, reset_globals);
+        manual_vdom.rebuild_in_place();
+        manual_vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        let manual_loading = || MANUAL_LOADING.with(|s| *s.borrow().unwrap().peek());
+        assert!(drive_until(&mut manual_vdom, || !manual_loading()).await);
+        assert!(!MANUAL_SCROLL.with(|s| *s.borrow().unwrap().peek()));
+        drop(_manual_rt_guard);
+        drop(manual_vdom);
+
+        // Part B: PagingMode::Sentinel pauses scroll_active and guards load_more on error.
+        thread_local! {
+            static SENTINEL_SCROLL: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static SENTINEL_LOADING: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static SENTINEL_LOADING_MORE: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static SENTINEL_ERR: RefCell<Option<Signal<Option<String>>>> = const { RefCell::new(None) };
+            static SENTINEL_LOAD_MORE: RefCell<Option<Callback<()>>> = const { RefCell::new(None) };
+            static SENTINEL_RETRY: RefCell<Option<Callback<()>>> = const { RefCell::new(None) };
+            static SENTINEL_CALLS: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        SENTINEL_CALLS.with(|c| *c.borrow_mut() = Some(calls.clone()));
+
+        #[component]
+        fn SentinelApp() -> Element {
+            let feed = use_paginated_feed_with_mode(
+                "feed",
+                || true,
+                move |_p, _until, _paint: Paint<&'static str>| {
+                    let calls = SENTINEL_CALLS.with(|c| c.borrow().clone().unwrap());
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        match n {
+                            0 => Ok(FeedPage::ending_at(vec!["s1"], |_| 100, Some(true))),
+                            1 => Err("later page failed".to_string()),
+                            _ => Ok(FeedPage::ending_at(vec!["s2"], |_| 50, Some(true))),
+                        }
+                    }
+                },
+                |item: &&'static str| *item,
+                PagingMode::Sentinel,
+            );
+            SENTINEL_SCROLL.with(|s| *s.borrow_mut() = Some(feed.scroll_active));
+            SENTINEL_LOADING.with(|s| *s.borrow_mut() = Some(feed.loading));
+            SENTINEL_LOADING_MORE.with(|s| *s.borrow_mut() = Some(feed.loading_more));
+            SENTINEL_ERR.with(|s| *s.borrow_mut() = Some(feed.load_more_error));
+            SENTINEL_LOAD_MORE.with(|s| *s.borrow_mut() = Some(feed.load_more));
+            SENTINEL_RETRY.with(|s| *s.borrow_mut() = Some(feed.retry_load_more));
+            rsx! { div {} }
+        }
+
+        let mut vdom = VirtualDom::new(SentinelApp);
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, reset_globals);
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+
+        let loading = || SENTINEL_LOADING.with(|s| *s.borrow().unwrap().peek());
+        let loading_more = || SENTINEL_LOADING_MORE.with(|s| *s.borrow().unwrap().peek());
+        let scroll = || SENTINEL_SCROLL.with(|s| *s.borrow().unwrap().peek());
+        let err = || SENTINEL_ERR.with(|s| s.borrow().unwrap().peek().clone());
+
+        assert!(drive_until(&mut vdom, || !loading() && scroll()).await);
+
+        // Trigger failing page 2 -> scroll_active flips to false.
+        runtime.in_scope(ScopeId::ROOT, || {
+            SENTINEL_LOAD_MORE.with(|s| s.borrow().unwrap().call(()));
+        });
+        assert!(drive_until(&mut vdom, || !loading_more() && err().is_some() && !scroll()).await);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Direct load_more while error is set must return early without fetching.
+        runtime.in_scope(ScopeId::ROOT, || {
+            SENTINEL_LOAD_MORE.with(|s| s.borrow().unwrap().call(()));
+        });
+        for _ in 0..5 {
+            vdom.process_events();
+            vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // retry_load_more clears the error, fetches page 2, and re-enables scroll_active.
+        runtime.in_scope(ScopeId::ROOT, || {
+            SENTINEL_RETRY.with(|s| s.borrow().unwrap().call(()));
+        });
+        assert!(
+            drive_until(&mut vdom, || !loading_more()
+                && calls.load(Ordering::SeqCst) == 3
+                && err().is_none()
+                && scroll())
+            .await
+        );
     }
 }

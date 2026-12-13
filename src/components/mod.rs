@@ -37,6 +37,8 @@ pub mod shop_product_form;
 pub mod video_composer_form;
 pub mod zap_visibility_selector;
 pub mod lightning_invoice_panel;
+pub mod load_more_notice;
+pub use load_more_notice::LoadMoreNotice;
 pub mod terms_acceptance_modal;
 pub mod content_menu;
 pub mod dvm_selector_modal;

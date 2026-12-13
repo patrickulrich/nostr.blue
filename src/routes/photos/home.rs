@@ -1,4 +1,4 @@
-use crate::components::{ClientInitializing, PhotoCard, StoriesRail};
+use crate::components::{ClientInitializing, LoadMoreNotice, PhotoCard, StoriesRail};
 use crate::hooks::{use_paginated_feed, FeedPage, Paint};
 use crate::stores::feed_cache::FeedCacheKey;
 use crate::stores::{auth_store, feed_cache, nostr_client};
@@ -24,9 +24,6 @@ pub fn Photos() -> Element {
     let mut requested_feed = use_signal(|| FeedType::Following);
     let mut effective_feed = use_signal(|| FeedType::Following);
     let mut show_dropdown = use_signal(|| false);
-    // Set when the next page could not be read — the following feed's
-    // contacts were unreachable — so the list offers to try again.
-    let mut pagination_failed = use_signal(|| false);
 
     // The photos of the chosen feed: what the cache holds as soon as the
     // page opens, then the relays' answer in its place. Where the next page
@@ -42,16 +39,17 @@ pub fn Photos() -> Element {
         },
         move |current: FeedType, until: Option<u64>, paint: Paint<Event>| {
             let effective_feed = effective_feed;
-            let pagination_failed = pagination_failed;
-            async move { photos_page(current, until, paint, effective_feed, pagination_failed).await }
+            async move { photos_page(current, until, paint, effective_feed).await }
         },
         |photo: &Event| photo.id,
     );
     let refresh = feed.refresh;
+    let retry_load_more = feed.retry_load_more;
     let events = feed.items;
     let loading = feed.loading;
     let loading_more = feed.loading_more;
     let error = feed.error;
+    let load_more_error = feed.load_more_error;
     let has_more = feed.has_more;
     let sentinel_id = feed.sentinel_id.clone();
     rsx! {
@@ -165,16 +163,9 @@ pub fn Photos() -> Element {
                         }
                     }
                     if *has_more.read() {
-                        if *pagination_failed.read() && !*loading.read() && !*loading_more.read() {
-                            div { class: "p-4 text-center",
-                                button {
-                                    class: "text-sm text-muted-foreground hover:text-foreground underline transition",
-                                    onclick: move |_| {
-                                        pagination_failed.set(false);
-                                        refresh.call(());
-                                        },
-                                    "Couldn't load more — tap to retry"
-                                }
+                        if load_more_error.read().is_some() {
+                            LoadMoreNotice {
+                                on_retry: move |_| retry_load_more.call(()),
                             }
                         }
                         div {
@@ -207,7 +198,6 @@ async fn photos_page(
     until: Option<u64>,
     paint: Paint<Event>,
     mut effective_feed: Signal<FeedType>,
-    mut pagination_failed: Signal<bool>,
 ) -> Result<FeedPage<Event>, String> {
     let first = until.is_none();
     let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
@@ -238,7 +228,6 @@ async fn photos_page(
                 log::warn!(
                     "Following-photos pagination fell back to global (likely transient contacts failure); preserving feed and offering retry"
                 );
-                pagination_failed.set(true);
                 return Err("Could not read the next page of photos from people you follow".to_string());
             }
             fetched => fetched,
@@ -253,7 +242,6 @@ async fn photos_page(
         }
         Err(e) => return Err(e),
     };
-    pagination_failed.set(false);
     if fell_back {
         log::info!("No contacts, switched to Global photos feed");
         effective_feed.set(FeedType::Global);

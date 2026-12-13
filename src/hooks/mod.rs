@@ -61,7 +61,10 @@ pub use use_unsaved_changes::{
 pub use use_nostr_resource::{
     use_nostr_resource, use_nostr_resource_public, use_nostr_resource_public_for, NostrResourceState,
 };
-pub use use_paginated_feed::{use_paginated_feed, FeedPage, Paint};
+#[allow(unused_imports)]
+pub use use_paginated_feed::{
+    use_paginated_feed, use_paginated_feed_with_mode, FeedPage, PagingMode, Paint,
+};
 pub use use_file_picker::{use_file_picker, FilePicked, FileSpec, PickedFile};
 pub use use_mostro_chat_channel::use_mostro_chat_channel;
 pub use use_provider_state_sync::{use_provider_state_sync, ProviderStateSync};
