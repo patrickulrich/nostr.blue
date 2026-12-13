@@ -659,7 +659,7 @@ fn dispatch_by_event_kind(
         1040 => Ok(AddressState::VoiceMessage {
             voice_id: id_str.to_string(),
         }),
-        1068 => Ok(AddressState::Poll {
+        1068 | crate::utils::nips::zap_poll::KIND_ZAP_POLL => Ok(AddressState::Poll {
             noteid: id_str.to_string(),
         }),
         1301 => Ok(AddressState::Workout {

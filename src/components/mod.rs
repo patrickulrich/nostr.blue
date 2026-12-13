@@ -319,7 +319,7 @@ pub use podcast::{
 
 pub mod poll;
 #[allow(unused_imports)]
-pub use poll::{PollCard, PollCreatorModal, PollOptionData, PollOptionList, PollTimer};
+pub use poll::{PollCard, PollCreatorModal, PollOptionData, PollOptionList, PollTimer, ZapPollCard};
 
 pub mod workout;
 pub use workout::{ExerciseTemplateCard, ExerciseTypeIcon, WorkoutCard};

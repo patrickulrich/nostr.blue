@@ -24,3 +24,4 @@ pub mod nip98;
 pub mod nip99;
 pub mod nip101e;
 pub mod nipa3;
+pub mod zap_poll;

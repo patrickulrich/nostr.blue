@@ -61,6 +61,17 @@ pub fn tag_list(event: &Event, name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Everything after the name in every `name` tag of an event, in tag order:
+/// repeated multi-element tags like `["poll_option", "<index>", "<label>"]`.
+pub fn tag_lists(event: &Event, name: &str) -> Vec<Vec<String>> {
+    event
+        .tags
+        .iter()
+        .filter(|tag| tag.kind() == name)
+        .map(|tag| tag.as_slice()[1..].to_vec())
+        .collect()
+}
+
 /// [`tag_value`] over a tag list.
 pub fn first_tag_value(tags: &[Tag], name: &str) -> Option<String> {
     first_tag(tags, name).and_then(|tag| tag.content().map(str::to_string))

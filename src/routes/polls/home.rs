@@ -1,4 +1,4 @@
-use crate::components::{ClientInitializing, LoadMoreNotice, NewItemsNotice, PollCard};
+use crate::components::{ClientInitializing, LoadMoreNotice, NewItemsNotice, PollCard, ZapPollCard};
 use crate::hooks::{use_new_feed_items, use_paginated_feed, LiveSubscriptionFilter, Paint};
 use crate::routes::polls::poll_feed::{self, FeedType, PollFeedParams, PollFeedSide, PollTab};
 use crate::services::aggregation::{
@@ -338,13 +338,28 @@ pub fn Polls() -> Element {
                 } else {
                     div { class: "divide-y divide-border",
                         for event in feed.items.read().iter() {
-                            PollCard {
-                                key: "{event.id}",
-                                event: event.clone(),
-                                precomputed_counts: interaction_counts
-                                    .read()
-                                    .get(&event.id.to_hex())
-                                    .cloned(),
+                            if event.kind
+                                == nostr_sdk::prelude::Kind::Custom(
+                                    crate::utils::nips::zap_poll::KIND_ZAP_POLL,
+                                )
+                            {
+                                ZapPollCard {
+                                    key: "{event.id}",
+                                    event: event.clone(),
+                                    precomputed_counts: interaction_counts
+                                        .read()
+                                        .get(&event.id.to_hex())
+                                        .cloned(),
+                                }
+                            } else {
+                                PollCard {
+                                    key: "{event.id}",
+                                    event: event.clone(),
+                                    precomputed_counts: interaction_counts
+                                        .read()
+                                        .get(&event.id.to_hex())
+                                        .cloned(),
+                                }
                             }
                         }
                     }

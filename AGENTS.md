@@ -242,7 +242,7 @@ src/
 ├── utils/                # Helpers + NIP implementations
 │   ├── nips/             # NIP parsers/builders (chess, nip34, nip36, nip39, nip48,
 │   │                     #   nip49, nip52, nip53, nip54, nip58, nip5a, nip69, nip73,
-│   │                     #   nip84, nip89, nip98, nip99, nip_bb; and the NIP-19
+│   │                     #   nip84, nip89, nip98, nip99, nip_bb, zap_poll; and the NIP-19
 │   │                     #   readers nip06, nip19, nip19_urls, nip66)
 │   ├── nkbips/           # implementations of the external NKBIP specs (nkbip03, nkbip06, nkbip08)
 │   ├── parsing/          # Content parsing (markdown, asciidoc, mentions, thread tree)

@@ -47,14 +47,23 @@ pub struct PollFeedSide {
 
 /// Event kinds listed on the polls feed.
 pub fn poll_kinds() -> Vec<Kind> {
-    vec![Kind::Poll]
+    vec![
+        Kind::Poll,
+        Kind::Custom(crate::utils::nips::zap_poll::KIND_ZAP_POLL),
+    ]
 }
 
 /// Whether a poll event is currently open at `now_secs`.
 ///
 /// For NIP-88 polls (`Kind::Poll`), reads `"endsAt"` via `utils::event::tag_value`
 /// and parses it as `u64`: open when absent, unparseable, or `>= now_secs`.
+/// For zap polls (`KIND_ZAP_POLL`), delegates to `ZapPoll::from_event` (open
+/// when unparseable).
 pub fn is_open(event: &Event, now_secs: u64) -> bool {
+    if event.kind == Kind::Custom(crate::utils::nips::zap_poll::KIND_ZAP_POLL) {
+        return crate::utils::nips::zap_poll::ZapPoll::from_event(event)
+            .is_none_or(|poll| poll.is_open(now_secs));
+    }
     match crate::utils::event::tag_value(event, "endsAt").and_then(|v| v.parse::<u64>().ok()) {
         Some(ends_at) => ends_at >= now_secs,
         None => true,
@@ -368,12 +377,18 @@ mod tests {
         assert!(keep(&closed, PollTab::Closed, now));
     }
 
-    /// P3: `poll_kinds()` returns `[Kind::Poll]` in M1 and `feed_key` returns `event.id`.
+    /// P3: `poll_kinds()` returns `[Kind::Poll, Kind::Custom(KIND_ZAP_POLL)]` and `feed_key` returns `event.id`.
     #[test]
     fn p3_poll_kinds_and_feed_key() {
         let keys = Keys::generate();
         let poll = make_poll(&keys, "q", 10, None);
-        assert_eq!(poll_kinds(), vec![Kind::Poll]);
+        assert_eq!(
+            poll_kinds(),
+            vec![
+                Kind::Poll,
+                Kind::Custom(crate::utils::nips::zap_poll::KIND_ZAP_POLL),
+            ]
+        );
         assert_eq!(feed_key(&poll), poll.id);
     }
 
