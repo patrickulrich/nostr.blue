@@ -637,3 +637,107 @@ fn attribution_reactions_attribute_all_e_tags() {
         ]
     );
 }
+
+#[test]
+fn zap_poll_votes_tally_across_public_anonymous_and_private_visibilities() {
+    use crate::utils::nips::dip03;
+    use crate::utils::nips::nip57_verify::fixtures::*;
+    use crate::utils::nips::zap_poll::{build_zap_poll_event, ZapPoll, ZapPollBuildParams};
+    use lightning_invoice::Currency;
+    use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+    use nostr::key::Keys;
+    use nostr::nips::nip57::ZapRequestData;
+    use nostr::prelude::RelayUrl;
+
+    let poll_author = Keys::generate();
+    let provider = Keys::generate();
+    let voter = Keys::generate();
+    let ephemeral = Keys::generate();
+    seed_provider_key(&poll_author.public_key(), Some(provider.public_key()));
+
+    let poll_event = build_zap_poll_event(&ZapPollBuildParams {
+        question: "Visibility test poll?".to_string(),
+        options: vec!["No".to_string(), "Yes".to_string()],
+        value_minimum: Some(21),
+        value_maximum: Some(100),
+        consensus_threshold: Some(50),
+        closed_at: None,
+        hashtags: vec![],
+    })
+    .unwrap()
+    .finalize(&poll_author)
+    .unwrap();
+    let poll = ZapPoll::from_event(&poll_event).unwrap();
+
+    let relays = vec![RelayUrl::parse("wss://relay.damus.io").unwrap()];
+    let poll_tag = [Tag::custom("poll_option", ["1"])];
+
+    let public_req = lnurl::create_zap_request_unsigned(
+        poll_author.public_key(),
+        relays.clone(),
+        21_000,
+        None,
+        Some(poll_event.id),
+        None,
+        &poll_tag,
+    )
+    .finalize(&voter)
+    .unwrap();
+    let anon_req = dip03::build_anonymous_zap_request(
+        poll_author.public_key(),
+        relays.clone(),
+        25_000,
+        None,
+        Some(poll_event.id),
+        None,
+        &poll_tag,
+    )
+    .unwrap();
+    let inner = EventBuilder::new(Kind::ZapPrivateMessage, "secret vote")
+        .tags(vec![
+            Tag::public_key(poll_author.public_key()),
+            Tag::event(poll_event.id),
+        ])
+        .finalize(&voter)
+        .unwrap();
+    let priv_data = ZapRequestData::new(poll_author.public_key(), relays)
+        .amount(50_000)
+        .event_id(poll_event.id);
+    let priv_req =
+        dip03::compose_private_zap_request(inner, &ephemeral, priv_data, &poll_tag).unwrap();
+
+    let receipts = vec![
+        receipt(
+            &provider,
+            &public_req,
+            Some(invoice(21_000, &public_req.as_json(), Currency::Bitcoin)),
+            Some(public_req.as_json()),
+        ),
+        receipt(
+            &provider,
+            &anon_req,
+            Some(invoice(25_000, &anon_req.as_json(), Currency::Bitcoin)),
+            Some(anon_req.as_json()),
+        ),
+        receipt(
+            &provider,
+            &priv_req,
+            Some(invoice(50_000, &priv_req.as_json(), Currency::Bitcoin)),
+            Some(priv_req.as_json()),
+        ),
+    ];
+
+    let report = classify_zap_poll_receipts(&poll_event, &receipts, false);
+    assert_eq!(report.rejected, 0);
+    assert_eq!(report.pending, 0);
+    assert_eq!(report.votes.len(), 3);
+    let tally = poll.tally(report.votes.iter().cloned(), 0, 0, false);
+    assert_eq!(tally.total_msats, 96_000);
+    assert_eq!(tally.options[1].amount_msats, 96_000);
+
+    // Cache invalidation evicts stored tally
+    cache_zap_poll_report(poll_event.id, &report);
+    assert!(get_cached_zap_poll_report(&poll_event.id).is_some());
+    super::zap_polls::invalidate_zap_poll_cache(&poll_event.id);
+    assert!(get_cached_zap_poll_report(&poll_event.id).is_none());
+}

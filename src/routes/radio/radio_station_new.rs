@@ -1,4 +1,5 @@
 use crate::components::icons;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::auth_store;
 use crate::stores::nostr_client;
@@ -44,6 +45,31 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
     let mut is_submitting = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut edit_d_tag = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        let streams_repr = streams
+            .read()
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+                    s.url, s.format, s.bitrate, s.codec, s.sample_rate, s.is_primary
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        calculate_multi_hash(&[
+            &name.read(),
+            &description.read(),
+            &thumbnail_url.read(),
+            &website.read(),
+            &location.read(),
+            &country_code.read(),
+            &genres.read(),
+            &languages.read(),
+            &streams_repr,
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let is_edit = edit_naddr.is_some();
     use_effect(use_reactive((&edit_naddr,), move |(edit_naddr,)| {
         if let Some(naddr) = edit_naddr {
@@ -80,6 +106,7 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
                         if !entries.is_empty() {
                             streams.set(entries);
                         }
+                        unsaved.mark_saved(*content_hash.read());
                     }
                     Err(e) => {
                         log::error!("Failed to load station for edit: {}", e);
@@ -148,6 +175,7 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
             };
             match publish_station(form_data, (*edit_d_tag.read()).clone()).await {
                 Ok(naddr) => {
+                    unsaved.mark_saved(*content_hash.read());
                     navigator.push(Route::RadioStation { naddr });
                 }
                 Err(e) => {

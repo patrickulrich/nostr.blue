@@ -9,7 +9,7 @@ pub fn ClientInitializing() -> Element {
             role: "status",
             aria_live: "polite",
             aria_busy: "true",
-            span { class: "sr-only", "Loading..." }
+            span { class: "sr-only", "{crate::stores::ui::i18n::tr(\"common.loading\")}" }
             for _ in 0..3 {
                 SkeletonNoteCard {}
             }

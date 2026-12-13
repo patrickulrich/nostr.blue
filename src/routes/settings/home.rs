@@ -7,6 +7,7 @@ use super::vanish_modal::DangerZoneSection;
 use crate::components::ReactionDefaultsModal;
 use crate::routes::Route;
 use crate::stores::blossom_store::BlossomServersStoreStoreExt;
+use crate::stores::ui::i18n::{self, tr, tr_with_args, Locale};
 use crate::stores::{
     auth_store, blossom_store, nostr_client, reactions_store, relay, settings_store, theme_store,
 };
@@ -116,23 +117,23 @@ pub fn Settings() -> Element {
             div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
                 h2 { class: "text-2xl font-semibold text-gray-900 dark:text-white flex items-center gap-2",
                     crate::components::icons::SettingsIcon { class: "w-7 h-7" }
-                    "Settings"
+                    "{tr(\"settings.title\")}"
                 }
                 p { class: "text-gray-600 dark:text-gray-400 mt-2",
-                    "Manage your account, relays, and preferences"
+                    "{tr(\"settings.subtitle\")}"
                 }
             }
             div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
                 h3 { class: "text-xl font-semibold mb-4 text-gray-900 dark:text-white flex items-center gap-2",
                     crate::components::icons::UserIcon { class: "w-6 h-6" }
-                    "Account"
+                    "{tr(\"settings.account\")}"
                 }
                 if auth.is_authenticated {
                     render_account_info {}
                 } else {
                     div { class: "text-center p-6 text-gray-500 dark:text-gray-400",
-                        p { "Not logged in" }
-                        p { class: "mt-2 text-sm", "Go to the home page to log in" }
+                        p { "{tr(\"settings.not_logged_in\")}" }
+                        p { class: "mt-2 text-sm", "{tr(\"settings.login_from_home\")}" }
                     }
                 }
             }
@@ -140,42 +141,89 @@ pub fn Settings() -> Element {
             div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
                 div { class: "flex items-center justify-between mb-4",
                     h3 { class: "text-xl font-semibold text-gray-900 dark:text-white",
-                        "🎨 Theme"
+                        "🎨 {tr(\"settings.theme\")}"
                     }
                     if auth.is_authenticated {
                         div { class: "flex items-center gap-2 text-sm",
                             if *settings_store::SETTINGS_LOADING.read() {
-                                span { class: "text-gray-500 dark:text-gray-400", "⏳ Syncing..." }
+                                span { class: "text-gray-500 dark:text-gray-400", "⏳ {tr(\"settings.syncing\")}" }
                             } else if let Some(err) = settings_store::SETTINGS_ERROR.read().as_ref() {
-                                span { class: "text-red-500", title: "{err}", "⚠️ Sync failed" }
+                                span { class: "text-red-500", title: "{err}", "⚠️ {tr(\"settings.sync_failed\")}" }
                             } else {
-                                span { class: "text-green-500", "✓ Synced via NIP-78" }
+                                span { class: "text-green-500", "✓ {tr(\"settings.synced_nip78\")}" }
                             }
                         }
                     }
                 }
                 p { class: "text-sm text-gray-600 dark:text-gray-400 mb-4",
                     if auth.is_authenticated {
-                        "Your theme preference is synced across devices using NIP-78"
+                        "{tr(\"settings.theme_synced_desc\")}"
                     } else {
-                        "Login to sync your theme preference across devices"
+                        "{tr(\"settings.theme_local_desc\")}"
                     }
                 }
                 div { class: "flex gap-3",
                     button {
                         class: if matches!(*theme, theme_store::Theme::Light) { "flex-1 px-4 py-3 bg-blue-600 text-white rounded-lg font-medium" } else { "flex-1 px-4 py-3 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition" },
                         onclick: move |_| theme_store::set_theme(theme_store::Theme::Light),
-                        "☀️ Light"
+                        "☀️ {tr(\"settings.theme_light\")}"
                     }
                     button {
                         class: if matches!(*theme, theme_store::Theme::Dark) { "flex-1 px-4 py-3 bg-blue-600 text-white rounded-lg font-medium" } else { "flex-1 px-4 py-3 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition" },
                         onclick: move |_| theme_store::set_theme(theme_store::Theme::Dark),
-                        "🌙 Dark"
+                        "🌙 {tr(\"settings.theme_dark\")}"
                     }
                     button {
                         class: if matches!(*theme, theme_store::Theme::System) { "flex-1 px-4 py-3 bg-blue-600 text-white rounded-lg font-medium" } else { "flex-1 px-4 py-3 bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-lg hover:bg-gray-300 dark:hover:bg-gray-600 transition" },
                         onclick: move |_| theme_store::set_theme(theme_store::Theme::System),
-                        "💻 System"
+                        "💻 {tr(\"settings.theme_system\")}"
+                    }
+                }
+            }
+            {
+                let locale_override = *i18n::LOCALE_OVERRIDE.read();
+                let active_locale = *i18n::ACTIVE_LOCALE.read();
+                rsx! {
+                    div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
+                        div { class: "flex items-center justify-between mb-4",
+                            h3 { class: "text-xl font-semibold text-gray-900 dark:text-white",
+                                "🌐 {tr(\"settings.language\")}"
+                            }
+                            span { class: "text-xs text-gray-500 dark:text-gray-400",
+                                "{tr_with_args(\"settings.language_detected\", &[(\"language\", active_locale.display_name())])}"
+                            }
+                        }
+                        p { class: "text-sm text-gray-600 dark:text-gray-400 mb-4",
+                            "{tr(\"settings.language_desc\")}"
+                        }
+                        div { class: "flex flex-wrap gap-2",
+                            button {
+                                class: if locale_override.is_none() {
+                                    "px-4 py-2 rounded-lg border-2 border-primary bg-primary/10 text-primary font-medium text-sm transition"
+                                } else {
+                                    "px-4 py-2 rounded-lg border border-border hover:border-primary/50 text-sm transition"
+                                },
+                                onclick: move |_| i18n::set_locale_preference(None),
+                                "{tr(\"settings.language_auto\")}"
+                            }
+                            for loc in Locale::ALL {
+                                {
+                                    let is_selected = locale_override == Some(loc);
+                                    rsx! {
+                                        button {
+                                            key: "{loc.code()}",
+                                            class: if is_selected {
+                                                "px-4 py-2 rounded-lg border-2 border-primary bg-primary/10 text-primary font-medium text-sm transition"
+                                            } else {
+                                                "px-4 py-2 rounded-lg border border-border hover:border-primary/50 text-sm transition"
+                                            },
+                                            onclick: move |_| i18n::set_locale_preference(Some(loc)),
+                                            "{loc.display_name()}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -415,12 +463,16 @@ pub fn Settings() -> Element {
                 }
             }
             div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-                h3 { class: "text-lg font-semibold text-gray-900 dark:text-white mb-2", "Workout Units" }
+                h3 { class: "text-lg font-semibold text-gray-900 dark:text-white mb-2", "{tr(\"settings.workout_units\")}" }
                 p { class: "text-sm text-gray-500 dark:text-gray-400 mb-4",
-                    "Distance, elevation, and weight units for workout cards and the composer. Auto follows your locale."
+                    "{tr(\"settings.workout_units_desc\")}"
                 }
                 div { class: "flex gap-2",
-                    for (value, label) in [("auto", "Auto"), ("metric", "Metric"), ("imperial", "Imperial")] {
+                    for (value, label) in [
+                        ("auto", tr("settings.units_auto")),
+                        ("metric", tr("settings.units_metric")),
+                        ("imperial", tr("settings.units_imperial")),
+                    ] {
                         {
                             let current = settings_store::SETTINGS.read().workout_units.clone();
                             let selected =
@@ -451,12 +503,12 @@ pub fn Settings() -> Element {
                 div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
                     div { class: "flex items-center justify-between mb-4",
                         h3 { class: "text-xl font-semibold text-gray-900 dark:text-white",
-                            "🛡️ Content Moderation"
+                            "🛡️ {tr(\"settings.content_moderation\")}"
                         }
                         span { class: "text-xs text-gray-500 dark:text-gray-400", "NIP-36 & NIP-51 & NIP-56" }
                     }
                     p { class: "text-sm text-gray-600 dark:text-gray-400 mb-4",
-                        "Manage blocked users and muted posts"
+                        "{tr(\"settings.content_moderation_desc\")}"
                     }
                     div { class: "space-y-2",
                         Link {
@@ -466,7 +518,7 @@ pub fn Settings() -> Element {
                                 span { class: "text-lg", "🚫" }
                                 div {
                                     span { class: "block font-medium text-gray-900 dark:text-white",
-                                        "Blocked Users"
+                                        "{tr(\"settings.blocked_users\")}"
                                     }
                                     span { class: "block text-xs text-gray-500 dark:text-gray-400",
                                         "Manage users you've blocked"

@@ -1,3 +1,4 @@
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
@@ -14,6 +15,17 @@ pub fn LiveStreamNew() -> Element {
     let mut status = use_signal(|| "planned".to_string());
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
+    let content_hash = use_memo(move || {
+        calculate_multi_hash(&[
+            &title.read(),
+            &summary.read(),
+            &image_url.read(),
+            &stream_url.read(),
+            &hashtags.read(),
+            &status.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
     let can_publish = {
         let title_val = title.read();
@@ -57,6 +69,7 @@ pub fn LiveStreamNew() -> Element {
             {
                 Ok(naddr) => {
                     log::info!("Live stream published successfully: {}", naddr);
+                    unsaved.mark_saved(*content_hash.read());
                     is_publishing.set(false);
                     navigator.push(Route::AddressViewer { address: naddr });
                 }

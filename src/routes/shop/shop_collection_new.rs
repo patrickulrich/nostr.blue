@@ -1,4 +1,5 @@
 //! Shop Collection New - Create a new product collection (NIP-99 Kind 30405)
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::shop_store::{fetch_my_products, publish_collection, CollectionFormData};
 use crate::utils::nip99::Product;
@@ -15,6 +16,16 @@ pub fn ShopCollectionNew() -> Element {
     let mut publishing = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut success = use_signal(|| false);
+    let content_hash = use_memo(move || {
+        let selected = selected_products.read().join("\0");
+        calculate_multi_hash(&[
+            &title.read(),
+            &description.read(),
+            &image_url.read(),
+            &selected,
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     use_effect(move || {
         spawn(async move {
             loading_products.set(true);
@@ -60,6 +71,7 @@ pub fn ShopCollectionNew() -> Element {
                                     image_url.set(String::new());
                                     selected_products.set(Vec::new());
                                     success.set(false);
+                                    unsaved.reset();
                                 },
                                 "Create Another Collection"
                             }
@@ -188,6 +200,7 @@ pub fn ShopCollectionNew() -> Element {
                                     match publish_collection(form_data, None).await {
                                         Ok(d_tag) => {
                                             log::info!("Collection published: {}", d_tag);
+                                            unsaved.mark_saved(*content_hash.peek());
                                             success.set(true);
                                         }
                                         Err(e) => {

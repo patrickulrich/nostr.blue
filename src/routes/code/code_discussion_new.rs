@@ -7,7 +7,7 @@ use crate::routes::Route;
 use crate::services::git_hosting::discussions::publish_discussion_by_naddr;
 use crate::stores::auth_store;
 use dioxus::prelude::*;
-use crate::hooks::use_code_repo;
+use crate::hooks::{calculate_multi_hash, use_code_repo, use_unsaved_changes};
 use crate::components::ApiAuthRequiredState;
 /// New discussion page component
 #[component]
@@ -18,6 +18,13 @@ pub fn CodeDiscussionNew(naddr: String) -> Element {
     let mut category = use_signal(|| "general".to_string());
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        let s = subject.read();
+        let c = content.read();
+        let cat = category.read();
+        calculate_multi_hash(&[&s, &c, &cat])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let repo = use_code_repo(&naddr, true);
     let nav = use_navigator();
     let repo_result = repo.loaded;
@@ -59,6 +66,7 @@ ApiAuthRequiredState {
                 };
                 match publish_discussion_by_naddr(&naddr, subj, &content_val, cat, &[]).await {
                     Ok(event_id) => {
+                        unsaved.mark_saved(*content_hash.peek());
                         is_publishing.set(false);
                         nav.push(Route::CodeDiscussionDetail { note_id: event_id });
                     }

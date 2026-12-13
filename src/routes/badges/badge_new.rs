@@ -2,6 +2,7 @@
 //!
 //! Form for creating new badge definitions (kind 30009).
 use crate::components::ClientInitializing;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip58;
@@ -19,6 +20,16 @@ pub fn BadgeNew() -> Element {
     let mut auto_id = use_signal(|| true);
     let mut publishing = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        calculate_multi_hash(&[
+            &badge_id.read(),
+            &name.read(),
+            &description.read(),
+            &image_url.read(),
+            &thumb_url.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let is_authenticated = auth_store::is_authenticated();
     use_effect(move || {
         if *auto_id.read() && !name.read().is_empty() {
@@ -98,6 +109,7 @@ pub fn BadgeNew() -> Element {
                                 {
                                     Ok(event_id) => {
                                         log::info!("Badge created: {}", event_id);
+                                        unsaved.mark_saved(*content_hash.read());
                                         navigator.push(Route::BadgesHome {});
                                     }
                                     Err(e) => {

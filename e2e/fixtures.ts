@@ -74,7 +74,11 @@ export async function switchFeedDropdownToGlobal(page: Page): Promise<void> {
   const followingTrigger = page.getByRole('button', { name: /following/i }).first();
   await expect(followingTrigger).toBeVisible({ timeout: 20_000 });
   await followingTrigger.click();
-  const globalOption = page.getByRole('button', { name: /global/i }).first();
+  const globalOption = page
+    .getByRole('option', { name: /global/i })
+    .or(page.getByRole('menuitem', { name: /global/i }))
+    .or(page.getByRole('button', { name: /global/i }))
+    .first();
   await expect(globalOption).toBeVisible({ timeout: 5_000 });
   await globalOption.click();
 }

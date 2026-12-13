@@ -1,3 +1,4 @@
+use super::ViewerHeader;
 use crate::components::icons::{self, MoreHorizontalIcon};
 use crate::components::{ConfirmModal};
 use crate::routes::Route;
@@ -80,17 +81,12 @@ pub fn RadioViewer(naddr: String) -> Element {
                     is_menu_open.set(false);
                 }
             },
-            div { class: "sticky top-0 z-30 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center justify-between",
-                    div { class: "flex items-center gap-3",
-                        Link {
-                            to: Route::RadioHome {},
-                            class: "p-2 hover:bg-muted rounded-lg transition",
-                            icons::ArrowLeftIcon { class: "w-5 h-5" }
-                        }
-                        h1 { class: "text-lg font-bold", "Radio Station" }
-                    }
-                    if station.read().is_some() {
+            ViewerHeader {
+                back_to: Some(Route::RadioHome {}),
+                title: "Radio Station".to_string(),
+                z_index: "z-30",
+                actions: if station.read().is_some() {
+                    Some(rsx! {
                         div { class: "relative",
                             button {
                                 class: "p-2 rounded-full hover:bg-accent transition-colors text-muted-foreground hover:text-foreground",
@@ -252,8 +248,10 @@ pub fn RadioViewer(naddr: String) -> Element {
                                 }
                             }
                         }
-                    }
-                }
+                    })
+                } else {
+                    None
+                },
             }
             div { class: "p-4 max-w-2xl mx-auto",
                 if *is_loading.read() {

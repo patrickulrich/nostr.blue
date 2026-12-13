@@ -1,4 +1,5 @@
 use crate::components::MediaUploader;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::auth_store;
 use dioxus::prelude::*;
 #[component]
@@ -12,6 +13,17 @@ pub fn PhotoNew() -> Element {
     let mut is_publishing = use_signal(|| false);
     let mut show_image_uploader = use_signal(|| true);
     let mut error_message = use_signal(|| Option::<String>::None);
+    let content_hash = use_memo(move || {
+        let images = image_urls.read().join("\n");
+        calculate_multi_hash(&[
+            &title.read(),
+            &caption.read(),
+            &images,
+            &hashtags.read(),
+            &location.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
     let can_publish =
         title.read().chars().count() > 0 && !image_urls.read().is_empty() && !*is_publishing.read();
@@ -57,6 +69,7 @@ pub fn PhotoNew() -> Element {
             {
                 Ok(event_id) => {
                     log::info!("Picture post published successfully: {}", event_id);
+                    unsaved.mark_saved(*content_hash.read());
                     is_publishing.set(false);
                     navigator.push(crate::routes::Route::Photos {});
                 }

@@ -35,7 +35,6 @@ fn highlights_page(highlights: Vec<Highlight>) -> FeedPage<Highlight> {
 pub fn Highlights() -> Element {
     let mut requested_feed = use_signal(|| FeedType::Following);
     let mut effective_feed = use_signal(|| FeedType::Following);
-    let mut show_dropdown = use_signal(|| false);
     let current_type = *requested_feed.read();
     let feed = use_paginated_feed(
         current_type,
@@ -84,48 +83,24 @@ pub fn Highlights() -> Element {
             div { class: "sticky top-0 z-20 bg-background/95 backdrop-blur-sm border-b border-border",
                 div { class: "max-w-[600px] mx-auto px-4 py-3 flex items-center justify-between",
                     h1 { class: "text-xl font-bold", "Highlights" }
-                    div { class: "relative",
-                        button {
-                            class: "px-3 py-1.5 rounded-lg bg-accent hover:bg-accent/80 flex items-center gap-2 text-sm font-medium transition-colors",
-                            onclick: move |_| show_dropdown.toggle(),
-                            "{effective_feed.read().label()}"
-                            svg {
-                                "aria-hidden": "true",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                class: "w-4 h-4",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M19 9l-7 7-7-7",
-                                }
-                            }
-                        }
-                        if *show_dropdown.read() {
-                            div {
-                                class: "absolute right-0 mt-2 w-40 bg-card border border-border rounded-lg shadow-lg z-50",
-                                onclick: move |_| show_dropdown.set(false),
-                                button {
-                                    class: if *effective_feed.read() == FeedType::Following { "w-full px-4 py-2 text-left hover:bg-accent rounded-t-lg transition-colors bg-accent/50" } else { "w-full px-4 py-2 text-left hover:bg-accent rounded-t-lg transition-colors" },
-                                    onclick: move |_| {
-                                        requested_feed.set(FeedType::Following);
-                                        effective_feed.set(FeedType::Following);
-                                    },
-                                    "Following"
-                                }
-                                button {
-                                    class: if *effective_feed.read() == FeedType::Global { "w-full px-4 py-2 text-left hover:bg-accent rounded-b-lg transition-colors bg-accent/50" } else { "w-full px-4 py-2 text-left hover:bg-accent rounded-b-lg transition-colors" },
-                                    onclick: move |_| {
-                                        requested_feed.set(FeedType::Global);
-                                        effective_feed.set(FeedType::Global);
-                                    },
-                                    "Global"
-                                }
-                            }
-                        }
+                    crate::components::FeedTypeDropdown {
+                        selected: *effective_feed.read(),
+                        align: crate::components::MenuAlign::Right,
+                        trigger_class: "px-3 py-1.5 rounded-lg bg-accent hover:bg-accent/80 flex items-center gap-2 text-sm font-medium transition-colors cursor-pointer".to_string(),
+                        options: vec![
+                            crate::components::FeedTypeOption::new(
+                                FeedType::Following,
+                                FeedType::Following.label(),
+                            ),
+                            crate::components::FeedTypeOption::new(
+                                FeedType::Global,
+                                FeedType::Global.label(),
+                            ),
+                        ],
+                        on_select: move |next: FeedType| {
+                            requested_feed.set(next);
+                            effective_feed.set(next);
+                        },
                     }
                 }
             }

@@ -2,6 +2,7 @@
 //!
 //! Create new calendar events (NIP-52 kinds 31922/31923)
 use crate::components::{DraftDiscardModal, MediaUploader};
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::services::geocoding::{self, GeoLocation};
 use crate::stores::content::calendar_draft_store;
@@ -83,6 +84,21 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
     let mut show_discard = use_signal(|| false);
     let mut is_edit_mode = use_signal(|| false);
     let mut draft_loaded = use_signal(|| false);
+    let content_hash = use_memo(move || {
+        let t = title.read();
+        let s = summary.read();
+        let c = content.read();
+        let sd = start_date.read();
+        let st = start_time.read();
+        let ed = end_date.read();
+        let et = end_time.read();
+        let loc = location.read();
+        let locs = locations.read().join("\0");
+        let img = image_url.read();
+        let tags = hashtags_input.read();
+        calculate_multi_hash(&[&t, &s, &c, &sd, &st, &ed, &et, &loc, &locs, &img, &tags])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let is_authenticated = auth_store::AUTH_STATE.read().is_authenticated;
     let can_publish = use_memo(move || {
         let title_val = title();
@@ -146,6 +162,7 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                                 })
                                 .collect();
                             participants.set(parts);
+                            unsaved.mark_saved(*content_hash.read());
                         } else {
                             error_message.set(Some("Only calendar events can be edited".to_string()));
                         }
@@ -568,6 +585,7 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                     if let Some(pk) = auth_store::get_pubkey() {
                         calendar_draft_store::clear_calendar_draft(&pk);
                     }
+                    unsaved.mark_saved(*content_hash.peek());
                     nav.push(Route::AddressViewer { address: naddr });
                 }
                 Err(e) => {

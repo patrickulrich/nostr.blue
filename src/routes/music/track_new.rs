@@ -1,4 +1,5 @@
 use crate::components::MediaUploader;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::{auth_store, nostr_music};
 use crate::utils::slugify;
@@ -16,6 +17,23 @@ pub fn MusicTrackNew() -> Element {
     let mut ai_generated = use_signal(|| false);
     let mut is_publishing = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        let duration_str = match *duration.read() {
+            Some(d) => d.to_string(),
+            None => String::new(),
+        };
+        let genres_joined = genres.read().join("\n");
+        calculate_multi_hash(&[
+            &title.read(),
+            &audio_url.read(),
+            &image_url.read(),
+            &duration_str,
+            &genres_joined,
+            &genre_input.read(),
+            if *ai_generated.read() { "1" } else { "0" },
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     if !is_authenticated {
         return rsx! {
             div { class: "max-w-2xl mx-auto p-6",
@@ -79,6 +97,7 @@ pub fn MusicTrackNew() -> Element {
             .await
             {
                 Ok(_event_id) => {
+                    unsaved.mark_saved(*content_hash.read());
                     navigator.push(crate::routes::Route::MusicHome {});
                 }
                 Err(e) => {

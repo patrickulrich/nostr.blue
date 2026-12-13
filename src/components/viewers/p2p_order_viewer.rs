@@ -1,3 +1,4 @@
+use super::ViewerHeader;
 use crate::components::TakeMostroButton;
 use crate::components::{
     ApiInitializingState, P2PLayerBadge, P2PNetworkBadge, P2PStatusBadge, P2PTypeBadge,
@@ -13,7 +14,6 @@ use dioxus::prelude::*;
 use nostr::types::time::Timestamp;
 #[component]
 pub fn P2POrderViewer(naddr: String) -> Element {
-    let navigator = navigator();
     let naddr_clone = naddr.clone();
     let order = use_nostr_resource_public(move || {
         let naddr = naddr_clone.clone();
@@ -31,26 +31,9 @@ pub fn P2POrderViewer(naddr: String) -> Element {
     let order_state = order.state();
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/95 backdrop-blur border-b border-border p-4",
-                div { class: "flex items-center gap-4",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-lg transition",
-                        onclick: move |_| {
-                            navigator.go_back();
-                        },
-                        svg {
-                            "aria-hidden": "true",
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path { d: "M19 12H5M12 19l-7-7 7-7" }
-                        }
-                    }
-                    h1 { class: "text-xl font-bold", "Order Details" }
-                }
+            ViewerHeader {
+                back_to: None,
+                title: "Order Details".to_string(),
             }
             match &*order_state.read() {
                 NostrResourceState::Initializing => rsx! {

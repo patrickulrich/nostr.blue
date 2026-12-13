@@ -26,7 +26,8 @@ pub use nip45::get_counts_with_count_fallback;
 #[cfg(test)]
 pub(crate) use zap_polls::classify_zap_poll_receipts;
 pub use zap_polls::{
-    fetch_zap_poll_votes, fetch_zap_poll_votes_batch, PendingZapPollReceipts, ZapPollVoteReport,
+    fetch_zap_poll_votes, fetch_zap_poll_votes_batch, invalidate_zap_poll_cache,
+    PendingZapPollReceipts, ZapPollVoteReport,
 };
 pub use zap_verify::{
     extract_zap_amount, prime_zap_recipient_keys, prime_zap_recipient_pubkeys, verified_zap,

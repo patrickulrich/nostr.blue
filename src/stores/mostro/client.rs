@@ -1153,8 +1153,11 @@ pub fn apply_mostro_action_from(
             // (surfaced by mostro_toast_drainer at the root level).
             if let P::RatingUser(stars) = kind {
                 let title = super::i18n::tr("mostro.rate_received_title");
-                let body = super::i18n::tr("mostro.rate_received_body")
-                    .replace("{stars}", &stars.to_string());
+                let stars_str = stars.to_string();
+                let body = super::i18n::tr_with_args(
+                    "mostro.rate_received_body",
+                    &[("stars", stars_str.as_str())],
+                );
                 toasts.push(MostroToast::info(title).body(body));
             }
             None

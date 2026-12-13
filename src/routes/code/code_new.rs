@@ -2,6 +2,7 @@
 //!
 //! Create a new NIP-34 Git repository announcement (Kind 30617).
 use crate::components::icons;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::services::git_hosting::publish_repository;
 use crate::stores::auth_store;
@@ -30,6 +31,31 @@ pub fn CodeNew() -> Element {
     let mut error_message = use_signal(|| None::<String>);
     let toast = consume_toast();
     let nav = use_navigator();
+
+    let content_hash = use_memo(move || {
+        let join_list = |sig: Signal<Vec<(u64, String)>>| {
+            sig.read()
+                .iter()
+                .map(|(_, s)| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let clone_str = join_list(clone_urls);
+        let web_str = join_list(web_urls);
+        let relays_str = join_list(relays);
+        let maint_str = join_list(maintainer_inputs);
+        calculate_multi_hash(&[
+            &repo_id.read(),
+            &name.read(),
+            &description.read(),
+            &topics_input.read(),
+            &clone_str,
+            &web_str,
+            &relays_str,
+            &maint_str,
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
 
     // Auto-generate repo_id from name (only if user hasn't manually edited repo_id)
     use_effect(move || {
@@ -238,6 +264,7 @@ ApiAuthRequiredState {
             .await
             {
                 Ok(_event_id) => {
+                    unsaved.mark_saved(*content_hash.read());
                     is_publishing.set(false);
                     toast.success(
                         "Repository created successfully".to_string(),

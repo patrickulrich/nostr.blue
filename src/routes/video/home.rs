@@ -31,7 +31,6 @@ pub fn Videos() -> Element {
         effective_feed,
         followed,
     };
-    let mut show_dropdown = use_signal(|| false);
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
@@ -236,59 +235,26 @@ pub fn Videos() -> Element {
                     div { class: "mt-8",
                         div { class: "flex items-center justify-between mb-4",
                             h2 { class: "text-xl font-semibold", "More Videos" }
-                            div { class: "relative",
-                                button {
-                                    class: "flex items-center gap-2 px-4 py-2 bg-accent hover:bg-accent/80 rounded-lg transition",
-                                    onclick: move |_| {
-                                        let current = *show_dropdown.read();
-                                        show_dropdown.set(!current);
-                                    },
-                                    span { "{effective_feed.read().label()}" }
-                                    if *show_dropdown.read() {
-                                        crate::components::icons::ChevronUpIcon { class: "w-4 h-4" }
-                                    } else {
-                                        crate::components::icons::ChevronDownIcon { class: "w-4 h-4" }
-                                    }
-                                }
-                                if *show_dropdown.read() {
-                                    div { class: "absolute top-full right-0 mt-2 bg-card border border-border rounded-lg shadow-lg min-w-[200px] overflow-hidden z-50",
-                                        button {
-                                            class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
-                                            onclick: move |_| {
-                                                requested_feed.set(FeedType::Following);
-                                                effective_feed.set(FeedType::Following);
-                                                show_dropdown.set(false);
-                                            },
-                                            div {
-                                                div { class: "font-medium", "Following" }
-                                                div { class: "text-xs text-muted-foreground",
-                                                    "Videos from people you follow"
-                                                }
-                                            }
-                                            if *effective_feed.read() == FeedType::Following {
-                                                crate::components::icons::CheckIcon { class: "w-5 h-5" }
-                                            }
-                                        }
-                                        div { class: "border-t border-border" }
-                                        button {
-                                            class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
-                                            onclick: move |_| {
-                                                requested_feed.set(FeedType::Global);
-                                                effective_feed.set(FeedType::Global);
-                                                show_dropdown.set(false);
-                                            },
-                                            div {
-                                                div { class: "font-medium", "Global" }
-                                                div { class: "text-xs text-muted-foreground",
-                                                    "Videos from everyone"
-                                                }
-                                            }
-                                            if *effective_feed.read() == FeedType::Global {
-                                                crate::components::icons::CheckIcon { class: "w-5 h-5" }
-                                            }
-                                        }
-                                    }
-                                }
+                            crate::components::FeedTypeDropdown {
+                                selected: *effective_feed.read(),
+                                align: crate::components::MenuAlign::Right,
+                                trigger_class: "flex items-center gap-2 px-4 py-2 bg-accent hover:bg-accent/80 rounded-lg transition cursor-pointer text-sm font-medium".to_string(),
+                                options: vec![
+                                    crate::components::FeedTypeOption::with_description(
+                                        FeedType::Following,
+                                        FeedType::Following.label(),
+                                        "Videos from people you follow",
+                                    ),
+                                    crate::components::FeedTypeOption::with_description(
+                                        FeedType::Global,
+                                        FeedType::Global.label(),
+                                        "Videos from everyone",
+                                    ),
+                                ],
+                                on_select: move |next: FeedType| {
+                                    requested_feed.set(next);
+                                    effective_feed.set(next);
+                                },
                             }
                         }
                         NewItemsNotice {

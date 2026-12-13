@@ -1,3 +1,4 @@
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::webbookmarks::{
     add_webbookmark, get_hashtags, get_image, get_published_at, get_title, get_url,
     update_webbookmark,
@@ -36,6 +37,17 @@ pub fn WebBookmarkModal(
     let mut is_saving = use_signal(|| false);
     let mut error_msg = use_signal(|| Option::<String>::None);
     let mut auto_fetched = use_signal(|| false);
+    let content_hash = use_memo(move || {
+        calculate_multi_hash(&[
+            &url_input.read(),
+            &title_input.read(),
+            &description_input.read(),
+            &image_input.read(),
+            &tags_input.read(),
+            &published_at_input.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     use_effect(move || {
         if mode == BookmarkModalMode::Edit {
             if let Some(ref evt) = event {
@@ -70,6 +82,15 @@ pub fn WebBookmarkModal(
                     }
                 }
                 auto_fetched.set(true);
+                let hydrated_hash = calculate_multi_hash(&[
+                    &url_input.peek(),
+                    &title_input.peek(),
+                    &description_input.peek(),
+                    &image_input.peek(),
+                    &tags_input.peek(),
+                    &published_at_input.peek(),
+                ]);
+                unsaved.mark_saved(hydrated_hash);
             }
         }
     });
@@ -221,6 +242,7 @@ pub fn WebBookmarkModal(
             match result {
                 Ok(_) => {
                     log::info!("Bookmark saved successfully");
+                    unsaved.mark_saved(*content_hash.peek());
                     is_saving.set(false);
                     on_close.call(());
                 }
@@ -242,13 +264,17 @@ pub fn WebBookmarkModal(
             size: ModalSize::Xl,
             class: "max-h-[90vh] overflow-y-auto".to_string(),
             on_close: Some(EventHandler::new(move |_| {
+                unsaved.reset();
                 on_close.call(());
             })),
             div { class: "flex items-center justify-between p-4 border-b border-border",
                 DialogTitle { class: "text-xl font-bold", "{modal_title}" }
                 button {
                     class: "text-muted-foreground hover:text-foreground transition",
-                    onclick: move |_| on_close.call(()),
+                    onclick: move |_| {
+                        unsaved.reset();
+                        on_close.call(());
+                    },
                     "✕"
                 }
             }
@@ -360,7 +386,10 @@ pub fn WebBookmarkModal(
             div { class: "flex items-center justify-end gap-3 p-4 border-t border-border",
                 button {
                     class: "px-4 py-2 text-sm rounded-lg hover:bg-accent transition",
-                    onclick: move |_| on_close.call(()),
+                    onclick: move |_| {
+                        unsaved.reset();
+                        on_close.call(());
+                    },
                     "Cancel"
                 }
                 button {

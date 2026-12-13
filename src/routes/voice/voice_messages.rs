@@ -26,7 +26,6 @@ impl FeedType {
 #[component]
 pub fn VoiceMessages() -> Element {
     let mut feed_type = use_signal(|| FeedType::Following);
-    let mut show_dropdown = use_signal(|| false);
     let current_type = *feed_type.read();
     let feed = use_paginated_feed(
         current_type,
@@ -52,36 +51,20 @@ pub fn VoiceMessages() -> Element {
         div { class: "min-h-screen",
             div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
                 div { class: "px-4 py-3 flex items-center justify-between",
-                    div { class: "relative",
-                        button {
-                            class: "text-xl font-bold flex items-center gap-2 hover:bg-accent px-3 py-1 rounded-lg transition",
-                            onclick: move |_| {
-                                let current = *show_dropdown.read();
-                                show_dropdown.set(!current);
-                            },
-                            "🎤 {feed_type.read().label()}"
-                            span { class: "text-sm", "▼" }
-                        }
-                        if *show_dropdown.read() {
-                            div { class: "absolute top-full left-0 mt-1 bg-card border border-border rounded-lg shadow-lg overflow-hidden z-30 min-w-[150px]",
-                                button {
-                                    class: "w-full px-4 py-2 text-left hover:bg-accent transition",
-                                    onclick: move |_| {
-                                        feed_type.set(FeedType::Following);
-                                        show_dropdown.set(false);
-                                    },
-                                    "Following"
-                                }
-                                button {
-                                    class: "w-full px-4 py-2 text-left hover:bg-accent transition",
-                                    onclick: move |_| {
-                                        feed_type.set(FeedType::Global);
-                                        show_dropdown.set(false);
-                                    },
-                                    "Global"
-                                }
-                            }
-                        }
+                    crate::components::FeedTypeDropdown {
+                        selected: *feed_type.read(),
+                        prefix_icon: Some("🎤".to_string()),
+                        options: vec![
+                            crate::components::FeedTypeOption::new(
+                                FeedType::Following,
+                                FeedType::Following.label(),
+                            ),
+                            crate::components::FeedTypeOption::new(
+                                FeedType::Global,
+                                FeedType::Global.label(),
+                            ),
+                        ],
+                        on_select: move |next: FeedType| feed_type.set(next),
                     }
                     button {
                         class: "px-4 py-2 text-sm rounded-lg hover:bg-accent transition",

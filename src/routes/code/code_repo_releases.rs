@@ -20,6 +20,7 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::EventId;
 use std::collections::HashMap;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 /// Repository releases page component
 #[component]
 pub fn CodeRepoReleases(naddr: String) -> Element {
@@ -388,6 +389,14 @@ fn EditReleaseForm(
     let mut prerelease = use_signal(|| release.prerelease);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        let t = title.read();
+        let d = description.read();
+        let a = asset_urls.read().join("\0");
+        let p = if *prerelease.read() { "1" } else { "0" };
+        calculate_multi_hash(&[&t, &d, &a, p])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let handle_submit = {
         let naddr = naddr.clone();
         let tag_name_for_submit = tag_name.clone();
@@ -439,6 +448,7 @@ fn EditReleaseForm(
                 let asset_refs: Vec<&str> = non_empty_assets.iter().map(|a| a.as_str()).collect();
                 match publish_release(&coord, &tag, title_opt, &desc, &asset_refs, is_pre).await {
                     Ok(_) => {
+                        unsaved.mark_saved(*content_hash.peek());
                         on_saved.call(());
                     }
                     Err(e) => {
@@ -583,6 +593,15 @@ fn NewReleaseForm(naddr: String, on_published: EventHandler<()>) -> Element {
     let mut prerelease = use_signal(|| false);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        let tn = tag_name.read();
+        let t = title.read();
+        let d = description.read();
+        let a = asset_urls.read().join("\0");
+        let p = if *prerelease.read() { "1" } else { "0" };
+        calculate_multi_hash(&[&tn, &t, &d, &a, p])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let handle_submit = {
         let naddr = naddr.clone();
         move |_| {
@@ -638,6 +657,7 @@ fn NewReleaseForm(naddr: String, on_published: EventHandler<()>) -> Element {
                         description.set(String::new());
                         asset_urls.set(vec![String::new()]);
                         prerelease.set(false);
+                        unsaved.reset();
                         on_published.call(());
                     }
                     Err(e) => {

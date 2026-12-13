@@ -6,6 +6,7 @@
 //! and ACKs back with `Action::NewOrder` containing the assigned ID.
 
 use crate::components::ClientInitializing;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::services::{btc_price, payments::yadio};
 use crate::stores::auth_store;
@@ -58,6 +59,32 @@ pub fn MostroCreateOrder() -> Element {
     let mut submitting = use_signal(|| false);
     let mut error = use_signal(|| Option::<String>::None);
     let nav = navigator();
+    let content_hash = use_memo(move || {
+        let kind_str = match *order_kind.read() {
+            OrderKind::Buy => "buy",
+            OrderKind::Sell => "sell",
+        };
+        let range_str = if *is_range.read() { "range" } else { "fixed" };
+        let exp_str = match *expiration.read() {
+            ExpirationPreset::OneDay => "1d",
+            ExpirationPreset::ThreeDays => "3d",
+            ExpirationPreset::SevenDays => "7d",
+        };
+        calculate_multi_hash(&[
+            kind_str,
+            &fiat_code.read(),
+            range_str,
+            &fiat_amount.read(),
+            &range_min.read(),
+            &range_max.read(),
+            &sats_amount.read(),
+            &premium.read(),
+            &payment_method.read(),
+            &buyer_invoice.read(),
+            exp_str,
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
 
     use_future(move || async move {
         if yadio::rates_are_stale() {
@@ -559,6 +586,7 @@ pub fn MostroCreateOrder() -> Element {
                         .duration(Duration::from_secs(3)),
                 );
             }
+            unsaved.mark_saved(*content_hash.peek());
             let _ = nav.push(Route::MostroTradeDetail {
                 order_id: order_id_for_nav,
             });

@@ -79,6 +79,8 @@ pub mod nwc_setup_modal;
 pub mod offline_download_indicator;
 pub mod offline_banner;
 pub use offline_banner::OfflineBanner;
+pub mod feed_type_dropdown;
+pub use feed_type_dropdown::{FeedTypeDropdown, FeedTypeOption, MenuAlign};
 pub mod password_modal;
 pub mod global_toast_drainer;
 pub mod mostro_deeplink_handler;

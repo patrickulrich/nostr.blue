@@ -1621,7 +1621,7 @@ fn SidebarNav(mobile: bool) -> Element {
                                 class: "flex items-center justify-start gap-4 px-4 py-2 rounded-full hover:bg-accent transition text-xl w-full cursor-pointer {home_font_weight}",
                                 onclick: open_home,
                                 {render_sidebar_icon(&SidebarItem::Home, "w-7 h-7")}
-                                span { "Home" }
+                                span { "{SidebarItem::Home.label()}" }
                             }
                         },
                         SidebarItem::Profile => {
@@ -1635,7 +1635,7 @@ fn SidebarNav(mobile: bool) -> Element {
                                                 address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
                                             },
                                             icon: render_sidebar_icon(&SidebarItem::Profile, "w-7 h-7"),
-                                            label: "Profile",
+                                            label: SidebarItem::Profile.label(),
                                         }
                                     }
                                 }
@@ -1650,7 +1650,7 @@ fn SidebarNav(mobile: bool) -> Element {
                                 NavLink {
                                     to: Route::Notifications {},
                                     icon: render_sidebar_icon(&SidebarItem::Notifications, "w-7 h-7"),
-                                    label: "Notifications",
+                                    label: SidebarItem::Notifications.label(),
                                     badge: Some(*notif_count.read()),
                                 }
                             }
@@ -1713,7 +1713,7 @@ fn SidebarNav(mobile: bool) -> Element {
                     },
                     onclick: more,
                     crate::components::icons::MoreHorizontalIcon { class: "w-7 h-7".to_string() }
-                    span { "More" }
+                    span { "{crate::stores::ui::i18n::tr(\"nav.more\")}" }
                     if mobile {
                         span { class: "ml-auto text-muted-foreground", "→" }
                     }
@@ -1725,7 +1725,7 @@ fn SidebarNav(mobile: bool) -> Element {
                     class: "flex items-center gap-4 px-4 py-3 rounded-full hover:bg-accent transition text-xl w-full text-left",
                     onclick: edit_sidebar,
                     crate::components::icons::SettingsIcon { class: "w-7 h-7" }
-                    span { "Edit Sidebar" }
+                    span { "{crate::stores::ui::i18n::tr(\"nav.edit_sidebar\")}" }
                 }
             }
         }

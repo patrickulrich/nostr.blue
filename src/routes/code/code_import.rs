@@ -2,6 +2,7 @@
 //!
 //! Import repositories from GitHub, GitLab, etc. into NIP-34.
 use crate::components::icons;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::services::git_hosting::{
     github_import::{fetch_repo_from_url, GitHubRepo},
@@ -35,6 +36,17 @@ pub fn CodeImport() -> Element {
     let include_web_url = use_signal(|| true);
     let include_clone_url = use_signal(|| true);
     let mut published_naddr = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        calculate_multi_hash(&[
+            &url_input.read(),
+            &repo_id.read(),
+            &repo_name.read(),
+            &repo_description.read(),
+            if *include_web_url.read() { "1" } else { "0" },
+            if *include_clone_url.read() { "1" } else { "0" },
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     if !auth.is_authenticated {
         return rsx! {
 ApiAuthRequiredState {
@@ -123,6 +135,7 @@ ApiAuthRequiredState {
                 .await
                 {
                     Ok(event_id) => {
+                        unsaved.mark_saved(*content_hash.read());
                         published_naddr.set(Some(event_id.to_hex()));
                         current_step.set(ImportStep::Complete);
                     }

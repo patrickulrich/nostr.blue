@@ -1,7 +1,8 @@
 //! Wiki Detail Route
 //! View individual NIP-54 wiki page (Kind 30818)
+use super::ViewerHeader;
 use crate::components::icons::{
-    ArrowLeftIcon, BookOpenIcon, CheckIcon, ChevronDownIcon, GitMergeIcon, Link2Icon,
+    BookOpenIcon, CheckIcon, ChevronDownIcon, GitMergeIcon, Link2Icon,
     PenSquareIcon, ShareIcon, UserIcon, XIcon,
 };
 use crate::components::{WikiBacklinks, WikiDownloadMenu, WikiForwardLinks, WikiMetadataCard, WikiOutline, WikiPageContent, WikiPageNotFound, WikiPageSkeleton};
@@ -54,9 +55,6 @@ pub fn WikiViewer(npub: String, identifier: String) -> Element {
             }
         });
     });
-    let go_back = move |_| {
-        nav.push(Route::WikiHome {});
-    };
     let handle_edit = move || {
         nav.push(Route::WikiNew {});
     };
@@ -64,15 +62,11 @@ pub fn WikiViewer(npub: String, identifier: String) -> Element {
         nav.push(Route::WikiNew {});
     };
     rsx! {
-        div { class: "max-w-5xl mx-auto px-4 py-6",
-            div { class: "flex items-center justify-between mb-6",
-                button {
-                    class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition-colors",
-                    onclick: go_back,
-                    ArrowLeftIcon { class: "w-5 h-5" }
-                    "Back to Wiki"
-                }
-                div { class: "flex items-center gap-2",
+        div { class: "min-h-screen",
+            ViewerHeader {
+                back_to: Some(Route::WikiHome {}),
+                back_label: "Back to Wiki".to_string(),
+                actions: Some(rsx! {
                     if is_logged_in && page.read().is_some() {
                         button {
                             class: "flex items-center gap-2 px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-md hover:bg-primary/90 transition-colors",
@@ -92,8 +86,9 @@ pub fn WikiViewer(npub: String, identifier: String) -> Element {
                             ShareIcon { class: "w-5 h-5" }
                         }
                     }
-                }
+                }),
             }
+            div { class: "max-w-5xl mx-auto px-4 py-6",
             if *show_share_modal.read() {
                 if let Some(ref wiki_page) = *page.read() {
                     ShareModal {
@@ -233,6 +228,7 @@ pub fn WikiViewer(npub: String, identifier: String) -> Element {
                     can_create: is_logged_in,
                     on_create: Some(EventHandler::new(handle_create)),
                 }
+            }
             }
         }
     }

@@ -1,7 +1,8 @@
+use super::ViewerShell;
 use crate::components::confirm_modal::ConfirmModal;
 use crate::components::{TrackCard, TrackCardSkeleton};
 use crate::routes::Route;
-use crate::stores::{auth_store, music_player, nostr_music, profiles};
+use crate::stores::{auth_store, music_player, nostr_client, nostr_music, profiles};
 use dioxus::prelude::*;
 
 /// Fetch a playlist (any supported kind) by naddr, then render it.
@@ -11,6 +12,9 @@ pub fn PlaylistViewer(naddr: String) -> Element {
     let mut loading = use_signal(|| true);
     let mut error_msg = use_signal(|| None::<String>);
     use_effect(use_reactive!(|naddr| {
+        if !*nostr_client::CLIENT_INITIALIZED.read() {
+            return;
+        }
         let naddr_clone = naddr.clone();
         loading.set(true);
         error_msg.set(None);
@@ -35,7 +39,7 @@ pub fn PlaylistViewer(naddr: String) -> Element {
                     playlist.set(Some(pl));
                 }
                 Ok(None) => {
-                    error_msg.set(Some("Playlist not found".to_string()));
+                    playlist.set(None);
                 }
                 Err(e) => {
                     error_msg.set(Some(e));
@@ -44,45 +48,29 @@ pub fn PlaylistViewer(naddr: String) -> Element {
             loading.set(false);
         });
     }));
-    rsx! {
-        div { class: "max-w-4xl mx-auto p-4",
-            Link {
-                to: Route::MusicHome {},
-                class: "inline-flex items-center gap-2 text-muted-foreground hover:text-foreground mb-6 transition",
-                crate::components::icons::ArrowLeftLineIcon { class: "w-4 h-4".to_string() }
-                "Back to Music"
-            }
-            if *loading.read() {
-                div { class: "space-y-6",
-                    div { class: "flex items-start gap-6 animate-pulse",
-                        div { class: "w-48 h-48 bg-muted rounded-lg shrink-0" }
-                        div { class: "flex-1 space-y-4",
-                            div { class: "h-8 bg-muted rounded w-3/4" }
-                            div { class: "h-4 bg-muted rounded w-1/2" }
-                            div { class: "h-4 bg-muted rounded w-1/3" }
-                        }
-                    }
-                    div { class: "space-y-2 mt-8",
-                        for i in 0..5 {
-                            TrackCardSkeleton { key: "{i}" }
-                        }
-                    }
-                }
-            } else if let Some(err) = error_msg.read().clone() {
-                div { class: "text-center py-16",
-                    div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                        crate::components::icons::WarningTriangleAltIcon { class: "w-8 h-8 text-destructive".to_string() }
-                    }
-                    p { class: "text-muted-foreground font-medium", "{err}" }
-                    Link {
-                        to: Route::MusicHome {},
-                        class: "inline-flex items-center gap-2 mt-4 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition text-sm font-medium",
-                        "Back to Music"
-                    }
-                }
-            } else if let Some(pl) = playlist.read().clone() {
+    let pl_opt = playlist.read().clone();
+    let header_title = pl_opt
+        .as_ref()
+        .map(|pl| pl.title.clone())
+        .unwrap_or_else(|| "Playlist".to_string());
+    let content = pl_opt.map(|pl| {
+        rsx! {
+            div { class: "p-4",
                 PlaylistBody { playlist: pl }
             }
+        }
+    });
+    rsx! {
+        ViewerShell {
+            back_to: Route::MusicHome {},
+            back_label: "Back to Music".to_string(),
+            title: header_title,
+            max_width: "max-w-4xl",
+            what: "playlist".to_string(),
+            not_found_picture: "🎵".to_string(),
+            loading,
+            error: error_msg,
+            content,
         }
     }
 }

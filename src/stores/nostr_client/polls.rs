@@ -153,3 +153,57 @@ pub async fn publish_poll(
         .await
         .map(|result| result.event_id)
 }
+
+/// Publish a zap poll (Kind 6969) with relay feedback.
+pub async fn publish_zap_poll_tracked(
+    params: crate::utils::nips::zap_poll::ZapPollBuildParams,
+    relays: Vec<String>,
+) -> std::result::Result<PublishResult, String> {
+    if !*HAS_SIGNER.read() {
+        return Err("No signer attached. Cannot publish events.".to_string());
+    }
+    let builder = crate::utils::nips::zap_poll::build_zap_poll_event(&params)?;
+    let relay_urls: Vec<nostr::types::url::RelayUrl> = relays
+        .into_iter()
+        .filter_map(|r| match nostr::types::url::RelayUrl::parse(&r) {
+            Ok(url) => Some(url),
+            Err(e) => {
+                log::warn!("Invalid relay URL skipped: {} ({})", r, e);
+                None
+            }
+        })
+        .collect();
+    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(|e| format!("Failed to sign zap poll: {}", e))?;
+    let event_id = event.id.to_hex();
+    let target_relays: Option<Vec<String>> = if !relay_urls.is_empty() {
+        Some(relay_urls.iter().map(|r| r.to_string()).collect())
+    } else {
+        None
+    };
+    let queue_id = crate::stores::publish_queue::enqueue(
+        event,
+        crate::stores::publish_queue::types::QueueEventType::Poll,
+        target_relays,
+        std::collections::HashMap::new(),
+    )
+    .await;
+    log::info!(
+        "Zap poll '{}' enqueued: {} (queue: {})",
+        params.question,
+        event_id,
+        queue_id
+    );
+    Ok(PublishResult::queued(queue_id, event_id))
+}
+
+/// Publish a zap poll (Kind 6969).
+pub async fn publish_zap_poll(
+    params: crate::utils::nips::zap_poll::ZapPollBuildParams,
+    relays: Vec<String>,
+) -> std::result::Result<String, String> {
+    publish_zap_poll_tracked(params, relays)
+        .await
+        .map(|result| result.event_id)
+}

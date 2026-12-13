@@ -1,6 +1,7 @@
 //! Community Post Composer Component
 //! Modal for creating new posts or replies in a community
 use crate::components::{ConfirmModal, MentionAutocomplete, RichContent};
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::community_store::{post_to_community, reply_to_post, Community, CommunityPost};
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::utils::validation::is_valid_http_url;
@@ -22,6 +23,11 @@ pub fn CommunityPostComposer(
     let mut posting = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut show_discard_confirm = use_signal(|| false);
+    let content_hash = use_memo(move || {
+        let body = content.read();
+        calculate_multi_hash(&[&body])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let has_signer = *HAS_SIGNER.read();
     let is_reply = reply_to.is_some();
     let community_for_post = community.clone();
@@ -51,6 +57,7 @@ pub fn CommunityPostComposer(
                     log::info!("Community post published: {}", event_id);
                     posting.set(false);
                     content.set(String::new());
+                    unsaved.reset();
                     if let Some(handler) = on_success {
                         handler.call(event_id);
                     }

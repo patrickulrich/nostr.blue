@@ -41,8 +41,12 @@ impl core::fmt::Display for PrivateZapCryptoError {
 impl std::error::Error for PrivateZapCryptoError {}
 
 /// Create an **anonymous** zap request (kind 9734 signed with an ephemeral
-/// keypair, carrying an empty `["anon"]` tag).
-pub fn anonymous_zap_request(data: ZapRequestData) -> Result<Event, PrivateZapCryptoError> {
+/// keypair, carrying an empty `["anon"]` tag and any `extra_tags` on the
+/// outer event, e.g. `["poll_option", "0"]` for zap poll votes).
+pub fn anonymous_zap_request(
+    data: ZapRequestData,
+    extra_tags: &[Tag],
+) -> Result<Event, PrivateZapCryptoError> {
     let keys = Keys::generate();
     let message: String = data.message.clone();
     let mut tags: Vec<Tag> = data.into();
@@ -52,6 +56,7 @@ pub fn anonymous_zap_request(data: ZapRequestData) -> Result<Event, PrivateZapCr
     // message rather than none; our own parser treats both shapes the same
     // (see `dip03::classify_anon`).
     tags.push(Tag::custom("anon", std::iter::empty::<&str>()));
+    tags.extend(extra_tags.iter().cloned());
     EventBuilder::new(nostr::event::Kind::ZapRequest, message)
         .tags(tags)
         .finalize(&keys)

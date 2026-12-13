@@ -7,6 +7,7 @@ use crate::services::git_hosting::publish_snippet;
 use crate::stores::auth_store;
 use dioxus::prelude::*;
 use crate::components::ApiAuthRequiredState;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 /// Popular programming languages for the dropdown
 const LANGUAGES: &[(&str, &str)] = &[
     ("rust", "Rust"),
@@ -49,6 +50,18 @@ pub fn CodeSnippetNew() -> Element {
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
     let mut show_advanced = use_signal(|| false);
+    let content_hash = use_memo(move || {
+        let c = code.read();
+        let l = language.read();
+        let n = name.read();
+        let d = description.read();
+        let e = extension.read();
+        let dep = dependencies.read();
+        let lic = license.read();
+        let r = repo_url.read();
+        calculate_multi_hash(&[&c, &l, &n, &d, &e, &dep, &lic, &r])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     if !auth.is_authenticated {
         return rsx! {
 ApiAuthRequiredState {
@@ -117,6 +130,7 @@ ApiAuthRequiredState {
             .await
             {
                 Ok(event_id) => {
+                    unsaved.mark_saved(*content_hash.peek());
                     nav.push(Route::CodeSnippetDetail {
                         note_id: event_id.to_hex(),
                     });

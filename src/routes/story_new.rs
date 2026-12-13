@@ -9,6 +9,7 @@
 use crate::components::stories::media_measure;
 use crate::components::stories::text_overlay::{StoryStageFrame, StoryTextSticker};
 use crate::components::MediaUploader;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::{auth_store, nostr_client, stories_store};
 use crate::utils::stories as wire;
 use dioxus::prelude::*;
@@ -59,6 +60,17 @@ pub fn StoryNew() -> Element {
     let mut media_size = use_signal(|| None::<(u32, u32)>);
     let mut publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
+
+    let content_hash = use_memo(move || {
+        let overlays_repr = format!("{:?}", overlays.read().as_slice());
+        calculate_multi_hash(&[
+            &media_url.read(),
+            if *is_video.read() { "video" } else { "photo" },
+            &caption.read(),
+            &overlays_repr,
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
 
     let is_authenticated = auth_store::AUTH_STATE.read().is_authenticated;
     use_effect(move || {
@@ -133,6 +145,7 @@ pub fn StoryNew() -> Element {
                 .await
             {
                 Ok(result) => {
+                    unsaved.mark_saved(*content_hash.read());
                     // The story joins the rail at once.
                     if let Some(event) = &result.event {
                         stories_store::add_published(event);

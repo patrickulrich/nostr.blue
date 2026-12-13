@@ -10,6 +10,7 @@ use crate::utils::is_valid_http_url;
 use crate::utils::nkbip03::Citation;
 use dioxus::prelude::*;
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::components::modal::DialogTitle;
 use crate::components::Modal;
 use crate::components::modal::ModalSize;
@@ -71,6 +72,23 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
     let session_token = use_stale_guard();
     let save_request_id = use_stale_guard();
     let is_editing = props.citation_to_edit.is_some();
+    let content_hash = use_memo(move || {
+        calculate_multi_hash(&[
+            active_tab.read().label(),
+            &title.read(),
+            &author.read(),
+            &cited_text.read(),
+            &coordinate.read(),
+            &url.read(),
+            &page_range.read(),
+            &publisher.read(),
+            &doi.read(),
+            &llm.read(),
+            &conversation_summary.read(),
+            &prompt_url.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     use_effect(use_reactive(
         (&*props.show.read(), &props.citation_to_edit),
         move |(is_shown, citation)| {
@@ -128,6 +146,23 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                     active_tab.set(CitationEditorTab::Internal);
                 }
                 error.set(None);
+                let hydrated_hash = calculate_multi_hash(&[
+                    active_tab.peek().label(),
+                    &title.peek(),
+                    &author.peek(),
+                    &cited_text.peek(),
+                    &coordinate.peek(),
+                    &url.peek(),
+                    &page_range.peek(),
+                    &publisher.peek(),
+                    &doi.peek(),
+                    &llm.peek(),
+                    &conversation_summary.peek(),
+                    &prompt_url.peek(),
+                ]);
+                unsaved.mark_saved(hydrated_hash);
+            } else {
+                unsaved.mark_saved(*content_hash.peek());
             }
         },
     ));
@@ -141,6 +176,7 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
         session_token.bump();
     }));
     let close_modal = move |_| {
+        unsaved.mark_saved(*content_hash.peek());
         props.show.set(false);
     };
     let is_valid = use_memo(move || {
@@ -289,6 +325,7 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
             match result {
                 Ok(event_id) => {
                     log::info!("Citation published: {}", event_id);
+                    unsaved.mark_saved(*content_hash.peek());
                     if let Some(ref handler) = on_save {
                         handler.call(event_id);
                     }
@@ -320,6 +357,7 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
             size: ModalSize::Lg,
             class: "bg-background rounded-xl max-h-[85vh] overflow-hidden flex flex-col".to_string(),
             on_close: Some(EventHandler::new(move |_| {
+                unsaved.mark_saved(*content_hash.peek());
                 props.show.set(false);
             })),
             div { class: "flex items-center justify-between px-6 py-4 border-b border-border",

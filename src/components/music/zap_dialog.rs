@@ -683,6 +683,7 @@ async fn generate_nostr_zap_invoice(
                 message,
                 None,
                 event_coordinate,
+                &[],
             );
             crate::stores::publish_queue::signing::sign_event_builder(
                 crate::utils::nips::nip89::tag_event_builder(builder),
@@ -697,6 +698,7 @@ async fn generate_nostr_zap_invoice(
             message,
             None,
             event_coordinate,
+            &[],
         )
         .map_err(|e| e.to_string())?,
         ZapVisibility::Private => dip03::build_private_zap_request(
@@ -706,6 +708,7 @@ async fn generate_nostr_zap_invoice(
             message,
             None,
             event_coordinate,
+            &[],
         )
         .await
         .map_err(|e| e.to_string())?,

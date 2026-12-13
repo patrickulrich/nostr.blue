@@ -75,6 +75,15 @@ pub(super) fn cache_zap_poll_report(poll_id: EventId, report: &ZapPollVoteReport
     );
 }
 
+/// Evict any cached vote tally for `poll_id` so the next fetch pulls fresh
+/// NIP-57 receipts from relays (e.g. right after casting a zap-poll vote).
+pub fn invalidate_zap_poll_cache(poll_id: &EventId) {
+    let mut cache = get_zap_poll_tally_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    cache.pop(poll_id);
+}
+
 /// Opaque container of kind-9735 receipts whose poll-author LNURL provider key
 /// was not yet known (`ZapError::UnboundSigner`). Keeps receipt inspection
 /// inside `services::aggregation` while letting cards re-verify in memory once

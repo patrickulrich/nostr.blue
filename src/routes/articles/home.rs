@@ -27,7 +27,6 @@ impl FeedType {
 pub fn Articles() -> Element {
     let mut requested_feed = use_signal(|| FeedType::Following);
     let mut effective_feed = use_signal(|| FeedType::Following);
-    let mut show_dropdown = use_signal(|| false);
     let mut optimistic_articles = use_signal(Vec::<Event>::new);
 
     // The articles of the chosen feed: what the cache holds as soon as the
@@ -100,61 +99,25 @@ pub fn Articles() -> Element {
         div { class: "min-h-screen",
             div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
                 div { class: "px-4 py-3 flex items-center justify-between",
-                    div { class: "relative",
-                        button {
-                            class: "text-xl font-bold flex items-center gap-2 hover:bg-accent px-3 py-1 rounded-lg transition",
-                            onclick: move |_| {
-                                let current = *show_dropdown.read();
-                                show_dropdown.set(!current);
-                            },
-                            "📚 {effective_feed.read().label()}"
-                            span { class: "text-sm",
-                                if *show_dropdown.read() {
-                                    "▲"
-                                } else {
-                                    "▼"
-                                }
-                            }
-                        }
-                        if *show_dropdown.read() {
-                            div { class: "absolute top-full left-0 mt-2 bg-card border border-border rounded-lg shadow-lg min-w-[200px] overflow-hidden z-30",
-                                button {
-                                    class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
-                                    onclick: move |_| {
-                                        requested_feed.set(FeedType::Following);
-                                        effective_feed.set(FeedType::Following);
-                                        show_dropdown.set(false);
-                                    },
-                                    div {
-                                        div { class: "font-medium", "Following" }
-                                        div { class: "text-xs text-muted-foreground",
-                                            "Articles from people you follow"
-                                        }
-                                    }
-                                    if *effective_feed.read() == FeedType::Following {
-                                        span { "✓" }
-                                    }
-                                }
-                                div { class: "border-t border-border" }
-                                button {
-                                    class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
-                                    onclick: move |_| {
-                                        requested_feed.set(FeedType::Global);
-                                        effective_feed.set(FeedType::Global);
-                                        show_dropdown.set(false);
-                                    },
-                                    div {
-                                        div { class: "font-medium", "Global" }
-                                        div { class: "text-xs text-muted-foreground",
-                                            "Articles from across the network"
-                                        }
-                                    }
-                                    if *effective_feed.read() == FeedType::Global {
-                                        span { "✓" }
-                                    }
-                                }
-                            }
-                        }
+                    crate::components::FeedTypeDropdown {
+                        selected: *effective_feed.read(),
+                        prefix_icon: Some("📚".to_string()),
+                        options: vec![
+                            crate::components::FeedTypeOption::with_description(
+                                FeedType::Following,
+                                FeedType::Following.label(),
+                                "Articles from people you follow",
+                            ),
+                            crate::components::FeedTypeOption::with_description(
+                                FeedType::Global,
+                                FeedType::Global.label(),
+                                "Articles from across the network",
+                            ),
+                        ],
+                        on_select: move |next: FeedType| {
+                            requested_feed.set(next);
+                            effective_feed.set(next);
+                        },
                     }
                     button {
                         class: "text-sm px-3 py-1 rounded-lg hover:bg-accent transition",

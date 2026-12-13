@@ -1,3 +1,4 @@
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::{auth_store, nostr_music};
 use crate::utils::slugify;
@@ -15,6 +16,23 @@ pub fn MusicPlaylistNew() -> Element {
     let mut category_input = use_signal(String::new);
     let mut is_publishing = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        let categories_joined = categories.read().join("\n");
+        calculate_multi_hash(&[
+            &title.read(),
+            &description.read(),
+            &image_url.read(),
+            if *is_public.read() { "public" } else { "private" },
+            if *is_collaborative.read() {
+                "collaborative"
+            } else {
+                "solo"
+            },
+            &categories_joined,
+            &category_input.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     if !is_authenticated {
         return rsx! {
             div { class: "max-w-2xl mx-auto p-6",
@@ -80,6 +98,7 @@ pub fn MusicPlaylistNew() -> Element {
             .await
             {
                 Ok(_event_id) => {
+                    unsaved.mark_saved(*content_hash.read());
                     navigator.push(crate::routes::Route::MusicHome {});
                 }
                 Err(e) => {

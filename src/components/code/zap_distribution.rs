@@ -153,6 +153,7 @@ async fn create_repo_zap_invoice(
         None,
         Some(repo_event_id),
         None,
+        &[],
     );
     let zap_request = crate::stores::publish_queue::signing::sign_event_builder(
         crate::utils::nips::nip89::tag_event_builder(builder),

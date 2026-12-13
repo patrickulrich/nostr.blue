@@ -2,7 +2,8 @@
 //!
 //! View a single discussion with comments.
 //! Follows patterns from code_issue_detail.rs.
-use crate::components::{icons, ReactionButton};
+use super::ViewerHeader;
+use crate::components::ReactionButton;
 use crate::hooks::use_reaction;
 use crate::routes::Route;
 use crate::services::git_hosting::discussions::{
@@ -43,23 +44,12 @@ pub fn CodeDiscussionViewer(note_id: String) -> Element {
     }));
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-3",
-                    button {
-                        r#type: "button",
-                        aria_label: "Go back",
-                        class: "text-muted-foreground hover:text-foreground",
-                        onclick: move |_| {
-                            let nav = navigator();
-                            nav.go_back();
-                        },
-                        icons::ArrowLeftIcon { class: "w-5 h-5" }
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        crate::components::icons::CommentIcon { class: "w-5 h-5".to_string() }
-                        "Discussion"
-                    }
-                }
+            ViewerHeader {
+                back_to: None,
+                title: "Discussion".to_string(),
+                title_icon: Some(rsx! {
+                    crate::components::icons::CommentIcon { class: "w-5 h-5".to_string() }
+                }),
             }
             div { class: "p-4",
                 if !*nostr_client::CLIENT_INITIALIZED.read()

@@ -6,7 +6,7 @@ use super::{Route, Section};
 pub(super) fn NavLink(
     to: Route,
     icon: Element,
-    label: &'static str,
+    label: String,
     #[props(default = None)] badge: Option<usize>,
 ) -> Element {
     let current_route = use_route::<Route>();

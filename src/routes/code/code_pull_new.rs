@@ -6,7 +6,7 @@ use crate::routes::Route;
 use crate::services::git_hosting::publish_patch_by_naddr;
 use crate::stores::auth_store;
 use dioxus::prelude::*;
-use crate::hooks::use_code_repo;
+use crate::hooks::{calculate_multi_hash, use_code_repo, use_unsaved_changes};
 use crate::components::ApiAuthRequiredState;
 /// Validate a git branch name per git-check-ref-format rules.
 /// Rejects `HEAD`, leading `-`, and other invalid ref characters.
@@ -132,6 +132,16 @@ pub fn CodePullNew(naddr: String) -> Element {
     let mut is_cover_letter = use_signal(|| true);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        let c = content.read();
+        let cm = commit.read();
+        let pm = parent_commit.read();
+        let lb = labels.read();
+        let cl = closes_issues.read();
+        let br = branch_name.read();
+        calculate_multi_hash(&[&c, &cm, &pm, &lb, &cl, &br])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let repo = use_code_repo(&naddr, false);
     let nav = use_navigator();
     let repo_result = repo.loaded;
@@ -245,6 +255,7 @@ ApiAuthRequiredState {
                 .await
                 {
                     Ok(event_id) => {
+                        unsaved.mark_saved(*content_hash.peek());
                         nav.push(Route::AddressViewer { address: crate::utils::nips::nip19_urls::note_route_id(&event_id, None) });
                     }
                     Err(e) => {

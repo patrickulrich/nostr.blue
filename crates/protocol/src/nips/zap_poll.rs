@@ -1,7 +1,7 @@
 //! Experimental zap polls (kind 6969): wire-format parsing and bounds/status checks.
 
 use crate::event::{tag_lists, tag_value};
-use nostr::event::{Event, EventId};
+use nostr::event::{Event, EventBuilder, EventId, Kind, Tag};
 use std::collections::{HashMap, HashSet};
 
 /// Event kind for zap polls.
@@ -251,6 +251,88 @@ impl ZapPoll {
                 >= u128::from(tally.total_msats) * u128::from(threshold),
         )
     }
+}
+
+/// Validated input parameters for building a kind-6969 zap poll event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZapPollBuildParams {
+    pub question: String,
+    pub options: Vec<String>,
+    pub value_minimum: Option<u64>,
+    pub value_maximum: Option<u64>,
+    pub consensus_threshold: Option<u8>,
+    pub closed_at: Option<u64>,
+    pub hashtags: Vec<String>,
+}
+
+/// Validate and build an unsigned kind-6969 zap poll [`EventBuilder`].
+///
+/// Enforces:
+/// - Non-empty question (`content`)
+/// - Between 2 and 10 non-empty option labels (indexed `0..n`)
+/// - Optional `value_minimum` / `value_maximum` strictly positive (`>= 1` sat)
+///   and `value_minimum <= value_maximum`
+/// - Optional `consensus_threshold` in `1..=100`
+pub fn build_zap_poll_event(params: &ZapPollBuildParams) -> Result<EventBuilder, String> {
+    let question = params.question.trim();
+    if question.is_empty() {
+        return Err("Poll question cannot be empty".to_string());
+    }
+    if params.options.len() < 2 {
+        return Err("Zap poll must have at least 2 options".to_string());
+    }
+    if params.options.len() > 10 {
+        return Err("Zap poll cannot have more than 10 options".to_string());
+    }
+    if let Some(min) = params.value_minimum {
+        if min == 0 {
+            return Err("Minimum sats must be at least 1".to_string());
+        }
+    }
+    if let Some(max) = params.value_maximum {
+        if max == 0 {
+            return Err("Maximum sats must be at least 1".to_string());
+        }
+    }
+    if let (Some(min), Some(max)) = (params.value_minimum, params.value_maximum) {
+        if min > max {
+            return Err("Minimum sats cannot exceed maximum sats".to_string());
+        }
+    }
+    if let Some(pct) = params.consensus_threshold {
+        if pct == 0 || pct > 100 {
+            return Err("Consensus threshold must be between 1 and 100".to_string());
+        }
+    }
+
+    let mut tags: Vec<Tag> = Vec::with_capacity(params.options.len() + 4 + params.hashtags.len());
+    for (idx, raw_label) in params.options.iter().enumerate() {
+        let label = raw_label.trim();
+        if label.is_empty() {
+            return Err(format!("Poll option #{} cannot be empty", idx));
+        }
+        tags.push(Tag::custom("poll_option", [idx.to_string(), label.to_string()]));
+    }
+    if let Some(min) = params.value_minimum {
+        tags.push(Tag::custom("value_minimum", [min.to_string()]));
+    }
+    if let Some(max) = params.value_maximum {
+        tags.push(Tag::custom("value_maximum", [max.to_string()]));
+    }
+    if let Some(pct) = params.consensus_threshold {
+        tags.push(Tag::custom("consensus_threshold", [pct.to_string()]));
+    }
+    if let Some(ts) = params.closed_at {
+        tags.push(Tag::custom("closed_at", [ts.to_string()]));
+    }
+    for hashtag in &params.hashtags {
+        let cleaned = hashtag.trim().trim_start_matches('#');
+        if !cleaned.is_empty() {
+            tags.push(Tag::hashtag(cleaned));
+        }
+    }
+
+    Ok(EventBuilder::new(Kind::Custom(KIND_ZAP_POLL), question).tags(tags))
 }
 
 #[cfg(test)]
@@ -718,5 +800,65 @@ mod tests {
             false,
         );
         assert_eq!(half.reached_threshold(&exact, 0), Some(true));
+    }
+
+    #[test]
+    fn builder_roundtrips_through_from_event() {
+        let keys = Keys::generate();
+        let params = ZapPollBuildParams {
+            question: "Best Bitcoin scaling layer?".to_string(),
+            options: vec!["Lightning".to_string(), "Cashu".to_string(), "Ark".to_string()],
+            value_minimum: Some(21),
+            value_maximum: Some(2100),
+            consensus_threshold: Some(66),
+            closed_at: Some(1_800_000_000),
+            hashtags: vec!["bitcoin".to_string(), "#nostr".to_string()],
+        };
+        let event = build_zap_poll_event(&params)
+            .expect("valid build")
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(event.kind.as_u16(), KIND_ZAP_POLL);
+        assert_eq!(event.content, "Best Bitcoin scaling layer?");
+        let parsed = ZapPoll::from_event(&event).expect("roundtrip parse");
+        assert_eq!(parsed.options.len(), 3);
+        assert_eq!(parsed.options[0], ZapPollOption { index: 0, label: "Lightning".to_string() });
+        assert_eq!(parsed.options[1], ZapPollOption { index: 1, label: "Cashu".to_string() });
+        assert_eq!(parsed.options[2], ZapPollOption { index: 2, label: "Ark".to_string() });
+        assert_eq!(parsed.value_minimum, Some(21));
+        assert_eq!(parsed.value_maximum, Some(2100));
+        assert_eq!(parsed.consensus_threshold, Some(66));
+        assert_eq!(parsed.closed_at, Some(1_800_000_000));
+        let t_tags: Vec<String> = event
+            .tags
+            .iter()
+            .filter_map(|t| {
+                let s = t.as_slice();
+                (s.first().map(|v| v.as_str()) == Some("t")).then(|| s.get(1).cloned()).flatten()
+            })
+            .collect();
+        assert_eq!(t_tags, vec!["bitcoin", "nostr"]);
+    }
+
+    #[test]
+    fn builder_rejects_invalid_params() {
+        let valid = ZapPollBuildParams {
+            question: "Question?".to_string(),
+            options: vec!["Yes".to_string(), "No".to_string()],
+            value_minimum: None,
+            value_maximum: None,
+            consensus_threshold: None,
+            closed_at: None,
+            hashtags: vec![],
+        };
+        assert!(build_zap_poll_event(&ZapPollBuildParams { question: "   ".into(), ..valid.clone() }).is_err());
+        assert!(build_zap_poll_event(&ZapPollBuildParams { options: vec!["Only one".into()], ..valid.clone() }).is_err());
+        assert!(build_zap_poll_event(&ZapPollBuildParams { options: (0..11).map(|i| format!("Opt {i}")).collect(), ..valid.clone() }).is_err());
+        assert!(build_zap_poll_event(&ZapPollBuildParams { options: vec!["Yes".into(), " ".into()], ..valid.clone() }).is_err());
+        assert!(build_zap_poll_event(&ZapPollBuildParams { value_minimum: Some(0), ..valid.clone() }).is_err());
+        assert!(build_zap_poll_event(&ZapPollBuildParams { value_maximum: Some(0), ..valid.clone() }).is_err());
+        assert!(build_zap_poll_event(&ZapPollBuildParams { value_minimum: Some(500), value_maximum: Some(100), ..valid.clone() }).is_err());
+        assert!(build_zap_poll_event(&ZapPollBuildParams { consensus_threshold: Some(0), ..valid.clone() }).is_err());
+        assert!(build_zap_poll_event(&ZapPollBuildParams { consensus_threshold: Some(101), ..valid }).is_err());
     }
 }

@@ -1,15 +1,22 @@
+use crate::components::poll::form_helpers::{
+    current_user_has_lightning_address, extract_poll_hashtags, parse_zap_poll_bounds,
+    user_write_relays, validate_poll_end_time, PollFormat,
+};
 use crate::components::{PollOptionData, PollOptionList};
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::{auth_store, nostr_client};
-use crate::utils::{generate_option_id, time::calculate_end_time};
+use crate::utils::generate_option_id;
+use crate::utils::nips::zap_poll::ZapPollBuildParams;
 use dioxus::prelude::*;
 use nostr::nips::nip88::{PollOption, PollType};
-use once_cell::sync::Lazy;
+
 #[component]
 pub fn PollNew() -> Element {
     let navigator = navigator();
     let nav_close = navigator;
     let nav_publish = navigator;
     let nav_effect = navigator;
+    let mut poll_format = use_signal(|| PollFormat::Standard);
     let mut poll_question = use_signal(String::new);
     let mut poll_type = use_signal(|| PollType::SingleChoice);
     let mut options = use_signal(|| {
@@ -27,8 +34,28 @@ pub fn PollNew() -> Element {
     let mut end_time_preset = use_signal(|| String::from("1day"));
     let mut custom_end_time = use_signal(String::new);
     let mut hashtags_input = use_signal(String::new);
+    let mut min_sats_input = use_signal(String::new);
+    let mut max_sats_input = use_signal(String::new);
+    let mut consensus_threshold_input = use_signal(String::new);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
+
+    let content_hash = use_memo(move || {
+        let q = poll_question.read();
+        let opts_joined = options
+            .read()
+            .iter()
+            .map(|opt| opt.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\0");
+        let tags = hashtags_input.read();
+        let min_s = min_sats_input.read();
+        let max_s = max_sats_input.read();
+        let thresh = consensus_threshold_input.read();
+        calculate_multi_hash(&[&q, &opts_joined, &tags, &min_s, &max_s, &thresh])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
+
     let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
     let can_publish = use_memo(move || {
         let question = poll_question.read();
@@ -49,38 +76,79 @@ pub fn PollNew() -> Element {
         if !*can_publish.read() {
             return;
         }
+        let format_val = *poll_format.read();
         let question = poll_question.read().clone();
         let poll_type_val = *poll_type.read();
         let options_val = options.read().clone();
         let hashtags_val = hashtags_input.read().clone();
         let end_time_preset_val = end_time_preset.read().clone();
         let custom_end_time_val = custom_end_time.read().clone();
+        let ends_at = match validate_poll_end_time(&end_time_preset_val, &custom_end_time_val) {
+            Ok(ts) => ts,
+            Err(e) => {
+                error_message.set(Some(e));
+                return;
+            }
+        };
+        let zap_bounds = if format_val == PollFormat::Zap {
+            match parse_zap_poll_bounds(
+                &min_sats_input.read(),
+                &max_sats_input.read(),
+                &consensus_threshold_input.read(),
+            ) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    error_message.set(Some(e));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         is_publishing.set(true);
         error_message.set(None);
         let nav_spawn = nav_publish;
+        let unsaved_guard = unsaved;
         spawn(async move {
-            let ends_at = calculate_end_time(&end_time_preset_val, &custom_end_time_val);
-            let poll_options: Vec<PollOption> = options_val
-                .iter()
-                .map(|opt| PollOption {
-                    id: opt.id.clone(),
-                    text: opt.text.clone(),
-                })
-                .collect();
-            let hashtags: Vec<String> = extract_hashtags(&question, &hashtags_val);
-            let relays = vec![];
-            match nostr_client::publish_poll(
-                question,
-                poll_type_val,
-                poll_options,
-                relays,
-                ends_at,
-                hashtags,
-            )
-            .await
-            {
+            let hashtags = extract_poll_hashtags(&question, &hashtags_val);
+            let relays = user_write_relays();
+            let result = match format_val {
+                PollFormat::Standard => {
+                    let poll_options: Vec<PollOption> = options_val
+                        .iter()
+                        .map(|opt| PollOption {
+                            id: opt.id.clone(),
+                            text: opt.text.clone(),
+                        })
+                        .collect();
+                    nostr_client::publish_poll(
+                        question,
+                        poll_type_val,
+                        poll_options,
+                        relays,
+                        ends_at,
+                        hashtags,
+                    )
+                    .await
+                }
+                PollFormat::Zap => {
+                    let bounds = zap_bounds.unwrap_or_default();
+                    let params = ZapPollBuildParams {
+                        question,
+                        options: options_val.into_iter().map(|opt| opt.text).collect(),
+                        value_minimum: bounds.value_minimum,
+                        value_maximum: bounds.value_maximum,
+                        consensus_threshold: bounds.consensus_threshold,
+                        closed_at: ends_at.map(|ts| ts.as_secs()),
+                        hashtags,
+                    };
+                    nostr_client::publish_zap_poll(params, relays).await
+                }
+            };
+            match result {
                 Ok(event_id) => {
                     log::info!("Poll published successfully: {}", event_id);
+                    unsaved_guard.mark_saved(*content_hash.peek());
                     is_publishing.set(false);
                     nav_spawn.push(crate::routes::Route::Polls {});
                 }
@@ -104,6 +172,8 @@ pub fn PollNew() -> Element {
             div { class: "flex items-center justify-center h-screen", "Redirecting..." }
         };
     }
+    let missing_lightning_addr = *poll_format.read() == PollFormat::Zap
+        && current_user_has_lightning_address() == Some(false);
     rsx! {
         div { class: "min-h-screen bg-background",
             div { class: "border-b border-border bg-background sticky top-0 z-10",
@@ -122,6 +192,8 @@ pub fn PollNew() -> Element {
                         onclick: handle_publish,
                         if *is_publishing.read() {
                             "Publishing..."
+                        } else if *poll_format.read() == PollFormat::Zap {
+                            "⚡ Publish Zap Poll"
                         } else {
                             "Publish Poll"
                         }
@@ -135,6 +207,42 @@ pub fn PollNew() -> Element {
                     }
                 }
                 div { class: "space-y-6",
+                    div {
+                        label { class: "block text-sm font-medium mb-2", "Poll Format" }
+                        div { class: "grid grid-cols-1 sm:grid-cols-2 gap-3",
+                            button {
+                                r#type: "button",
+                                class: if *poll_format.read() == PollFormat::Standard {
+                                    "p-3 rounded-lg border-2 border-primary bg-primary/10 text-left transition"
+                                } else {
+                                    "p-3 rounded-lg border border-border hover:border-primary/60 text-left transition"
+                                },
+                                onclick: move |_| poll_format.set(PollFormat::Standard),
+                                div { class: "font-semibold text-sm", "📊 Standard Poll (NIP-88)" }
+                                div { class: "text-xs text-muted-foreground mt-0.5",
+                                    "Free votes (single or multiple choice)"
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: if *poll_format.read() == PollFormat::Zap {
+                                    "p-3 rounded-lg border-2 border-amber-500 bg-amber-500/10 text-left transition"
+                                } else {
+                                    "p-3 rounded-lg border border-border hover:border-amber-500/60 text-left transition"
+                                },
+                                onclick: move |_| poll_format.set(PollFormat::Zap),
+                                div { class: "font-semibold text-sm", "⚡ Zap Poll (Kind 6969)" }
+                                div { class: "text-xs text-muted-foreground mt-0.5",
+                                    "Weighted by verified Lightning zap receipts"
+                                }
+                            }
+                        }
+                        if missing_lightning_addr {
+                            div { class: "mt-3 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-sm",
+                                "Your profile has no Lightning address (lud16/lud06). Add one in Edit Profile so voters can zap your poll."
+                            }
+                        }
+                    }
                     div {
                         label { class: "block text-sm font-medium mb-2", "Poll Question" }
                         textarea {
@@ -150,73 +258,66 @@ pub fn PollNew() -> Element {
                             "Hashtags in the question will be automatically extracted (e.g., #nostr #bitcoin)"
                         }
                     }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Poll Type" }
-                        div { class: "flex gap-4",
-                            label { class: "flex items-center gap-2 cursor-pointer",
-                                input {
-                                    r#type: "radio",
-                                    name: "poll-type",
-                                    class: "w-4 h-4 text-primary",
-                                    checked: *poll_type.read() == PollType::SingleChoice,
-                                    onchange: move |_| poll_type.set(PollType::SingleChoice),
-                                }
-                                span { class: "flex items-center gap-2",
-                                    svg {
-                                        "aria-hidden": "true",
-                                        class: "w-5 h-5",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        circle {
-                                            cx: "12",
-                                            cy: "12",
-                                            r: "10",
-                                            stroke_width: "2",
-                                        }
-                                        circle {
-                                            cx: "12",
-                                            cy: "12",
-                                            r: "3",
-                                            fill: "currentColor",
-                                        }
+                    if *poll_format.read() == PollFormat::Standard {
+                        div {
+                            label { class: "block text-sm font-medium mb-2", "Poll Type" }
+                            div { class: "flex gap-4",
+                                label { class: "flex items-center gap-2 cursor-pointer",
+                                    input {
+                                        r#type: "radio",
+                                        name: "poll-type",
+                                        class: "w-4 h-4 text-primary",
+                                        checked: *poll_type.read() == PollType::SingleChoice,
+                                        onchange: move |_| poll_type.set(PollType::SingleChoice),
                                     }
-                                    "Single Choice"
+                                    span { class: "flex items-center gap-2", "Single Choice" }
+                                }
+                                label { class: "flex items-center gap-2 cursor-pointer",
+                                    input {
+                                        r#type: "radio",
+                                        name: "poll-type",
+                                        class: "w-4 h-4 text-primary",
+                                        checked: *poll_type.read() == PollType::MultipleChoice,
+                                        onchange: move |_| poll_type.set(PollType::MultipleChoice),
+                                    }
+                                    span { class: "flex items-center gap-2", "Multiple Choice" }
                                 }
                             }
-                            label { class: "flex items-center gap-2 cursor-pointer",
+                        }
+                    } else {
+                        div { class: "grid grid-cols-1 sm:grid-cols-3 gap-4 p-4 rounded-lg border border-border bg-card/40",
+                            div {
+                                label { class: "block text-sm font-medium mb-1", "Min Sats (optional)" }
                                 input {
-                                    r#type: "radio",
-                                    name: "poll-type",
-                                    class: "w-4 h-4 text-primary",
-                                    checked: *poll_type.read() == PollType::MultipleChoice,
-                                    onchange: move |_| poll_type.set(PollType::MultipleChoice),
+                                    r#type: "number",
+                                    min: "1",
+                                    class: "w-full px-3 py-2 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
+                                    placeholder: "e.g. 21",
+                                    value: "{min_sats_input}",
+                                    oninput: move |evt| min_sats_input.set(evt.value()),
                                 }
-                                span { class: "flex items-center gap-2",
-                                    svg {
-                                        "aria-hidden": "true",
-                                        class: "w-5 h-5",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        rect {
-                                            x: "3",
-                                            y: "3",
-                                            width: "18",
-                                            height: "18",
-                                            rx: "2",
-                                            stroke_width: "2",
-                                        }
-                                        path {
-                                            d: "M9 12l2 2 4-4",
-                                            stroke_width: "2",
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                        }
-                                    }
-                                    "Multiple Choice"
+                            }
+                            div {
+                                label { class: "block text-sm font-medium mb-1", "Max Sats (optional)" }
+                                input {
+                                    r#type: "number",
+                                    min: "1",
+                                    class: "w-full px-3 py-2 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
+                                    placeholder: "e.g. 10000",
+                                    value: "{max_sats_input}",
+                                    oninput: move |evt| max_sats_input.set(evt.value()),
+                                }
+                            }
+                            div {
+                                label { class: "block text-sm font-medium mb-1", "Consensus % (optional)" }
+                                input {
+                                    r#type: "number",
+                                    min: "1",
+                                    max: "100",
+                                    class: "w-full px-3 py-2 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
+                                    placeholder: "1–100",
+                                    value: "{consensus_threshold_input}",
+                                    oninput: move |evt| consensus_threshold_input.set(evt.value()),
                                 }
                             }
                         }
@@ -231,6 +332,7 @@ pub fn PollNew() -> Element {
                             for preset in ["1hour", "1day", "3days", "1week", "custom"] {
                                 button {
                                     key: "{preset}",
+                                    r#type: "button",
                                     class: if *end_time_preset.read() == preset { "px-4 py-2 rounded-lg border-2 border-primary bg-primary/10 text-primary font-medium" } else { "px-4 py-2 rounded-lg border border-border hover:border-primary transition" },
                                     onclick: move |_| end_time_preset.set(preset.to_string()),
                                     {
@@ -279,7 +381,7 @@ pub fn PollNew() -> Element {
                             li { "Keep your question clear and concise" }
                             li { "Provide balanced, mutually exclusive options for single-choice polls" }
                             li {
-                                "Use multiple-choice for polls where users can select more than one option"
+                                "Use Zap Polls when you want sybil-resistant voting weighted by Lightning sats"
                             }
                             li {
                                 "Set an appropriate duration based on your audience's timezone and activity"
@@ -290,24 +392,4 @@ pub fn PollNew() -> Element {
             }
         }
     }
-}
-/// Cached compiled regex for hashtag extraction
-static HASHTAG_REGEX: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r"#(\w+)").expect("Failed to compile hashtag regex"));
-/// Extract hashtags from question and additional input
-fn extract_hashtags(question: &str, additional: &str) -> Vec<String> {
-    use std::collections::HashSet;
-    let mut hashtags = HashSet::new();
-    for cap in HASHTAG_REGEX.captures_iter(question) {
-        if let Some(tag) = cap.get(1) {
-            hashtags.insert(tag.as_str().to_lowercase());
-        }
-    }
-    for tag in additional.split(',') {
-        let cleaned = tag.trim().trim_start_matches('#').to_lowercase();
-        if !cleaned.is_empty() {
-            hashtags.insert(cleaned);
-        }
-    }
-    hashtags.into_iter().collect()
 }

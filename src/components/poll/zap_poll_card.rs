@@ -1,10 +1,11 @@
-//! Read-side card for experimental zap polls with NIP-57-verified tallies.
+//! Read- and write-side card for experimental zap polls (kind 6969) with
+//! NIP-57-verified tallies and Lightning-only voting via [`ZapModal`].
 
-use crate::components::{AuthorHeader, RichContent, SensitiveGuard};
+use crate::components::{AuthorHeader, RichContent, SensitiveGuard, ZapModal};
 use crate::hooks::{use_author_metadata, use_stale_guard};
 use crate::routes::Route;
 use crate::services::aggregation::{
-    fetch_zap_poll_votes, InteractionCounts, ZapPollVoteReport,
+    fetch_zap_poll_votes, invalidate_zap_poll_cache, InteractionCounts, ZapPollVoteReport,
 };
 use crate::services::payments::lnurl::{self, LnurlPubkeyLookup, LNURL_PUBKEY_VERSION};
 use crate::utils::format::{
@@ -14,7 +15,7 @@ use crate::utils::nips::{nip36, zap_poll::ZapPoll};
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
-use nostr_sdk::prelude::{Event, EventId};
+use nostr_sdk::prelude::{Event, EventId, Tag};
 use std::time::Duration;
 
 fn bounds_hint(min: Option<u64>, max: Option<u64>) -> String {
@@ -62,6 +63,18 @@ pub fn ZapPollCard(
         .read()
         .as_ref()
         .and_then(|m| m.picture.clone());
+    let author_lud16 = author_metadata
+        .read()
+        .as_ref()
+        .and_then(|m| m.lud16.clone())
+        .filter(|s| !s.trim().is_empty());
+    let author_lud06 = author_metadata
+        .read()
+        .as_ref()
+        .and_then(|m| m.lud06.clone())
+        .filter(|s| !s.trim().is_empty());
+    let has_lightning_address = author_lud16.is_some() || author_lud06.is_some();
+    let metadata_loaded = author_metadata.read().is_some();
     let time_ago = format_relative_time_or(event.created_at.as_secs(), "now");
 
     let address = crate::utils::nips::nip19_urls::note_route_id_with_kind(
@@ -75,6 +88,9 @@ pub fn ZapPollCard(
     let content_warning = nip36::get_content_warning(&event.tags);
     let parsed_poll = ZapPoll::from_event(&event);
     let now_secs = crate::platform::timestamp::now_secs();
+
+    // Option currently opened in the voting ZapModal: (option_index, option_label).
+    let mut voting_option: Signal<Option<(u32, String)>> = use_signal(|| None);
 
     // Standalone tally fetch (used when mounted outside `/polls`, e.g. `PollViewer`).
     let mut fetched_tally: Signal<Option<Result<ZapPollVoteReport, String>>> = use_signal(|| None);
@@ -109,8 +125,8 @@ pub fn ZapPollCard(
         },
     ));
 
-    // Resolve the currently displayed report (preferring an in-memory
-    // reverification when it belongs to this event).
+    // Resolve the currently displayed report (preferring a fresh post-vote or
+    // in-memory reverification when it belongs to this event).
     let base_report: Option<ZapPollVoteReport> = precomputed_tally.clone().or_else(|| {
         fetched_tally
             .read()
@@ -138,8 +154,7 @@ pub fn ZapPollCard(
 
     // Re-verify pending receipts in memory once the poll author's LNURL
     // provider key resolves (subscribing to `LNURL_PUBKEY_VERSION` only while
-    // `pending > 0`). Keep the latest pending report in a stable hook slot so
-    // `LNURL_PUBKEY_VERSION` bumps never reverify a stale render snapshot.
+    // `pending > 0`).
     let pending_report_slot: std::rc::Rc<std::cell::RefCell<Option<ZapPollVoteReport>>> =
         use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
     *pending_report_slot.borrow_mut() = active_report
@@ -200,6 +215,31 @@ pub fn ZapPollCard(
         replies_count.unwrap_or_else(|| precomputed_counts.as_ref().map_or(0, |c| c.replies));
     let reposts = precomputed_counts.as_ref().map_or(0, |c| c.reposts);
 
+    let event_for_vote_refresh = event.clone();
+    let on_vote_success = move |_| {
+        let ev = event_for_vote_refresh.clone();
+        invalidate_zap_poll_cache(&ev.id);
+        let stamp = tally_stale.bump();
+        spawn(async move {
+            // Give the recipient's LNURL service a brief moment to publish the
+            // kind-9735 receipt before pulling a fresh tally.
+            crate::platform::timer::sleep_ms(1500).await;
+            if tally_stale.is_stale(stamp) {
+                return;
+            }
+            if let Ok(report) = fetch_zap_poll_votes(&ev, Duration::from_secs(10)).await {
+                if !tally_stale.is_stale(stamp) {
+                    reverified_tally.set(Some((ev.id, report)));
+                }
+            }
+        });
+    };
+
+    let author_pubkey_for_modal = author_pubkey.clone();
+    let author_name_for_modal = author_name.clone();
+    let poll_min = parsed_poll.as_ref().and_then(|p| p.value_minimum);
+    let poll_max = parsed_poll.as_ref().and_then(|p| p.value_maximum);
+
     rsx! {
         div {
             role: "link",
@@ -250,6 +290,7 @@ pub fn ZapPollCard(
                 match parsed_poll {
                     Some(poll) => {
                         let is_closed = !poll.is_open(now_secs);
+                        let can_vote = !is_closed && has_lightning_address;
                         let hint = bounds_hint(poll.value_minimum, poll.value_maximum);
                         rsx! {
                             div { class: "mb-3",
@@ -268,6 +309,12 @@ pub fn ZapPollCard(
                                         span { class: "px-2 py-0.5 rounded bg-muted text-muted-foreground font-medium",
                                             "Closed"
                                         }
+                                    } else if can_vote {
+                                        span { class: "text-amber-600 dark:text-amber-400",
+                                            "Click an option to zap-vote"
+                                        }
+                                    } else if metadata_loaded {
+                                        span { "Author has no Lightning address for voting" }
                                     }
                                 }
                             }
@@ -299,31 +346,76 @@ pub fn ZapPollCard(
                                             .as_ref()
                                             .is_some_and(|t| t.truncated);
                                         let sats_label = format_tally_sats(opt_msats, truncated);
-                                        rsx! {
-                                            div {
-                                                key: "{option.index}",
-                                                class: "relative overflow-hidden p-3 rounded-lg border border-border bg-card/50",
-                                                if computed_tally.is_some() && pct_width > 0.0 {
-                                                    div {
-                                                        class: "absolute inset-y-0 left-0 bg-amber-500/15 pointer-events-none",
-                                                        style: "width: {pct_width:.2}%;",
-                                                    }
-                                                }
-                                                div { class: "relative flex items-center justify-between gap-3",
-                                                    div { class: "flex items-center gap-2 min-w-0",
-                                                        span { class: "text-xs font-mono text-muted-foreground shrink-0",
-                                                            "#{option.index}"
+                                        let opt_index = option.index;
+                                        let opt_label = option.label.clone();
+                                        if can_vote {
+                                            rsx! {
+                                                button {
+                                                    key: "{option.index}",
+                                                    r#type: "button",
+                                                    class: "relative w-full text-left overflow-hidden p-3 rounded-lg border border-border bg-card/50 hover:border-amber-500/60 hover:bg-amber-500/5 transition cursor-pointer",
+                                                    onclick: move |evt: MouseEvent| {
+                                                        evt.stop_propagation();
+                                                        voting_option.set(Some((opt_index, opt_label.clone())));
+                                                    },
+                                                    if computed_tally.is_some() && pct_width > 0.0 {
+                                                        div {
+                                                            class: "absolute inset-y-0 left-0 bg-amber-500/15 pointer-events-none",
+                                                            style: "width: {pct_width:.2}%;",
                                                         }
-                                                        span { class: "break-words", "{option.label}" }
-                                                        if reached {
-                                                            span { class: "px-1.5 py-0.5 rounded bg-green-500/15 text-green-600 dark:text-green-400 text-xs font-medium shrink-0",
-                                                                "reached"
+                                                    }
+                                                    div { class: "relative flex items-center justify-between gap-3",
+                                                        div { class: "flex items-center gap-2 min-w-0",
+                                                            span { class: "text-xs font-mono text-muted-foreground shrink-0",
+                                                                "#{option.index}"
+                                                            }
+                                                            span { class: "break-words", "{option.label}" }
+                                                            if reached {
+                                                                span { class: "px-1.5 py-0.5 rounded bg-green-500/15 text-green-600 dark:text-green-400 text-xs font-medium shrink-0",
+                                                                    "reached"
+                                                                }
+                                                            }
+                                                        }
+                                                        div { class: "flex items-center gap-2 shrink-0",
+                                                            if computed_tally.is_some() {
+                                                                span { class: "text-xs text-muted-foreground font-medium text-right",
+                                                                    "{sats_label} ({pct_text})"
+                                                                }
+                                                            }
+                                                            span { class: "text-xs font-medium text-amber-600 dark:text-amber-400",
+                                                                "⚡ Vote"
                                                             }
                                                         }
                                                     }
-                                                    if computed_tally.is_some() {
-                                                        div { class: "text-xs text-muted-foreground font-medium shrink-0 text-right",
-                                                            span { "{sats_label} ({pct_text})" }
+                                                }
+                                            }
+                                        } else {
+                                            rsx! {
+                                                div {
+                                                    key: "{option.index}",
+                                                    class: "relative overflow-hidden p-3 rounded-lg border border-border bg-card/50",
+                                                    if computed_tally.is_some() && pct_width > 0.0 {
+                                                        div {
+                                                            class: "absolute inset-y-0 left-0 bg-amber-500/15 pointer-events-none",
+                                                            style: "width: {pct_width:.2}%;",
+                                                        }
+                                                    }
+                                                    div { class: "relative flex items-center justify-between gap-3",
+                                                        div { class: "flex items-center gap-2 min-w-0",
+                                                            span { class: "text-xs font-mono text-muted-foreground shrink-0",
+                                                                "#{option.index}"
+                                                            }
+                                                            span { class: "break-words", "{option.label}" }
+                                                            if reached {
+                                                                span { class: "px-1.5 py-0.5 rounded bg-green-500/15 text-green-600 dark:text-green-400 text-xs font-medium shrink-0",
+                                                                    "reached"
+                                                                }
+                                                            }
+                                                        }
+                                                        if computed_tally.is_some() {
+                                                            div { class: "text-xs text-muted-foreground font-medium shrink-0 text-right",
+                                                                span { "{sats_label} ({pct_text})" }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -366,6 +458,23 @@ pub fn ZapPollCard(
                 } else {
                     span { "0 sats" }
                 }
+            }
+        }
+        if let Some((opt_idx, opt_label)) = voting_option.read().clone() {
+            ZapModal {
+                recipient_pubkey: author_pubkey_for_modal,
+                recipient_name: author_name_for_modal,
+                lud16: author_lud16,
+                lud06: author_lud06,
+                event_id: Some(event.id.to_hex()),
+                initial_amount: poll_min,
+                extra_tags: vec![Tag::custom("poll_option", [opt_idx.to_string()])],
+                min_amount: poll_min,
+                max_amount: poll_max,
+                lightning_only: true,
+                subtitle: Some(format!("Voting for #{opt_idx}: {opt_label}")),
+                on_success: Some(EventHandler::new(on_vote_success)),
+                on_close: move |_| voting_option.set(None),
             }
         }
     }

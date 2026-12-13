@@ -45,6 +45,10 @@ pub struct AppSettings {
     /// "imperial". Auto resolves from the viewer's locale.
     #[serde(default)]
     pub workout_units: String,
+    /// Display language override: `None` (legacy unset), `Some("auto")`, or an
+    /// ISO-639-1 code (`"en"`, `"es"`, `"it"`, `"de"`, `"fr"`).
+    #[serde(default)]
+    pub locale: Option<String>,
     #[serde(default)]
     pub version: u32,
 }
@@ -78,6 +82,7 @@ impl Default for AppSettings {
             show_sensitive_content: false,
             story_view_receipts: false,
             workout_units: String::new(),
+            locale: None,
             version: 7,
         }
     }
@@ -224,6 +229,7 @@ pub async fn load_settings() -> Result<(), String> {
                         _ => theme_store::Theme::System,
                     };
                     theme_store::set_theme_internal(theme);
+                    crate::stores::ui::i18n::apply_locale_from_settings(settings.locale.as_deref());
                     if !settings.blossom_servers.is_empty() {
                         *blossom_store::BLOSSOM_SERVERS.read().data().write() =
                             settings.blossom_servers.clone();
@@ -389,6 +395,19 @@ pub async fn update_workout_units(units: String) {
     .await;
 }
 
+/// Update display locale preference (`"auto"` or ISO-639-1 code) and save.
+pub async fn update_locale(locale: Option<String>) {
+    let settings = {
+        let mut w = SETTINGS.write();
+        w.locale = locale;
+        w.clone()
+    };
+    cache_settings(&settings);
+    if let Err(e) = save_settings(&settings).await {
+        log::error!("Failed to save the locale setting: {e}");
+    }
+}
+
 /// Get current mempool endpoint (returns default if empty)
 pub fn get_mempool_endpoint() -> String {
     let settings = SETTINGS.read();
@@ -476,5 +495,17 @@ mod tests {
             serde_json::from_str(r#"{"theme":"system","version":6}"#).expect("valid settings");
         assert!(settings.enable_negentropy_sync);
         assert_eq!(settings.negentropy_sync_interval_minutes, 5);
+    }
+
+    #[test]
+    fn locale_defaults_to_none_on_legacy_v7_blob() {
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"theme":"dark","version":7}"#).expect("valid v7 settings");
+        assert_eq!(settings.locale, None);
+        let with_locale: AppSettings = serde_json::from_str(
+            r#"{"theme":"dark","locale":"es","version":7}"#,
+        )
+        .expect("valid v7 settings with locale");
+        assert_eq!(with_locale.locale.as_deref(), Some("es"));
     }
 }

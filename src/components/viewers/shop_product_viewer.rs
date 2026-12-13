@@ -1,4 +1,5 @@
 //! Shop Product Detail - View a single product (NIP-99 Kind 30402)
+use super::ViewerHeader;
 use crate::components::shop::{
     ConditionBadge, ImageCarousel, MerchantCard, QuantitySelector, ReviewCard,
 };
@@ -50,36 +51,24 @@ pub fn ShopProductViewer(naddr: String) -> Element {
             loading.set(false);
         });
     });
+    let cart_count = CART_ITEMS.read().len();
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-10 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "flex items-center gap-4 p-4",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-full transition",
-                        onclick: move |_| {
-                            let nav = navigator();
-                            nav.go_back();
-                        },
-                        crate::components::icons::ArrowLeftIcon { class: "w-5 h-5" }
-                    }
-                    h1 { class: "text-xl font-bold flex-1", "Product" }
-                    {
-                        let cart_items = CART_ITEMS.read();
-                        let cart_count = cart_items.len();
-                        rsx! {
-                            Link {
-                                to: Route::ShopCart {},
-                                class: "relative p-2 hover:bg-accent rounded-full transition",
-                                crate::components::icons::ShoppingCartIcon { class: "w-5 h-5" }
-                                if cart_count > 0 {
-                                    span { class: "absolute -top-1 -right-1 bg-blue-500 text-white text-xs rounded-full w-5 h-5 flex items-center justify-center",
-                                        "{cart_count}"
-                                    }
-                                }
+            ViewerHeader {
+                back_to: None,
+                title: "Product".to_string(),
+                actions: Some(rsx! {
+                    Link {
+                        to: Route::ShopCart {},
+                        class: "relative p-2 hover:bg-accent rounded-full transition",
+                        crate::components::icons::ShoppingCartIcon { class: "w-5 h-5" }
+                        if cart_count > 0 {
+                            span { class: "absolute -top-1 -right-1 bg-blue-500 text-white text-xs rounded-full w-5 h-5 flex items-center justify-center",
+                                "{cart_count}"
                             }
                         }
                     }
-                }
+                }),
             }
             div { class: "max-w-4xl mx-auto p-4",
                 if *loading.read() {

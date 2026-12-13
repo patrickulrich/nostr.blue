@@ -487,6 +487,14 @@ pub fn NipNew() -> Element {
     let mut related_kinds_input = use_signal(String::new);
     let mut is_publishing = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        let t = title.read();
+        let id = identifier.read();
+        let c = content.read();
+        let rk = related_kinds_input.read();
+        crate::hooks::calculate_multi_hash(&[&t, &id, &c, &rk])
+    });
+    let unsaved = crate::hooks::use_unsaved_changes(content_hash);
     let auto_generate_id = move |_| {
         let t = title.read().clone();
         let slug = t
@@ -533,6 +541,7 @@ pub fn NipNew() -> Element {
             .await
             {
                 Ok(_event_id) => {
+                    unsaved.mark_saved(*content_hash.peek());
                     is_publishing.set(false);
                     if let Some(pubkey_str) = auth_store::get_pubkey() {
                         if let Ok(pubkey) = nostr::key::PublicKey::from_hex(&pubkey_str) {

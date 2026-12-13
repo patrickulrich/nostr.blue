@@ -1,6 +1,8 @@
 //! Shop Collection - View a product collection (NIP-99 Kind 30405)
-use crate::components::shop::{ProductCard, ProductCardSkeleton};
+use super::ViewerShell;
+use crate::components::shop::ProductCard;
 use crate::routes::Route;
+use crate::stores::nostr_client;
 use crate::stores::shop_store::{fetch_collection_by_naddr, fetch_collection_products};
 use crate::utils::format::truncate_pubkey;
 use crate::utils::nip99::{Product, ProductCollection};
@@ -15,6 +17,9 @@ pub fn ShopCollectionViewer(naddr: String) -> Element {
     let mut products_error = use_signal(|| None::<String>);
     let naddr_clone = naddr.clone();
     use_effect(move || {
+        if !*nostr_client::CLIENT_INITIALIZED.read() {
+            return;
+        }
         let naddr = naddr_clone.clone();
         spawn(async move {
             loading.set(true);
@@ -31,116 +36,77 @@ pub fn ShopCollectionViewer(naddr: String) -> Element {
                     }
                     collection.set(Some(c));
                 }
-                Ok(None) => error.set(Some("Collection not found".to_string())),
+                Ok(None) => collection.set(None),
                 Err(e) => error.set(Some(e)),
             }
             loading.set(false);
         });
     });
+    let col_opt = collection.read().clone();
+    let header_title = col_opt
+        .as_ref()
+        .map(|c| c.title.clone())
+        .unwrap_or_else(|| "Collection".to_string());
+    let content = col_opt.map(|col| {
+        rsx! {
+            div { class: "p-4 space-y-6",
+                div { class: "space-y-2",
+                    h1 { class: "text-2xl md:text-3xl font-bold", "{col.title}" }
+                    if let Some(desc) = &col.description {
+                        p { class: "text-muted-foreground", "{desc}" }
+                    }
+                    div { class: "flex items-center gap-4 text-sm text-muted-foreground",
+                        span { "{products.read().len()} products" }
+                        span { "by {truncate_pubkey(&col.pubkey)}" }
+                    }
+                }
+                if let Some(image) = &col.image {
+                    div { class: "aspect-[3/1] bg-muted rounded-lg overflow-hidden",
+                        img {
+                            src: "{image}",
+                            class: "w-full h-full object-cover",
+                            loading: "lazy",
+                        }
+                    }
+                }
+                if let Some(err) = products_error.read().as_ref() {
+                    div { class: "bg-destructive/10 border border-destructive/50 text-destructive rounded-lg p-4 mb-4",
+                        "Failed to load products: {err}"
+                    }
+                }
+                if products.read().is_empty() && products_error.read().is_none() {
+                    div { class: "text-center py-12 bg-muted/50 rounded-lg",
+                        div { class: "text-6xl mb-4", "📦" }
+                        h2 { class: "text-lg font-semibold mb-2", "No products yet" }
+                        p { class: "text-muted-foreground",
+                            "This collection doesn't have any products."
+                        }
+                    }
+                } else if !products.read().is_empty() {
+                    div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4",
+                        for product in products.read().iter() {
+                            ProductCard {
+                                key: "{product.naddr}",
+                                product: product.clone(),
+                                show_add_to_cart: true,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
     rsx! {
-        div { class: "min-h-screen",
-            div { class: "sticky top-0 z-10 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "flex items-center gap-4 p-4",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-full transition",
-                        onclick: move |_| {
-                            let nav = navigator();
-                            nav.push(Route::ShopHome {});
-                        },
-                        crate::components::icons::ArrowLeftIcon { class: "w-5 h-5" }
-                    }
-                    h1 { class: "text-xl font-bold flex-1",
-                        if let Some(c) = collection.read().as_ref() {
-                            "{c.title}"
-                        } else {
-                            "Collection"
-                        }
-                    }
-                }
-            }
-            div { class: "max-w-6xl mx-auto p-4",
-                if *loading.read() {
-                    div { class: "space-y-6",
-                        div { class: "h-8 bg-muted rounded w-1/3 animate-pulse" }
-                        div { class: "h-4 bg-muted rounded w-2/3 animate-pulse" }
-                        div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 mt-8",
-                            for i in 0..8 {
-                                ProductCardSkeleton { key: "{i}" }
-                            }
-                        }
-                    }
-                } else if let Some(err) = error.read().as_ref() {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "😢" }
-                        h2 { class: "text-xl font-semibold mb-2", "Failed to load collection" }
-                        p { class: "text-muted-foreground mb-4", "{err}" }
-                        button {
-                            class: "px-4 py-2 bg-blue-500 hover:bg-blue-600 text-white rounded-lg transition",
-                            onclick: move |_| {
-                                let nav = navigator();
-                                nav.push(Route::ShopHome {});
-                            },
-                            "Go Back"
-                        }
-                    }
-                } else if let Some(col) = collection.read().as_ref() {
-                    div { class: "space-y-6",
-                        div { class: "space-y-2",
-                            h1 { class: "text-2xl md:text-3xl font-bold", "{col.title}" }
-                            if let Some(desc) = &col.description {
-                                p { class: "text-muted-foreground", "{desc}" }
-                            }
-                            div { class: "flex items-center gap-4 text-sm text-muted-foreground",
-                                span { "{products.read().len()} products" }
-                                span { "by {truncate_pubkey(&col.pubkey)}" }
-                            }
-                        }
-                        if let Some(image) = &col.image {
-                            div { class: "aspect-[3/1] bg-muted rounded-lg overflow-hidden",
-                                img {
-                                    src: "{image}",
-                                    class: "w-full h-full object-cover",
-                                    loading: "lazy",
-                                }
-                            }
-                        }
-                        if let Some(err) = products_error.read().as_ref() {
-                            div { class: "bg-destructive/10 border border-destructive/50 text-destructive rounded-lg p-4 mb-4",
-                                "Failed to load products: {err}"
-                            }
-                        }
-                        if products.read().is_empty() && products_error.read().is_none() {
-                            div { class: "text-center py-12 bg-muted/50 rounded-lg",
-                                div { class: "text-6xl mb-4", "📦" }
-                                h2 { class: "text-lg font-semibold mb-2", "No products yet" }
-                                p { class: "text-muted-foreground",
-                                    "This collection doesn't have any products."
-                                }
-                            }
-                        } else if !products.read().is_empty() {
-                            div { class: "grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4",
-                                for product in products.read().iter() {
-                                    ProductCard {
-                                        key: "{product.naddr}",
-                                        product: product.clone(),
-                                        show_add_to_cart: true,
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    div { class: "text-center py-12",
-                        div { class: "text-6xl mb-4", "📚" }
-                        h2 { class: "text-xl font-semibold mb-2", "Collection not found" }
-                        Link {
-                            to: Route::ShopHome {},
-                            class: "text-blue-500 hover:underline",
-                            "Browse products"
-                        }
-                    }
-                }
-            }
+        ViewerShell {
+            back_to: Route::ShopHome {},
+            back_label: "Marketplace".to_string(),
+            title: header_title,
+            max_width: "max-w-6xl",
+            what: "collection".to_string(),
+            not_found_picture: "📚".to_string(),
+            loading,
+            error,
+            content,
         }
     }
 }

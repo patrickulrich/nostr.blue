@@ -1,4 +1,5 @@
 //! Shop Shipping New - Create a shipping option (NIP-99 market-spec Kind 30406)
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::shop_store::{publish_shipping_option, ShippingOptionFormData};
 use dioxus::prelude::*;
@@ -18,6 +19,21 @@ pub fn ShopShippingNew() -> Element {
     let mut publishing = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut success = use_signal(|| false);
+    let content_hash = use_memo(move || {
+        calculate_multi_hash(&[
+            &title.read(),
+            &base_price.read(),
+            &currency.read(),
+            &countries.read(),
+            &service.read(),
+            &carrier.read(),
+            &regions.read(),
+            &location.read(),
+            &geohash.read(),
+            &description.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     rsx! {
         div { class: "min-h-screen",
             div { class: "sticky top-0 z-10 bg-background/80 backdrop-blur-sm border-b border-border",
@@ -209,6 +225,7 @@ pub fn ShopShippingNew() -> Element {
                                     match publish_shipping_option(form_data).await {
                                         Ok(d_tag) => {
                                             log::info!("Shipping option published: {}", d_tag);
+                                            unsaved.mark_saved(*content_hash.peek());
                                             success.set(true);
                                         }
                                         Err(e) => {

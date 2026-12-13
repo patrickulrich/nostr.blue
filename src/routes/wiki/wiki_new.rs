@@ -8,6 +8,7 @@ use crate::components::{
     AsciiDocContent, BookPickerModal, BookSelection, CitationPickerModal, CitationSelection,
     WikilinksList,
 };
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::{auth_store, nostr_client, wiki_store};
 use crate::utils::nip54::normalize_wiki_dtag;
@@ -36,6 +37,14 @@ pub fn WikiNew() -> Element {
     #[allow(unused_mut)]
     let mut cursor_position = use_signal(|| 0usize);
     let mut inline_trigger_prefix = use_signal(String::new);
+    let content_hash = use_memo(move || {
+        let t = title.read();
+        let id = identifier.read();
+        let s = summary.read();
+        let c = content.read();
+        calculate_multi_hash(&[&t, &id, &s, &c])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     if auth.pubkey.is_none() {
         return rsx! {
             div { class: "max-w-4xl mx-auto px-4 py-16 text-center",
@@ -182,6 +191,7 @@ pub fn WikiNew() -> Element {
             {
                 Ok(naddr) => {
                     log::info!("Published wiki page: {}", naddr);
+                    unsaved.mark_saved(*content_hash.peek());
                     let author_npub = crate::stores::auth_store::AUTH_STATE.read().pubkey
                         .as_ref()
                         .and_then(|hex| nostr::key::PublicKey::from_hex(hex).ok())

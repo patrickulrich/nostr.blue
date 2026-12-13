@@ -316,8 +316,8 @@ fn App() -> Element {
         mostro::init_trades_from_cache();
         mostro::init_restore_from_cache();
         stores::ui::p2p_settings::init_from_cache();
-        // Phase 12: detect browser locale for P2P i18n.
-        stores::mostro::i18n::detect_locale();
+        // Initialize app-wide display locale (saved preference or system/browser auto-detect).
+        stores::ui::i18n::init_locale();
         spawn(async move {
             match nostr_client::initialize_client().await {
                 Ok(_) => {

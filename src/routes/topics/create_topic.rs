@@ -1,4 +1,5 @@
 use crate::components::ClientInitializing;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::nostr_client::{CLIENT_INITIALIZED, HAS_SIGNER};
 use crate::stores::topic_store::{create_topic_metadata, create_topic_post, subscribe_to_topic};
 use crate::routes::Route;
@@ -15,6 +16,15 @@ pub fn TopicCreate() -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut step = use_signal(|| 1u8);
     let nav = navigator();
+    let content_hash = use_memo(move || {
+        calculate_multi_hash(&[
+            &name.read(),
+            &description.read(),
+            &rules.read(),
+            &first_post.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
 
     if !*CLIENT_INITIALIZED.read() {
         return rsx! { ClientInitializing {} };
@@ -198,6 +208,7 @@ pub fn TopicCreate() -> Element {
                                             return;
                                         }
                                     }
+                                    unsaved.mark_saved(*content_hash.peek());
                                     submitting.set(false);
                                     nav.push(Route::TopicFeed { topic });
                                 });

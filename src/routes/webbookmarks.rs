@@ -48,7 +48,6 @@ impl SortOrder {
 #[component]
 pub fn WebBookmarks() -> Element {
     let mut feed_type = use_signal(|| FeedType::Following);
-    let mut show_dropdown = use_signal(|| false);
     let mut filter_tab = use_signal(|| FilterTab::All);
     let mut sort_order = use_signal(|| SortOrder::DateAdded);
     let mut search_query = use_signal(String::new);
@@ -206,59 +205,22 @@ pub fn WebBookmarks() -> Element {
             div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
                 div { class: "px-4 py-3 space-y-3",
                     div { class: "flex items-center justify-between",
-                        div { class: "relative",
-                            button {
-                                class: "text-xl font-bold flex items-center gap-2 hover:bg-accent px-3 py-1 rounded-lg transition",
-                                onclick: move |_| {
-                                    let current = *show_dropdown.read();
-                                    show_dropdown.set(!current);
-                                },
-                                "🔖 {feed_type.read().label()}"
-                                span { class: "text-sm",
-                                    if *show_dropdown.read() {
-                                        "▲"
-                                    } else {
-                                        "▼"
-                                    }
-                                }
-                            }
-                            if *show_dropdown.read() {
-                                div { class: "absolute top-full left-0 mt-2 bg-card border border-border rounded-lg shadow-lg min-w-[200px] overflow-hidden z-30",
-                                    button {
-                                        class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
-                                        onclick: move |_| {
-                                            feed_type.set(FeedType::Following);
-                                            show_dropdown.set(false);
-                                        },
-                                        div {
-                                            div { class: "font-medium", "Following" }
-                                            div { class: "text-xs text-muted-foreground",
-                                                "Bookmarks from people you follow"
-                                            }
-                                        }
-                                        if *feed_type.read() == FeedType::Following {
-                                            span { "✓" }
-                                        }
-                                    }
-                                    div { class: "border-t border-border" }
-                                    button {
-                                        class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
-                                        onclick: move |_| {
-                                            feed_type.set(FeedType::Global);
-                                            show_dropdown.set(false);
-                                        },
-                                        div {
-                                            div { class: "font-medium", "Global" }
-                                            div { class: "text-xs text-muted-foreground",
-                                                "Bookmarks from across the network"
-                                            }
-                                        }
-                                        if *feed_type.read() == FeedType::Global {
-                                            span { "✓" }
-                                        }
-                                    }
-                                }
-                            }
+                        crate::components::FeedTypeDropdown {
+                            selected: *feed_type.read(),
+                            prefix_icon: Some("🔖".to_string()),
+                            options: vec![
+                                crate::components::FeedTypeOption::with_description(
+                                    FeedType::Following,
+                                    FeedType::Following.label(),
+                                    "Bookmarks from people you follow",
+                                ),
+                                crate::components::FeedTypeOption::with_description(
+                                    FeedType::Global,
+                                    FeedType::Global.label(),
+                                    "Bookmarks from across the network",
+                                ),
+                            ],
+                            on_select: move |next: FeedType| feed_type.set(next),
                         }
                         div { class: "flex items-center gap-2",
                             button {

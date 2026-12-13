@@ -161,6 +161,7 @@ impl PrefsBlob for UserPrefsBlob {
             _ => crate::stores::theme_store::Theme::System,
         };
         crate::stores::theme_store::set_theme_internal(theme);
+        crate::stores::ui::i18n::apply_locale_from_settings(settings.locale.as_deref());
         if !settings.blossom_servers.is_empty() {
             use crate::stores::blossom_store::BlossomServersStoreStoreExt;
             *crate::stores::blossom_store::BLOSSOM_SERVERS

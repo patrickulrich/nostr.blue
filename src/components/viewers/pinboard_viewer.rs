@@ -1,6 +1,7 @@
 //! Pin Board Detail Page
 //! View a pin board with its pins, engagement, and actions
 //! Uses two-stage loading: board metadata first, then pins
+use super::ViewerHeader;
 use crate::components::board::item_selector::PinToBoardModal;
 use crate::components::{ConfirmModal, HashtagBadge, PinCardMosaicSkeleton, PinMosaicGrid, PinToBoardRequest, ZapModal};
 use crate::routes::Route;
@@ -168,79 +169,75 @@ pub fn PinboardViewer(naddr: String) -> Element {
     let pin_count = pins.read().len();
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center justify-between",
-                    Link {
-                        to: Route::PinBoardsHome {},
-                        class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition",
-                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
-                        "Pinboards"
-                    }
-                    if board.read().is_some() {
-                        div { class: "flex items-center gap-2",
-                            button {
-                                class: "p-2 rounded-lg hover:bg-muted transition",
-                                onclick: move |_| show_share_modal.set(true),
-                                title: "Share",
-                                crate::components::icons::ShareNodesAltIcon { class: "w-5 h-5".to_string() }
-                            }
-                            if *HAS_SIGNER.read() {
-                                {
-                                    let is_reacted = *has_reacted.read();
-                                    let is_loading = *reaction_loading.read();
-                                    let heart_class = if is_reacted {
-                                        "p-2 rounded-lg hover:bg-muted transition text-red-500"
-                                    } else {
-                                        "p-2 rounded-lg hover:bg-muted transition text-muted-foreground hover:text-red-500"
-                                    };
-                                    rsx! {
-                                        button {
-                                            class: "{heart_class}",
-                                            disabled: is_loading,
-                                            onclick: handle_toggle_reaction,
-                                            title: if is_reacted { "Unlike" } else { "Like" },
-                                            svg {
-                                                "aria-hidden": "true",
-                                                class: "w-5 h-5",
-                                                fill: if is_reacted { "currentColor" } else { "none" },
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                view_box: "0 0 24 24",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z",
-                                                }
+            ViewerHeader {
+                back_to: Some(Route::PinBoardsHome {}),
+                back_label: "Pinboards".to_string(),
+                actions: if board.read().is_some() {
+                    Some(rsx! {
+                        button {
+                            class: "p-2 rounded-lg hover:bg-muted transition",
+                            onclick: move |_| show_share_modal.set(true),
+                            title: "Share",
+                            crate::components::icons::ShareNodesAltIcon { class: "w-5 h-5".to_string() }
+                        }
+                        if *HAS_SIGNER.read() {
+                            {
+                                let is_reacted = *has_reacted.read();
+                                let is_loading = *reaction_loading.read();
+                                let heart_class = if is_reacted {
+                                    "p-2 rounded-lg hover:bg-muted transition text-red-500"
+                                } else {
+                                    "p-2 rounded-lg hover:bg-muted transition text-muted-foreground hover:text-red-500"
+                                };
+                                rsx! {
+                                    button {
+                                        class: "{heart_class}",
+                                        disabled: is_loading,
+                                        onclick: handle_toggle_reaction,
+                                        title: if is_reacted { "Unlike" } else { "Like" },
+                                        svg {
+                                            "aria-hidden": "true",
+                                            class: "w-5 h-5",
+                                            fill: if is_reacted { "currentColor" } else { "none" },
+                                            stroke: "currentColor",
+                                            stroke_width: "2",
+                                            view_box: "0 0 24 24",
+                                            path {
+                                                stroke_linecap: "round",
+                                                stroke_linejoin: "round",
+                                                d: "M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z",
                                             }
                                         }
                                     }
                                 }
-                                button {
-                                    class: "p-2 rounded-lg hover:bg-muted transition text-amber-500",
-                                    onclick: move |_| show_zap_modal.set(true),
-                                    title: "Zap",
-                                    crate::components::icons::ZapOutlineIcon { class: "w-5 h-5".to_string() }
-                                }
                             }
-                            if *is_owner.read() {
-                                Link {
-                                    to: Route::PinBoardEdit {
-                                        naddr: naddr_for_edit.clone(),
-                                    },
-                                    class: "px-3 py-1.5 rounded-lg hover:bg-muted transition text-sm font-medium flex items-center gap-1",
-                                    crate::components::icons::EditSquareIcon { class: "w-4 h-4".to_string() }
-                                    "Edit"
-                                }
-                                button {
-                                    class: "px-3 py-1.5 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/20 text-red-500 transition text-sm font-medium flex items-center gap-1",
-                                    onclick: move |_| show_delete_confirm.set(true),
-                                    crate::components::icons::TrashBinIcon { class: "w-4 h-4".to_string() }
-                                    "Delete"
-                                }
+                            button {
+                                class: "p-2 rounded-lg hover:bg-muted transition text-amber-500",
+                                onclick: move |_| show_zap_modal.set(true),
+                                title: "Zap",
+                                crate::components::icons::ZapOutlineIcon { class: "w-5 h-5".to_string() }
                             }
                         }
-                    }
-                }
+                        if *is_owner.read() {
+                            Link {
+                                to: Route::PinBoardEdit {
+                                    naddr: naddr_for_edit.clone(),
+                                },
+                                class: "px-3 py-1.5 rounded-lg hover:bg-muted transition text-sm font-medium flex items-center gap-1",
+                                crate::components::icons::EditSquareIcon { class: "w-4 h-4".to_string() }
+                                "Edit"
+                            }
+                            button {
+                                class: "px-3 py-1.5 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/20 text-red-500 transition text-sm font-medium flex items-center gap-1",
+                                onclick: move |_| show_delete_confirm.set(true),
+                                crate::components::icons::TrashBinIcon { class: "w-4 h-4".to_string() }
+                                "Delete"
+                            }
+                        }
+                    })
+                } else {
+                    None
+                },
             }
             div { class: "px-4 py-4",
                 if *loading.read() {

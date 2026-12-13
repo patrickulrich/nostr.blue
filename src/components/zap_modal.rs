@@ -10,7 +10,7 @@ use crate::utils::nips::dip03::{self, ZapVisibility};
 use dioxus::hooks::use_reactive;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions, Toasts};
-use nostr::prelude::{EventId, PublicKey, RelayUrl};
+use nostr::prelude::{EventId, PublicKey, RelayUrl, Tag};
 use std::time::Duration;
 #[cfg(feature = "cashu")]
 use crate::hooks::use_stale_guard::use_stale_guard;
@@ -98,6 +98,41 @@ async fn zap_with_nwc(
     }
 }
 
+/// Clamp a requested satoshi zap amount into optional `[min, max]` bounds,
+/// ensuring at least 1 sat when `min` is unset or 0.
+pub(crate) fn clamp_zap_amount(requested: u64, min: Option<u64>, max: Option<u64>) -> u64 {
+    let floor = min.unwrap_or(1).max(1);
+    let mut amt = requested.max(floor);
+    if let Some(ceiling) = max {
+        if ceiling >= floor {
+            amt = amt.min(ceiling);
+        }
+    }
+    amt
+}
+
+/// Validate a zap amount in satoshis against optional `[min, max]` bounds.
+pub(crate) fn validate_zap_amount(
+    amount: u64,
+    min: Option<u64>,
+    max: Option<u64>,
+) -> Result<(), String> {
+    if amount == 0 {
+        return Err("Zap amount must be at least 1 sat".to_string());
+    }
+    if let Some(floor) = min {
+        if amount < floor {
+            return Err(format!("Amount must be at least {floor} sats"));
+        }
+    }
+    if let Some(ceiling) = max {
+        if amount > ceiling {
+            return Err(format!("Amount must be at most {ceiling} sats"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Props, Clone, PartialEq)]
 pub struct ZapModalProps {
     pub recipient_pubkey: String,
@@ -109,17 +144,42 @@ pub struct ZapModalProps {
     pub initial_amount: Option<u64>,
     #[props(default)]
     pub relay_hints: Option<Vec<String>>,
+    /// Extra tags attached to the outer kind-9734 zap request across all
+    /// visibilities (e.g. `["poll_option", "0"]` for kind-6969 zap polls).
+    #[props(default)]
+    pub extra_tags: Vec<Tag>,
+    /// Optional inclusive minimum satoshi amount enforced by the modal.
+    #[props(default)]
+    pub min_amount: Option<u64>,
+    /// Optional inclusive maximum satoshi amount enforced by the modal.
+    #[props(default)]
+    pub max_amount: Option<u64>,
+    /// When `true`, forces NIP-57 Lightning zaps only — suppresses Cashu
+    /// nutzaps and generic NIP-A3 chips so verifiable kind-9735 receipts are
+    /// always produced.
+    #[props(default = false)]
+    pub lightning_only: bool,
+    /// Optional subtitle shown beneath the modal title (e.g. chosen poll option).
+    #[props(default)]
+    pub subtitle: Option<String>,
+    /// Optional callback invoked after payment completes (before closing).
+    #[props(default)]
+    pub on_success: Option<EventHandler<()>>,
     pub on_close: EventHandler<()>,
 }
 #[component]
 pub fn ZapModal(props: ZapModalProps) -> Element {
     let open = use_signal(|| true);
-    let initial_amount = props.initial_amount.unwrap_or(21);
-    let initial_custom_amount = props
-        .initial_amount
-        .filter(|amount| !PRESET_AMOUNTS.contains(amount))
-        .map(|amount| amount.to_string())
-        .unwrap_or_default();
+    let initial_amount = clamp_zap_amount(
+        props.initial_amount.unwrap_or(21),
+        props.min_amount,
+        props.max_amount,
+    );
+    let initial_custom_amount = if PRESET_AMOUNTS.contains(&initial_amount) {
+        String::new()
+    } else {
+        initial_amount.to_string()
+    };
     let mut zap_amount = use_signal(|| initial_amount);
     let mut custom_amount = use_signal(|| initial_custom_amount.clone());
     // NIP-A3 payment targets: generic methods render a QR/copy panel in
@@ -141,12 +201,19 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
     let nutzap_request_version = use_stale_guard();
     {
         let initial_amount_prop = props.initial_amount;
-        use_effect(use_reactive!(|initial_amount_prop| {
-            let initial_amount = initial_amount_prop.unwrap_or(21);
-            let initial_custom_amount = initial_amount_prop
-                .filter(|amount| !PRESET_AMOUNTS.contains(amount))
-                .map(|amount| amount.to_string())
-                .unwrap_or_default();
+        let min_amount_prop = props.min_amount;
+        let max_amount_prop = props.max_amount;
+        use_effect(use_reactive!(|initial_amount_prop, min_amount_prop, max_amount_prop| {
+            let initial_amount = clamp_zap_amount(
+                initial_amount_prop.unwrap_or(21),
+                min_amount_prop,
+                max_amount_prop,
+            );
+            let initial_custom_amount = if PRESET_AMOUNTS.contains(&initial_amount) {
+                String::new()
+            } else {
+                initial_amount.to_string()
+            };
             zap_amount.set(initial_amount);
             custom_amount.set(initial_custom_amount);
         }));
@@ -154,8 +221,14 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
     #[cfg(feature = "cashu")]
     {
         let recipient_pubkey = props.recipient_pubkey.clone();
-        use_effect(use_reactive!(|recipient_pubkey| {
+        let lightning_only = props.lightning_only;
+        use_effect(use_reactive!(|recipient_pubkey, lightning_only| {
             let current_version = nutzap_request_version.bump();
+            if lightning_only {
+                nutzap_mint.set(None);
+                checking_nutzap.set(false);
+                return;
+            }
             let pubkey_snapshot = recipient_pubkey.clone();
             checking_nutzap.set(true);
             nutzap_mint.set(None);
@@ -173,10 +246,21 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
             });
         }));
     }
+    let notify_success = move || {
+        if let Some(cb) = props.on_success {
+            cb.call(());
+        }
+        props.on_close.call(());
+    };
     let handle_zap = move |_| {
         let recipient_pubkey_str = props.recipient_pubkey.clone();
         let mut lud16 = props.lud16.clone();
         let lud06 = props.lud06.clone();
+        let extra_tags = props.extra_tags.clone();
+        let min_amount = props.min_amount;
+        let max_amount = props.max_amount;
+        #[cfg(feature = "cashu")]
+        let lightning_only = props.lightning_only;
         // NIP-A3: when the profile declares a lightning payment target and
         // no kind-0 lightning address exists, zap the declared target.
         if lud16.is_none() && lud06.is_none() {
@@ -190,6 +274,10 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
             }
         }
         let amount = *zap_amount.read();
+        if let Err(err) = validate_zap_amount(amount, min_amount, max_amount) {
+            error_msg.set(Some(err));
+            return;
+        }
         let message = zap_message.read().clone();
         let visibility = *zap_visibility.read();
         let event_id_str = props.event_id.clone();
@@ -258,6 +346,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                         msg_opt,
                         event_id,
                         None,
+                        &extra_tags,
                     );
                     match sign_event_builder_with_signer(builder, signer_type.clone()).await {
                         Ok(event) => event,
@@ -276,6 +365,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                         msg_opt,
                         event_id,
                         None,
+                        &extra_tags,
                     ) {
                         Ok(event) => event,
                         Err(e) => {
@@ -293,6 +383,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                         msg_opt,
                         event_id,
                         None,
+                        &extra_tags,
                     )
                     .await
                     {
@@ -341,7 +432,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
             let nwc_available = nwc_store::is_connected();
             match payment_preference.as_str() {
                 #[cfg(feature = "cashu")]
-                "cashu_first" => {
+                "cashu_first" if !lightning_only => {
                     // DIP-03 private/anonymous zaps can't ride nutzaps (kind 7374
                     // exposes the sender) — go straight to Lightning.
                     let is_public = visibility == ZapVisibility::Public;
@@ -414,7 +505,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                                                     .duration(Duration::from_secs(3))
                                                     .permanent(false),
                                             );
-                                            props.on_close.call(());
+                                            notify_success();
                                             return;
                                         }
                                         Err(e) => {
@@ -441,7 +532,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     if nwc_available {
                         match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
                         Ok(true) => {
-                            props.on_close.call(());
+                            notify_success();
                             return;
                         }
                         Ok(false) => {}
@@ -457,7 +548,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     log::info!("Attempting payment with NWC");
                     match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
                         Ok(true) => {
-                            props.on_close.call(());
+                            notify_success();
                             return;
                         }
                         Ok(false) => {}
@@ -478,7 +569,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     if nwc_available {
                         match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
                         Ok(true) => {
-                            props.on_close.call(());
+                            notify_success();
                             return;
                         }
                         Ok(false) => {}
@@ -496,7 +587,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     Ok(()) => {
                         loading.set(false);
                         zap_sent(&toast_api, "WebLN");
-                        props.on_close.call(());
+                        notify_success();
                         return;
                     }
                     Err(e) => {
@@ -507,7 +598,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     log::info!("WebLN failed, trying NWC as fallback");
                     match zap_with_nwc(&inv_clone, amount_msats, &zap_request_json, toast_api, loading).await {
                         Ok(true) => {
-                            props.on_close.call(());
+                            notify_success();
                             return;
                         }
                         Ok(false) => {}
@@ -532,7 +623,12 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 props.on_close.call(());
             })),
             div { class: "flex items-center justify-between p-4 border-b border-border",
-                DialogTitle { class: "text-xl font-bold", "⚡ Zap {props.recipient_name}" }
+                div { class: "min-w-0",
+                    DialogTitle { class: "text-xl font-bold", "⚡ Zap {props.recipient_name}" }
+                    if let Some(sub) = props.subtitle.as_ref() {
+                        p { class: "text-sm text-muted-foreground mt-0.5 truncate", "{sub}" }
+                    }
+                }
                 DialogDescription {
                     class: "sr-only",
                     "Send sats to {props.recipient_name}, publicly, anonymously or privately"
@@ -547,52 +643,58 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 if let Some(inv) = invoice.read().clone() {
                     LightningInvoicePanel {
                         invoice: inv,
-                        on_paid: move |_| props.on_close.call(()),
+                        on_paid: move |_| notify_success(),
                     }
                 } else {
-                    {
-                        // NIP-A3: method chips offer alternative payment
-                        // targets alongside the Lightning zap flow.
-                        let generic_targets: Vec<crate::utils::nips::nipa3::PayToTarget> =
-                            payto_targets
-                                .read()
-                                .iter()
-                                .filter(|t| crate::utils::nips::nipa3::render_kind_for(t)
-                                    != crate::utils::nips::nipa3::RenderKind::NativeLightning)
-                                .cloned()
-                                .collect();
-                        if generic_targets.is_empty() {
-                            rsx! {}
-                        } else {
-                            rsx! {
-                                div { class: "flex flex-wrap gap-2 mb-2",
-                                    button {
-                                        class: if selected_payto.read().is_none() {
-                                            "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
-                                        } else {
-                                            "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
-                                        },
-                                        r#type: "button",
-                                        onclick: move |_| selected_payto.set(None),
-                                        "⚡ Lightning"
-                                    }
-                                    for target in generic_targets.iter() {
-                                        {
-                                            let target = target.clone();
-                                            let selected = selected_payto
-                                                .read()
-                                                .as_ref()
-                                                .is_some_and(|s| *s == target);
-                                            rsx! {
-                                                button {
-                                                    class: if selected {
-                                                        "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
-                                                    } else {
-                                                        "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
-                                                    },
-                                                    r#type: "button",
-                                                    onclick: move |_| selected_payto.set(Some(target.clone())),
-                                                    "{crate::utils::nips::nipa3::label_for(&target)}"
+                    if props.lightning_only {
+                        div { class: "bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2 text-xs text-amber-700 dark:text-amber-300",
+                            "Zap poll votes use Lightning NIP-57 receipts."
+                        }
+                    } else {
+                        {
+                            // NIP-A3: method chips offer alternative payment
+                            // targets alongside the Lightning zap flow.
+                            let generic_targets: Vec<crate::utils::nips::nipa3::PayToTarget> =
+                                payto_targets
+                                    .read()
+                                    .iter()
+                                    .filter(|t| crate::utils::nips::nipa3::render_kind_for(t)
+                                        != crate::utils::nips::nipa3::RenderKind::NativeLightning)
+                                    .cloned()
+                                    .collect();
+                            if generic_targets.is_empty() {
+                                rsx! {}
+                            } else {
+                                rsx! {
+                                    div { class: "flex flex-wrap gap-2 mb-2",
+                                        button {
+                                            class: if selected_payto.read().is_none() {
+                                                "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
+                                            } else {
+                                                "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
+                                            },
+                                            r#type: "button",
+                                            onclick: move |_| selected_payto.set(None),
+                                            "⚡ Lightning"
+                                        }
+                                        for target in generic_targets.iter() {
+                                            {
+                                                let target = target.clone();
+                                                let selected = selected_payto
+                                                    .read()
+                                                    .as_ref()
+                                                    .is_some_and(|s| *s == target);
+                                                rsx! {
+                                                    button {
+                                                        class: if selected {
+                                                            "px-3 py-1.5 rounded-full bg-primary text-primary-foreground text-sm font-medium"
+                                                        } else {
+                                                            "px-3 py-1.5 rounded-full border border-border text-sm hover:bg-accent"
+                                                        },
+                                                        r#type: "button",
+                                                        onclick: move |_| selected_payto.set(Some(target.clone())),
+                                                        "{crate::utils::nips::nipa3::label_for(&target)}"
+                                                    }
                                                 }
                                             }
                                         }
@@ -608,7 +710,7 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                         #[cfg(feature = "cashu")]
                         {
                             rsx! {
-                                if settings_store::SETTINGS.read().payment_method_preference == "cashu_first" {
+                                if !props.lightning_only && settings_store::SETTINGS.read().payment_method_preference == "cashu_first" {
                                     if *checking_nutzap.read() {
                                         div { class: "bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3 mb-4",
                                             p { class: "text-sm text-blue-700 dark:text-blue-300",
@@ -652,16 +754,47 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                         }
                     }
                     div { class: "space-y-2",
-                        label { class: "block text-sm font-medium mb-2", "Select Amount (sats)" }
+                        div { class: "flex items-center justify-between mb-2",
+                            label { class: "block text-sm font-medium", "Select Amount (sats)" }
+                            if props.min_amount.is_some() || props.max_amount.is_some() {
+                                span { class: "text-xs text-muted-foreground",
+                                    {
+                                        match (props.min_amount, props.max_amount) {
+                                            (Some(min), Some(max)) if min == max => format!("Exact: {min} sats"),
+                                            (Some(min), Some(max)) => format!("Allowed: {min}–{max} sats"),
+                                            (Some(min), None) => format!("Min: {min} sats"),
+                                            (None, Some(max)) => format!("Max: {max} sats"),
+                                            (None, None) => String::new(),
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         div { class: "grid grid-cols-3 gap-2",
                             for amount in PRESET_AMOUNTS {
-                                button {
-                                    class: if *zap_amount.read() == amount { "px-4 py-2 rounded bg-primary text-primary-foreground font-medium" } else { "px-4 py-2 rounded bg-secondary text-secondary-foreground hover:bg-secondary/80" },
-                                    onclick: move |_| {
-                                        custom_amount.set(String::new());
-                                        zap_amount.set(amount);
-                                    },
-                                    "{amount}"
+                                {
+                                    let out_of_range = validate_zap_amount(amount, props.min_amount, props.max_amount).is_err();
+                                    rsx! {
+                                        button {
+                                            r#type: "button",
+                                            disabled: out_of_range,
+                                            class: if out_of_range {
+                                                "px-4 py-2 rounded bg-muted text-muted-foreground/50 cursor-not-allowed"
+                                            } else if *zap_amount.read() == amount {
+                                                "px-4 py-2 rounded bg-primary text-primary-foreground font-medium"
+                                            } else {
+                                                "px-4 py-2 rounded bg-secondary text-secondary-foreground hover:bg-secondary/80"
+                                            },
+                                            onclick: move |_| {
+                                                if !out_of_range {
+                                                    custom_amount.set(String::new());
+                                                    zap_amount.set(amount);
+                                                    error_msg.set(None);
+                                                }
+                                            },
+                                            "{amount}"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -669,12 +802,15 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                             input {
                                 class: "flex-1 px-3 py-2 bg-background border border-border rounded",
                                 r#type: "number",
+                                min: props.min_amount.unwrap_or(1).max(1).to_string(),
+                                max: props.max_amount.map(|m| m.to_string()).unwrap_or_default(),
                                 placeholder: "Custom amount",
                                 value: "{custom_amount}",
                                 oninput: move |e| {
                                     custom_amount.set(e.value());
                                     if let Ok(amt) = e.value().parse::<u64>() {
                                         zap_amount.set(amt);
+                                        error_msg.set(validate_zap_amount(amt, props.min_amount, props.max_amount).err());
                                     }
                                 },
                             }
@@ -717,8 +853,8 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                             "Cancel"
                         }
                         button {
-                            class: "flex-1 bg-yellow-500 text-white px-4 py-2 rounded hover:bg-yellow-600 transition font-medium",
-                            disabled: *loading.read(),
+                            class: "flex-1 bg-yellow-500 text-white px-4 py-2 rounded hover:bg-yellow-600 transition font-medium disabled:opacity-50 disabled:cursor-not-allowed",
+                            disabled: *loading.read() || validate_zap_amount(*zap_amount.read(), props.min_amount, props.max_amount).is_err(),
                             onclick: handle_zap,
                             if *loading.read() {
                                 "⚡ Creating invoice..."
@@ -731,5 +867,30 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_zap_amount_enforces_bounds() {
+        assert_eq!(clamp_zap_amount(0, None, None), 1);
+        assert_eq!(clamp_zap_amount(21, Some(100), None), 100);
+        assert_eq!(clamp_zap_amount(500, None, Some(100)), 100);
+        assert_eq!(clamp_zap_amount(21, Some(50), Some(100)), 50);
+        assert_eq!(clamp_zap_amount(75, Some(50), Some(100)), 75);
+        assert_eq!(clamp_zap_amount(200, Some(50), Some(100)), 100);
+    }
+
+    #[test]
+    fn validate_zap_amount_checks_min_and_max() {
+        assert!(validate_zap_amount(0, None, None).is_err());
+        assert!(validate_zap_amount(1, None, None).is_ok());
+        assert!(validate_zap_amount(20, Some(21), Some(100)).is_err());
+        assert!(validate_zap_amount(21, Some(21), Some(100)).is_ok());
+        assert!(validate_zap_amount(100, Some(21), Some(100)).is_ok());
+        assert!(validate_zap_amount(101, Some(21), Some(100)).is_err());
     }
 }

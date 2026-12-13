@@ -1,6 +1,7 @@
 //! Event Detail Page
 //!
 //! Display detailed view of a calendar event or live activity
+use super::ViewerHeader;
 use crate::components::{icons::MoreHorizontalIcon, ClientInitializing, ConfirmModal};
 use crate::hooks::use_relay_subscription_opts;
 use crate::routes::Route;
@@ -378,17 +379,11 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                     is_menu_open.set(false);
                 }
             },
-            div { class: "sticky top-0 z-20 bg-background/95 backdrop-blur border-b border-border",
-                div { class: "px-4 py-3 flex items-center justify-between",
-                    div { class: "flex items-center gap-3",
-                        Link {
-                            to: back_route.clone(),
-                            class: "p-2 -ml-2 hover:bg-accent rounded-lg transition",
-                            crate::components::icons::ArrowLeftLineIcon { class: "w-5 h-5".to_string() }
-                        }
-                        h1 { class: "text-lg font-bold", "Event Details" }
-                    }
-                    if event.read().is_some() {
+            ViewerHeader {
+                back_to: Some(back_route.clone()),
+                title: "Event Details".to_string(),
+                actions: if event.read().is_some() {
+                    Some(rsx! {
                         div { class: "relative",
                             button {
                                 class: "p-2 rounded-full hover:bg-accent transition-colors text-muted-foreground hover:text-foreground",
@@ -579,8 +574,10 @@ pub fn CalendarEventViewer(naddr: String, from: Option<String>) -> Element {
                                 }
                             }
                         }
-                    }
-                }
+                    })
+                } else {
+                    None
+                },
             }
             if !*nostr_client::CLIENT_INITIALIZED.read() {
                 ClientInitializing {}

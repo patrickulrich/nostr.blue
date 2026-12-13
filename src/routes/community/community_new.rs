@@ -1,6 +1,7 @@
 //! Create New Community Page
 //! Form for creating a new NIP-72 moderated community
 use crate::components::ClientInitializing;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::community_store::create_community;
 use crate::stores::nostr_client::{self, HAS_SIGNER};
@@ -16,6 +17,19 @@ pub fn CommunityNew() -> Element {
     let mut moderators = use_signal(Vec::<String>::new);
     let mut creating = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        let mods_joined = moderators.read().join("\n");
+        calculate_multi_hash(&[
+            &identifier.read(),
+            &name.read(),
+            &description.read(),
+            &image_url.read(),
+            &rules.read(),
+            &moderator_input.read(),
+            &mods_joined,
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let has_signer = *HAS_SIGNER.read();
     let nav = navigator();
     let add_moderator = move |_| {
@@ -77,6 +91,7 @@ pub fn CommunityNew() -> Element {
             {
                 Ok(_event_id) => {
                     log::info!("Community created successfully");
+                    unsaved.mark_saved(*content_hash.read());
                     nav.push(Route::Communities {});
                 }
                 Err(e) => {

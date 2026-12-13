@@ -3,7 +3,9 @@
 //! Full-page view of a referenced web bookmark. Reuses `WebBookmarkCard`
 //! (read-only: `on_edit: None`) — the card already renders the URL, title,
 //! description, image, and favorite/archived state.
-use crate::components::webbookmark_card::{WebBookmarkCard, WebBookmarkCardSkeleton};
+use super::ViewerShell;
+use crate::components::webbookmark_card::WebBookmarkCard;
+use crate::routes::Route;
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
 
@@ -35,7 +37,7 @@ pub fn WebBookmarkViewer(naddr: String) -> Element {
                             event.set(Some(e));
                         }
                         Ok(None) => {
-                            error.set(Some("Bookmark not found".to_string()));
+                            event.set(None);
                         }
                         Err(e) => {
                             error.set(Some(e));
@@ -50,33 +52,26 @@ pub fn WebBookmarkViewer(naddr: String) -> Element {
         });
     }));
 
-    if !*nostr_client::CLIENT_INITIALIZED.read() {
-        return rsx! {
-            div { class: "min-h-screen flex items-center justify-center",
-                div { class: "animate-pulse text-muted-foreground", "Initializing..." }
+    let content = event.read().clone().map(|ev| {
+        rsx! {
+            div { class: "p-4 pb-20",
+                // Read-only view — editing stays in the /webbookmarks
+                // management surface where the signer-gated actions live.
+                WebBookmarkCard { event: ev, on_edit: None }
             }
-        };
-    }
+        }
+    });
 
     rsx! {
-        div { class: "min-h-screen pb-20 max-w-2xl mx-auto",
-            if *loading.read() {
-                div { class: "p-4",
-                    WebBookmarkCardSkeleton {}
-                }
-            } else if let Some(err) = error.read().as_ref() {
-                div { class: "p-4",
-                    div { class: "p-4 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm",
-                        "{err}"
-                    }
-                }
-            } else if let Some(ev) = event.read().clone() {
-                div { class: "p-4",
-                    // Read-only view — editing stays in the /webbookmarks
-                    // management surface where the signer-gated actions live.
-                    WebBookmarkCard { event: ev, on_edit: None }
-                }
-            }
+        ViewerShell {
+            back_to: Route::WebBookmarks {},
+            back_label: "Web Bookmarks".to_string(),
+            title: "Web Bookmark".to_string(),
+            what: "bookmark".to_string(),
+            not_found_picture: "🔖".to_string(),
+            loading,
+            error,
+            content,
         }
     }
 }

@@ -15,6 +15,7 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::{Tag};
 use nostr_sdk::prelude::{PublicKey, RelayUrl};
 use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::components::ApiAuthRequiredState;
 use crate::components::ConfirmModal;
 /// Repository settings page component
@@ -46,6 +47,32 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
     let mut required_approvals = use_signal(|| 0u32);
     let mut topics_list = use_signal(Vec::<String>::new);
     let mut new_topic = use_signal(String::new);
+    let content_hash = use_memo(move || {
+        let name = repo_name.read();
+        let desc = repo_description.read();
+        let clone = clone_url.read();
+        let web = web_url.read();
+        let relays = relay_list.read().join("\0");
+        let maints = maintainer_list.read().join("\0");
+        let splits = zap_splits
+            .read()
+            .iter()
+            .map(|(p, r, w)| format!("{p}:{r}:{w}"))
+            .collect::<Vec<_>>()
+            .join("\0");
+        let ms = milestones
+            .read()
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>()
+            .join("\0");
+        let req = required_approvals.read().to_string();
+        let topics = topics_list.read().join("\0");
+        calculate_multi_hash(&[
+            &name, &desc, &clone, &web, &relays, &maints, &splits, &ms, &req, &topics,
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     use_effect(use_reactive(&naddr, move |n| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
@@ -99,6 +126,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
             required_approvals.set(r.required_approvals);
             topics_list.set(r.topics.clone());
             form_initialized.set(true);
+            unsaved.mark_saved(*content_hash.read());
         }
     }
     let is_owner = if let Some(Ok(r)) = repo_result.read().as_ref() {
@@ -267,6 +295,7 @@ ApiAuthRequiredState {
                 .await
                 {
                     Ok(_) => {
+                        unsaved.mark_saved(*content_hash.peek());
                         save_success.set(true);
                     }
                     Err(e) => {

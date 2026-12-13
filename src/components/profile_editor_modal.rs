@@ -1,4 +1,5 @@
 use crate::components::MediaUploader;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::{auth_store, nostr_client, payto_targets_cache, profiles};
 use crate::utils::nips::{nip39, nipa3::PayToTarget};
 use dioxus::prelude::*;
@@ -50,6 +51,38 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
     let mut payto_rows = use_signal(Vec::<PayToEditorRow>::new);
     let mut original_payto = use_signal(Vec::<PayToTarget>::new);
     let mut payto_row_seq = use_signal(|| 0u32);
+    let content_hash = use_memo(move || {
+        let bot = if *is_bot.read() { "bot" } else { "human" };
+        let bday = format!(
+            "{:?}-{:?}-{:?}",
+            *birthday_year.read(),
+            *birthday_month.read(),
+            *birthday_day.read()
+        );
+        let payto = payto_rows
+            .read()
+            .iter()
+            .map(|r| format!("{}\x1f{}", r.payto_type, r.address))
+            .collect::<Vec<_>>()
+            .join("\0");
+        calculate_multi_hash(&[
+            &name.read(),
+            &display_name.read(),
+            &about.read(),
+            &picture.read(),
+            &banner.read(),
+            &website.read(),
+            &nip05.read(),
+            &lud16.read(),
+            bot,
+            &bday,
+            &github_proof.read(),
+            &twitter_proof.read(),
+            &mastodon_proof.read(),
+            &payto,
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     use_effect(use_reactive(&*props.show.read(), move |is_shown| {
         if is_shown {
             modal_session.with_mut(|s| *s = s.wrapping_add(1));
@@ -61,6 +94,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             if *modal_session.read() != session {
                                 return;
                             }
+                            let was_clean = !*unsaved.is_dirty.peek();
                             name.set(profile.name.unwrap_or_default());
                             display_name.set(profile.display_name.unwrap_or_default());
                             about.set(profile.about.unwrap_or_default());
@@ -79,6 +113,9 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                                 birthday_month.set(None);
                                 birthday_day.set(None);
                             }
+                            if was_clean {
+                                unsaved.mark_saved(*content_hash.read());
+                            }
                         }
                         Err(e) => {
                             log::error!("Failed to load profile for editing: {}", e);
@@ -88,6 +125,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                         if *modal_session.read() != session {
                             return;
                         }
+                        let was_clean = !*unsaved.is_dirty.peek();
                         let mut parsed_originals: Vec<Identity> = Vec::new();
                         for info in &identities {
                             match info.platform.as_str() {
@@ -116,6 +154,9 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             }
                         }
                         original_identities.set(parsed_originals);
+                        if was_clean {
+                            unsaved.mark_saved(*content_hash.read());
+                        }
                     }
                 }
             });
@@ -127,6 +168,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                     if *modal_session.read() != session {
                         return;
                     }
+                    let was_clean = !*unsaved.is_dirty.peek();
                     let targets =
                         payto_targets_cache::peek_targets(&pubkey).unwrap_or_default();
                     payto_row_seq.set(targets.len() as u32);
@@ -142,8 +184,13 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                             .collect(),
                     );
                     original_payto.set(targets);
+                    if was_clean {
+                        unsaved.mark_saved(*content_hash.read());
+                    }
                 }
             });
+        } else {
+            unsaved.mark_saved(*content_hash.peek());
         }
     }));
     let handle_save = move |_| {
@@ -299,6 +346,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
                         }
                     }
                     if identity_errors.is_empty() {
+                        unsaved.mark_saved(*content_hash.peek());
                         success.set(true);
                     } else {
                         error.set(Some(identity_errors.join(", ")));
@@ -352,6 +400,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
         show_banner_uploader.set(false);
     };
     let close_modal = move |_| {
+        unsaved.mark_saved(*content_hash.peek());
         props.show.set(false);
         error.set(None);
         success.set(false);
@@ -369,6 +418,7 @@ pub fn ProfileEditorModal(mut props: ProfileEditorModalProps) -> Element {
             size: ModalSize::Xl,
             class: "bg-white dark:bg-gray-800 rounded-xl shadow-2xl max-h-[90vh] overflow-y-auto".to_string(),
             on_close: Some(EventHandler::new(move |_| {
+                unsaved.mark_saved(*content_hash.peek());
                 props.show.set(false);
                 error.set(None);
                 success.set(false);

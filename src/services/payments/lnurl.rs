@@ -199,6 +199,7 @@ pub fn create_zap_request_unsigned(
     message: Option<String>,
     event_id: Option<EventId>,
     event_coordinate: Option<Coordinate>,
+    extra_tags: &[nostr::event::Tag],
 ) -> EventBuilder {
     let mut data = ZapRequestData::new(recipient_pubkey, relays).amount(amount_msats);
     if let Some(msg) = message {
@@ -210,7 +211,12 @@ pub fn create_zap_request_unsigned(
     if let Some(coord) = event_coordinate {
         data = data.event_coordinate(coord);
     }
-    data.into_event_builder()
+    let builder = data.into_event_builder();
+    if extra_tags.is_empty() {
+        builder
+    } else {
+        builder.tags(extra_tags.iter().cloned())
+    }
 }
 /// Build an LNURL callback request URL, appending `params` to whatever
 /// query string the callback already carries.

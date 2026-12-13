@@ -1,4 +1,5 @@
-use crate::components::icons::{ArrowLeftIcon, BookOpenIcon, UserIcon};
+use super::ViewerHeader;
+use crate::components::icons::{BookOpenIcon, UserIcon};
 use crate::components::{WikiCardSkeleton, WikiGrid};
 use crate::hooks::{NostrResourceState, use_nostr_resource_public_for};
 use crate::routes::Route;
@@ -13,7 +14,6 @@ use dioxus::prelude::*;
 /// reported as the error it is, not drawn as an author with no pages.
 #[component]
 pub fn WikiAuthorViewer(pubkey: String) -> Element {
-    let nav = use_navigator();
     let pages = use_nostr_resource_public_for(&pubkey, |pubkey: String| async move {
         match parse_pubkey(&pubkey) {
             Some(author) => wiki_store::fetch_wiki_pages_by_author(&author.to_hex(), 50).await,
@@ -33,20 +33,15 @@ pub fn WikiAuthorViewer(pubkey: String) -> Element {
         .unwrap_or_else(|| truncate_pubkey(&pubkey));
     let author_picture = author_profile.as_ref().and_then(|p| p.picture.clone());
     let profile_address = profile_route_id(&pubkey);
-    let go_back = move |_| {
-        nav.push(Route::WikiHome {});
-    };
     rsx! {
-        div { class: "max-w-6xl mx-auto px-4 py-6",
-            div { class: "mb-6",
-                button {
-                    class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition-colors",
-                    onclick: go_back,
-                    ArrowLeftIcon { class: "w-5 h-5" }
-                    "Back to Wiki"
-                }
+        div { class: "min-h-screen",
+            ViewerHeader {
+                back_to: Some(Route::WikiHome {}),
+                back_label: "Back to Wiki".to_string(),
+                title: format!("Articles by {author_name}"),
             }
-            div { class: "flex items-center gap-4 mb-8",
+            div { class: "max-w-6xl mx-auto px-4 py-6",
+                div { class: "flex items-center gap-4 mb-8",
                 Link {
                     to: Route::AddressViewer { address: profile_address.clone() },
                     if let Some(ref picture) = author_picture {
@@ -103,6 +98,7 @@ pub fn WikiAuthorViewer(pubkey: String) -> Element {
                     WikiGrid { pages: pages.clone(), loading: false }
                 },
                 _ => rsx! {},
+            }
             }
         }
     }

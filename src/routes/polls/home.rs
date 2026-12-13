@@ -1,4 +1,7 @@
-use crate::components::{ClientInitializing, LoadMoreNotice, NewItemsNotice, PollCard, ZapPollCard};
+use crate::components::{
+    ClientInitializing, FeedTypeDropdown, FeedTypeOption, LoadMoreNotice, NewItemsNotice, PollCard,
+    ZapPollCard,
+};
 use crate::hooks::{use_new_feed_items, use_paginated_feed, LiveSubscriptionFilter, Paint};
 use crate::routes::polls::poll_feed::{self, FeedType, PollFeedParams, PollFeedSide, PollTab};
 use crate::services::aggregation::{
@@ -17,7 +20,6 @@ use std::time::Duration;
 pub fn Polls() -> Element {
     let mut feed_type = use_signal(|| FeedType::Following);
     let mut tab = use_signal(|| PollTab::Open);
-    let mut show_dropdown = use_signal(|| false);
     let followed: Signal<Option<Vec<PublicKey>>> = use_signal(|| None);
     let side = PollFeedSide { followed };
 
@@ -248,43 +250,14 @@ pub fn Polls() -> Element {
         div { class: "min-h-screen",
             div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
                 div { class: "px-4 py-3 flex items-center justify-between",
-                    div { class: "relative",
-                        button {
-                            class: "text-xl font-bold flex items-center gap-2 p-2 hover:bg-accent rounded-lg transition",
-                            onclick: move |_| {
-                                let current = *show_dropdown.read();
-                                show_dropdown.set(!current);
-                            },
-                            "📊 {feed_type.read().label()}"
-                            span { class: "text-sm", "▼" }
-                        }
-                        if *show_dropdown.read() {
-                            div {
-                                class: "fixed inset-0 z-40",
-                                onclick: move |e: MouseEvent| {
-                                    e.stop_propagation();
-                                    show_dropdown.set(false);
-                                },
-                            }
-                            div { class: "absolute top-full left-0 mt-1 bg-card border border-border rounded-lg shadow-lg overflow-hidden z-40 min-w-[150px]",
-                                button {
-                                    class: "w-full px-4 py-2 text-left hover:bg-accent transition",
-                                    onclick: move |_| {
-                                        feed_type.set(FeedType::Following);
-                                        show_dropdown.set(false);
-                                    },
-                                    "Following"
-                                }
-                                button {
-                                    class: "w-full px-4 py-2 text-left hover:bg-accent transition",
-                                    onclick: move |_| {
-                                        feed_type.set(FeedType::Global);
-                                        show_dropdown.set(false);
-                                    },
-                                    "Global"
-                                }
-                            }
-                        }
+                    FeedTypeDropdown {
+                        selected: *feed_type.read(),
+                        prefix_icon: Some("📊".to_string()),
+                        options: vec![
+                            FeedTypeOption::new(FeedType::Following, FeedType::Following.label()),
+                            FeedTypeOption::new(FeedType::Global, FeedType::Global.label()),
+                        ],
+                        on_select: move |next: FeedType| feed_type.set(next),
                     }
                     div { class: "flex items-center gap-2",
                         button {

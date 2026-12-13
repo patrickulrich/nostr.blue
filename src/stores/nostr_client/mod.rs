@@ -133,7 +133,7 @@ pub use muting::{
 pub use notes::{publish_note, publish_note_tracked};
 pub use polls::{
     get_cached_pubkey, publish_poll, publish_poll_tracked, publish_poll_vote,
-    publish_poll_vote_tracked,
+    publish_poll_vote_tracked, publish_zap_poll,
 };
 pub use profile::{publish_metadata, publish_metadata_tracked};
 pub use reactions::{publish_reaction, publish_reaction_tracked};

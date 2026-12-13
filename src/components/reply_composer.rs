@@ -1,6 +1,7 @@
 use crate::components::toast::show_queued_toast;
 use crate::components::{ComposerBody, DraftDiscardModal, RichContent};
 use crate::hooks::use_composer_editor::{use_composer_editor, restore_draft_or_empty, ComposerConfig};
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::relay;
 use crate::utils::custom_emoji::build_custom_emoji_tags;
@@ -54,6 +55,12 @@ pub fn ReplyComposer(
         initial_content,
         initial_mentions,
     });
+    let content_hash = use_memo(move || {
+        let body = editor.content.read();
+        let cw = editor.sensitive_reason.read();
+        calculate_multi_hash(&[&body, &cw])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
 
     let mut thread_participants = Vec::new();
     thread_participants.push(target.pubkey);
@@ -190,6 +197,7 @@ pub fn ReplyComposer(
                 invalidate_thread_tree_cache(&target_event.id);
             }
             editor.clear();
+            unsaved.reset();
             if let Some(pk) = crate::stores::auth_store::get_pubkey() {
                 crate::stores::note_draft_store::clear_note_draft(&pk, &ctx_for_clear);
             }

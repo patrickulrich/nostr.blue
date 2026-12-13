@@ -1,5 +1,7 @@
 use crate::components::{ClientInitializing, LoadMoreNotice, ZapGoalCard, ZapModal};
-use crate::hooks::{use_paginated_feed, FeedPage, Paint};
+use crate::hooks::{
+    calculate_multi_hash, use_paginated_feed, use_unsaved_changes, FeedPage, Paint,
+};
 use crate::routes::Route;
 use crate::stores::nostr_client::{self, get_client};
 use crate::stores::profiles;
@@ -260,18 +262,21 @@ pub fn ZapGoalsHome() -> Element {
                                     },
                                     "Refresh"
                                 }
-                                select {
-                                    class: "rounded-lg border border-border bg-background px-3 py-2 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                    value: "{feed_type.read().label()}",
-                                    onchange: move |evt| {
-                                        let next = match evt.value().as_str() {
-                                            "Global" => ZapGoalsFeedType::Global,
-                                            _ => ZapGoalsFeedType::Following,
-                                        };
-                                        feed_type.set(next);
-                                    },
-                                    option { value: "Following", "Following" }
-                                    option { value: "Global", "Global" }
+                                crate::components::FeedTypeDropdown {
+                                    selected: *feed_type.read(),
+                                    align: crate::components::MenuAlign::Right,
+                                    trigger_class: "rounded-lg border border-border bg-background px-3 py-2 text-sm font-medium flex items-center gap-2 hover:bg-accent transition cursor-pointer".to_string(),
+                                    options: vec![
+                                        crate::components::FeedTypeOption::new(
+                                            ZapGoalsFeedType::Following,
+                                            ZapGoalsFeedType::Following.label(),
+                                        ),
+                                        crate::components::FeedTypeOption::new(
+                                            ZapGoalsFeedType::Global,
+                                            ZapGoalsFeedType::Global.label(),
+                                        ),
+                                    ],
+                                    on_select: move |next: ZapGoalsFeedType| feed_type.set(next),
                                 }
                                 if *crate::stores::nostr_client::HAS_SIGNER.read() {
                                     Link {
@@ -428,6 +433,18 @@ pub fn ZapGoalsNew() -> Element {
     let relays_prefill_generation = use_stale_guard();
     let mut publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        calculate_multi_hash(&[
+            &amount_sats.read(),
+            &summary.read(),
+            &content.read(),
+            &image.read(),
+            &goal_url.read(),
+            &closed_at.read(),
+            &relays_text.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
 
     use_effect(move || {
         let initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
@@ -455,8 +472,12 @@ pub fn ZapGoalsNew() -> Element {
             {
                 return;
             }
+            let was_clean = !*unsaved.is_dirty.peek();
             relays_text.set(relay_lines);
             relays_prefilled.set(true);
+            if was_clean {
+                unsaved.mark_saved(*content_hash.read());
+            }
         });
     });
 
@@ -550,6 +571,7 @@ pub fn ZapGoalsNew() -> Element {
             {
                 Ok(result) => {
                     if result.success_count() > 0 {
+                        unsaved.mark_saved(*content_hash.peek());
                         toast.success(
                             format!(
                                 "Zap goal published to {}/{} relays",

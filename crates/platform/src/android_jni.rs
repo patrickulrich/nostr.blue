@@ -359,6 +359,43 @@ pub fn call_static_void_method_with_string_arg(
     Ok(())
 }
 
+/// Read the device's default ISO-639 language tag via `java.util.Locale.getDefault().toLanguageTag()`
+/// (falling back to `getLanguage()`). Returns `None` if the JVM is unavailable or any JNI call fails.
+pub fn system_locale_language() -> Option<String> {
+    with_attached_env(|env, _context| {
+        let locale_class = env
+            .find_class("java/util/Locale")
+            .map_err(|e| jni_err(env, e))?;
+        let default_locale = env
+            .call_static_method(
+                &locale_class,
+                "getDefault",
+                "()Ljava/util/Locale;",
+                &[],
+            )
+            .map_err(|e| jni_err(env, e))?
+            .l()
+            .map_err(|e| jni_err(env, e))?;
+        if default_locale.is_null() {
+            return Ok(None);
+        }
+        let lang_obj = env
+            .call_method(
+                &default_locale,
+                "getLanguage",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .map_err(|e| jni_err(env, e))?
+            .l()
+            .map_err(|e| jni_err(env, e))?;
+        read_optional_java_string(env, &lang_obj)
+    })
+    .ok()
+    .flatten()
+    .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

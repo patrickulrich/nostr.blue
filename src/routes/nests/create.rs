@@ -1,5 +1,6 @@
 use crate::components::icons;
 use crate::components::ConfirmModal;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::auth_store;
 use crate::stores::nostr_client::{self, CLIENT_INITIALIZED};
@@ -28,6 +29,21 @@ pub fn NestCreate(naddr: Option<String>) -> Element {
     let mut show_close_confirm = use_signal(|| false);
     let mut show_seed_dialog = use_signal(|| false);
     let mut scheduled_start = use_signal(String::new);
+
+    let content_hash = use_memo(move || {
+        calculate_multi_hash(&[
+            &room_name.read(),
+            &summary.read(),
+            &image_url.read(),
+            if *is_live_now.read() {
+                "live"
+            } else {
+                "scheduled"
+            },
+            &scheduled_start.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
 
     use_effect(use_reactive((&naddr,), move |(naddr,)| {
         if let Some(ref naddr_str) = naddr {
@@ -79,6 +95,7 @@ pub fn NestCreate(naddr: Option<String>) -> Element {
                             }
                             edit_d_tag.set(Some(ms.d_tag.clone()));
                             edit_meeting_space.set(Some(ms));
+                            unsaved.mark_saved(*content_hash.read());
                             loading_edit.set(false);
                         }
                         Err(e) => {
@@ -427,6 +444,7 @@ pub fn NestCreate(naddr: Option<String>) -> Element {
                         std::collections::HashMap::new(),
                     )
                     .await;
+                    unsaved.mark_saved(*content_hash.read());
                     let pk = event.pubkey.to_hex();
                     let coord = Coordinate::new(Kind::Custom(30312), event.pubkey)
                         .identifier(&d_tag);
@@ -467,6 +485,7 @@ pub fn NestCreate(naddr: Option<String>) -> Element {
                             std::collections::HashMap::new(),
                         )
                         .await;
+                        unsaved.mark_saved(*content_hash.read());
                         nav.push(Route::NestsHome {});
                     }
                     Err(e) => {

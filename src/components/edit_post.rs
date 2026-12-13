@@ -1,6 +1,7 @@
 use crate::components::icons::CameraIcon;
 use crate::components::{EmojiPicker, GifPicker, MediaUploader, MentionAutocomplete, RichContent};
 use crate::hooks::use_composer_editor::{use_composer_editor, ComposerConfig};
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::edit_cache;
 use crate::stores::nostr_client::{edits, HAS_SIGNER};
 use crate::utils::truncate_pubkey;
@@ -37,6 +38,11 @@ pub fn EditPostView(
     let mut show_media_uploader = editor.show_media_uploader;
     let mut uploaded_media = use_signal(Vec::<String>::new);
     let toast = consume_toast();
+    let content_hash = use_memo(move || {
+        let media = uploaded_media.read().join("\0");
+        calculate_multi_hash(&[&content.read(), &media])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
 
     let content_len = content.read().len();
     let media_len = if !uploaded_media.read().is_empty() {
@@ -164,8 +170,10 @@ pub fn EditPostView(
                             &result.event,
                             original_event_clone.pubkey,
                         );
+                        unsaved.mark_saved(*content_hash.peek());
                         editor.clear();
                         uploaded_media.set(Vec::new());
+                        unsaved.reset();
                         on_success.call(original_event_clone);
                     } else {
                         toast_for_async.error(
@@ -194,6 +202,7 @@ pub fn EditPostView(
     let handle_cancel = move |_| {
         editor.clear();
         uploaded_media.set(Vec::new());
+        unsaved.reset();
         on_close.call(());
     };
 
@@ -204,6 +213,7 @@ pub fn EditPostView(
             size: ModalSize::Xl,
             class: "bg-white dark:bg-gray-800".to_string(),
             on_close: Some(EventHandler::new(move |_| {
+                unsaved.reset();
                 on_close.call(());
             })),
             div { class: "flex items-center justify-between p-4 border-b border-border",

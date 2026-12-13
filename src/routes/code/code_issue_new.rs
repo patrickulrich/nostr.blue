@@ -8,7 +8,7 @@ use crate::services::git_hosting::{fetch_repo_issues, publish_issue_by_naddr};
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use std::collections::HashSet;
-use crate::hooks::{use_code_repo, use_stale_guard};
+use crate::hooks::{calculate_multi_hash, use_code_repo, use_stale_guard, use_unsaved_changes};
 use crate::components::ApiAuthRequiredState;
 /// New issue page component
 #[component]
@@ -21,6 +21,14 @@ pub fn CodeIssueNew(naddr: String) -> Element {
     let mut assignees_input = use_signal(String::new);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        let t = title.read();
+        let c = content.read();
+        let l = selected_labels.read().join("\0");
+        let a = assignees_input.read();
+        calculate_multi_hash(&[&t, &c, &l, &a])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let repo = use_code_repo(&naddr, true);
     let nav = use_navigator();
     let naddr_for_labels = naddr.clone();
@@ -122,6 +130,7 @@ ApiAuthRequiredState {
                 .await
                 {
                     Ok(event_id) => {
+                        unsaved.mark_saved(*content_hash.peek());
                         is_publishing.set(false);
                         nav.push(Route::AddressViewer { address: crate::utils::nips::nip19_urls::note_route_id(&event_id, None) });
                     }

@@ -2,6 +2,7 @@
 //! Allows users to create pins by entering a URL, nostr event ID, or address
 //! Features metadata fetch preview and collaborative board support
 use crate::components::{ClientInitializing, MediaUploader};
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::pin_boards_store::{self, PinContentType, PinInput, PinReference, Pinboard};
@@ -239,6 +240,22 @@ pub fn PinNew() -> Element {
     let mut other_board_error = use_signal(|| None::<String>);
     let mut is_submitting = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        let custom_image = custom_image_url.read();
+        let image = custom_image.as_deref().unwrap_or_default();
+        let selected = selected_board_addrs.read().join("\0");
+        let others = other_boards.read().join("\0");
+        calculate_multi_hash(&[
+            &reference_input.read(),
+            &title.read(),
+            &comment.read(),
+            &tags_input.read(),
+            image,
+            &selected,
+            &others,
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let detected_type = use_memo(move || DetectedInputType::detect(&reference_input.read()));
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -349,6 +366,7 @@ pub fn PinNew() -> Element {
             match pin_boards_store::publish_pin(input).await {
                 Ok(_event_id) => {
                     log::info!("Successfully published pin");
+                    unsaved.mark_saved(*content_hash.peek());
                     navigator.push(Route::PinBoardsHome {});
                 }
                 Err(e) => {

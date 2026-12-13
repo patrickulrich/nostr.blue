@@ -18,10 +18,11 @@ pub enum FeedType {
 
 impl FeedType {
     pub fn label(&self) -> String {
+        use crate::stores::ui::i18n::tr;
         match self {
-            FeedType::Following => "Following".to_string(),
-            FeedType::FollowingWithReplies => "Following + Replies".to_string(),
-            FeedType::Global => "Global".to_string(),
+            FeedType::Following => tr("feed.following"),
+            FeedType::FollowingWithReplies => tr("feed.following_replies"),
+            FeedType::Global => tr("feed.global"),
             FeedType::PeopleList(list) => list.name.clone(),
             FeedType::RelayFeed { name, .. } => name.clone(),
             FeedType::RelaySetFeed { name, .. } => name.clone(),

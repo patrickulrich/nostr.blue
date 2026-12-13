@@ -7,6 +7,7 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 
 use crate::components::{ArticleCoverUploader, ClientInitializing};
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::packs_store::PackMember;
 use crate::stores::{auth_store, nostr_client, packs_store, profiles};
@@ -47,6 +48,28 @@ pub fn PackNew() -> Element {
     let mut loading_edit = use_signal(|| false);
     let mut show_remove_all_confirm = use_signal(|| false);
 
+    let content_hash = use_memo(move || {
+        let members_repr = members
+            .read()
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}\x1f{}",
+                    m.pubkey,
+                    m.relay_hint.as_deref().unwrap_or("")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        calculate_multi_hash(&[
+            &name.read(),
+            &description.read(),
+            &image_url.read(),
+            &members_repr,
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
+
     let is_authenticated = auth_store::is_authenticated();
 
     // Check for edit mode via localStorage
@@ -72,6 +95,7 @@ pub fn PackNew() -> Element {
                                 image_url.set(pack.image_url.clone().unwrap_or_default());
                                 members.set(pack.members.clone());
                                 edit_d_tag.set(Some(pack.d_tag.clone()));
+                                unsaved.mark_saved(*content_hash.read());
 
                                 // Prefetch member profiles
                                 let pubkeys: Vec<String> =
@@ -171,6 +195,7 @@ pub fn PackNew() -> Element {
                                 ).await {
                                     Ok(naddr) => {
                                         log::info!("Pack published: {}", naddr);
+                                        unsaved.mark_saved(*content_hash.read());
                                         navigator.push(Route::PackDetail { naddr });
                                     }
                                     Err(e) => {

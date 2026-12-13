@@ -5,7 +5,7 @@
 use crate::components::code::page_header::{CodeIcon, CodePageHeader};
 use crate::components::icons::{CheckCircleIcon, InfoIcon};
 use crate::components::ApiAuthRequiredState;
-use crate::hooks::{use_code_repo, use_stale_guard};
+use crate::hooks::{calculate_multi_hash, use_code_repo, use_stale_guard, use_unsaved_changes};
 use crate::routes::Route;
 use crate::services::git_hosting::git_service;
 use crate::stores::auth_store;
@@ -246,6 +246,13 @@ pub fn CodeFileForm(
     let mut file_load_failed = use_signal(|| false);
     let repo = use_code_repo(&naddr, true);
     let read = use_stale_guard();
+    let content_hash = use_memo(move || {
+        let p = typed_path.read();
+        let c = file_content.read();
+        let m = commit_message.read();
+        calculate_multi_hash(&[&p, &c, &m])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
 
     // Another file to change: the form starts over.
     use_effect(use_reactive((&git_ref, &file_path), move |_| {
@@ -257,6 +264,7 @@ pub fn CodeFileForm(
         file_content.set(String::new());
         original_content.set(String::new());
         typed_path.set(String::new());
+        unsaved.reset();
     }));
 
     // For an edit, the file itself: read once the repository is on the
@@ -305,6 +313,7 @@ pub fn CodeFileForm(
                     }
                     original_content.set(content.clone());
                     file_content.set(content);
+                    unsaved.mark_saved(*content_hash.read());
                 }
                 Err(e) => {
                     if read.is_stale(stamp) {
@@ -430,6 +439,7 @@ pub fn CodeFileForm(
                 .await
             {
                 Ok(()) => {
+                    unsaved.mark_saved(*content_hash.peek());
                     success.set(true);
                     submitting.set(false);
                 }

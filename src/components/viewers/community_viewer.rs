@@ -1,3 +1,4 @@
+use super::ViewerHeader;
 use crate::components::{
     ClientInitializing, CommunityPostCard, CommunityPostCardSkeleton,
     CommunityPostComposerInline, JoinButton, UserRoleBadge,
@@ -272,34 +273,30 @@ pub fn CommunityViewer(naddr: String) -> Element {
             posts.read().iter().map(|p| (p.clone(), 0usize)).collect()
         }
     });
+    let header_title = community
+        .read()
+        .as_ref()
+        .map(|comm| comm.name.clone().unwrap_or_else(|| comm.d_tag.clone()))
+        .unwrap_or_default();
+    let has_community = community.read().is_some();
+    let post_count = posts.read().len();
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center gap-4",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-full transition",
-                        onclick: move |_| {
-                            let nav = navigator();
-                            nav.go_back();
-                        },
-                        crate::components::icons::ArrowLeftIcon { class: "w-5 h-5".to_string() }
-                    }
-                    if let Some(comm) = community.read().as_ref() {
-                        div { class: "flex-1 min-w-0",
-                            div { class: "flex items-center gap-2",
-                                h2 { class: "text-xl font-bold truncate",
-                                    "{comm.name.as_ref().unwrap_or(&comm.d_tag)}"
-                                }
-                                UserRoleBadge { role: user_role.read().clone() }
-                            }
-                            if !posts.read().is_empty() {
-                                p { class: "text-sm text-muted-foreground",
-                                    "{posts.read().len()} posts"
-                                }
-                            }
-                        }
-                    }
-                }
+            ViewerHeader {
+                back_to: None,
+                title: header_title,
+                title_badge: if has_community {
+                    Some(rsx! { UserRoleBadge { role: user_role.read().clone() } })
+                } else {
+                    None
+                },
+                subtitle: if has_community && post_count > 0 {
+                    Some(rsx! {
+                        p { class: "text-sm text-muted-foreground", "{post_count} posts" }
+                    })
+                } else {
+                    None
+                },
             }
             if !*nostr_client::CLIENT_INITIALIZED.read()
                 || (*loading_community.read() && community.read().is_none())

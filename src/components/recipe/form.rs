@@ -4,6 +4,7 @@ use super::directions_editor::RecipeDirectionsEditor;
 use super::ingredients_editor::RecipeIngredientsEditor;
 use super::tag_selector::RecipeTagSelector;
 use crate::components::media_uploader::MediaUploader;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::recipe_store::CachedRecipe;
 use dioxus::prelude::*;
 /// Form data for recipe creation/editing
@@ -173,6 +174,21 @@ pub fn RecipeForm(
     let mut tags = use_signal(|| initial.tags.clone());
     let mut additional_resources = use_signal(|| initial.additional_resources.clone());
     let mut show_image_uploader = use_signal(|| false);
+    let content_hash = use_memo(move || {
+        let t = title.read();
+        let s = summary.read();
+        let imgs = image_urls.read().join("\0");
+        let notes = chef_notes.read();
+        let prep = prep_time.read();
+        let cook = cook_time.read();
+        let serv = servings.read();
+        let ing = ingredients.read().join("\0");
+        let dir = directions.read().join("\0");
+        let tgs = tags.read().join("\0");
+        let res = additional_resources.read();
+        calculate_multi_hash(&[&t, &s, &imgs, &notes, &prep, &cook, &serv, &ing, &dir, &tgs, &res])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let handle_submit = move |_| {
         let form_data = RecipeFormData {
             title: title.read().clone(),
@@ -187,6 +203,9 @@ pub fn RecipeForm(
             tags: tags.read().clone(),
             additional_resources: additional_resources.read().clone(),
         };
+        if form_data.validate().is_ok() {
+            unsaved.mark_saved(*content_hash.peek());
+        }
         on_submit.call(form_data);
     };
     rsx! {

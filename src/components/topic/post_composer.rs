@@ -2,6 +2,7 @@
 //! Textarea with topic selector for creating new topic posts
 use crate::components::{MediaUploader, MentionAutocomplete};
 use crate::hooks::use_composer_editor::new_textarea_id;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::platform::editor_dom;
 use crate::stores::auth_store;
 use crate::stores::content::topic_draft_store;
@@ -30,6 +31,13 @@ pub fn TopicPostComposer(
     let mut last_draft_save = use_signal(|| 0u64);
     let mut draft_restored_flag = use_signal(|| false);
     let textarea_id = use_signal(|| new_textarea_id("topic"));
+    let content_hash = use_memo(move || {
+        let c = content.read();
+        let t = topic_input.read();
+        let m = media_urls.read().join("\0");
+        calculate_multi_hash(&[&c, &t, &m])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
 
     let is_reply = reply_to.is_some();
     let topic_locked = topic.is_some();
@@ -258,6 +266,7 @@ pub fn TopicPostComposer(
                                     // Uncontrolled textarea: clear the DOM imperatively.
                                     editor_dom::write_value_and_caret(&clear_id, "", 0).await;
                                     media_urls.write().clear();
+                                    unsaved.reset();
                                     show_media_uploader.set(false);
                                     if !is_reply {
                                         if let Some(pk) = auth_store::get_pubkey() {

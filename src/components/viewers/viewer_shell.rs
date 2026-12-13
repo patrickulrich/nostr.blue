@@ -22,19 +22,33 @@ pub struct ViewerHeaderProps {
     /// A picture before the title.
     #[props(default)]
     pub title_icon: Option<Element>,
+    /// Optional inline badge placed immediately after the title.
+    #[props(default)]
+    pub title_badge: Option<Element>,
+    /// Optional subtitle shown beneath the title.
+    #[props(default)]
+    pub subtitle: Option<Element>,
+    /// Optional right-aligned actions cluster (share, zap, edit, overflow menu, cart, etc.).
+    #[props(default)]
+    pub actions: Option<Element>,
+    /// Sticky stacking class (defaults to `"z-20"`).
+    #[props(default = "z-20")]
+    pub z_index: &'static str,
 }
 
 #[component]
 pub fn ViewerHeader(props: ViewerHeaderProps) -> Element {
     let nav = use_navigator();
     let has_title_icon = props.title_icon.is_some();
+    let has_title_row = !props.title.is_empty() || props.title_badge.is_some();
     rsx! {
-        div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
+        div { class: "sticky top-0 {props.z_index} bg-background/80 backdrop-blur-sm border-b border-border",
             div { class: "px-4 py-3 flex items-center gap-4",
                 if let Some(back_to) = props.back_to.clone() {
                     Link {
                         to: back_to,
-                        class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition",
+                        class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition shrink-0",
+                        aria_label: if props.back_label.is_empty() { Some("Go back") } else { None },
                         crate::components::icons::ChevronLeftAlt3Icon { class: "w-5 h-5".to_string() }
                         if !props.back_label.is_empty() {
                             "{props.back_label}"
@@ -42,7 +56,9 @@ pub fn ViewerHeader(props: ViewerHeaderProps) -> Element {
                     }
                 } else {
                     button {
-                        class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition",
+                        r#type: "button",
+                        class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition shrink-0",
+                        aria_label: if props.back_label.is_empty() { Some("Go back") } else { None },
                         onclick: move |_| nav.go_back(),
                         crate::components::icons::ChevronLeftAlt3Icon { class: "w-5 h-5".to_string() }
                         if !props.back_label.is_empty() {
@@ -50,11 +66,30 @@ pub fn ViewerHeader(props: ViewerHeaderProps) -> Element {
                         }
                     }
                 }
-                if !props.title.is_empty() {
-                    h1 {
-                        class: if has_title_icon { "text-xl font-bold flex items-center gap-2" } else { "text-xl font-bold" },
-                        {props.title_icon}
-                        "{props.title}"
+                if has_title_row || props.subtitle.is_some() {
+                    div { class: "flex-1 min-w-0",
+                        if has_title_row {
+                            div { class: "flex items-center gap-2 min-w-0",
+                                if !props.title.is_empty() {
+                                    h1 {
+                                        class: if has_title_icon { "text-xl font-bold flex items-center gap-2 truncate" } else { "text-xl font-bold truncate" },
+                                        {props.title_icon}
+                                        "{props.title}"
+                                    }
+                                }
+                                if let Some(badge) = props.title_badge {
+                                    {badge}
+                                }
+                            }
+                        }
+                        if let Some(subtitle) = props.subtitle {
+                            {subtitle}
+                        }
+                    }
+                }
+                if let Some(actions) = props.actions {
+                    div { class: "ml-auto flex items-center gap-2 shrink-0",
+                        {actions}
                     }
                 }
             }
@@ -133,6 +168,18 @@ pub struct ViewerShellProps {
     /// The page's title; none when it is empty.
     #[props(default)]
     pub title: String,
+    /// A picture before the title.
+    #[props(default)]
+    pub title_icon: Option<Element>,
+    /// Optional subtitle shown beneath the title.
+    #[props(default)]
+    pub subtitle: Option<Element>,
+    /// Optional right-aligned header actions.
+    #[props(default)]
+    pub actions: Option<Element>,
+    /// Tailwind max-width utility class for the content container.
+    #[props(default = "max-w-2xl")]
+    pub max_width: &'static str,
     /// What the page views, named in "Loading {what}..." and
     /// "{What} not found".
     pub what: String,
@@ -157,8 +204,11 @@ pub fn ViewerShell(props: ViewerShellProps) -> Element {
                 back_to: Some(props.back_to.clone()),
                 back_label: props.back_label.clone(),
                 title: props.title.clone(),
+                title_icon: props.title_icon,
+                subtitle: props.subtitle,
+                actions: props.actions,
             }
-            div { class: "max-w-2xl mx-auto",
+            div { class: "{props.max_width} mx-auto",
                 if !*nostr_client::CLIENT_INITIALIZED.read() {
                     ClientInitializing {}
                 } else if loading {

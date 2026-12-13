@@ -2,6 +2,7 @@
 //!
 //! Displays a user's code-specific profile at /code/profile/:pubkey
 //! showing their repositories, issues, pull requests, and code snippets.
+use super::ViewerHeader;
 use crate::components::code::{CodeIssueCard, CodePullCard, ContributionGraph};
 use crate::components::icons::GlobeIcon;
 use crate::components::{CodeRepoCard, CodeSnippetCard};
@@ -348,29 +349,9 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
 
     rsx! {
         div { class: "min-h-screen",
-            // Back navigation
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-2",
-                    Link {
-                        to: Route::CodeHome {},
-                        class: "flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground transition",
-                        svg {
-                            "aria-hidden": "true",
-                            class: "w-4 h-4",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            polyline { points: "15 18 9 12 15 6" }
-                        }
-                        "Back to Code"
-                    }
-                }
+            ViewerHeader {
+                back_to: Some(Route::CodeHome {}),
+                back_label: "Back to Code".to_string(),
             }
 
             if loading() {

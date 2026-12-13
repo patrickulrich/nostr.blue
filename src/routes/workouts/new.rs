@@ -1,6 +1,7 @@
 //! Workout composer (kind 1301, activity-form canonical wire format).
 use crate::components::ExerciseTypeIcon;
 use crate::components::workout::units;
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::nips::nip101e::ExerciseType;
 use dioxus::prelude::*;
@@ -41,6 +42,20 @@ pub fn WorkoutNew() -> Element {
     let mut hc_start_time = use_signal(|| 0u64);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
+    let content_hash = use_memo(move || {
+        calculate_multi_hash(&[
+            exercise.read().code(),
+            &title.read(),
+            &hours.read(),
+            &minutes.read(),
+            &seconds.read(),
+            &distance.read(),
+            &distance_unit.read(),
+            &calories.read(),
+            &notes.read(),
+        ])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
     let can_publish = use_memo(move || {
         duration_seconds(&hours.read(), &minutes.read(), &seconds.read()) > 0
@@ -91,6 +106,7 @@ pub fn WorkoutNew() -> Element {
             match nostr_client::publish_workout(draft).await {
                 Ok(event_id) => {
                     log::info!("Workout published successfully: {}", event_id);
+                    unsaved.mark_saved(*content_hash.peek());
                     is_publishing.set(false);
                     nav_spawn.push(crate::routes::Route::Workouts {});
                 }

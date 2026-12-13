@@ -2,9 +2,10 @@
 //!
 //! View a single NIP-34 Git patch/PR (Kind 1617) with comments,
 //! diff viewer, code reviews, and merge controls.
+use super::ViewerHeader;
 use crate::components::code::status_badge::StatusDisplayContext;
 use crate::components::code::{DiffViewer, PRReviewSection};
-use crate::components::{icons, CodeStatusBadge};
+use crate::components::CodeStatusBadge;
 use crate::routes::Route;
 use crate::services::git_hosting::conflict_detection::{
     detect_conflicts, ConflictInfo, ConflictType,
@@ -80,40 +81,33 @@ pub fn CodePullViewer(note_id: String) -> Element {
     ));
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-3",
-                    Link {
-                        to: Route::CodeHome {},
-                        class: "text-muted-foreground hover:text-foreground",
-                        aria_label: "Back to code",
-                        icons::ArrowLeftIcon { class: "w-5 h-5" }
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        svg {
-                            "aria-hidden": "true",
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "18", cy: "18", r: "3" }
-                            circle { cx: "6", cy: "6", r: "3" }
-                            path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
-                            line {
-                                x1: "6",
-                                y1: "9",
-                                x2: "6",
-                                y2: "21",
-                            }
+            ViewerHeader {
+                back_to: Some(Route::CodeHome {}),
+                title: "Pull Request".to_string(),
+                title_icon: Some(rsx! {
+                    svg {
+                        "aria-hidden": "true",
+                        class: "w-5 h-5",
+                        xmlns: "http://www.w3.org/2000/svg",
+                        width: "24",
+                        height: "24",
+                        view_box: "0 0 24 24",
+                        fill: "none",
+                        stroke: "currentColor",
+                        stroke_width: "2",
+                        stroke_linecap: "round",
+                        stroke_linejoin: "round",
+                        circle { cx: "18", cy: "18", r: "3" }
+                        circle { cx: "6", cy: "6", r: "3" }
+                        path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
+                        line {
+                            x1: "6",
+                            y1: "9",
+                            x2: "6",
+                            y2: "21",
                         }
-                        "Pull Request"
                     }
-                }
+                }),
             }
             div { class: "p-4",
                 if !*nostr_client::CLIENT_INITIALIZED.read()

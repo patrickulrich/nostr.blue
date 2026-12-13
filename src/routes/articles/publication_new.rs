@@ -1,6 +1,7 @@
 //! Publication New/Edit Route
 //! Create NKBIP-01 publications (Kind 30040/30041)
 use crate::components::icons::{AlertTriangleIcon, ArrowLeftIcon, CheckIcon, PenSquareIcon};
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::routes::Route;
 use crate::stores::publication_store::{self, PublicationType};
 use crate::stores::{auth_store, nostr_client};
@@ -22,6 +23,21 @@ pub fn PublicationNew() -> Element {
     let mut show_preview = use_signal(|| false);
     let mut saving = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let content_hash = use_memo(move || {
+        let t = title.read();
+        let id = identifier.read();
+        let s = summary.read();
+        let a = author_name.read();
+        let c = cover_image.read();
+        let secs = sections
+            .read()
+            .iter()
+            .map(|sec| format!("{}\0{}", sec.title, sec.content))
+            .collect::<Vec<_>>()
+            .join("\x1e");
+        calculate_multi_hash(&[&t, &id, &s, &a, &c, &secs])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
     if auth.pubkey.is_none() {
         return rsx! {
             div { class: "max-w-4xl mx-auto px-4 py-16 text-center",
@@ -146,6 +162,7 @@ pub fn PublicationNew() -> Element {
             {
                 Ok(naddr) => {
                     log::info!("Published publication: {}", naddr);
+                    unsaved.mark_saved(*content_hash.peek());
                     nav.push(Route::PublicationDetail { naddr });
                 }
                 Err(e) => {

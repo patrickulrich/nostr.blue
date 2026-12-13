@@ -1,8 +1,11 @@
 use crate::hooks::UserList;
 use crate::routes::home::types::FeedType;
 use crate::stores::relay;
+use crate::stores::ui::i18n::tr;
 use crate::utils::get_item_count;
 use dioxus::prelude::*;
+use dioxus_primitives::popover::{PopoverContent, PopoverRoot, PopoverTrigger};
+use dioxus_primitives::{ContentAlign, ContentSide};
 
 #[component]
 pub(super) fn HomeFeedHeader(
@@ -20,15 +23,17 @@ pub(super) fn HomeFeedHeader(
         div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
             div { class: "px-4 py-3 flex items-center justify-between",
                 if is_authenticated {
-                    div { class: "relative",
-                        button {
-                            class: "text-xl font-bold flex items-center gap-2 hover:bg-accent px-3 py-1 rounded-lg transition",
-                            onclick: move |_| {
-                                let current = *show_dropdown.read();
-                                show_dropdown.set(!current);
-                            },
+                    PopoverRoot {
+                        is_modal: false,
+                        open: Some(*show_dropdown.read()),
+                        on_open_change: move |open: bool| show_dropdown.set(open),
+                        class: "relative",
+                        PopoverTrigger {
+                            class: "text-xl font-bold flex items-center gap-2 hover:bg-accent px-3 py-1 rounded-lg transition cursor-pointer",
+                            aria_expanded: *show_dropdown.read(),
+                            aria_haspopup: "dialog",
                             "{feed_type.read().label()}"
-                            span { class: "text-sm",
+                            span { class: "text-sm", aria_hidden: "true",
                                 if *show_dropdown.read() {
                                     "▲"
                                 } else {
@@ -36,8 +41,10 @@ pub(super) fn HomeFeedHeader(
                                 }
                             }
                         }
-                        if *show_dropdown.read() {
-                            div { class: "absolute top-full left-0 mt-2 bg-card border border-border rounded-lg shadow-lg min-w-[200px] overflow-hidden z-30",
+                        PopoverContent {
+                            side: ContentSide::Bottom,
+                            align: ContentAlign::Start,
+                            class: "absolute top-full left-0 mt-2 bg-card border border-border rounded-lg shadow-lg min-w-[220px] overflow-hidden z-30".to_string(),
                                 button {
                                     class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
                                     onclick: move |_| {
@@ -45,9 +52,9 @@ pub(super) fn HomeFeedHeader(
                                         show_dropdown.set(false);
                                     },
                                     div {
-                                        div { class: "font-medium", "Following" }
+                                        div { class: "font-medium", "{tr(\"feed.following\")}" }
                                         div { class: "text-xs text-muted-foreground",
-                                            "Top level posts only"
+                                            "{tr(\"feed.following_desc\")}"
                                         }
                                     }
                                     if *feed_type.read() == FeedType::Following {
@@ -62,9 +69,9 @@ pub(super) fn HomeFeedHeader(
                                         show_dropdown.set(false);
                                     },
                                     div {
-                                        div { class: "font-medium", "Following + Replies" }
+                                        div { class: "font-medium", "{tr(\"feed.following_replies\")}" }
                                         div { class: "text-xs text-muted-foreground",
-                                            "All posts including replies"
+                                            "{tr(\"feed.following_replies_desc\")}"
                                         }
                                     }
                                     if *feed_type.read() == FeedType::FollowingWithReplies {
@@ -79,9 +86,9 @@ pub(super) fn HomeFeedHeader(
                                         show_dropdown.set(false);
                                     },
                                     div {
-                                        div { class: "font-medium", "Global" }
+                                        div { class: "font-medium", "{tr(\"feed.global\")}" }
                                         div { class: "text-xs text-muted-foreground",
-                                            "Posts from everyone"
+                                            "{tr(\"feed.global_desc\")}"
                                         }
                                     }
                                     if *feed_type.read() == FeedType::Global {
@@ -91,7 +98,7 @@ pub(super) fn HomeFeedHeader(
                                 if !people_lists.read().is_empty() {
                                     div { class: "border-t border-border" }
                                     div { class: "px-4 py-2 text-xs font-semibold text-muted-foreground uppercase tracking-wide",
-                                        "Your Lists"
+                                        "{tr(\"feed.your_lists\")}"
                                     }
                                     for list in people_lists.read().iter() {
                                         {
@@ -150,7 +157,7 @@ pub(super) fn HomeFeedHeader(
                                         if has_relay_entries {
                                             div { class: "border-t border-border" }
                                             div { class: "px-4 py-2 text-xs font-semibold text-muted-foreground uppercase tracking-wide",
-                                                "Relay Feeds"
+                                                "{tr(\"feed.relay_feeds\")}"
                                             }
                                         }
                                         for url in &favorite_relays {
@@ -266,25 +273,24 @@ pub(super) fn HomeFeedHeader(
                                                                 input_url.set(String::new());
                                                             }
                                                         },
-                                                        "Go"
+                                                        "{tr(\"feed.go\")}"
                                                     }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
                         }
                     }
                 } else {
-                    h2 { class: "text-xl font-bold", "Home" }
+                    h2 { class: "text-xl font-bold", "{tr(\"nav.home\")}" }
                 }
                 if is_authenticated {
                     button {
                         class: "p-2 hover:bg-accent rounded-lg transition disabled:opacity-50",
                         disabled: feed_loading,
                         onclick: move |_| on_refresh.call(()),
-                        title: "Refresh feed",
+                        title: "{tr(\"feed.refresh\")}",
                         if feed_loading {
                             span { class: "inline-block w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" }
                         } else {

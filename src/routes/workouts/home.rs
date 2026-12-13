@@ -44,7 +44,6 @@ pub fn WorkoutsHome() -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut refresh_trigger = use_signal(|| 0);
     let mut feed_type = use_signal(|| FeedType::Following);
-    let mut show_dropdown = use_signal(|| false);
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut last_event_id = use_signal(|| None::<nostr::event::EventId>);
@@ -372,45 +371,23 @@ pub fn WorkoutsHome() -> Element {
         div { class: "min-h-screen",
             div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
                 div { class: "px-4 py-3 flex items-center justify-between",
-                    div { class: "relative",
-                        button {
-                            class: "text-xl font-bold flex items-center gap-2 p-2 hover:bg-accent rounded-lg transition",
-                            onclick: move |_| {
-                                let current = *show_dropdown.read();
-                                show_dropdown.set(!current);
-                            },
-                            "\u{1F3C3} {feed_type.read().label()}"
-                            span { class: "text-sm", "\u{25BC}" }
-                        }
-                        if *show_dropdown.read() {
-                            div {
-                                class: "fixed inset-0 z-40",
-                                onclick: move |e: MouseEvent| {
-                                    e.stop_propagation();
-                                    show_dropdown.set(false);
-                                },
-                            }
-                            div { class: "absolute top-full left-0 mt-1 bg-card border border-border rounded-lg shadow-lg overflow-hidden z-40 min-w-[150px]",
-                                button {
-                                    class: "w-full px-4 py-2 text-left hover:bg-accent transition",
-                                    onclick: move |_| {
-                                        feed_type.set(FeedType::Following);
-                                        show_dropdown.set(false);
-                                        refresh_trigger.with_mut(|v| *v += 1);
-                                    },
-                                    "Following"
-                                }
-                                button {
-                                    class: "w-full px-4 py-2 text-left hover:bg-accent transition",
-                                    onclick: move |_| {
-                                        feed_type.set(FeedType::Global);
-                                        show_dropdown.set(false);
-                                        refresh_trigger.with_mut(|v| *v += 1);
-                                    },
-                                    "Global"
-                                }
-                            }
-                        }
+                    crate::components::FeedTypeDropdown {
+                        selected: *feed_type.read(),
+                        prefix_icon: Some("\u{1F3C3}".to_string()),
+                        options: vec![
+                            crate::components::FeedTypeOption::new(
+                                FeedType::Following,
+                                FeedType::Following.label(),
+                            ),
+                            crate::components::FeedTypeOption::new(
+                                FeedType::Global,
+                                FeedType::Global.label(),
+                            ),
+                        ],
+                        on_select: move |next: FeedType| {
+                            feed_type.set(next);
+                            refresh_trigger.with_mut(|v| *v += 1);
+                        },
                     }
                     div { class: "flex items-center gap-2",
                         button {

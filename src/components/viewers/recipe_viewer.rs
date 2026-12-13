@@ -1,3 +1,4 @@
+use super::ViewerHeader;
 use crate::components::{ClientInitializing, RecipeDetailView, RecipeDetailViewSkeleton, ZapModal};
 use crate::hooks::{use_nostr_resource_public, NostrResourceState};
 use crate::routes::Route;
@@ -33,64 +34,60 @@ pub fn RecipeViewer(naddr: String) -> Element {
     let mut show_share_modal = use_signal(|| false);
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center justify-between",
-                    Link {
-                        to: Route::RecipesHome {},
-                        class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition",
-                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
-                        "Recipes"
-                    }
-                    if let NostrResourceState::Loaded(_) = &*recipe_state.read() {
-                        div { class: "flex items-center gap-2",
+            ViewerHeader {
+                back_to: Some(Route::RecipesHome {}),
+                back_label: "Recipes".to_string(),
+                actions: if matches!(&*recipe_state.read(), NostrResourceState::Loaded(_)) {
+                    Some(rsx! {
+                        button {
+                            class: "p-2 rounded-lg hover:bg-muted transition",
+                            onclick: move |_| show_share_modal.set(true),
+                            title: "Share",
+                            crate::components::icons::ShareNodesAltIcon { class: "w-5 h-5".to_string() }
+                        }
+                        if *HAS_SIGNER.read() {
                             button {
-                                class: "p-2 rounded-lg hover:bg-muted transition",
-                                onclick: move |_| show_share_modal.set(true),
-                                title: "Share",
-                                crate::components::icons::ShareNodesAltIcon { class: "w-5 h-5".to_string() }
-                            }
-                            if *HAS_SIGNER.read() {
-                                button {
-                                    class: "p-2 rounded-lg hover:bg-muted transition text-amber-500",
-                                    onclick: move |_| show_zap_modal.set(true),
-                                    title: "Zap",
-                                    crate::components::icons::ZapOutlineIcon { class: "w-5 h-5".to_string() }
-                                }
-                            }
-                            if *HAS_SIGNER.read() && !*is_owner.read() {
-                                Link {
-                                    to: Route::RecipeFork {
-                                        naddr: naddr.clone(),
-                                    },
-                                    class: "px-3 py-1.5 rounded-lg hover:bg-muted transition text-sm font-medium flex items-center gap-1",
-                                    svg {
-                                        "aria-hidden": "true",
-                                        class: "w-4 h-4",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        view_box: "0 0 24 24",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            stroke_width: "2",
-                                            d: "M8 7v8a2 2 0 002 2h6M8 7V5a2 2 0 012-2h4.586a1 1 0 01.707.293l4.414 4.414a1 1 0 01.293.707V15a2 2 0 01-2 2h-2M8 7H6a2 2 0 00-2 2v10a2 2 0 002 2h8a2 2 0 002-2v-2",
-                                        }
-                                    }
-                                    "Fork"
-                                }
-                            }
-                            if *is_owner.read() {
-                                Link {
-                                    to: Route::RecipeFork {
-                                        naddr: naddr.clone(),
-                                    },
-                                    class: "px-3 py-1.5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition",
-                                    "Edit"
-                                }
+                                class: "p-2 rounded-lg hover:bg-muted transition text-amber-500",
+                                onclick: move |_| show_zap_modal.set(true),
+                                title: "Zap",
+                                crate::components::icons::ZapOutlineIcon { class: "w-5 h-5".to_string() }
                             }
                         }
-                    }
-                }
+                        if *HAS_SIGNER.read() && !*is_owner.read() {
+                            Link {
+                                to: Route::RecipeFork {
+                                    naddr: naddr.clone(),
+                                },
+                                class: "px-3 py-1.5 rounded-lg hover:bg-muted transition text-sm font-medium flex items-center gap-1",
+                                svg {
+                                    "aria-hidden": "true",
+                                    class: "w-4 h-4",
+                                    fill: "none",
+                                    stroke: "currentColor",
+                                    view_box: "0 0 24 24",
+                                    path {
+                                        stroke_linecap: "round",
+                                        stroke_linejoin: "round",
+                                        stroke_width: "2",
+                                        d: "M8 7v8a2 2 0 002 2h6M8 7V5a2 2 0 012-2h4.586a1 1 0 01.707.293l4.414 4.414a1 1 0 01.293.707V15a2 2 0 01-2 2h-2M8 7H6a2 2 0 00-2 2v10a2 2 0 002 2h8a2 2 0 002-2v-2",
+                                    }
+                                }
+                                "Fork"
+                            }
+                        }
+                        if *is_owner.read() {
+                            Link {
+                                to: Route::RecipeFork {
+                                    naddr: naddr.clone(),
+                                },
+                                class: "px-3 py-1.5 bg-primary text-primary-foreground rounded-lg text-sm font-medium hover:bg-primary/90 transition",
+                                "Edit"
+                            }
+                        }
+                    })
+                } else {
+                    None
+                },
             }
             match &*recipe_state.read() {
                 NostrResourceState::Initializing => rsx! {

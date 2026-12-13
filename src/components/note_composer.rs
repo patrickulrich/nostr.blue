@@ -1,6 +1,7 @@
 use crate::components::{ComposerBody, DraftDiscardModal};
 use crate::components::toast::show_queued_toast;
 use crate::hooks::use_composer_editor::{use_composer_editor, restore_draft_or_empty, ComposerConfig};
+use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::{auth_store, feed_cache, nostr_client::publish_note_tracked};
 use crate::utils::repost::FeedItem;
 use dioxus::prelude::*;
@@ -51,6 +52,12 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
         initial_content,
         initial_mentions,
     });
+    let content_hash = use_memo(move || {
+        let body = editor.content.read();
+        let cw = editor.sensitive_reason.read();
+        calculate_multi_hash(&[&body, &cw])
+    });
+    let unsaved = use_unsaved_changes(content_hash);
 
     let mode_for_publish = mode.clone();
     let handle_publish = move |_| {
@@ -89,6 +96,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                 show_queued_toast(toast_api, "Note");
                                 content.set(String::new());
                                 editor.clear_draft();
+                                unsaved.reset();
                                 show_media_uploader.set(false);
                                 is_publishing.set(false);
                             } else {
@@ -133,6 +141,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                             show_queued_toast(toast_api, "Note");
                             editor.clear();
                             editor.clear_draft();
+                            unsaved.reset();
                             nav.push(crate::routes::Route::Home {
                                 list: String::new(),
                             });

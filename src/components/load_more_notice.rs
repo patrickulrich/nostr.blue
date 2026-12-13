@@ -9,7 +9,7 @@ pub fn LoadMoreNotice(on_retry: EventHandler<()>) -> Element {
                 r#type: "button",
                 class: "text-sm text-muted-foreground hover:text-foreground underline transition",
                 onclick: move |_| on_retry.call(()),
-                "Couldn't load more — tap to retry"
+                "{crate::stores::ui::i18n::tr(\"feed.load_more_error\")}"
             }
         }
     }
