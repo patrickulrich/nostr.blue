@@ -1,9 +1,8 @@
 mod data;
-mod subdivisions;
 
 use self::data::{
-    NativeEmojiEntry, ALL_NATIVE_EMOJIS, CANONICAL_SUBDIVISIONS, NATIVE_EMOJI_CATEGORIES,
-    SUBDIVISION_INDEX,
+    all_native_emojis, canonical_subdivisions, ensure_subdivisions_loaded,
+    is_subdivisions_loaded, native_emoji_categories, subdivision_index, NativeEmojiEntry,
 };
 
 use crate::components::EmojiPackManagerModal;
@@ -175,9 +174,8 @@ fn entry_unrenderable(entry: &NativeEmojiEntry, support: Option<&[bool]>) -> boo
     let Some(support) = support else {
         return false;
     };
-    let index = SUBDIVISION_INDEX
-        .get(&entry.glyph)
-        .copied()
+    let index = subdivision_index()
+        .and_then(|idx| idx.get(&entry.glyph).copied())
         .unwrap_or(usize::MAX);
     !support.get(index).copied().unwrap_or(true)
 }
@@ -285,7 +283,7 @@ fn native_search_tier(entry: &NativeEmojiEntry, query: &str) -> Option<u8> {
 /// relevance tier: countries before subdivisions, shallower containment
 /// depth first (states above counties), then alphabetical by name.
 fn ranked_native_matches(query: &str, support: Option<&[bool]>) -> Vec<NativeEmojiEntry> {
-    let mut matches: Vec<(u8, &NativeEmojiEntry)> = ALL_NATIVE_EMOJIS
+    let mut matches: Vec<(u8, &NativeEmojiEntry)> = all_native_emojis()
         .iter()
         .filter_map(|entry| {
             native_search_tier(entry, query).map(|tier| (tier, entry))
@@ -399,6 +397,7 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
     // timeout fails open). The Flags/All grids hold their first paint until
     // this is `Some`, so the demotion ordering lands without a reflow.
     let subdivision_render_support: Signal<Option<Vec<bool>>> = use_signal(|| None);
+    let subdivisions_loaded = use_signal(is_subdivisions_loaded);
     // Incremental grid rendering for the two large tabs (All / Flags): DOM
     // stays bounded while the user scrolls through thousands of cells.
     let mut grid_chunk = use_signal(|| GRID_CHUNK_SIZE);
@@ -440,8 +439,9 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
 
     let search_results = use_memo(move || {
         let query = search_lower.read();
-        // Subscribe to the probe so results re-rank when renderability
-        // verdicts land (demotion inside relevance tiers).
+        // Subscribe to lazy subdivision load + probe so results re-rank when
+        // the dataset or renderability verdicts land.
+        let _ = *subdivisions_loaded.read();
         let support = subdivision_render_support.read();
         if query.is_empty() {
             return Vec::<SearchResult>::new();
@@ -503,14 +503,15 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
     // Keep `has_more` in sync with the active tab's total item count (the
     // demotion partition preserves counts, so the static totals stay valid).
     use_effect(move || {
+        let _ = *subdivisions_loaded.read();
         let category = selected_category.read().clone();
         let chunk = *grid_chunk.read();
         let total = match &category {
-            EmojiCategory::Standard(idx) => NATIVE_EMOJI_CATEGORIES
+            EmojiCategory::Standard(idx) => native_emoji_categories()
                 .get(*idx)
                 .map(|(_, items)| items.len())
                 .unwrap_or(0),
-            EmojiCategory::All => ALL_NATIVE_EMOJIS.len(),
+            EmojiCategory::All => all_native_emojis().len(),
             _ => 0,
         };
         grid_has_more.set(total > chunk);
@@ -519,11 +520,13 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
     // Demotion ordering: renderable entries keep the canonical interleave;
     // probe-verified unrenderable subdivisions move to the end.
     let visible_flags = use_memo(move || {
+        let _ = *subdivisions_loaded.read();
         let support = subdivision_render_support.read();
-        partition_flags_by_support(&NATIVE_EMOJI_CATEGORIES[8].1, support.as_deref())
+        partition_flags_by_support(&native_emoji_categories()[8].1, support.as_deref())
     });
     let visible_all = use_memo(move || {
-        let mut items: Vec<NativeEmojiEntry> = NATIVE_EMOJI_CATEGORIES
+        let _ = *subdivisions_loaded.read();
+        let mut items: Vec<NativeEmojiEntry> = native_emoji_categories()
             .iter()
             .take(8)
             .flat_map(|(_, items)| items.iter().cloned())
@@ -566,18 +569,34 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                     let current = *show_picker.read();
                     show_picker.set(!current);
                     if !current {
-                        // One-time per-flag renderability probe: drives the
-                        // demotion ordering and fallback labels.
+                        // Lazy-load the 5,024 ISO 3166-2 subdivisions asset on
+                        // first open, then run the one-time per-flag
+                        // renderability probe that drives demotion ordering and
+                        // fallback labels.
                         if subdivision_render_support.read().is_none() {
-                            let expected = CANONICAL_SUBDIVISIONS.len();
-                            let script = subdivision_render_probe_script(
-                                &CANONICAL_SUBDIVISIONS
-                                    .iter()
-                                    .map(|entry| entry.glyph.as_str())
-                                    .collect::<Vec<_>>(),
-                            );
                             let mut probe_result = subdivision_render_support;
+                            let mut loaded_sig = subdivisions_loaded;
                             spawn(async move {
+                                let loaded = ensure_subdivisions_loaded().await;
+                                loaded_sig.set(loaded);
+                                let subs = canonical_subdivisions();
+                                let expected = subs.len();
+                                if expected == 0 {
+                                    // Asset failed to load; paint base flags immediately.
+                                    probe_result.set(Some(Vec::new()));
+                                    return;
+                                }
+                                let script = subdivision_render_probe_script(
+                                    &subs.iter().map(|entry| entry.glyph.as_str()).collect::<Vec<_>>(),
+                                );
+                                // Timeout fails open so the held Flags/All grids always paint.
+                                let mut timeout_result = probe_result;
+                                spawn(async move {
+                                    sleep_ms(500).await;
+                                    if timeout_result.read().is_none() {
+                                        timeout_result.set(Some(vec![true; expected]));
+                                    }
+                                });
                                 let verdict = match document::eval(&script).await {
                                     Ok(value) => parse_probe_result(&value, expected)
                                         .unwrap_or_else(|| vec![true; expected]),
@@ -585,13 +604,6 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                                     Err(_) => vec![true; expected],
                                 };
                                 probe_result.set(Some(verdict));
-                            });
-                            spawn(async move {
-                                sleep_ms(500).await;
-                                if probe_result.read().is_none() {
-                                    // Fail open so the held grids paint.
-                                    probe_result.set(Some(vec![true; expected]));
-                                }
                             });
                         }
                         #[cfg(feature = "web")]
@@ -729,7 +741,7 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                                     onclick: move |_| selected_category.set(EmojiCategory::All),
                                     "🌐 All"
                                 }
-                                for (idx, (category_name, _)) in NATIVE_EMOJI_CATEGORIES.iter().enumerate() {
+                                for (idx, (category_name, _)) in native_emoji_categories().iter().enumerate() {
                                     button {
                                         key: "std-{idx}",
                                         class: if *selected_category.read() == EmojiCategory::Standard(idx) { "px-2 py-1 bg-accent text-foreground rounded text-xs font-medium whitespace-nowrap shrink-0 emoji-tab-active" } else { "px-2 py-1 text-muted-foreground hover:bg-accent rounded text-xs font-medium whitespace-nowrap shrink-0" },
@@ -1098,7 +1110,8 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                                     }
                                     },
                                     EmojiCategory::Standard(idx) => {
-                                        let is_flags = NATIVE_EMOJI_CATEGORIES
+                                        let cats = native_emoji_categories();
+                                        let is_flags = cats
                                             .get(idx)
                                             .is_some_and(|(name, _)| name == "Flags");
                                         // Flags holds first paint until the font
@@ -1108,7 +1121,7 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                                         let support_pending = is_flags
                                             && subdivision_render_support.read().is_none();
                                         let visible_flags = visible_flags.read();
-                                        let static_items = NATIVE_EMOJI_CATEGORIES
+                                        let static_items = cats
                                             .get(idx)
                                             .map(|(_, items)| items.as_slice())
                                             .unwrap_or(&[]);
@@ -1255,6 +1268,7 @@ mod tests {
 
     #[test]
     fn us_flag_ranks_first_for_us() {
+        data::init_subdivisions_for_test();
         let matches = ranked_native_matches("us", None);
         assert_eq!(matches[0].glyph, "🇺🇸");
         assert_eq!(native_search_tier(&matches[0], "us"), Some(0));
@@ -1262,6 +1276,7 @@ mod tests {
 
     #[test]
     fn ky_ranks_iso_owner_then_states() {
+        data::init_subdivisions_for_test();
         let matches = ranked_native_matches("ky", None);
         // KY is the ISO 3166-1 code of the Cayman Islands (a country), so it
         // outranks the subdivisions whose segment is also "ky".
@@ -1274,6 +1289,7 @@ mod tests {
 
     #[test]
     fn ca_ranks_country_before_states() {
+        data::init_subdivisions_for_test();
         let matches = ranked_native_matches("ca", None);
         assert_eq!(matches[0].name, "flag: Canada");
         // "ca" is the exact segment of ~8 subdivisions worldwide (Cahul,
@@ -1286,12 +1302,14 @@ mod tests {
 
     #[test]
     fn kentucky_exact_name_matches() {
+        data::init_subdivisions_for_test();
         let matches = ranked_native_matches("kentucky", None);
         assert_eq!(matches[0].label.as_deref(), Some("US-KY"));
     }
 
     #[test]
     fn york_prefers_state_over_county() {
+        data::init_subdivisions_for_test();
         let matches = ranked_native_matches("york", None);
         let new_york = matches
             .iter()
@@ -1308,6 +1326,7 @@ mod tests {
 
     #[test]
     fn united_word_prefix_ranks_countries() {
+        data::init_subdivisions_for_test();
         let matches = ranked_native_matches("united", None);
         let names: Vec<&str> = matches.iter().take(3).map(|e| e.name.as_str()).collect();
         assert_eq!(
@@ -1322,6 +1341,7 @@ mod tests {
 
     #[test]
     fn abbreviation_and_full_name_both_reach_kentucky() {
+        data::init_subdivisions_for_test();
         for query in ["ky", "us-ky", "usky", "kentucky"] {
             let matches = ranked_native_matches(query, None);
             assert!(
@@ -1336,6 +1356,7 @@ mod tests {
 
     #[test]
     fn subdivision_tooltip_includes_iso_code() {
+        data::init_subdivisions_for_test();
         let matches = ranked_native_matches("kentucky", None);
         let title = emoji_tooltip(&matches[0], "");
         assert_eq!(title, "flag: Kentucky (US-KY)");
@@ -1418,11 +1439,10 @@ mod tests {
 
     #[test]
     fn unrenderable_lookup_uses_canonical_index() {
-        let first = CANONICAL_SUBDIVISIONS
-            .first()
-            .cloned()
-            .expect("subdivisions exist");
-        let all_supported = vec![true; CANONICAL_SUBDIVISIONS.len()];
+        data::init_subdivisions_for_test();
+        let canonical = canonical_subdivisions();
+        let first = canonical.first().cloned().expect("subdivisions exist");
+        let all_supported = vec![true; canonical.len()];
         assert!(!entry_unrenderable(&first, None), "pending labels nothing");
         assert!(!entry_unrenderable(&first, Some(&all_supported)));
         let mut one_bad = all_supported.clone();
@@ -1437,16 +1457,18 @@ mod tests {
     /// probe verified unrenderable sink below renderable ones.
     #[test]
     fn search_demotes_unrenderable_within_tier() {
+        data::init_subdivisions_for_test();
+        let canonical = canonical_subdivisions();
         // Find the canonical indices of Kentucky (US-KY) and Kayanza (BI-KY).
-        let kentucky_idx = CANONICAL_SUBDIVISIONS
+        let kentucky_idx = canonical
             .iter()
             .position(|e| e.label.as_deref() == Some("US-KY"))
             .expect("Kentucky in canonical order");
-        let kayanza_idx = CANONICAL_SUBDIVISIONS
+        let kayanza_idx = canonical
             .iter()
             .position(|e| e.label.as_deref() == Some("BI-KY"))
             .expect("Kayanza in canonical order");
-        let mut support = vec![true; CANONICAL_SUBDIVISIONS.len()];
+        let mut support = vec![true; canonical.len()];
         support[kentucky_idx] = false;
         support[kayanza_idx] = false;
 

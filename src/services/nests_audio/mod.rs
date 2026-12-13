@@ -29,7 +29,50 @@ struct AuthResponse {
 }
 
 #[cfg(any(feature = "web", feature = "mobile_platform"))]
+async fn ensure_nest_audio_js() -> Result<(), String> {
+    #[cfg(feature = "web")]
+    {
+        crate::platform::dom::ensure_script_loaded("/moq-nest.js").await?;
+    }
+    #[cfg(feature = "mobile_platform")]
+    {
+        let script = r#"
+            return (async () => {
+                if (typeof window.nestAudioManager !== 'undefined') return true;
+                window.__nbScripts = window.__nbScripts || new Map();
+                let p = window.__nbScripts.get('/moq-nest.js');
+                if (!p) {
+                    p = new Promise((resolve, reject) => {
+                        const s = document.createElement('script');
+                        s.src = '/moq-nest.js';
+                        s.async = true;
+                        s.onload = () => resolve(true);
+                        s.onerror = () => {
+                            window.__nbScripts.delete('/moq-nest.js');
+                            s.remove();
+                            reject(new Error('Failed to load /moq-nest.js'));
+                        };
+                        (document.head || document.documentElement).appendChild(s);
+                    });
+                    window.__nbScripts.set('/moq-nest.js', p);
+                }
+                await p;
+                return typeof window.nestAudioManager !== 'undefined';
+            })();
+        "#;
+        let ready = document::eval(script)
+            .await
+            .map_err(|e| format!("Failed to load moq-nest.js: {}", e))?;
+        if !ready.as_bool().unwrap_or(false) {
+            return Err("moq-nest.js loaded but window.nestAudioManager is unavailable".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "web", feature = "mobile_platform"))]
 async fn eval_nest_js(expr: &str, error_context: &str) -> Result<(), String> {
+    ensure_nest_audio_js().await?;
     let result = document::eval(expr)
         .await
         .map_err(|e| format!("JS eval error: {}", e))?;
@@ -151,7 +194,7 @@ pub async fn js_get_connection_state(publisher_id: &str) -> ConnectionState {
         Err(e) => return ConnectionState::Error(e.to_string()),
     };
     let result = document::eval(&format!(
-        "return window.nestAudioManager.getConnectionState({pid});"
+        "return window.nestAudioManager ? window.nestAudioManager.getConnectionState({pid}) : 'disconnected';"
     ))
     .await;
     match result {
@@ -179,7 +222,7 @@ pub async fn js_get_participant_tracks(publisher_id: &str) -> Vec<String> {
         }
     };
     let result = document::eval(&format!(
-        "return JSON.stringify(window.nestAudioManager.getParticipantTracks({pid}));"
+        "return JSON.stringify(window.nestAudioManager ? window.nestAudioManager.getParticipantTracks({pid}) : []);"
     ))
     .await;
     match result {
@@ -348,7 +391,7 @@ pub async fn js_get_mic_level(publisher_id: &str) -> f32 {
         Err(_) => return 0.0,
     };
     let result = document::eval(&format!(
-        "return window.nestAudioManager.getMicLevel({pid});"
+        "return window.nestAudioManager ? window.nestAudioManager.getMicLevel({pid}) : 0.0;"
     ))
     .await;
     match result {

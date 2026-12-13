@@ -37,7 +37,6 @@ function resolveNotificationUrl(raw) {
 const STATIC_ASSETS = [
   '/',
   '/index.html',  // Required for SPA offline fallback routing
-  '/voice-recorder.js',
   '/manifest.json'
   // Note: Hashed CSS (/assets/tailwind-[hash].css) is cached on first fetch via
   // stale-while-revalidate strategy in the fetch handler. The hash changes on each

@@ -45,14 +45,8 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg">
     <link rel="icon" type="image/x-icon" href="/favicon.ico">
 
-    <!-- Voice recorder manager for handling MediaRecorder API (deferred) -->
-    <script src="/voice-recorder.js" defer></script>
-    <!-- Google Drive backup for encrypted key storage (deferred) -->
-    <script src="/google-drive.js" defer></script>
-    <!-- HLS manager for radio stream playback (deferred) -->
-    <script src="/hls-manager.js" defer></script>
-    <!-- MoQ audio transport for live audio rooms (deferred) -->
-    <script src="/moq-nest.js" defer></script>
+    <!-- Feature scripts (voice-recorder.js, google-drive.js, hls-manager.js,
+         moq-nest.js) are lazy-loaded on first use via platform::dom::ensure_script_loaded. -->
     <style>
         /* Hide scrollbar but keep scrolling functionality */
         .hide-scrollbar {

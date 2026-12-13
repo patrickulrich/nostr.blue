@@ -84,6 +84,112 @@ pub fn focus_element(element: &web_sys::Element) {
     }
 }
 
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
+export async function ensure_script_loaded_js(src) {
+    window.__nbScripts = window.__nbScripts || new Map();
+    const existing = window.__nbScripts.get(src);
+    if (existing) {
+        return await existing;
+    }
+    const existingEl = Array.from(document.scripts).find(
+        (s) => s.getAttribute('src') === src && s.dataset.nbLoaded === '1'
+    );
+    if (existingEl) {
+        return;
+    }
+    const promise = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = src;
+        script.async = true;
+        script.onload = () => {
+            script.dataset.nbLoaded = '1';
+            resolve();
+        };
+        script.onerror = () => {
+            window.__nbScripts.delete(src);
+            script.remove();
+            reject(new Error('Failed to load script: ' + src));
+        };
+        (document.head || document.documentElement).appendChild(script);
+    });
+    window.__nbScripts.set(src, promise);
+    return await promise;
+}
+
+export async function fetch_text_asset_js(url) {
+    const resp = await fetch(url);
+    if (!resp.ok) {
+        throw new Error('Asset fetch failed (' + resp.status + '): ' + url);
+    }
+    return await resp.text();
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(catch)]
+    async fn ensure_script_loaded_js(src: &str) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    #[wasm_bindgen::prelude::wasm_bindgen(catch)]
+    async fn fetch_text_asset_js(url: &str) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+}
+
+/// Idempotently load a classic JS script (`src`, e.g. `"/hls-manager.js"`) on
+/// web, deduplicating concurrent callers via a cached `Promise` on
+/// `window.__nbScripts`. On failure the failed entry is evicted so a later
+/// retry can succeed.
+#[cfg(feature = "web")]
+pub async fn ensure_script_loaded(src: &str) -> Result<(), String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        ensure_script_loaded_js(src)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("Failed to load {src}: {e:?}"))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = src;
+        Err("ensure_script_loaded requires wasm32".to_string())
+    }
+}
+
+/// Read a bundled UTF-8 text asset (e.g. a Dioxus `asset!(...)` URL or path)
+/// across all targets:
+/// - `web` (`wasm32`): `fetch()` with `resp.ok` verification (so SPA 404 HTML
+///   is never mistaken for asset content).
+/// - `native` (Desktop / Android): `dioxus::asset_resolver::read_asset_bytes`
+///   (reads from the app bundle on desktop or Android `AssetManager`).
+#[allow(unreachable_code)]
+pub async fn read_bundled_text_asset(asset_url: &str) -> Result<String, String> {
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
+    {
+        let url = if asset_url.starts_with('/') {
+            asset_url.to_string()
+        } else {
+            format!("/{asset_url}")
+        };
+        let val = fetch_text_asset_js(&url)
+            .await
+            .map_err(|e| format!("Failed to fetch asset {url}: {e:?}"))?;
+        return val
+            .as_string()
+            .ok_or_else(|| format!("Asset {url} returned non-string text"));
+    }
+    #[cfg(feature = "native")]
+    {
+        let bytes = dioxus::asset_resolver::read_asset_bytes(asset_url)
+            .await
+            .map_err(|e| format!("Failed to read bundled asset {asset_url}: {e}"))?;
+        return String::from_utf8(bytes)
+            .map_err(|e| format!("Bundled asset {asset_url} is not valid UTF-8: {e}"));
+    }
+    #[cfg(all(feature = "web", not(target_arch = "wasm32")))]
+    {
+        let _ = asset_url;
+        return Err("read_bundled_text_asset on web feature requires wasm32".to_string());
+    }
+    Err(format!("Unsupported platform for bundled asset {asset_url}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

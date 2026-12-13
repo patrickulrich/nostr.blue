@@ -183,7 +183,7 @@ async fn run_native_setup(
     }
 
     if stream_requires_hls(stream_url) {
-        if let Err(e) = ensure_hls_manager().await {
+        if let Err(e) = crate::utils::audio::hls::ensure_hls_manager().await {
             log::error!("[Live] {}", e);
             if state.init_gen.current() == gen && *state.mounted.peek() {
                 detach_native_stream(video_id).await;
@@ -238,39 +238,6 @@ async fn run_native_setup(
     }
 }
 
-#[cfg(feature = "native")]
-async fn ensure_hls_manager() -> Result<(), String> {
-    let hls_js = include_str!("../../../public/hls-manager.js");
-    let inject_script = format!(
-        r#"
-        if (window.hlsManager) {{
-            return true;
-        }}
-        if (!window.hlsManagerInit) {{
-            window.hlsManagerInit = (async () => {{
-                try {{
-                    {}
-                    return true;
-                }} finally {{
-                    window.hlsManagerInit = null;
-                }}
-            }})();
-        }}
-        await window.hlsManagerInit;
-        return typeof window.hlsManager !== 'undefined';
-        "#,
-        hls_js
-    );
-    log::info!("[Live] Ensuring HLS manager is available in WebView");
-    let ready = document::eval(&inject_script)
-        .await
-        .map_err(|e| format!("Failed to inject HLS manager: {:?}", e))?;
-    if ready.as_bool().unwrap_or(false) {
-        Ok(())
-    } else {
-        Err("HLS manager unavailable after initialization".to_string())
-    }
-}
 /// Cleanup guard that destroys player on drop
 ///
 /// Note: `video_id` is marked #[allow(dead_code)] because native cleanup requires

@@ -1,5 +1,5 @@
 use crate::components::{ArticleContent, ClientInitializing, ReplyComposer, ThreadedComment};
-use crate::hooks::{use_author_metadata, use_mute_block_cache, use_relay_subscription};
+use crate::hooks::{use_author_metadata, use_mute_block_cache, use_relay_subscription, use_stale_guard};
 use crate::utils::nips_registry::registry;
 use crate::routes::Route;
 use crate::stores::nostr_client;
@@ -10,9 +10,12 @@ use nostr::event::Event as NostrEvent;
 use std::time::Duration;
 use crate::components::{ShareModal, ShareTarget};
 
-/// Load a registry spec into the UI signals.
-fn load_registry_spec(
-    spec: &registry::SupportedSpec,
+/// Load a registry spec's metadata and lazily fetch its bundled markdown body.
+#[allow(clippy::too_many_arguments)]
+async fn load_registry_spec(
+    spec: &'static registry::SupportedSpec,
+    stale: crate::hooks::use_stale_guard::StaleGuard,
+    token: u64,
     mut nip_title: Signal<String>,
     mut nip_content: Signal<Option<String>>,
     mut spec_source: Signal<Option<registry::SpecType>>,
@@ -21,7 +24,6 @@ fn load_registry_spec(
     mut loading: Signal<bool>,
 ) {
     nip_title.set(format!("{}: {}", spec.badge(), spec.title));
-    nip_content.set(spec.notes.map(|s| s.to_string()));
     spec_source.set(Some(spec.spec_type));
     nip_kind.set(spec.kinds.map(|s| s.to_string()));
     nip_upstream_url.set(if spec.upstream_url.is_empty() {
@@ -29,7 +31,21 @@ fn load_registry_spec(
     } else {
         Some(spec.upstream_url.to_string())
     });
-    loading.set(false);
+    match registry::load_spec_notes(spec).await {
+        Ok(content) => {
+            if stale.current() == token {
+                nip_content.set(content);
+                loading.set(false);
+            }
+        }
+        Err(e) => {
+            log::warn!("Failed to load bundled spec notes for {}: {}", spec.badge(), e);
+            if stale.current() == token {
+                nip_content.set(None);
+                loading.set(false);
+            }
+        }
+    }
 }
 
 /// NIP detail page - displays either an official NIP from GitHub or a custom NIP from Nostr
@@ -58,13 +74,16 @@ pub fn NipDetail(nip_id: String) -> Element {
     let has_signer = *nostr_client::HAS_SIGNER.read();
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     let nip_id_for_render = nip_id.clone();
+    let load_stale = use_stale_guard();
     use_effect(move || {
         let id = nip_id.clone();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+        let token = load_stale.bump();
         spawn(async move {
             loading.set(true);
             error.set(None);
             spec_source.set(None);
+            nip_content.set(None);
             // Custom NIP (Nostr event).
             if id.starts_with("naddr") {
                 is_custom.set(true);
@@ -110,19 +129,22 @@ pub fn NipDetail(nip_id: String) -> Element {
                 }
                 return;
             }
-            // Registry spec (synchronous lookup, no network fetch).
+            // Registry spec (metadata synchronous; markdown loaded lazily from bundled asset).
             is_custom.set(false);
             match registry::find(&id) {
                 Some(spec) => {
                     load_registry_spec(
                         spec,
+                        load_stale,
+                        token,
                         nip_title,
                         nip_content,
                         spec_source,
                         nip_kind,
                         nip_upstream_url,
                         loading,
-                    );
+                    )
+                    .await;
                 }
                 None => {
                     error.set(Some(format!("Unknown specification: {id}")));

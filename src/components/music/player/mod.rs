@@ -46,28 +46,7 @@ pub(crate) fn parse_audio_bind_result(val: serde_json::Value) -> String {
 
 #[cfg(not(feature = "mobile_platform"))]
 pub(crate) async fn ensure_audio_hls_manager() -> Result<(), String> {
-    let check = document::eval("return typeof window.hlsManager !== 'undefined'")
-        .await
-        .map_err(|e| format!("Failed to check HLS manager: {:?}", e))?;
-    let loaded = check.as_bool().unwrap_or(false);
-    if loaded {
-        return Ok(());
-    }
-    log::info!("[Audio] Injecting HLS manager into WebView");
-    let hls_js = include_str!("../../../../public/hls-manager.js");
-    document::eval(hls_js)
-        .await
-        .map_err(|e| format!("Failed to inject HLS manager: {:?}", e))?;
-    for _ in 0..10 {
-        let check = document::eval("return typeof window.hlsManager !== 'undefined'")
-            .await
-            .map_err(|e| format!("Failed to confirm HLS manager: {:?}", e))?;
-        if check.as_bool().unwrap_or(false) {
-            return Ok(());
-        }
-        crate::platform::timer::sleep_ms(25).await;
-    }
-    Err("HLS manager did not become available".to_string())
+    crate::utils::audio::hls::ensure_hls_manager().await
 }
 
 /// Whether the MPRIS/media-session position poller should publish on this

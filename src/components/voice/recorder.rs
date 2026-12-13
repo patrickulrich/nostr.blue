@@ -123,6 +123,14 @@ pub fn VoiceRecorder(
     let mut is_playing_preview = use_signal(|| false);
     let mut blob_url_cache = use_signal(|| None::<String>);
     let recorder_id = use_signal(|| Uuid::new_v4().to_string());
+    // Preload voice-recorder.js lazily when the recorder component mounts.
+    use_effect(move || {
+        spawn(async move {
+            if let Err(e) = crate::platform::dom::ensure_script_loaded("/voice-recorder.js").await {
+                log::warn!("Failed to preload voice-recorder.js: {}", e);
+            }
+        });
+    });
     use_drop(move || {
         is_mounted.set(false);
         if let Some(ref url) = *blob_url_cache.peek() {
@@ -145,6 +153,13 @@ pub fn VoiceRecorder(
             state.set(RecorderState::Recording);
             log::debug!("State set to Recording");
             spawn(async move {
+                if let Err(e) = crate::platform::dom::ensure_script_loaded("/voice-recorder.js").await {
+                    log::error!("Failed to load voice-recorder.js: {}", e);
+                    state.set(RecorderState::Error {
+                        message: format!("Failed to load voice recorder: {}", e),
+                    });
+                    return;
+                }
                 let start_script = format!(
                     r#"
                     (async function() {{

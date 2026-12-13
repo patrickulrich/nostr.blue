@@ -2575,28 +2575,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dioxus-motion"
-version = "0.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d48794f10c584ab1821c45cb45ff13396f815c73a9b54ddb188fca8cb8b2942"
-dependencies = [
- "dioxus",
- "dioxus-stores",
- "easer",
- "futures-channel",
- "futures-util",
- "instant",
- "smallvec",
- "spin_sleep",
- "thiserror 2.0.20",
- "tokio",
- "tracing",
- "wasm-bindgen",
- "web-sys",
- "wide",
-]
-
-[[package]]
 name = "dioxus-primitives"
 version = "0.0.1"
 source = "git+https://github.com/DioxusLabs/components?branch=v0.7#8db95e8d6e024f3181547100ba74724db0793780"
@@ -2877,15 +2855,6 @@ name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
-
-[[package]]
-name = "easer"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fba524f8b83c9c5bde02c2bb1627de9d1f81980489a6d54168cdfd08c258f917"
-dependencies = [
- "num-traits",
-]
 
 [[package]]
 name = "either"
@@ -6020,7 +5989,6 @@ dependencies = [
  "console_error_panic_hook",
  "cpal",
  "dioxus",
- "dioxus-motion",
  "dioxus-primitives",
  "dioxus-stores",
  "dirs",
@@ -8006,15 +7974,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
-name = "safe_arch"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42c6efa15875e6ecb39ca61fb0b0c1a40b84fac5a5ffe71eef7d1000c8eb3f5f"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
 name = "salsa20"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8599,15 +8558,6 @@ name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
-
-[[package]]
-name = "spin_sleep"
-version = "1.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c07347b7c0301b9adba4350bdcf09c039d0e7160922050db0439b3c6723c8ab"
-dependencies = [
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "sqlite-wasm-rs"
@@ -10147,16 +10097,6 @@ dependencies = [
  "home",
  "once_cell",
  "rustix 0.38.44",
-]
-
-[[package]]
-name = "wide"
-version = "1.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d920ac99c3c8edce110cb8d07dbb324d6d026011dce85b1e9355b70f0adacc4f"
-dependencies = [
- "bytemuck",
- "safe_arch",
 ]
 
 [[package]]

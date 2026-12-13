@@ -7,7 +7,12 @@ fn js_error(prefix: &str, js_val: &JsValue) -> String {
     format!("{}: {:?}", prefix, js_val)
 }
 
+async fn ensure_drive_script() -> Result<(), String> {
+    nostrblue_platform::dom::ensure_script_loaded("/google-drive.js").await
+}
+
 pub async fn google_sign_in() -> Result<GoogleAuthResult, String> {
+    ensure_drive_script().await?;
     let result_js = nostr_drive_sign_in().await;
 
     let result_str = result_js
@@ -37,6 +42,7 @@ pub async fn google_sign_in() -> Result<GoogleAuthResult, String> {
 }
 
 pub async fn list_backups(access_token: &str) -> Result<Vec<(String, String)>, String> {
+    ensure_drive_script().await?;
     let result_js = nostr_drive_list(access_token).await;
 
     let result_str = result_js
@@ -68,6 +74,7 @@ pub async fn upload_backup(
     npub: &str,
     payload_b64: &str,
 ) -> Result<(), String> {
+    ensure_drive_script().await?;
     let result_js = nostr_drive_upload(access_token, npub, payload_b64).await;
     if result_js.is_null() || result_js.is_undefined() {
         return Ok(());
@@ -83,6 +90,7 @@ pub async fn upload_backup(
 }
 
 pub async fn download_backup(access_token: &str, file_id: &str) -> Result<String, String> {
+    ensure_drive_script().await?;
     let result_js = nostr_drive_download(access_token, file_id).await;
 
     let result_str = result_js
@@ -100,6 +108,7 @@ pub async fn download_backup(access_token: &str, file_id: &str) -> Result<String
 
 #[allow(dead_code)]
 pub async fn delete_backup(access_token: &str, file_id: &str) -> Result<(), String> {
+    ensure_drive_script().await?;
     let result_js = nostr_drive_delete(access_token, file_id).await;
     if result_js.is_null() || result_js.is_undefined() {
         return Ok(());
