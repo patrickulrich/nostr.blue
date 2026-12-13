@@ -563,6 +563,7 @@ fn ConversationView(pubkey: String) -> Element {
     let mut send_feedback = use_signal(|| Option::<(bool, String)>::None);
     let feedback_version = use_stale_guard();
     let mut is_first_load = use_signal(|| true);
+    let mut visible_msg_limit = use_signal(|| 80usize);
     let pubkey_for_effect = pubkey.clone();
     let pubkey_for_send = pubkey.clone();
     let pubkey_for_input = pubkey.clone();
@@ -584,6 +585,7 @@ fn ConversationView(pubkey: String) -> Element {
     use_effect(use_reactive(
         (&pubkey_for_effect, &*dms::DECRYPTED_BY_PARTNER.read()),
         move |(pk, _)| {
+            visible_msg_limit.set(80);
             decrypt_loading.set(true);
             spawn(async move {
                 log::info!("Loading conversation for: {}", pk);
@@ -598,7 +600,7 @@ fn ConversationView(pubkey: String) -> Element {
                             Ok(content) => {
                                 log::debug!(
                                     "Decrypted message: {}",
-                                    &content[..content.len().min(50)]
+                                    crate::utils::format::safe_slice(&content, 50)
                                 );
                                 decrypted.push((msg, content));
                             }
@@ -777,22 +779,41 @@ fn ConversationView(pubkey: String) -> Element {
                         }
                     }
                 } else {
-                    for (msg , content) in partner_messages.read().iter() {
-                        {
-                            let my_pubkey = auth_store::get_pubkey().unwrap_or_default();
-                            let is_mine = msg.sender().to_string() == my_pubkey;
-                            let sender_pubkey = msg.sender().to_string();
-                            let enc_type = msg.encryption_type().to_string();
-                            let content_warning = nip36::get_content_warning(msg.tags());
-                            rsx! {
-                                MessageBubble {
-                                    key: "{msg.id()}",
-                                    content: content.clone(),
-                                    is_mine,
-                                    timestamp: msg.created_at(),
-                                    sender_pubkey,
-                                    encryption_type: enc_type,
-                                    content_warning,
+                    {
+                        let all_msgs = partner_messages.read();
+                        let (visible_range, hidden_earlier) =
+                            crate::hooks::compute_chat_tail_window(all_msgs.len(), *visible_msg_limit.read());
+                        let my_pubkey = auth_store::get_pubkey().unwrap_or_default();
+                        rsx! {
+                            if hidden_earlier > 0 {
+                                div { class: "py-2 flex justify-center",
+                                    button {
+                                        class: "px-3 py-1.5 text-xs font-medium rounded-full border border-border bg-card hover:bg-accent transition text-muted-foreground hover:text-foreground",
+                                        onclick: move |_| visible_msg_limit.with_mut(|n| *n = n.saturating_add(80)),
+                                        "Show {hidden_earlier} earlier messages"
+                                    }
+                                }
+                            }
+                            for (msg , content) in all_msgs[visible_range].iter() {
+                                {
+                                    let is_mine = msg.sender().to_string() == my_pubkey;
+                                    let sender_pubkey = msg.sender().to_string();
+                                    let enc_type = msg.encryption_type().to_string();
+                                    let content_warning = nip36::get_content_warning(msg.tags());
+                                    rsx! {
+                                        div { key: "{msg.id()}", class: "nb-virtual-item",
+                                            crate::components::CardErrorBoundary {
+                                                MessageBubble {
+                                                    content: content.clone(),
+                                                    is_mine,
+                                                    timestamp: msg.created_at(),
+                                                    sender_pubkey,
+                                                    encryption_type: enc_type,
+                                                    content_warning,
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1018,5 +1039,18 @@ fn NewDMComposer(on_cancel: EventHandler<()>, on_send: EventHandler<String>) -> 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dm_debug_preview_handles_multibyte_utf8_at_byte_50() {
+        // 49 ASCII bytes followed by a 4-byte emoji (bytes 49..53) — raw
+        // `&content[..50]` panicked here before switching to `safe_slice`.
+        let content = format!("{}🚀hello", "a".repeat(49));
+        let preview = crate::utils::format::safe_slice(&content, 50);
+        assert_eq!(preview, "a".repeat(49));
+        assert!(preview.len() <= 50);
     }
 }

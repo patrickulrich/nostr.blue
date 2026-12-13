@@ -170,7 +170,9 @@ pub fn ViewerShell(props: ViewerShellProps) -> Element {
                         back_label: props.back_label.clone(),
                     }
                 } else if let Some(content) = props.content {
-                    {content}
+                    crate::components::PanelErrorBoundary { label: "content",
+                        {content}
+                    }
                 } else {
                     ViewerNotFound {
                         what: capitalized(&props.what),

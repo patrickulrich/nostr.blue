@@ -68,7 +68,7 @@ pub fn ArticleCard(event: NostrEvent) -> Element {
         if char_count > 150 {
             let truncated: String = content.chars().take(150).collect();
             if let Some(last_space) = truncated.rfind(' ') {
-                format!("{}...", &truncated[..last_space])
+                format!("{}...", truncated.get(..last_space).unwrap_or(&truncated))
             } else {
                 format!("{}...", truncated)
             }

@@ -133,18 +133,24 @@ pub fn RichContent(
                     for group in groups.iter() {
                         match group {
                             TokenGroup::Inline(items) => rsx! {
-                                span { key: "inline-{items[0].0}",
+                                span { key: "inline-{items.first().map(|(i, _)| *i).unwrap_or(0)}",
                                     for (_idx , token) in items.iter() {
                                         {render_token(token, &emoji_val, &video_dims_val)}
                                     }
                                 }
                             },
                             TokenGroup::Block(idx, token) => rsx! {
-                                div { key: "{token_key(token, *idx)}", {render_token(token, &emoji_val, &video_dims_val)} }
+                                div { key: "{token_key(token, *idx)}",
+                                    crate::components::CardErrorBoundary {
+                                        {render_token(token, &emoji_val, &video_dims_val)}
+                                    }
+                                }
                             },
                             TokenGroup::ImageGallery(items) => rsx! {
                                 div { key: "{image_gallery_key(items)}",
-                                    {render_image_gallery(items)}
+                                    crate::components::CardErrorBoundary {
+                                        {render_image_gallery(items)}
+                                    }
                                 }
                             },
                         }
@@ -170,18 +176,24 @@ pub fn RichContent(
                 for group in groups.iter() {
                     match group {
                         TokenGroup::Inline(items) => rsx! {
-                                span { key: "inline-{items[0].0}",
+                                span { key: "inline-{items.first().map(|(i, _)| *i).unwrap_or(0)}",
                                     for (_idx , token) in items.iter() {
                                         {render_token(token, &emoji_val, &video_dims_val)}
                                     }
                                 }
                             },
                             TokenGroup::Block(idx, token) => rsx! {
-                                div { key: "{token_key(token, *idx)}", {render_token(token, &emoji_val, &video_dims_val)} }
+                                div { key: "{token_key(token, *idx)}",
+                                    crate::components::CardErrorBoundary {
+                                        {render_token(token, &emoji_val, &video_dims_val)}
+                                    }
+                                }
                             },
                             TokenGroup::ImageGallery(items) => rsx! {
                                 div { key: "{image_gallery_key(items)}",
-                                    {render_image_gallery(items)}
+                                    crate::components::CardErrorBoundary {
+                                        {render_image_gallery(items)}
+                                    }
                                 }
                             },
                         }

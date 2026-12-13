@@ -24,6 +24,11 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
     let relay_url = decode_relay_url(&encoded_relay).unwrap_or_default();
     let mut group = use_signal(|| None::<Group>);
     let mut messages = use_signal(Vec::<GroupMessage>::new);
+    let sorted_messages = use_memo(move || {
+        let mut sorted = messages.read().clone();
+        sorted.sort_by_key(|a| a.created_at);
+        sorted
+    });
     let mut notes_list = use_signal(Vec::<GroupNote>::new);
     let mut members_list = use_signal(Vec::<String>::new);
     let mut admins_list = use_signal(Vec::<GroupAdmin>::new);
@@ -674,8 +679,7 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                 }
             } else {
                 {
-                    let mut sorted_messages: Vec<GroupMessage> = messages();
-                    sorted_messages.sort_by_key(|a| a.created_at);
+                    let sorted_messages = sorted_messages.read().clone();
                     rsx! {
                         div { class: "flex-1 flex flex-col",
                             match active_tab() {

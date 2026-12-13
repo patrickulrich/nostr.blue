@@ -11,7 +11,9 @@ use crate::components::{ShareKind, ShareModal, ShareTarget};
 #[component]
 pub fn PlayerBar() -> Element {
     let store = MUSIC_PLAYER.resolve();
-    let track = store.current_track().cloned().unwrap();
+    let Some(track) = store.current_track().cloned() else {
+        return rsx! {};
+    };
     let current_time = store.current_time().cloned();
     let duration = store.duration().cloned();
     let is_playing = store.is_playing().cloned();

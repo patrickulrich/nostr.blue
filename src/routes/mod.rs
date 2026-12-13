@@ -1379,9 +1379,11 @@ fn Layout() -> Element {
                 }
                 // Mobile search slideout
                 if *mobile_search_open.read() {
-                    crate::components::MobileSearchSlideout {
-                        show: *mobile_search_open.read(),
-                        on_close: move |_| *mobile_search_open.write() = false,
+                    crate::components::PanelErrorBoundary { label: "search",
+                        crate::components::MobileSearchSlideout {
+                            show: *mobile_search_open.read(),
+                            on_close: move |_| *mobile_search_open.write() = false,
+                        }
                     }
                 }
                 main {
@@ -1429,10 +1431,12 @@ fn Layout() -> Element {
                     aside { class: "w-[350px] shrink-0 hidden xl:block",
                         div { class: "flex flex-col gap-4 sticky top-0 pt-4 pb-4 h-screen overflow-hidden px-4 z-0",
                             div { class: "flex-1 overflow-y-auto scrollbar-hide",
-                                crate::components::TopicSidebar {
-                                    current_topic: match &current_route {
-                                        Route::TopicFeed { topic } | Route::TopicPostDetail { topic, .. } => Some(topic.clone()),
-                                        _ => None,
+                                crate::components::PanelErrorBoundary { label: "topics sidebar",
+                                    crate::components::TopicSidebar {
+                                        current_topic: match &current_route {
+                                            Route::TopicFeed { topic } | Route::TopicPostDetail { topic, .. } => Some(topic.clone()),
+                                            _ => None,
+                                        }
                                     }
                                 }
                             }
@@ -1442,7 +1446,11 @@ fn Layout() -> Element {
                     aside { class: "w-[350px] shrink-0 hidden xl:block",
                         div { class: "sticky top-0 z-0 flex h-screen min-h-0 flex-col gap-4 overflow-hidden px-4 pt-4 pb-4",
                             div { class: "shrink-0", crate::components::SearchInput {} }
-                            div { class: "min-h-0 flex-1 overflow-hidden", crate::components::RightDiscoverySidebar {} }
+                            div { class: "min-h-0 flex-1 overflow-hidden",
+                                crate::components::PanelErrorBoundary { label: "discovery sidebar",
+                                    crate::components::RightDiscoverySidebar {}
+                                }
+                            }
                             div { class: "text-xs text-muted-foreground flex flex-wrap gap-2 mt-auto shrink-0",
                                 Link {
                                     to: Route::Terms {},
@@ -1469,12 +1477,20 @@ fn Layout() -> Element {
                     }
                 }
             }
-            crate::components::PersistentMusicPlayer {}
-            crate::components::MusicZapDialog {}
+            crate::components::PanelErrorBoundary { label: "music player",
+                crate::components::PersistentMusicPlayer {}
+            }
+            crate::components::PanelErrorBoundary { label: "music zap dialog",
+                crate::components::MusicZapDialog {}
+            }
             crate::components::PwaUpdateBanner {}
-            crate::components::BlossomPaymentModal {}
+            crate::components::PanelErrorBoundary { label: "blossom payment",
+                crate::components::BlossomPaymentModal {}
+            }
             if *sidebar_customizer_open.read() {
-                crate::components::SidebarCustomizerModal { on_close: move |_| *sidebar_customizer_open.write() = false }
+                crate::components::PanelErrorBoundary { label: "sidebar customizer",
+                    crate::components::SidebarCustomizerModal { on_close: move |_| *sidebar_customizer_open.write() = false }
+                }
             }
         }
     }

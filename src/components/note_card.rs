@@ -321,7 +321,11 @@ pub fn NoteCard(
                 match pk.to_bech32() {
                     Ok(npub) => {
                         if npub.len() > 18 {
-                            format!("{}...{}", &npub[..12], &npub[npub.len() - 6..])
+                            format!(
+                                "{}...{}",
+                                crate::utils::format::safe_slice(&npub, 12),
+                                npub.get(npub.len().saturating_sub(6)..).unwrap_or("")
+                            )
                         } else {
                             npub
                         }

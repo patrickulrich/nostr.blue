@@ -1134,8 +1134,9 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         log::info!("load_more called for tab {:?}", tab);
         let (has_more, until) = {
             let data = tab_data.read();
-            let tab_state = data.get(&tab).unwrap();
-            (tab_state.has_more, tab_state.oldest_timestamp)
+            data.get(&tab)
+                .map(|tab_state| (tab_state.has_more, tab_state.oldest_timestamp))
+                .unwrap_or((false, None))
         };
         log::info!(
             "load_more: has_more={}, loading={}, until={:?}",
@@ -1158,53 +1159,62 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     if rid.current() != current_id {
                         return;
                     }
-                    let mut data_map = tab_data.read().clone();
-                    if let Some(data) = data_map.get_mut(&tab) {
-                        // Dedup against already-loaded events before
-                        // appending: the inclusive-`until` overlap re-serves
-                        // the boundary second and a misbehaving relay can
-                        // echo the whole window — without the id filter those
-                        // render twice.
-                        let (merged, appended) = merge_page_events(
-                            std::mem::take(&mut data.events),
-                            outcome.events.clone(),
-                        );
-                        data.events = merged;
-                        if matches!(tab, ProfileTab::Articles) {
-                            data.events = dedupe_articles_by_address(data.events.clone());
-                            data.events
-                                .sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
+                    let mut post_count_next: Option<usize> = None;
+                    let mut has_more_next: Option<bool> = None;
+                    tab_data.with_mut(|data_map| {
+                        if let Some(data) = data_map.get_mut(&tab) {
+                            // Dedup against already-loaded events before
+                            // appending: the inclusive-`until` overlap re-serves
+                            // the boundary second and a misbehaving relay can
+                            // echo the whole window — without the id filter those
+                            // render twice.
+                            let (merged, appended) = merge_page_events(
+                                std::mem::take(&mut data.events),
+                                outcome.events.clone(),
+                            );
+                            data.events = merged;
+                            if matches!(tab, ProfileTab::Articles) {
+                                let prev = std::mem::take(&mut data.events);
+                                data.events = dedupe_articles_by_address(prev);
+                                data.events
+                                    .sort_by_key(|e| std::cmp::Reverse(get_published_at(e)));
+                            }
+                            // Monotonic backward cursor: never newer than the
+                            // deepest point already reached, inclusive at the
+                            // page floor (dedup rejects the re-served boundary).
+                            data.oldest_timestamp =
+                                clamped_cursor(data.oldest_timestamp, outcome.oldest_cursor);
+                            // Progress-based termination (the EOSE-progress rule,
+                            // mirrored by `BackwardPageCursor::fold_page`): a page
+                            // that appended nothing new is the bottom — stop
+                            // instead of re-requesting the same window forever.
+                            // Tabs that exclude events from their pages report
+                            // the raw page's end instead, so an all-story page
+                            // keeps the tab loading.
+                            let has_more_val = outcome
+                                .reached_end
+                                .map(|ended| !ended)
+                                .unwrap_or(appended > 0);
+                            data.has_more = has_more_val;
+                            if tab == ProfileTab::Posts {
+                                post_count_next = Some(data.events.len());
+                            }
+                            has_more_next = Some(has_more_val);
+                            log::info!(
+                                "load_more: got {} events ({} new, {} dupes), has_more={}",
+                                outcome.events.len(),
+                                appended,
+                                outcome.events.len() - appended,
+                                has_more_val
+                            );
                         }
-                        // Monotonic backward cursor: never newer than the
-                        // deepest point already reached, inclusive at the
-                        // page floor (dedup rejects the re-served boundary).
-                        data.oldest_timestamp =
-                            clamped_cursor(data.oldest_timestamp, outcome.oldest_cursor);
-                        // Progress-based termination (the EOSE-progress rule,
-                        // mirrored by `BackwardPageCursor::fold_page`): a page
-                        // that appended nothing new is the bottom — stop
-                        // instead of re-requesting the same window forever.
-                        // Tabs that exclude events from their pages report
-                        // the raw page's end instead, so an all-story page
-                        // keeps the tab loading.
-                        let has_more_val = outcome
-                            .reached_end
-                            .map(|ended| !ended)
-                            .unwrap_or(appended > 0);
-                        data.has_more = has_more_val;
-                        if tab == ProfileTab::Posts {
-                            post_count_clone.set(data.events.len());
-                        }
-                        current_tab_has_more.set(has_more_val);
-                        log::info!(
-                            "load_more: got {} events ({} new, {} dupes), has_more={}",
-                            outcome.events.len(),
-                            appended,
-                            outcome.events.len() - appended,
-                            has_more_val
-                        );
+                    });
+                    if let Some(count) = post_count_next {
+                        post_count_clone.set(count);
                     }
-                    tab_data.set(data_map);
+                    if let Some(val) = has_more_next {
+                        current_tab_has_more.set(val);
+                    }
                     spawn_profile_repost_hydration(&outcome.events);
                     let events_for_prefetch = expand_events_for_prefetch(&outcome.events);
                     spawn(async move {
@@ -1217,11 +1227,11 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     }
                     log::error!("Failed to load more events: {}", e);
                     current_tab_has_more.set(false);
-                    let mut data_map = tab_data.read().clone();
-                    if let Some(data) = data_map.get_mut(&tab) {
-                        data.has_more = false;
-                    }
-                    tab_data.set(data_map);
+                    tab_data.with_mut(|data_map| {
+                        if let Some(data) = data_map.get_mut(&tab) {
+                            data.has_more = false;
+                        }
+                    });
                 }
             }
             if rid.current() == current_id {
@@ -1251,6 +1261,22 @@ pub fn ProfileViewer(pubkey: String) -> Element {
             }
         });
     }
+    let active_tab_snapshot = active_tab.read().clone();
+    let is_grid_tab = matches!(
+        active_tab_snapshot,
+        ProfileTab::Articles | ProfileTab::Media(MediaSubTab::Verts)
+    );
+    let active_tab_len = if is_grid_tab {
+        0
+    } else {
+        tab_data
+            .read()
+            .get(&active_tab_snapshot)
+            .map(|d| d.events.len())
+            .unwrap_or(0)
+    };
+    let profile_list_window =
+        crate::hooks::use_windowed_list(active_tab_len, crate::hooks::WindowConfig::FEED);
     rsx! {
         div { class: "min-h-screen",
             div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
@@ -1760,69 +1786,106 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                     }
                                     _ => "divide-y divide-border",
                                 },
-                                for event in current_events.iter() {
-                                    match &tab {
-                                        ProfileTab::Articles => rsx! {
-                                            ArticleCard { key: "{event.id}", event: event.clone() }
-                                        },
-                                        ProfileTab::Media(MediaSubTab::Photos) => rsx! {
-                                            PhotoCard { key: "{event.id}", event: event.clone() }
-                                        },
-                                        ProfileTab::Media(MediaSubTab::Videos) => rsx! {
-                                            VideoCard { key: "{event.id}", event: event.clone() }
-                                        },
-                                        ProfileTab::Media(MediaSubTab::Verts) => rsx! {
-                                            VertsVideoCard { key: "{event.id}", event: event.clone() }
-                                        },
-                                        ProfileTab::Likes => {
-                                            match event.kind.as_u16() {
-                                                20 => rsx! {
-                                                    PhotoCard { key: "{event.id}", event: event.clone() }
+                                if !is_grid_tab && profile_list_window.top_spacer_px > 0.0 {
+                                    div {
+                                        aria_hidden: "true",
+                                        style: "height: {profile_list_window.top_spacer_px:.0}px;",
+                                    }
+                                }
+                                for event in (if is_grid_tab { &current_events[..] } else { &current_events[profile_list_window.range()] }).iter() {
+                                    div { key: "{event.id}", class: "nb-virtual-item",
+                                        crate::components::CardErrorBoundary {
+                                            match &tab {
+                                                ProfileTab::Articles => rsx! {
+                                                    ArticleCard { event: event.clone() }
                                                 },
-                                                21 | 22 => rsx! {
-                                                    VideoCard { key: "{event.id}", event: event.clone() }
+                                                ProfileTab::Media(MediaSubTab::Photos) => rsx! {
+                                                    PhotoCard { event: event.clone() }
                                                 },
-                                                30023 => rsx! {
-                                                    ArticleCard { key: "{event.id}", event: event.clone() }
+                                                ProfileTab::Media(MediaSubTab::Videos) => rsx! {
+                                                    VideoCard { event: event.clone() }
                                                 },
-                                                _ => rsx! {
-                                                    NoteCard {
-                                                        key: "{event.id}",
+                                                ProfileTab::Media(MediaSubTab::Verts) => rsx! {
+                                                    VertsVideoCard { event: event.clone() }
+                                                },
+                                                ProfileTab::Likes => {
+                                                    match event.kind.as_u16() {
+                                                        20 => rsx! {
+                                                            PhotoCard { event: event.clone() }
+                                                        },
+                                                        21 | 22 => rsx! {
+                                                            VideoCard { event: event.clone() }
+                                                        },
+                                                        30023 => rsx! {
+                                                            ArticleCard { event: event.clone() }
+                                                        },
+                                                        _ => rsx! {
+                                                            NoteCard {
+                                                                event: event.clone(),
+                                                                collapsible: true,
+                                                                cached_muted_posts: cached_muted_posts.read().clone(),
+                                                                cached_blocked_users: cached_blocked_users.read().clone(),
+                                                                cached_muted_words: cached_muted_words.read().clone(),
+                                                            }
+                                                        },
+                                                    }
+                                                }
+                                                ProfileTab::Zaps(sub) => rsx! {
+                                                    ZapEntryCard {
                                                         event: event.clone(),
-                                                        collapsible: true,
-                                                        cached_muted_posts: cached_muted_posts.read().clone(),
-                                                        cached_blocked_users: cached_blocked_users.read().clone(),
-                                                        cached_muted_words: cached_muted_words.read().clone(),
+                                                        show_recipient: matches!(sub, ZapSubTab::Sent),
                                                     }
                                                 },
-                                            }
-                                        }
-                                        ProfileTab::Zaps(sub) => rsx! {
-                                            ZapEntryCard {
-                                                key: "{event.id}",
-                                                event: event.clone(),
-                                                show_recipient: matches!(sub, ZapSubTab::Sent),
-                                            }
-                                        },
-                                        _ => {
-                                            if event.kind == Kind::Repost {
-                                                // NIP-18 allows empty `content` (the `e`
-                                                // tag is the authoritative reference);
-                                                // those resolve via the hydration map
-                                                // filled by `spawn_profile_repost_hydration`.
-                                                let original = extract_reposted_event(event)
-                                                    .ok()
-                                                    .or_else(|| {
-                                                        REPOST_ORIGINALS.read().get(&event.id).cloned()
-                                                    });
-                                                match original {
-                                                    Some(original_event) => {
-                                                        let repost_info = Some((event.pubkey, event.created_at));
+                                                _ => {
+                                                    if event.kind == Kind::Repost {
+                                                        // NIP-18 allows empty `content` (the `e`
+                                                        // tag is the authoritative reference);
+                                                        // those resolve via the hydration map
+                                                        // filled by `spawn_profile_repost_hydration`.
+                                                        let original = extract_reposted_event(event)
+                                                            .ok()
+                                                            .or_else(|| {
+                                                                REPOST_ORIGINALS.read().get(&event.id).cloned()
+                                                            });
+                                                        match original {
+                                                            Some(original_event) => {
+                                                                let repost_info = Some((event.pubkey, event.created_at));
+                                                                rsx! {
+                                                                    NoteCard {
+                                                                        event: original_event,
+                                                                        repost_info,
+                                                                        collapsible: true,
+                                                                        cached_muted_posts: cached_muted_posts.read().clone(),
+                                                                        cached_blocked_users: cached_blocked_users.read().clone(),
+                                                                        cached_muted_words: cached_muted_words.read().clone(),
+                                                                    }
+                                                                }
+                                                            }
+                                                            None => {
+                                                                // Original not (yet) resolved: compact
+                                                                // placeholder linking to the reposted
+                                                                // note instead of a blank card.
+                                                                // Dead-listed originals keep this shell.
+                                                                let target = repost_original_ref(event)
+                                                                    .and_then(|id| id.to_bech32().ok())
+                                                                    .map(|addr| crate::routes::Route::Nip19Handler { identifier: addr });
+                                                                rsx! {
+                                                                    div {
+                                                                        class: "px-4 py-3 border-b border-border flex items-center gap-2 text-sm text-muted-foreground",
+                                                                        Repeat2Icon { class: "w-4 h-4".to_string() }
+                                                                        if let Some(route) = target {
+                                                                            Link { to: route, class: "hover:underline", "Reposted note" }
+                                                                        } else {
+                                                                            span { "Reposted note" }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    } else {
                                                         rsx! {
                                                             NoteCard {
-                                                                key: "{event.id}",
-                                                                event: original_event,
-                                                                repost_info,
+                                                                event: event.clone(),
                                                                 collapsible: true,
                                                                 cached_muted_posts: cached_muted_posts.read().clone(),
                                                                 cached_blocked_users: cached_blocked_users.read().clone(),
@@ -1830,41 +1893,15 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                                             }
                                                         }
                                                     }
-                                                    None => {
-                                                        // Original not (yet) resolved: compact
-                                                        // placeholder linking to the reposted
-                                                        // note instead of a blank card.
-                                                        // Dead-listed originals keep this shell.
-                                                        let target = repost_original_ref(event)
-                                                            .and_then(|id| id.to_bech32().ok())
-                                                            .map(|addr| crate::routes::Route::Nip19Handler { identifier: addr });
-                                                        rsx! {
-                                                            div {
-                                                                key: "{event.id}",
-                                                                class: "px-4 py-3 border-b border-border flex items-center gap-2 text-sm text-muted-foreground",
-                                                                Repeat2Icon { class: "w-4 h-4".to_string() }
-                                                                if let Some(route) = target {
-                                                                    Link { to: route, class: "hover:underline", "Reposted note" }
-                                                                } else {
-                                                                    span { "Reposted note" }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            } else {
-                                                rsx! {
-                                                    NoteCard {
-                                                        key: "{event.id}",
-                                                        event: event.clone(),
-                                                        collapsible: true,
-                                                        cached_muted_posts: cached_muted_posts.read().clone(),
-                                                        cached_blocked_users: cached_blocked_users.read().clone(),
-                                                        cached_muted_words: cached_muted_words.read().clone(),
-                                                    }
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                                if !is_grid_tab && profile_list_window.bottom_spacer_px > 0.0 {
+                                    div {
+                                        aria_hidden: "true",
+                                        style: "height: {profile_list_window.bottom_spacer_px:.0}px;",
                                     }
                                 }
                             }

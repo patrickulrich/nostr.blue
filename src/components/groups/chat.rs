@@ -38,24 +38,39 @@ pub fn GroupChatView(
     on_edit: EventHandler<GroupMessage>,
     on_delete: EventHandler<String>,
 ) -> Element {
+    let mut visible_limit = use_signal(|| 80usize);
+    let total = messages.len();
+    let limit = (*visible_limit.read()).min(total);
+    let hidden_count = total.saturating_sub(limit);
     rsx! {
         div { class: "flex-1 overflow-y-auto p-4 space-y-3 flex flex-col-reverse",
-            for msg in messages {
-                if msg.is_system {
-                    GroupSystemMessage {
-                        key: "{msg.id}",
-                        message: msg.clone(),
+            for msg in messages.into_iter().take(limit) {
+                div { key: "{msg.id}", class: "nb-virtual-item",
+                    crate::components::CardErrorBoundary {
+                        if msg.is_system {
+                            GroupSystemMessage {
+                                message: msg.clone(),
+                            }
+                        } else {
+                            GroupMessageItem {
+                                message: msg.clone(),
+                                is_admin,
+                                relay_url: relay_url.clone(),
+                                group_id: group_id.clone(),
+                                on_reply,
+                                on_edit,
+                                on_delete,
+                            }
+                        }
                     }
-                } else {
-                    GroupMessageItem {
-                        key: "{msg.id}",
-                        message: msg.clone(),
-                        is_admin,
-                        relay_url: relay_url.clone(),
-                        group_id: group_id.clone(),
-                        on_reply,
-                        on_edit,
-                        on_delete,
+                }
+            }
+            if hidden_count > 0 {
+                div { class: "py-2 flex justify-center",
+                    button {
+                        class: "px-3 py-1.5 text-xs font-medium rounded-full border border-border bg-card hover:bg-accent transition text-muted-foreground hover:text-foreground",
+                        onclick: move |_| visible_limit.with_mut(|n| *n = n.saturating_add(80)),
+                        "Show {hidden_count} more messages"
                     }
                 }
             }

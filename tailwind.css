@@ -86,6 +86,13 @@
   bottom: calc(var(--safe-area-bottom) + var(--persistent-player-offset, 0px) + 1rem);
 }
 
+/* Browser-level off-screen layout/paint skip for long feed/chat items.
+   Never apply to infinite-scroll sentinel elements. */
+@utility nb-virtual-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
+}
+
 /* Base layer - CSS variable definitions for light/dark modes */
 @layer base {
   :root {

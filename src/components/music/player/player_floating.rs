@@ -5,7 +5,9 @@ use dioxus::prelude::*;
 #[component]
 pub fn PlayerFloating() -> Element {
     let store = MUSIC_PLAYER.resolve();
-    let track = store.current_track().cloned().unwrap();
+    let Some(track) = store.current_track().cloned() else {
+        return rsx! {};
+    };
     let floating_pos = store.floating_pos().cloned();
     let is_playing = store.is_playing().cloned();
 

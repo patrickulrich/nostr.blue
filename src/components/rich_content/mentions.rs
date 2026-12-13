@@ -389,11 +389,9 @@ pub fn EventMentionRenderer(mention: String) -> Element {
         profiles::queue_profile_request(pk_hex);
     });
     if let Some(event_id) = event_id_result {
-        let has_event = embedded_event.read().is_some();
         let event_clone = embedded_event.read().clone();
         let metadata_clone = author_metadata.read().clone();
-        if has_event {
-            let event = event_clone.unwrap();
+        if let Some(event) = event_clone {
             let event_kind = event.kind.as_u16();
             match event_kind {
                 20 => {
@@ -762,11 +760,9 @@ pub fn NaddrMentionRenderer(mention: String) -> Element {
         let (ref _pubkey, ref _ident, ref kind, ref _relays) = coord_ref;
         let kind = *kind;
         let naddr_for_link = identifier.to_string();
-        let has_event = article_event.read().is_some();
         let event_clone = article_event.read().clone();
         let metadata_clone = author_metadata.read().clone();
-        if has_event {
-            let event = event_clone.unwrap();
+        if let Some(event) = event_clone {
             const LIVE_EVENT: u16 = 30311;
             const ARTICLE: u16 = 30023;
             const GIT_REPO: u16 = 30617;

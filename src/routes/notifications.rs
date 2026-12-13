@@ -258,12 +258,15 @@ pub fn Notifications() -> Element {
             // Flush tail items buffered after the last debounce window.
             let tail = collector.drain();
             if !tail.is_empty() {
-                let mut current = notifications.peek().clone();
-                let mut existing: HashSet<nostr::event::EventId> =
-                    current.iter().map(get_event_id).collect();
-                current.extend(tail.into_iter().filter(|n| existing.insert(get_event_id(n))));
-                current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
-                notifications.set(current);
+                notifications.with_mut(|current| {
+                    let mut existing: HashSet<nostr::event::EventId> =
+                        current.iter().map(get_event_id).collect();
+                    let prev_len = current.len();
+                    current.extend(tail.into_iter().filter(|n| existing.insert(get_event_id(n))));
+                    if current.len() != prev_len {
+                        current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                    }
+                });
             }
 
             match result {
@@ -337,16 +340,19 @@ pub fn Notifications() -> Element {
                             if load_generation.current() != current_gen {
                                 return;
                             }
-                            let mut current = notifications.peek().clone();
-                            let mut existing: HashSet<nostr::event::EventId> =
-                                current.iter().map(get_event_id).collect();
-                            current.extend(
-                                batch
-                                    .into_iter()
-                                    .filter(|n| existing.insert(get_event_id(n))),
-                            );
-                            current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
-                            notifications.set(current);
+                            notifications.with_mut(|current| {
+                                let mut existing: HashSet<nostr::event::EventId> =
+                                    current.iter().map(get_event_id).collect();
+                                let prev_len = current.len();
+                                current.extend(
+                                    batch
+                                        .into_iter()
+                                        .filter(|n| existing.insert(get_event_id(n))),
+                                );
+                                if current.len() != prev_len {
+                                    current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                                }
+                            });
                         }
                     });
                 }
@@ -358,12 +364,15 @@ pub fn Notifications() -> Element {
             // Flush tail items buffered after the last debounce window.
             let tail = collector.drain();
             if !tail.is_empty() {
-                let mut current = notifications.peek().clone();
-                let mut existing: HashSet<nostr::event::EventId> =
-                    current.iter().map(get_event_id).collect();
-                current.extend(tail.into_iter().filter(|n| existing.insert(get_event_id(n))));
-                current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
-                notifications.set(current);
+                notifications.with_mut(|current| {
+                    let mut existing: HashSet<nostr::event::EventId> =
+                        current.iter().map(get_event_id).collect();
+                    let prev_len = current.len();
+                    current.extend(tail.into_iter().filter(|n| existing.insert(get_event_id(n))));
+                    if current.len() != prev_len {
+                        current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                    }
+                });
             }
 
             match result {
@@ -424,16 +433,19 @@ pub fn Notifications() -> Element {
                             if load_generation.current() != current_gen {
                                 return;
                             }
-                            let mut current = notifications.peek().clone();
-                            let mut existing: HashSet<nostr::event::EventId> =
-                                current.iter().map(get_event_id).collect();
-                            current.extend(
-                                batch
-                                    .into_iter()
-                                    .filter(|n| existing.insert(get_event_id(n))),
-                            );
-                            current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
-                            notifications.set(current);
+                            notifications.with_mut(|current| {
+                                let mut existing: HashSet<nostr::event::EventId> =
+                                    current.iter().map(get_event_id).collect();
+                                let prev_len = current.len();
+                                current.extend(
+                                    batch
+                                        .into_iter()
+                                        .filter(|n| existing.insert(get_event_id(n))),
+                                );
+                                if current.len() != prev_len {
+                                    current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                                }
+                            });
                         }
                     });
                 }
@@ -445,12 +457,15 @@ pub fn Notifications() -> Element {
             // Flush tail items buffered after the last debounce window.
             let tail = collector.drain();
             if !tail.is_empty() {
-                let mut current = notifications.peek().clone();
-                let mut existing: HashSet<nostr::event::EventId> =
-                    current.iter().map(get_event_id).collect();
-                current.extend(tail.into_iter().filter(|n| existing.insert(get_event_id(n))));
-                current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
-                notifications.set(current);
+                notifications.with_mut(|current| {
+                    let mut existing: HashSet<nostr::event::EventId> =
+                        current.iter().map(get_event_id).collect();
+                    let prev_len = current.len();
+                    current.extend(tail.into_iter().filter(|n| existing.insert(get_event_id(n))));
+                    if current.len() != prev_len {
+                        current.sort_by_key(|n| std::cmp::Reverse(get_timestamp(n)));
+                    }
+                });
             }
 
             match result {
@@ -545,6 +560,10 @@ pub fn Notifications() -> Element {
             .sum();
         DailySummary { replies, reactions, reposts, mentions, zap_sats }
     };
+    let notif_window = crate::hooks::use_windowed_list(
+        filtered_notifications.len(),
+        crate::hooks::WindowConfig::COMPACT,
+    );
     rsx! {
         div { class: "min-h-screen",
             div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
@@ -687,14 +706,32 @@ pub fn Notifications() -> Element {
                         }
                     } else {
                         div { class: "divide-y divide-border",
-                            for notification in filtered_notifications.iter() {
-                                {
-                                    render_notification(
-                                        notification,
-                                        cached_muted_posts.read().clone(),
-                                        cached_blocked_users.read().clone(),
-                                        cached_muted_words.read().clone(),
-                                    )
+                            if notif_window.top_spacer_px > 0.0 {
+                                div {
+                                    aria_hidden: "true",
+                                    style: "height: {notif_window.top_spacer_px:.0}px;",
+                                }
+                            }
+                            for notification in filtered_notifications[notif_window.range()].iter() {
+                                div {
+                                    key: "{get_event_id(notification)}",
+                                    class: "nb-virtual-item",
+                                    crate::components::CardErrorBoundary {
+                                        {
+                                            render_notification(
+                                                notification,
+                                                cached_muted_posts.read().clone(),
+                                                cached_blocked_users.read().clone(),
+                                                cached_muted_words.read().clone(),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if notif_window.bottom_spacer_px > 0.0 {
+                                div {
+                                    aria_hidden: "true",
+                                    style: "height: {notif_window.bottom_spacer_px:.0}px;",
                                 }
                             }
                             if *has_more.read() {
@@ -833,7 +870,7 @@ fn ReactionNotification(
         .iter()
         .find(|tag| {
             tag.single_letter_tag()
-                == Some(nostr::filter::SingleLetterTag::from_char('e').unwrap())
+                == nostr::filter::SingleLetterTag::from_char('e').ok()
         })
         .and_then(|tag| tag.content())
         .map(|s| s.to_string());
@@ -956,10 +993,10 @@ fn ReactionNotification(
                             class: "text-muted-foreground hover:underline",
                             "your post"
                         }
-                    } else if validated_reacted_eid.is_some() {
+                    } else if let Some(ref eid) = validated_reacted_eid {
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::note_route_id(&validated_reacted_eid.clone().unwrap(), None),
+                                address: crate::utils::nips::nip19_urls::note_route_id(eid, None),
                             },
                             class: "text-muted-foreground hover:underline",
                             "your post"
@@ -1002,7 +1039,7 @@ fn RepostNotification(
         .iter()
         .find(|tag| {
             tag.single_letter_tag()
-                == Some(nostr::filter::SingleLetterTag::from_char('e').unwrap())
+                == nostr::filter::SingleLetterTag::from_char('e').ok()
         })
         .and_then(|tag| tag.content())
         .map(|s| s.to_string());
@@ -1117,10 +1154,10 @@ fn RepostNotification(
                             class: "text-muted-foreground hover:underline",
                             "your post"
                         }
-                    } else if validated_reposted_eid.is_some() {
+                    } else if let Some(ref eid) = validated_reposted_eid {
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::note_route_id(&validated_reposted_eid.clone().unwrap(), None),
+                                address: crate::utils::nips::nip19_urls::note_route_id(eid, None),
                             },
                             class: "text-muted-foreground hover:underline",
                             "your post"
@@ -1199,7 +1236,7 @@ fn ZapNotification(
         .iter()
         .find(|tag| {
             tag.single_letter_tag()
-                == Some(nostr::filter::SingleLetterTag::from_char('e').unwrap())
+                == nostr::filter::SingleLetterTag::from_char('e').ok()
         })
         .and_then(|tag| tag.content())
         .map(|s| s.to_string());
@@ -1421,10 +1458,10 @@ fn ZapNotification(
                             class: "text-muted-foreground hover:underline",
                             "your post"
                         }
-                    } else if validated_zapped_eid.is_some() {
+                    } else if let Some(ref eid) = validated_zapped_eid {
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::note_route_id(&validated_zapped_eid.clone().unwrap(), None),
+                                address: crate::utils::nips::nip19_urls::note_route_id(eid, None),
                             },
                             class: "text-muted-foreground hover:underline",
                             "your post"
@@ -1596,10 +1633,10 @@ fn QuoteNotification(
                             class: "text-muted-foreground hover:underline",
                             "your post"
                         }
-                    } else if validated_quoted_eid.is_some() {
+                    } else if let Some(ref eid) = validated_quoted_eid {
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::note_route_id(&validated_quoted_eid.clone().unwrap(), None),
+                                address: crate::utils::nips::nip19_urls::note_route_id(eid, None),
                             },
                             class: "text-muted-foreground hover:underline",
                             "your post"

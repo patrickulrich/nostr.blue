@@ -17,7 +17,8 @@
 //! write-skipping), so pointer equality is exact — an O(1) compare instead
 //! of a deep compare of every event.
 
-use crate::components::{ArticleCard, NoteCard};
+use crate::components::{ArticleCard, CardErrorBoundary, NoteCard};
+use crate::hooks::{use_windowed_list, WindowConfig};
 use crate::services::aggregation::InteractionCounts;
 use crate::utils::FeedItem;
 use dioxus::prelude::*;
@@ -56,32 +57,55 @@ impl PartialEq for FeedListBodyProps {
 }
 
 /// Render the feed list. Each card keeps its stable `key` so dioxus'
-/// keyed reconciliation reuses component state across list mutations.
+/// keyed reconciliation reuses component state across list mutations, is
+/// isolated by [`CardErrorBoundary`], and uses sliding DOM windowing once the
+/// list grows past 120 items so live DOM node count stays bounded.
 #[component]
 pub fn FeedListBody(props: FeedListBodyProps) -> Element {
+    let window = use_windowed_list(props.items.len(), WindowConfig::FEED);
+    let visible = &props.items[window.range()];
     rsx! {
-        for feed_item in props.items.iter() {
+        if window.top_spacer_px > 0.0 {
+            div {
+                aria_hidden: "true",
+                style: "height: {window.top_spacer_px:.0}px;",
+            }
+        }
+        for feed_item in visible.iter() {
             {
                 let event = feed_item.event();
                 let repost_info = feed_item.repost_info();
                 if event.kind == Kind::LongFormTextNote {
                     rsx! {
-                        ArticleCard { key: "{event.id}", event: event.clone() }
+                        div { key: "{event.id}", class: "nb-virtual-item",
+                            CardErrorBoundary {
+                                ArticleCard { event: event.clone() }
+                            }
+                        }
                     }
                 } else {
                     rsx! {
-                        NoteCard {
-                            key: "{event.id}",
-                            event: event.clone(),
-                            repost_info,
-                            counts_signal: props.counts_signal,
-                            collapsible: true,
-                            cached_muted_posts: props.cached_muted_posts.clone(),
-                            cached_blocked_users: props.cached_blocked_users.clone(),
-                            cached_muted_words: props.cached_muted_words.clone(),
+                        div { key: "{event.id}", class: "nb-virtual-item",
+                            CardErrorBoundary {
+                                NoteCard {
+                                    event: event.clone(),
+                                    repost_info,
+                                    counts_signal: props.counts_signal,
+                                    collapsible: true,
+                                    cached_muted_posts: props.cached_muted_posts.clone(),
+                                    cached_blocked_users: props.cached_blocked_users.clone(),
+                                    cached_muted_words: props.cached_muted_words.clone(),
+                                }
+                            }
                         }
                     }
                 }
+            }
+        }
+        if window.bottom_spacer_px > 0.0 {
+            div {
+                aria_hidden: "true",
+                style: "height: {window.bottom_spacer_px:.0}px;",
             }
         }
     }

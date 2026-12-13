@@ -50,6 +50,8 @@ pub mod edit_proposal;
 pub mod edit_status;
 pub mod emoji_pack_manager_modal;
 pub mod emoji_picker;
+pub mod error_boundary;
+pub use error_boundary::{CardErrorBoundary, PanelErrorBoundary};
 pub mod external_content_card;
 pub mod external_identities;
 pub mod gif_picker;

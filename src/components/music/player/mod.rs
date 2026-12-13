@@ -660,7 +660,9 @@ pub fn PersistentMusicPlayer() -> Element {
         };
     }
 
-    let track = current_track.as_ref().unwrap();
+    let Some(track) = current_track.as_ref() else {
+        return rsx! {};
+    };
     let is_hls_track = track.media_url.to_lowercase().contains(".m3u8");
 
     rsx! {

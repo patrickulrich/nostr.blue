@@ -10,7 +10,9 @@ use crate::components::{ShareKind, ShareModal, ShareTarget};
 #[component]
 pub fn PlayerExpanded() -> Element {
     let store = MUSIC_PLAYER.resolve();
-    let track = store.current_track().cloned().unwrap();
+    let Some(track) = store.current_track().cloned() else {
+        return rsx! {};
+    };
     let is_playing = store.is_playing().cloned();
     let is_buffering = store.is_buffering().cloned();
     let volume = store.volume().cloned();

@@ -33,6 +33,7 @@ pub mod use_file_picker;
 pub mod use_mostro_chat_channel;
 pub mod use_provider_state_sync;
 pub mod use_stale_guard;
+pub mod use_windowed_list;
 pub mod use_mostro_session;
 pub use use_author_metadata::use_author_metadata;
 #[allow(unused_imports)]
@@ -73,4 +74,7 @@ pub use use_mostro_chat_channel::use_mostro_chat_channel;
 pub use use_provider_state_sync::{use_provider_state_sync, ProviderStateSync};
 pub use use_passage_actions::{use_passage_actions, PassageActions};
 pub use use_stale_guard::use_stale_guard;
+pub use use_windowed_list::{
+    compute_chat_tail_window, use_windowed_list, WindowConfig,
+};
 
