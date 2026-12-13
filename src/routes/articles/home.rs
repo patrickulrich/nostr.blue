@@ -25,14 +25,15 @@ impl FeedType {
 }
 #[component]
 pub fn Articles() -> Element {
-    let mut feed_type = use_signal(|| FeedType::Following);
+    let mut requested_feed = use_signal(|| FeedType::Following);
+    let mut effective_feed = use_signal(|| FeedType::Following);
     let mut show_dropdown = use_signal(|| false);
     let mut optimistic_articles = use_signal(Vec::<Event>::new);
 
     // The articles of the chosen feed: what the cache holds as soon as the
     // page opens, then the relays' answer in its place. The next page starts
     // just before the oldest article of this one; an empty page ends the feed.
-    let current_type = *feed_type.read();
+    let current_type = *requested_feed.read();
     let feed = use_paginated_feed(
         current_type,
         // Signed in, the user's own relays are "the relays": wait for them.
@@ -42,8 +43,8 @@ pub fn Articles() -> Element {
             !(has_signer && !relays_applied)
         },
         move |current: FeedType, until: Option<u64>, paint: Paint<Event>| {
-            let feed_type = feed_type;
-            async move { articles_page(current, until, paint, feed_type).await }
+            let effective_feed = effective_feed;
+            async move { articles_page(current, until, paint, effective_feed).await }
         },
         |article: &Event| article.id,
     );
@@ -102,7 +103,7 @@ pub fn Articles() -> Element {
                                 let current = *show_dropdown.read();
                                 show_dropdown.set(!current);
                             },
-                            "📚 {feed_type.read().label()}"
+                            "📚 {effective_feed.read().label()}"
                             span { class: "text-sm",
                                 if *show_dropdown.read() {
                                     "▲"
@@ -116,7 +117,8 @@ pub fn Articles() -> Element {
                                 button {
                                     class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
                                     onclick: move |_| {
-                                        feed_type.set(FeedType::Following);
+                                        requested_feed.set(FeedType::Following);
+                                        effective_feed.set(FeedType::Following);
                                         show_dropdown.set(false);
                                     },
                                     div {
@@ -125,7 +127,7 @@ pub fn Articles() -> Element {
                                             "Articles from people you follow"
                                         }
                                     }
-                                    if *feed_type.read() == FeedType::Following {
+                                    if *effective_feed.read() == FeedType::Following {
                                         span { "✓" }
                                     }
                                 }
@@ -133,7 +135,8 @@ pub fn Articles() -> Element {
                                 button {
                                     class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
                                     onclick: move |_| {
-                                        feed_type.set(FeedType::Global);
+                                        requested_feed.set(FeedType::Global);
+                                        effective_feed.set(FeedType::Global);
                                         show_dropdown.set(false);
                                     },
                                     div {
@@ -142,7 +145,7 @@ pub fn Articles() -> Element {
                                             "Articles from across the network"
                                         }
                                     }
-                                    if *feed_type.read() == FeedType::Global {
+                                    if *effective_feed.read() == FeedType::Global {
                                         span { "✓" }
                                     }
                                 }
@@ -235,11 +238,11 @@ async fn articles_page(
     current: FeedType,
     until: Option<u64>,
     paint: Paint<Event>,
-    mut feed_type: Signal<FeedType>,
+    mut effective_feed: Signal<FeedType>,
 ) -> Result<FeedPage<Event>, String> {
     let first = until.is_none();
     let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
-    let cache_key = match current {
+    let cache_key = match *effective_feed.peek() {
         FeedType::Following => FeedCacheKey::Articles { pubkey: pubkey_str },
         FeedType::Global => FeedCacheKey::ArticlesGlobal,
     };
@@ -268,13 +271,15 @@ async fn articles_page(
         Ok(fetched) => fetched,
         Err(e) if cached_cursor.is_some() => {
             log::warn!("Network error but showing cached articles: {}", e);
-            return Ok(FeedPage::ending_at(Vec::new(), |_: &Event| 0, Some(true)).with_next(cached_cursor));
+            return Ok(FeedPage::keep_painted(cached_cursor, Some(true)));
         }
         Err(e) => return Err(e),
     };
     if fell_back {
         log::info!("No contacts, switched to Global articles feed");
-        feed_type.set(FeedType::Global);
+        effective_feed.set(FeedType::Global);
+    } else if first {
+        effective_feed.set(current);
     }
     let cache_key = if fell_back { FeedCacheKey::ArticlesGlobal } else { cache_key };
     let feed_items: Vec<FeedItem> = events

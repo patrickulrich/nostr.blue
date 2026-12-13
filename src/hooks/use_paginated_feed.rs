@@ -1,17 +1,19 @@
 //! A feed that pages backwards through time: the shell every such page had
-//! written for itself — the readiness gates, the stale guard, the reset
+//! written for itself — the canonical readiness triple-gate, the stale guard,
+//! account and client-rebuild reloads, uniform first-page replacement (with
+//! explicit `FeedPage::keep_painted` for offline cache fallbacks), the reset
 //! that re-attaches the scroll observer, the deduplicating append, and the
 //! sentinel. A page says what it holds, where the next one starts, and —
 //! where its feed knows — whether one follows; the route says what a page
 //! is for its own feed, and what it depends on.
 //!
-//! The first page loads when what it depends on changes or the reader
-//! refreshes. A readiness flag flipping does not load it again: it only
-//! decides whether the load may start.
+//! The first page loads when what it depends on changes (`params`, the signed-in
+//! account, `client_generation()`, or a refresh). A readiness flag flipping does
+//! not load it again: it only decides whether the load may start.
 
 use crate::hooks::use_infinite_scroll_with_generation;
 use crate::hooks::use_stale_guard::{use_stale_guard, StaleGuard};
-use crate::stores::nostr_client;
+use crate::stores::{auth_store, nostr_client, relay};
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use std::future::Future;
@@ -26,6 +28,10 @@ pub struct FeedPage<T> {
     pub next: Option<u64>,
     /// Whether another page follows, where the feed knows it at the fetch.
     pub more: Option<bool>,
+    /// When `true` on a first-page completion, keep whatever `Paint` already
+    /// placed in `items` instead of replacing it with `self.items` (used for
+    /// offline cache fallbacks).
+    pub keep_painted: bool,
 }
 
 impl<T> FeedPage<T> {
@@ -45,7 +51,23 @@ impl<T> FeedPage<T> {
     /// own word on whether there is one.
     pub fn ending_at(items: Vec<T>, after: impl Fn(&T) -> u64, more: Option<bool>) -> Self {
         let next = items.last().map(after);
-        Self { items, next, more }
+        Self {
+            items,
+            next,
+            more,
+            keep_painted: false,
+        }
+    }
+
+    /// An offline cache fallback page: preserves whatever `Paint` wrote into
+    /// `items` while updating the cursor (`next`) and `more` verdict.
+    pub fn keep_painted(next: Option<u64>, more: Option<bool>) -> Self {
+        Self {
+            items: Vec::new(),
+            next,
+            more,
+            keep_painted: true,
+        }
     }
 
     /// The same page, with its next one starting where the feed says — not
@@ -64,8 +86,9 @@ impl<T> FeedPage<T> {
 
 /// A way for a page's fetch to show items before it returns — a cached page
 /// while the relays answer. What is painted joins the list at once
-/// (replacing it for the first page, appending for the next), and the page
-/// the fetch returns is merged into it without repeating what was painted.
+/// (replacing it for the first page, deduplicating and appending for the next).
+/// On a first page, the returned `FeedPage` replaces `items` unless
+/// `FeedPage::keep_painted` is returned.
 #[derive(Clone)]
 pub struct Paint<T: 'static> {
     sink: Rc<dyn Fn(Vec<T>)>,
@@ -110,16 +133,23 @@ pub struct PaginatedFeed<T: 'static> {
     /// the hook (a filter of its own), so the scroll observer finds the new
     /// sentinel.
     pub list_generation: StaleGuard,
+    #[cfg(test)]
+    next_cursor: Signal<Option<u64>>,
 }
 
 /// The feed whose pages `fetch` reads: the first page when `params` — a
-/// prop, or a value read off a signal, taken by value on every render — or
-/// a refresh changes, and the next when the reader reaches the end of the
-/// list. `ready` gates the first load (the client must be up besides).
-/// `key` tells two items apart, so a page never repeats what the list
-/// holds. An answer that lands after the question was superseded is
-/// dropped. A fetch that has items before it is done (a cached page) paints
-/// them through its third argument.
+/// prop, or a value read off a signal, taken by value on every render — the
+/// signed-in account, `nostr_client::client_generation()`, or a refresh
+/// changes, and the next when the reader reaches the end of the list.
+///
+/// The hook enforces the canonical readiness triple-gate (`CLIENT_INITIALIZED`,
+/// signer restoration when the login method requires a signer, and
+/// `USER_RELAYS_APPLIED` when a signer is attached); `ready` carries only extra
+/// page-specific predicates. `fetch` must not mutate `params` on fallback — use
+/// a separate page-owned display signal. Every first-page `Ok(page)` replaces
+/// `items` uniformly unless `page.keep_painted` is `true`. `key` tells two
+/// items apart, so a page never repeats what the list holds. An answer that
+/// lands after the question was superseded is dropped.
 pub fn use_paginated_feed<T, Q, P, RF, F, Fut, K>(
     params: P,
     ready: RF,
@@ -144,28 +174,80 @@ where
     let request = use_stale_guard();
     let refresh_request = use_stale_guard();
     let list_generation = use_stale_guard();
-    // What the first page on screen was loaded for: its parameters and the
-    // refresh that asked for it.
-    let loaded_for = use_signal(|| Option::<(P, u64)>::None);
+    // What the first page on screen was loaded for: its parameters, the
+    // refresh stamp, the signed-in account, and the client generation.
+    let loaded_for = use_signal(|| Option::<(P, u64, String, u64)>::None);
 
-    // Tracked, so the page reloads when any of them moves.
-    let ready = ready();
+    // Tracked reads for the canonical readiness triple-gate, account, and
+    // client rebuilds (`rebuild_client` increments `CLIENT_GENERATION` before
+    // swapping `NOSTR_CLIENT`).
+    let extra_ready = ready();
+    let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+    let has_signer = *nostr_client::HAS_SIGNER.read();
+    let relays_applied = *relay::USER_RELAYS_APPLIED.read();
+    let (is_authenticated, login_method, account) = {
+        let auth = auth_store::AUTH_STATE.read();
+        (
+            auth.is_authenticated,
+            auth.login_method.clone(),
+            auth.pubkey.clone().unwrap_or_default(),
+        )
+    };
+    let _client_watch = nostr_client::NOSTR_CLIENT.read().is_some();
+    let client_gen = nostr_client::client_generation();
+    let canonical_ready = extra_ready
+        && client_initialized
+        && !(is_authenticated
+            && login_method
+                .as_ref()
+                .is_some_and(auth_store::LoginMethod::requires_signer)
+            && !has_signer)
+        && !(has_signer && !relays_applied);
     let refreshed = refresh_request.track();
     let fetch_first = fetch.clone();
     use_effect(use_reactive(
-        (&params, &ready, &refreshed),
-        move |(params, ready, refreshed)| {
-            if !ready || !*nostr_client::CLIENT_INITIALIZED.read() {
+        (&params, &canonical_ready, &refreshed, &account, &client_gen),
+        move |(params, canonical_ready, refreshed, account, client_gen)| {
+            // Written through copies: this closure runs again.
+            let (mut items_sig, mut loaded_for, mut loading, mut loading_more) =
+                (items, loaded_for, loading, loading_more);
+            let (mut error, mut has_more, mut next) = (error, has_more, next);
+
+            let prev = loaded_for.peek().clone();
+            let account_changed = prev
+                .as_ref()
+                .is_some_and(|(_, _, prev_account, _)| prev_account != &account);
+            if account_changed {
+                // Clear the previous account's items immediately, even before
+                // the new account's relays finish settling.
+                items_sig.set(Vec::new());
+                loading.set(false);
+                loading_more.set(false);
+                error.set(None);
+                has_more.set(true);
+                next.set(None);
+                loaded_for.set(None);
+                request.bump();
+                list_generation.bump();
+            }
+
+            if !canonical_ready {
                 return;
             }
-            // Written through copies: this closure runs again.
-            let (mut loaded_for, mut loading, mut loading_more) = (loaded_for, loading, loading_more);
-            let (mut error, mut has_more, mut next) = (error, has_more, next);
-            if loaded_for.peek().as_ref() == Some(&(params.clone(), refreshed)) {
+            if prev.as_ref() == Some(&(params.clone(), refreshed, account.clone(), client_gen)) {
                 // Only a readiness flag moved: the page is the one already shown.
                 return;
             }
-            loaded_for.set(Some((params.clone(), refreshed)));
+            let selection_changed = prev.as_ref().is_some_and(
+                |(prev_params, _, prev_account, _)| {
+                    prev_params != &params || prev_account != &account
+                },
+            );
+            if selection_changed && !account_changed {
+                items_sig.set(Vec::new());
+            }
+
+            loaded_for.set(Some((params.clone(), refreshed, account, client_gen)));
             loading.set(true);
             error.set(None);
             has_more.set(true);
@@ -196,11 +278,14 @@ where
                 }
                 match page {
                     Ok(page) => {
-                        let (more_follows, page_next) = (page.more_follows(), page.next);
+                        let (more_follows, page_next, keep_painted) =
+                            (page.more_follows(), page.next, page.keep_painted);
                         has_more.set(more_follows);
                         next.set(page_next);
-                        let fresh = without_repeats(&items.peek(), page.items, &key);
-                        items.write().extend(fresh);
+                        if !keep_painted {
+                            let fresh = without_repeats(&[], page.items, &key);
+                            items.set(fresh);
+                        }
                     }
                     Err(e) => error.set(Some(e)),
                 }
@@ -218,7 +303,7 @@ where
         };
         // The feed the first page was loaded for — it is still this one, or
         // its reload is about to retire what this would add.
-        let Some((params, _)) = loaded_for.peek().clone() else {
+        let Some((params, _, _, _)) = loaded_for.peek().clone() else {
             return;
         };
         // Copies for the task: a callback is called again.
@@ -279,6 +364,8 @@ where
         refresh,
         sentinel_id,
         list_generation,
+        #[cfg(test)]
+        next_cursor: next,
     }
 }
 
@@ -315,5 +402,445 @@ mod tests {
         assert_eq!(without_repeats(&[1, 2], vec![2, 3, 3, 4], &key), [3, 4]);
         assert_eq!(without_repeats(&[9], vec![1], &key), [1]);
         assert!(without_repeats(&[1, 2], vec![1, 2], &key).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    static HOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn drive_until(vdom: &mut VirtualDom, mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..250 {
+            vdom.process_events();
+            vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        vdom.process_events();
+        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        done()
+    }
+
+    fn reset_globals() {
+        *nostr_client::CLIENT_INITIALIZED.write() = true;
+        *nostr_client::HAS_SIGNER.write() = false;
+        *relay::USER_RELAYS_APPLIED.write() = true;
+        *auth_store::AUTH_STATE.write() = auth_store::AuthState::default();
+    }
+
+    /// H1.1: Selection change clears `items` while loading and replaces with the
+    /// new selection's items once they arrive.
+    #[tokio::test]
+    async fn h1_1_selection_change_clears_and_replaces() {
+        let _guard = HOOK_TEST_LOCK.lock().await;
+
+        thread_local! {
+            static PARAMS: RefCell<Option<Signal<&'static str>>> = const { RefCell::new(None) };
+            static ITEMS: RefCell<Option<Signal<Vec<&'static str>>>> = const { RefCell::new(None) };
+            static LOADING: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static GATE: RefCell<Option<Arc<tokio::sync::Notify>>> = const { RefCell::new(None) };
+        }
+        let b_gate = Arc::new(tokio::sync::Notify::new());
+        GATE.with(|g| *g.borrow_mut() = Some(b_gate.clone()));
+
+        #[component]
+        fn SelectionApp() -> Element {
+            let params = use_signal(|| "a");
+            PARAMS.with(|s| *s.borrow_mut() = Some(params));
+            let feed = use_paginated_feed(
+                *params.read(),
+                || true,
+                move |p: &'static str, _until: Option<u64>, _paint: Paint<&'static str>| {
+                    let gate = GATE.with(|g| g.borrow().clone().unwrap());
+                    async move {
+                        if p == "a" {
+                            Ok(FeedPage::ending_at(vec!["a1", "a2"], |_| 10, Some(true)))
+                        } else {
+                            gate.notified().await;
+                            Ok(FeedPage::ending_at(vec!["b1"], |_| 20, Some(false)))
+                        }
+                    }
+                },
+                |item: &&'static str| *item,
+            );
+            ITEMS.with(|s| *s.borrow_mut() = Some(feed.items));
+            LOADING.with(|s| *s.borrow_mut() = Some(feed.loading));
+            rsx! { div {} }
+        }
+
+        let mut vdom = VirtualDom::new(SelectionApp);
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, reset_globals);
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+
+        let items = || ITEMS.with(|s| s.borrow().unwrap().peek().clone());
+        let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
+
+        assert!(drive_until(&mut vdom, || !loading() && items() == vec!["a1", "a2"]).await);
+
+        // Switch selection to "b": `items` must clear immediately while "b" is in flight.
+        runtime.in_scope(ScopeId::ROOT, || {
+            PARAMS.with(|s| s.borrow().unwrap().set("b"));
+        });
+        assert!(drive_until(&mut vdom, || loading() && items().is_empty()).await);
+
+        // Release "b"'s fetch and confirm only "b1" is present.
+        b_gate.notify_one();
+        assert!(drive_until(&mut vdom, || !loading() && items() == vec!["b1"]).await);
+    }
+
+    /// H1.2: Refresh replaces the list (dropping previously appended older pages).
+    #[tokio::test]
+    async fn h1_2_refresh_replaces_entire_list() {
+        let _guard = HOOK_TEST_LOCK.lock().await;
+
+        thread_local! {
+            static ITEMS: RefCell<Option<Signal<Vec<&'static str>>>> = const { RefCell::new(None) };
+            static LOADING: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static REFRESH: RefCell<Option<Callback<()>>> = const { RefCell::new(None) };
+            static CALLS: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        CALLS.with(|c| *c.borrow_mut() = Some(calls.clone()));
+
+        #[component]
+        fn RefreshApp() -> Element {
+            let feed = use_paginated_feed(
+                "feed",
+                || true,
+                move |_p, _until, _paint: Paint<&'static str>| {
+                    let calls = CALLS.with(|c| c.borrow().clone().unwrap());
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Ok(FeedPage::ending_at(vec!["a1", "a2"], |_| 10, Some(true)))
+                        } else {
+                            Ok(FeedPage::ending_at(vec!["a0", "a1", "a2"], |_| 10, Some(true)))
+                        }
+                    }
+                },
+                |item: &&'static str| *item,
+            );
+            ITEMS.with(|s| *s.borrow_mut() = Some(feed.items));
+            LOADING.with(|s| *s.borrow_mut() = Some(feed.loading));
+            REFRESH.with(|s| *s.borrow_mut() = Some(feed.refresh));
+            rsx! { div {} }
+        }
+
+        let mut vdom = VirtualDom::new(RefreshApp);
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, reset_globals);
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+
+        let items = || ITEMS.with(|s| s.borrow().unwrap().peek().clone());
+        let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
+
+        assert!(drive_until(&mut vdom, || !loading() && items() == vec!["a1", "a2"]).await);
+
+        // Simulate page 2 already appended.
+        runtime.in_scope(ScopeId::ROOT, || {
+            ITEMS.with(|s| s.borrow().unwrap().write().push("a3"));
+        });
+        assert_eq!(items(), vec!["a1", "a2", "a3"]);
+
+        // Trigger refresh and confirm list is replaced with [a0, a1, a2].
+        runtime.in_scope(ScopeId::ROOT, || {
+            REFRESH.with(|s| s.borrow().unwrap().call(()));
+        });
+        assert!(drive_until(&mut vdom, || !loading() && items() == vec!["a0", "a1", "a2"]).await);
+    }
+
+    /// H1.3: Uniform first-page replacement over painted cache (a) and
+    /// `FeedPage::keep_painted` preserving painted cache and cursor on both
+    /// first load and reload (b).
+    #[tokio::test]
+    async fn h1_3_first_page_replacement_and_keep_painted() {
+        let _guard = HOOK_TEST_LOCK.lock().await;
+
+        thread_local! {
+            static MODE: RefCell<Option<Signal<u8>>> = const { RefCell::new(None) };
+            static ITEMS: RefCell<Option<Signal<Vec<&'static str>>>> = const { RefCell::new(None) };
+            static LOADING: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static NEXT: RefCell<Option<Signal<Option<u64>>>> = const { RefCell::new(None) };
+            static REFRESH: RefCell<Option<Callback<()>>> = const { RefCell::new(None) };
+            static CALLS: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        CALLS.with(|c| *c.borrow_mut() = Some(calls.clone()));
+
+        #[component]
+        fn PaintApp() -> Element {
+            let mode = use_signal(|| 0u8);
+            MODE.with(|s| *s.borrow_mut() = Some(mode));
+            let feed = use_paginated_feed(
+                *mode.read(),
+                || true,
+                move |m: u8, _until, paint: Paint<&'static str>| {
+                    let calls = CALLS.with(|c| c.borrow().clone().unwrap());
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        paint.call(vec!["c1", "c2"]);
+                        if m == 0 {
+                            Ok(FeedPage::ending_at(vec!["n1", "c1", "c2"], |_| 50, Some(true)))
+                        } else {
+                            Ok(FeedPage::keep_painted(Some(100), Some(true)))
+                        }
+                    }
+                },
+                |item: &&'static str| *item,
+            );
+            ITEMS.with(|s| *s.borrow_mut() = Some(feed.items));
+            LOADING.with(|s| *s.borrow_mut() = Some(feed.loading));
+            NEXT.with(|s| *s.borrow_mut() = Some(feed.next_cursor));
+            REFRESH.with(|s| *s.borrow_mut() = Some(feed.refresh));
+            rsx! { div {} }
+        }
+
+        let mut vdom = VirtualDom::new(PaintApp);
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, reset_globals);
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+
+        let items = || ITEMS.with(|s| s.borrow().unwrap().peek().clone());
+        let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
+        let next = || NEXT.with(|s| *s.borrow().unwrap().peek());
+
+        // (a) Painted [c1, c2], returned [n1, c1, c2] -> replaced newest-first.
+        assert!(drive_until(&mut vdom, || !loading() && calls.load(Ordering::SeqCst) == 1).await);
+        assert_eq!(items(), vec!["n1", "c1", "c2"]);
+        assert_eq!(next(), Some(50));
+
+        // (b) Switch to offline keep_painted: first load keeps [c1, c2] and cursor Some(100).
+        runtime.in_scope(ScopeId::ROOT, || {
+            MODE.with(|s| s.borrow().unwrap().set(1));
+        });
+        assert!(drive_until(&mut vdom, || !loading() && calls.load(Ordering::SeqCst) == 2).await);
+        assert_eq!(items(), vec!["c1", "c2"]);
+        assert_eq!(next(), Some(100));
+
+        // Reload (refresh) also keeps [c1, c2] and cursor Some(100).
+        runtime.in_scope(ScopeId::ROOT, || {
+            REFRESH.with(|s| s.borrow().unwrap().call(()));
+        });
+        assert!(drive_until(&mut vdom, || !loading() && calls.load(Ordering::SeqCst) == 3).await);
+        assert_eq!(items(), vec!["c1", "c2"]);
+        assert_eq!(next(), Some(100));
+    }
+
+    /// H1.4: Account change clears immediately (even before `USER_RELAYS_APPLIED`)
+    /// and reloads once ready.
+    #[tokio::test]
+    async fn h1_4_account_change_clears_before_relays_and_reloads_when_ready() {
+        let _guard = HOOK_TEST_LOCK.lock().await;
+
+        thread_local! {
+            static ITEMS: RefCell<Option<Signal<Vec<String>>>> = const { RefCell::new(None) };
+            static LOADING: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn AccountApp() -> Element {
+            let feed = use_paginated_feed(
+                "feed",
+                || true,
+                move |_p, _until, _paint: Paint<String>| async move {
+                    let acc = auth_store::AUTH_STATE
+                        .peek()
+                        .pubkey
+                        .clone()
+                        .unwrap_or_else(|| "anon".to_string());
+                    Ok(FeedPage::ending_at(vec![format!("item-{acc}")], |_| 1, Some(false)))
+                },
+                |item: &String| item.clone(),
+            );
+            ITEMS.with(|s| *s.borrow_mut() = Some(feed.items));
+            LOADING.with(|s| *s.borrow_mut() = Some(feed.loading));
+            rsx! { div {} }
+        }
+
+        let mut vdom = VirtualDom::new(AccountApp);
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, || {
+            reset_globals();
+            *nostr_client::HAS_SIGNER.write() = true;
+            *relay::USER_RELAYS_APPLIED.write() = true;
+            *auth_store::AUTH_STATE.write() = auth_store::AuthState {
+                pubkey: Some("alice".to_string()),
+                is_authenticated: true,
+                login_method: Some(auth_store::LoginMethod::PrivateKey),
+            };
+        });
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+
+        let items = || ITEMS.with(|s| s.borrow().unwrap().peek().clone());
+        let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
+
+        assert!(drive_until(&mut vdom, || !loading() && items() == vec!["item-alice"]).await);
+
+        // Switch to bob while bob's relays are not applied yet.
+        runtime.in_scope(ScopeId::ROOT, || {
+            *relay::USER_RELAYS_APPLIED.write() = false;
+            *auth_store::AUTH_STATE.write() = auth_store::AuthState {
+                pubkey: Some("bob".to_string()),
+                is_authenticated: true,
+                login_method: Some(auth_store::LoginMethod::PrivateKey),
+            };
+        });
+        assert!(drive_until(&mut vdom, || items().is_empty()).await);
+        // Must stay empty (not loaded yet) while relays_applied is false.
+        assert!(!loading());
+        assert!(items().is_empty());
+
+        // Now bob's relays apply -> bob's feed loads.
+        runtime.in_scope(ScopeId::ROOT, || {
+            *relay::USER_RELAYS_APPLIED.write() = true;
+        });
+        assert!(drive_until(&mut vdom, || !loading() && items() == vec!["item-bob"]).await);
+        runtime.in_scope(ScopeId::ROOT, reset_globals);
+    }
+
+    /// H1.5: Readiness flip alone does not reload once the page is loaded.
+    #[tokio::test]
+    async fn h1_5_readiness_flip_does_not_reload() {
+        let _guard = HOOK_TEST_LOCK.lock().await;
+
+        thread_local! {
+            static EXTRA_READY: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static LOADING: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static CALLS: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        CALLS.with(|c| *c.borrow_mut() = Some(calls.clone()));
+
+        #[component]
+        fn ReadyApp() -> Element {
+            let extra_ready = use_signal(|| true);
+            EXTRA_READY.with(|s| *s.borrow_mut() = Some(extra_ready));
+            let feed = use_paginated_feed(
+                "feed",
+                move || *extra_ready.read(),
+                move |_p, _until, _paint: Paint<&'static str>| {
+                    let calls = CALLS.with(|c| c.borrow().clone().unwrap());
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(FeedPage::ending_at(vec!["a1"], |_| 1, Some(false)))
+                    }
+                },
+                |item: &&'static str| *item,
+            );
+            LOADING.with(|s| *s.borrow_mut() = Some(feed.loading));
+            rsx! { div {} }
+        }
+
+        let mut vdom = VirtualDom::new(ReadyApp);
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, reset_globals);
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+
+        let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
+        assert!(drive_until(&mut vdom, || !loading() && calls.load(Ordering::SeqCst) == 1).await);
+
+        // Flip ready false -> true and pump the runtime.
+        runtime.in_scope(ScopeId::ROOT, || {
+            EXTRA_READY.with(|s| s.borrow().unwrap().set(false));
+        });
+        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+        runtime.in_scope(ScopeId::ROOT, || {
+            EXTRA_READY.with(|s| s.borrow().unwrap().set(true));
+        });
+        for _ in 0..10 {
+            vdom.process_events();
+            vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// H1.6: Same-account `client_generation` increment triggers a replacement
+    /// reload without clearing `items` first.
+    #[tokio::test]
+    async fn h1_6_client_generation_increment_reloads_without_clearing() {
+        let _guard = HOOK_TEST_LOCK.lock().await;
+
+        thread_local! {
+            static ITEMS: RefCell<Option<Signal<Vec<&'static str>>>> = const { RefCell::new(None) };
+            static LOADING: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static CALLS: RefCell<Option<Arc<AtomicUsize>>> = const { RefCell::new(None) };
+            static GATE: RefCell<Option<Arc<tokio::sync::Notify>>> = const { RefCell::new(None) };
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        CALLS.with(|c| *c.borrow_mut() = Some(calls.clone()));
+        GATE.with(|g| *g.borrow_mut() = Some(gate.clone()));
+
+        #[component]
+        fn ClientGenApp() -> Element {
+            let feed = use_paginated_feed(
+                "feed",
+                || true,
+                move |_p, _until, _paint: Paint<&'static str>| {
+                    let calls = CALLS.with(|c| c.borrow().clone().unwrap());
+                    let gate = GATE.with(|g| g.borrow().clone().unwrap());
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            Ok(FeedPage::ending_at(vec!["gen1"], |_| 10, Some(true)))
+                        } else {
+                            gate.notified().await;
+                            Ok(FeedPage::ending_at(vec!["gen2"], |_| 20, Some(true)))
+                        }
+                    }
+                },
+                |item: &&'static str| *item,
+            );
+            ITEMS.with(|s| *s.borrow_mut() = Some(feed.items));
+            LOADING.with(|s| *s.borrow_mut() = Some(feed.loading));
+            rsx! { div {} }
+        }
+
+        let mut vdom = VirtualDom::new(ClientGenApp);
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, reset_globals);
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+
+        let items = || ITEMS.with(|s| s.borrow().unwrap().peek().clone());
+        let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
+
+        assert!(drive_until(&mut vdom, || !loading() && items() == vec!["gen1"]).await);
+
+        // Simulate `rebuild_client`: increment `CLIENT_GENERATION` before touching `NOSTR_CLIENT`.
+        runtime.in_scope(ScopeId::ROOT, || {
+            nostr_client::CLIENT_GENERATION.fetch_add(1, Ordering::SeqCst);
+            let current = nostr_client::NOSTR_CLIENT.peek().clone();
+            *nostr_client::NOSTR_CLIENT.write() = current;
+        });
+
+        // Reload starts while previous items remain on screen.
+        assert!(drive_until(&mut vdom, || loading() && calls.load(Ordering::SeqCst) == 2).await);
+        assert_eq!(items(), vec!["gen1"]);
+
+        // Release reload and verify replacement.
+        gate.notify_one();
+        assert!(drive_until(&mut vdom, || !loading() && items() == vec!["gen2"]).await);
     }
 }

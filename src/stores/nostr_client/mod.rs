@@ -931,10 +931,10 @@ async fn rebuild_client(
     bootstrap_relay_pool(&new_client).await;
     new_client.connect().await;
     let old = NOSTR_CLIENT.read().clone();
-    set_nostr_client(Some(new_client.clone()));
-    // Inside the swap's critical section: consumers compare this generation
-    // and wake on the notify instead of polling.
+    // Increment before swapping the signal so every reactive observer woken
+    // by `NOSTR_CLIENT` immediately reads the incremented generation.
     CLIENT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    set_nostr_client(Some(new_client.clone()));
     CLIENT_REBUILT.notify_waiters();
     if let Some(old_client) = old {
         // Give re-readers a moment to observe the new signal, then stop the

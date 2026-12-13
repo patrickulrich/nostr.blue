@@ -1,11 +1,11 @@
 use dioxus::prelude::*;
-#[cfg(not(feature = "web"))]
+#[cfg(all(not(feature = "web"), not(test)))]
 use dioxus_core::{use_drop, Task};
-#[cfg(feature = "web")]
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
-#[cfg(not(feature = "web"))]
+#[cfg(all(not(feature = "web"), not(test)))]
 use crate::hooks::use_stale_guard::use_stale_guard;
 use crate::hooks::use_stale_guard::StaleGuard;
 
@@ -40,12 +40,16 @@ where
     F: FnMut() + 'static,
 {
     let sentinel_id = use_hook(|| format!("scroll-sentinel-{}", uuid::Uuid::new_v4()));
+    #[allow(unused_variables)]
     let last_check = use_signal(|| 0u64);
     let trigger = use_signal(|| 0u64);
     let cb = use_hook(|| Rc::new(RefCell::new(callback)));
+    #[allow(unused_variables)]
     let id_for_effect = sentinel_id.clone();
-    #[cfg_attr(not(feature = "web"), allow(unused_variables))]
+    #[allow(unused_variables)]
     let id_for_settle = sentinel_id.clone();
+    #[allow(unused_variables)]
+    let list_generation = list_generation;
     use_effect(move || {
         let trigger_value = *trigger.read();
         log::debug!(
@@ -86,7 +90,7 @@ where
             log::warn!("[InfiniteScroll] Callback already executing, skipping this trigger");
         }
     });
-    #[cfg(feature = "web")]
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
         let observer_handles = use_hook(|| {
             Rc::new(RefCell::new(
@@ -350,7 +354,8 @@ where
     // Non-web renderers (mobile WebView + desktop wry): poll the sentinel's
     // position via `document::eval` instead of an IntersectionObserver. The
     // eval API works in both webviews, so one branch covers both platforms.
-    #[cfg(not(feature = "web"))]
+    // Skipped under `#[cfg(test)]` where no webview exists.
+    #[cfg(all(not(feature = "web"), not(test)))]
     {
         let polling_generation = use_stale_guard();
         let mut polling_task: Signal<Option<Task>> = use_signal(|| None);

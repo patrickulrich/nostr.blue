@@ -34,29 +34,38 @@ fn highlights_page(highlights: Vec<Highlight>) -> FeedPage<Highlight> {
 #[component]
 pub fn Highlights() -> Element {
     let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-    let mut feed_type = use_signal(|| FeedType::Following);
+    let mut requested_feed = use_signal(|| FeedType::Following);
+    let mut effective_feed = use_signal(|| FeedType::Following);
     let mut show_dropdown = use_signal(|| false);
-    let current_type = *feed_type.read();
+    let current_type = *requested_feed.read();
     let feed = use_paginated_feed(
         current_type,
         || true,
         move |current: FeedType, until: Option<u64>, _paint: Paint<Highlight>| {
-            let mut feed_type = feed_type;
+            let mut effective_feed = effective_feed;
             async move {
                 match current {
                     FeedType::Global => {
+                        if until.is_none() {
+                            effective_feed.set(FeedType::Global);
+                        }
                         Ok(highlights_page(nip84::fetch_global_highlights(PAGE_SIZE, until).await?))
                     }
                     FeedType::Following => match load_following_highlights(until).await {
                         // Nobody followed to show: the global feed stands
                         // in for the first page, and the toggle says so.
                         Ok((highlights, true)) if until.is_none() => {
-                            feed_type.set(FeedType::Global);
+                            effective_feed.set(FeedType::Global);
                             Ok(highlights_page(highlights))
                         }
                         // While paging, the feed keeps its type and ends here.
                         Ok((_, true)) => Ok(highlights_page(Vec::new())),
-                        Ok((highlights, false)) => Ok(highlights_page(highlights)),
+                        Ok((highlights, false)) => {
+                            if until.is_none() {
+                                effective_feed.set(FeedType::Following);
+                            }
+                            Ok(highlights_page(highlights))
+                        }
                         Err(e) => Err(e),
                     },
                 }
@@ -79,7 +88,7 @@ pub fn Highlights() -> Element {
                         button {
                             class: "px-3 py-1.5 rounded-lg bg-accent hover:bg-accent/80 flex items-center gap-2 text-sm font-medium transition-colors",
                             onclick: move |_| show_dropdown.toggle(),
-                            "{feed_type.read().label()}"
+                            "{effective_feed.read().label()}"
                             svg {
                                 "aria-hidden": "true",
                                 xmlns: "http://www.w3.org/2000/svg",
@@ -100,16 +109,18 @@ pub fn Highlights() -> Element {
                                 class: "absolute right-0 mt-2 w-40 bg-card border border-border rounded-lg shadow-lg z-50",
                                 onclick: move |_| show_dropdown.set(false),
                                 button {
-                                    class: if *feed_type.read() == FeedType::Following { "w-full px-4 py-2 text-left hover:bg-accent rounded-t-lg transition-colors bg-accent/50" } else { "w-full px-4 py-2 text-left hover:bg-accent rounded-t-lg transition-colors" },
+                                    class: if *effective_feed.read() == FeedType::Following { "w-full px-4 py-2 text-left hover:bg-accent rounded-t-lg transition-colors bg-accent/50" } else { "w-full px-4 py-2 text-left hover:bg-accent rounded-t-lg transition-colors" },
                                     onclick: move |_| {
-                                        feed_type.set(FeedType::Following);
+                                        requested_feed.set(FeedType::Following);
+                                        effective_feed.set(FeedType::Following);
                                     },
                                     "Following"
                                 }
                                 button {
-                                    class: if *feed_type.read() == FeedType::Global { "w-full px-4 py-2 text-left hover:bg-accent rounded-b-lg transition-colors bg-accent/50" } else { "w-full px-4 py-2 text-left hover:bg-accent rounded-b-lg transition-colors" },
+                                    class: if *effective_feed.read() == FeedType::Global { "w-full px-4 py-2 text-left hover:bg-accent rounded-b-lg transition-colors bg-accent/50" } else { "w-full px-4 py-2 text-left hover:bg-accent rounded-b-lg transition-colors" },
                                     onclick: move |_| {
-                                        feed_type.set(FeedType::Global);
+                                        requested_feed.set(FeedType::Global);
+                                        effective_feed.set(FeedType::Global);
                                     },
                                     "Global"
                                 }
@@ -132,7 +143,7 @@ pub fn Highlights() -> Element {
                         div { class: "text-4xl mb-4", "📝" }
                         h2 { class: "text-lg font-semibold mb-2", "No highlights found" }
                         p { class: "text-sm",
-                            if *feed_type.read() == FeedType::Following {
+                            if *effective_feed.read() == FeedType::Following {
                                 "People you follow haven't shared any highlights yet."
                             } else {
                                 "No highlights available. Be the first to highlight something!"
