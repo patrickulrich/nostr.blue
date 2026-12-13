@@ -1,44 +1,46 @@
-# NKBIP-03
+<!-- NKBIP-03: current text of event a3058002647a856bfa4f05b3247501fd5a19b2dc596333e8d96e3ae551914587 (kind 30817, d=nkbip-03); fetched from relays 2026-12-01. Reference in registry.rs `event`. -->
+# Citations
 
-# Citations Specification
+## NKBIP-03
 
-**NKBIP-03**
 This NIP defines the basic structure of citations required for embedded quotes, footnotes, endnotes, in-line references, appendices, and prompt records.
 
 It covers internal (to Nostr addresses) and external (to the wider web or printed material) citations.
 
-**In-Event References**
+## Structure
+
+### In-Event References
 
 The fixed citations MAY be documented in-event, in whichever format the event normally handles, such as plain-text, Markdown, or Asciidoc. In-event references to nostr addresses MUST be formulated with similar information as in `kind:30` (see below), according to the following format:
 
-```
+```json
 [author]. Nostr: "[title]". [published on].
 nostr:[npub]
 nostr:[event identifier, human-readable]
 ```
 
-Example:
+Example
 
-----
+```json
 John Smith. Nostr: "The Truth About Time". 18 January 2024.
 nostr:npub11038193028767404737...
 nostr:naddr1992p01098091432700...
-----
+```
 
-**Ex-Event References**
+### Ex-Event References
 
 Ideally, citations SHOULD be documented ex-event, within the following structure, to ensure completeness, reusability, discoverability, and applicability of the citation.
 
-* `kind:30` internal reference,
-* `kind:31` external web reference,
-* `kind:32` hardcopy reference,
-* `kind:33` prompt reference
+* `30` internal reference,
+* `31` external web reference,
+* `32` hardcopy reference,
+* `33` prompt reference
 
-**Event Structure**
+### Event Structure
 
 Internal Nostr reference:
 
-``` json
+```json
 {
   "kind": 30,
   "pubkey": "<citation-writer-pubkey>",
@@ -59,7 +61,7 @@ Internal Nostr reference:
 
 External web reference:
 
-``` json
+```json
 {
   "kind": 31,
   "pubkey": "<citation-writer-pubkey>",
@@ -84,7 +86,7 @@ External web reference:
 
 Hardcopy reference:
 
-``` json
+```json
 {
   "kind": 32,
   "pubkey": "<citation-writer-pubkey>",
@@ -111,7 +113,7 @@ Hardcopy reference:
 
 Prompt reference:
 
-``` json
+```json
 {
   "kind": 33,
   "pubkey": "<citation-writer-pubkey>",
@@ -127,23 +129,23 @@ Prompt reference:
 }
 ```
 
-**Markup Scheme**
+## Markup Scheme
 
-Traditional citations:
+### Traditional citations
 
-`[citation::end::nevent018472...](/wiki/citation-end-nevent018472)`
+`[[citation::end::nevent018472...]]`
 Endnotes, placed in full, in the "References" section, at the end of the publication.
 
-`[citation::foot::nevent018472...](/wiki/citation-foot-nevent018472)` Footnotes, placed next to the text they will reference, and replaced by the client with a superscript number or similar, and then listed in full at the bottom of the corresponding section.
+`[[citation::foot::nevent018472...]]` Footnotes, placed next to the text they will reference, and replaced by the client with a superscript number or similar, and then listed in full at the bottom of the corresponding section.
 
-`[citation::foot-end::nevent018472...](/wiki/citation-foot-end-nevent018472)` Footnotes that link to a corresponding endnote. Only a brief reference, at the bottom of the section.
+`[[citation::foot-end::nevent018472...]]` Footnotes that link to a corresponding endnote. Only a brief reference, at the bottom of the section.
 
-`[citation::inline::nevent18478...](/wiki/citation-inline-nevent18478)` In-line reference, such as "(Jackson, 2005, p. 16)", placed within a paragraph, with the complete data listed under "References".
+`[[citation::inline::nevent18478...]]` In-line reference, such as "(Jackson, 2005, p. 16)", placed within a paragraph, with the complete data listed under "References".
 
-`[citation::quote::nevent018472...](/wiki/citation-quote-nevent018472)` Content quoted, with associated quote-header and corresponding endnote.
+`[[citation::quote::nevent018472...]]` Content quoted, with associated quote-header and corresponding endnote.
 
-AI citations:
+### AI citations
 
-`[citation::prompt-end::nevent018472...](/wiki/citation-prompt-end-nevent018472)` AI citation, appearing in the "References" section, with full data listed.
+`[[citation::prompt-end::nevent018472...]]` AI citation, appearing in the "References" section, with full data listed.
 
-`[citation::prompt-inline::nevent018472...](/wiki/citation-prompt-inline-nevent018472)` AI citation, appearing next to the text they reference, with full data listed under "References". E.g. "(OpenAI, 2023)".
+`[[citation::prompt-inline::nevent018472...]]` AI citation, appearing next to the text they reference, with full data listed under "References". E.g. "(OpenAI, 2023)".

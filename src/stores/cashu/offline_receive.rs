@@ -16,13 +16,6 @@ pub static PENDING_OFFLINE_TOKENS: GlobalSignal<Vec<PendingOfflineToken>> =
 
 const STORAGE_KEY: &str = "pending_offline_tokens";
 
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 fn persist_tokens(tokens: &[PendingOfflineToken]) -> Result<(), String> {
     storage::set(STORAGE_KEY, tokens)
 }
@@ -44,7 +37,7 @@ pub async fn store_offline_token(
         token_string,
         mint_url,
         value,
-        stored_at: now_millis(),
+        stored_at: crate::platform::timestamp::now_millis(),
     };
     let mut tokens = PENDING_OFFLINE_TOKENS.write();
     tokens.push(pending);
@@ -95,8 +88,22 @@ pub async fn redeem_offline_tokens() {
     }
 }
 
+/// Singleton latch for [`start_offline_redemption_watcher`]: wallet init
+/// calls it every time a wallet is loaded, and each call used to add
+/// another 5s poll loop.
+static OFFLINE_REDEMPTION_FLIGHT: crate::stores::payto_targets_cache::SingleFlight =
+    crate::stores::payto_targets_cache::SingleFlight::new();
+
+/// Watch for offline → online transitions and redeem stored offline tokens.
+/// A second call while the watcher is running is a no-op; the guard travels
+/// into the task, so the latch is released if that task is ever dropped.
 pub fn start_offline_redemption_watcher() {
+    let Some(flight) = OFFLINE_REDEMPTION_FLIGHT.acquire() else {
+        log::debug!("offline redemption watcher already running; not starting another");
+        return;
+    };
     spawn(async move {
+        let _flight = flight;
         let mut was_online = *crate::stores::ui::online_status::ONLINE_STATUS.read();
         loop {
             crate::platform::timer::sleep_ms(5000).await;

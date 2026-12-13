@@ -9,6 +9,7 @@
 //! in the live stream components at /videos/live.
 //!
 //! NIP-53 defines a standard for live activities on Nostr.
+use crate::utils::event::{tag_value, tag_values, tag_list, build_naddr};
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 /// A room is considered live if a presence event was seen within this window.
@@ -248,26 +249,26 @@ pub fn parse_meeting_space(event: &Event) -> Result<MeetingSpace, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let coordinate = format!("{}:{}:{}", KIND_MEETING_SPACE, pubkey, d_tag);
     let naddr = build_naddr(KIND_MEETING_SPACE, &pubkey, &d_tag).unwrap_or_default();
-    let room_name = get_tag_value(event, "title")
-        .or_else(|| get_tag_value(event, "room"))
+    let room_name = tag_value(event, "title")
+        .or_else(|| tag_value(event, "room"))
         .ok_or("Missing required 'title'/'room' tag")?;
-    let summary = get_tag_value(event, "summary");
-    let image = get_tag_value(event, "image");
-    let status = get_tag_value(event, "status")
+    let summary = tag_value(event, "summary");
+    let image = tag_value(event, "image");
+    let status = tag_value(event, "status")
         .and_then(|s| RoomStatus::from_str(&s))
         .unwrap_or_default();
-    let service_url = get_tag_value(event, "auth")
-        .or_else(|| get_tag_value(event, "service"))
+    let service_url = tag_value(event, "auth")
+        .or_else(|| tag_value(event, "service"))
         .ok_or("Missing required 'auth'/'service' tag")?;
-    let endpoint_url = get_tag_value(event, "streaming")
-        .or_else(|| get_tag_value(event, "endpoint"));
-    let recording = get_tag_value(event, "recording");
-    let starts = get_tag_value(event, "starts").and_then(|s| s.parse::<u64>().ok());
-    let hashtags = get_all_tag_values(event, "t");
-    let relays = get_relay_tag_values(event);
+    let endpoint_url = tag_value(event, "streaming")
+        .or_else(|| tag_value(event, "endpoint"));
+    let recording = tag_value(event, "recording");
+    let starts = tag_value(event, "starts").and_then(|s| s.parse::<u64>().ok());
+    let hashtags = tag_values(event, "t");
+    let relays = tag_list(event, "relays");
     let providers = parse_participants(event);
     Ok(MeetingSpace {
         d_tag,
@@ -299,28 +300,28 @@ pub fn parse_meeting_room_event(event: &Event) -> Result<MeetingRoomEvent, Strin
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let coordinate = format!("{}:{}:{}", KIND_MEETING_ROOM, pubkey, d_tag);
     let naddr = build_naddr(KIND_MEETING_ROOM, &pubkey, &d_tag).unwrap_or_default();
-    let title = get_tag_value(event, "title").ok_or("Missing required 'title' tag")?;
-    let summary = get_tag_value(event, "summary");
-    let image = get_tag_value(event, "image");
-    let starts = get_tag_value(event, "starts")
+    let title = tag_value(event, "title").ok_or("Missing required 'title' tag")?;
+    let summary = tag_value(event, "summary");
+    let image = tag_value(event, "image");
+    let starts = tag_value(event, "starts")
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or("Missing required 'starts' tag")?;
-    let ends = get_tag_value(event, "ends").and_then(|s| s.parse::<u64>().ok());
-    let status = get_tag_value(event, "status")
+    let ends = tag_value(event, "ends").and_then(|s| s.parse::<u64>().ok());
+    let status = tag_value(event, "status")
         .and_then(|s| LiveStatus::from_str(&s))
         .ok_or("Missing required 'status' tag")?;
-    let space_coordinate = get_coordinate_tags(event)
+    let space_coordinate = tag_values(event, "a")
         .into_iter()
         .find(|c| c.starts_with("30312:"));
     let current_participants =
-        get_tag_value(event, "current_participants").and_then(|s| s.parse::<u32>().ok());
+        tag_value(event, "current_participants").and_then(|s| s.parse::<u32>().ok());
     let total_participants =
-        get_tag_value(event, "total_participants").and_then(|s| s.parse::<u32>().ok());
+        tag_value(event, "total_participants").and_then(|s| s.parse::<u32>().ok());
     let participants = parse_participants(event);
-    let hashtags = get_all_tag_values(event, "t");
+    let hashtags = tag_values(event, "t");
     Ok(MeetingRoomEvent {
         d_tag,
         event_id: event.id.to_hex(),
@@ -351,20 +352,20 @@ pub fn parse_room_presence(event: &Event) -> Result<RoomPresence, String> {
             event.kind.as_u16()
         ));
     }
-    let room_coordinate = get_coordinate_tags(event)
+    let room_coordinate = tag_values(event, "a")
         .into_iter()
         .next()
         .ok_or("Missing required 'a' tag (room coordinate)")?;
-    let hand_raised = get_tag_value(event, "hand")
+    let hand_raised = tag_value(event, "hand")
         .map(|s| s == "1" || s.to_lowercase() == "true")
         .unwrap_or(false);
-    let muted = get_tag_value(event, "muted")
+    let muted = tag_value(event, "muted")
         .map(|s| s == "1" || s.to_lowercase() == "true")
         .unwrap_or(false);
-    let publishing = get_tag_value(event, "publishing")
+    let publishing = tag_value(event, "publishing")
         .map(|s| s == "1" || s.to_lowercase() == "true")
         .unwrap_or(false);
-    let onstage = get_tag_value(event, "onstage")
+    let onstage = tag_value(event, "onstage")
         .map(|s| s == "1" || s.to_lowercase() == "true")
         .unwrap_or(false);
     Ok(RoomPresence {
@@ -377,41 +378,6 @@ pub fn parse_room_presence(event: &Event) -> Result<RoomPresence, String> {
         publishing,
         onstage,
     })
-}
-/// Get a tag value by name (first parameter after tag name)
-fn get_tag_value(event: &Event, tag_name: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-}
-/// Get all values for tags with given name
-fn get_all_tag_values(event: &Event, tag_name: &str) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .filter_map(|t| t.as_slice().get(1).map(|s| s.to_string()))
-        .collect()
-}
-/// Get all coordinate (a-tag) values
-fn get_coordinate_tags(event: &Event) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some("a"))
-        .filter_map(|t| t.as_slice().get(1).map(|s| s.to_string()))
-        .collect()
-}
-/// Get relay URLs from relays tag: ["relays", url1, url2, ...]
-fn get_relay_tag_values(event: &Event) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("relays"))
-        .map(|t| t.as_slice().iter().skip(1).map(|s| s.to_string()).collect())
-        .unwrap_or_default()
 }
 /// Parse participants from p-tags: ["p", pubkey, relay_hint?, role?, proof?]
 fn parse_participants(event: &Event) -> Vec<LiveParticipant> {
@@ -442,13 +408,6 @@ fn parse_participants(event: &Event) -> Vec<LiveParticipant> {
             })
         })
         .collect()
-}
-/// Build naddr from kind, pubkey, and d-tag
-fn build_naddr(kind: u16, pubkey: &str, d_tag: &str) -> Option<String> {
-    let pk = PublicKey::from_hex(pubkey).ok()?;
-    let coordinate = Coordinate::new(Kind::Custom(kind), pk).identifier(d_tag);
-    let nip19 = Nip19Coordinate::new(coordinate, vec![]);
-    nip19.to_bech32().ok()
 }
 /// Unified type for display in events page (combines meeting types)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -783,32 +742,57 @@ fn rebuild_meeting_space_tags_inner(
     tags
 }
 
-/// Append optional fields (streaming, summary, image, recording, hashtags,
-/// relays) from `ms` to `tags`. Shared by `rebuild_meeting_space_tags_inner`
-/// and any future callers.
-fn append_optional_meeting_space_tags(tags: &mut Vec<Tag>, ms: &MeetingSpace) {
-    if let Some(ref url) = ms.endpoint_url {
-        tags.push(Tag::custom("streaming", [url.as_str()]));
+/// The optional tags of a kind-30312 room event.
+struct OptionalMeetingTags<'a> {
+    streaming: Option<&'a str>,
+    summary: Option<&'a str>,
+    image: Option<&'a str>,
+    recording: Option<&'a str>,
+    starts: Option<u64>,
+    hashtags: &'a [String],
+    relays: &'a [String],
+}
+
+/// Append them to `tags`, in a fixed order: `streaming`, `summary`,
+/// `image`, `recording`, `starts`, the `t` hashtags, `relays`.
+fn push_optional_meeting_tags(tags: &mut Vec<Tag>, optional: &OptionalMeetingTags) {
+    if let Some(url) = optional.streaming {
+        tags.push(Tag::custom("streaming", [url]));
     }
-    if let Some(ref s) = ms.summary {
-        tags.push(Tag::custom("summary", [s.as_str()]));
+    if let Some(s) = optional.summary {
+        tags.push(Tag::custom("summary", [s]));
     }
-    if let Some(ref url) = ms.image {
-        tags.push(Tag::custom("image", [url.as_str()]));
+    if let Some(url) = optional.image {
+        tags.push(Tag::custom("image", [url]));
     }
-    if let Some(ref url) = ms.recording {
-        tags.push(Tag::custom("recording", [url.as_str()]));
+    if let Some(url) = optional.recording {
+        tags.push(Tag::custom("recording", [url]));
     }
-    if let Some(ts) = ms.starts {
+    if let Some(ts) = optional.starts {
         tags.push(Tag::custom("starts", [ts.to_string()]));
     }
-    for hashtag in &ms.hashtags {
+    for hashtag in optional.hashtags {
         tags.push(Tag::custom("t", [hashtag.as_str()]));
     }
-    if !ms.relays.is_empty() {
-        let relay_strs: Vec<String> = ms.relays.iter().map(|r| r.as_str().to_string()).collect();
-        tags.push(Tag::custom("relays", relay_strs));
+    if !optional.relays.is_empty() {
+        tags.push(Tag::custom("relays", optional.relays.iter().map(String::as_str)));
     }
+}
+
+/// The optional tags of an existing room.
+fn append_optional_meeting_space_tags(tags: &mut Vec<Tag>, ms: &MeetingSpace) {
+    push_optional_meeting_tags(
+        tags,
+        &OptionalMeetingTags {
+            streaming: ms.endpoint_url.as_deref(),
+            summary: ms.summary.as_deref(),
+            image: ms.image.as_deref(),
+            recording: ms.recording.as_deref(),
+            starts: ms.starts,
+            hashtags: &ms.hashtags,
+            relays: &ms.relays,
+        },
+    );
 }
 /// Add optional tags to a meeting space event
 pub fn add_meeting_space_optional_tags(
@@ -820,29 +804,18 @@ pub fn add_meeting_space_optional_tags(
     recording: Option<&str>,
     relays: &[String],
 ) {
-    if let Some(url) = streaming_url {
-        tags.push(Tag::custom("streaming", [url]));
-    }
-    if let Some(s) = summary {
-        tags.push(Tag::custom("summary", [s]));
-    }
-    if let Some(url) = image {
-        tags.push(Tag::custom("image", [url]));
-    }
-    if let Some(ts) = starts {
-        tags.push(Tag::custom("starts",
-            [ts.to_string()],
-        ));
-    }
-    if let Some(url) = recording {
-        tags.push(Tag::custom("recording", [url]));
-    }
-    if !relays.is_empty() {
-        let relay_strs: Vec<String> = relays.iter().map(|r| r.as_str().to_string()).collect();
-        tags.push(Tag::custom("relays",
-            relay_strs,
-        ));
-    }
+    push_optional_meeting_tags(
+        tags,
+        &OptionalMeetingTags {
+            streaming: streaming_url,
+            summary,
+            image,
+            recording,
+            starts,
+            hashtags: &[],
+            relays,
+        },
+    );
 }
 /// Build tags for a Kind 10312 Room Presence event
 #[allow(dead_code)]
@@ -1040,20 +1013,25 @@ pub enum AdminAction {
 #[allow(dead_code)]
 pub const PRESENCE_FRESHNESS_WINDOW_SECS: u64 = 180;
 
-/// A room is considered joinable from the feed only if it carries the
-/// minimum field set the ecosystem requires (rule 2): `room_name`,
-/// `status`, `service_url`, `endpoint_url`, with HTTPS on both URLs.
-/// Drops d-tag-only events relays sometimes leak and legacy
-/// `wss+livekit://` URLs a moq-lite client can't reach.
+/// A room is considered joinable only if it carries the minimum field set
+/// the ecosystem requires (rule 2): `room_name`, `status`, `service_url`,
+/// `endpoint_url`, with **both** URLs passing the public-media reader rule
+/// ([`crate::utils::validation::is_public_media_url`]): `https`, no
+/// embedded credentials, and a public host.
+///
+/// This is the single enforcement predicate for connecting to a room's
+/// audio service. The feed filter, the join button and speaker promotion
+/// all consult it, so a room event — which any relaying user can author —
+/// can never point the client at a plaintext endpoint or at a host on the
+/// user's own network. Drops d-tag-only events relays sometimes leak and
+/// legacy `wss+livekit://` URLs a moq-lite client can't reach.
 pub fn is_joinable(ms: &MeetingSpace) -> bool {
     !ms.room_name.is_empty()
-        && !ms.service_url.is_empty()
-        && ms.service_url.starts_with("https://")
+        && crate::utils::validation::is_public_media_url(&ms.service_url)
         && ms
             .endpoint_url
-            .as_ref()
-            .map(|u| u.starts_with("https://"))
-            .unwrap_or(false)
+            .as_deref()
+            .is_some_and(crate::utils::validation::is_public_media_url)
 }
 
 /// A "stale-live" room: status says open/private but no presence has been
@@ -1554,6 +1532,54 @@ mod tests {
         let mut ms = joinable_room();
         ms.room_name = "".into();
         assert!(!is_joinable(&ms));
+    }
+
+    #[test]
+    fn test_is_joinable_rejects_non_public_service_host() {
+        // A room event is remote-controlled: a private or loopback service
+        // URL would turn the NIP-98 auth request into a probe of the user's
+        // own network, whatever scheme it carries.
+        for url in [
+            "https://localhost:4443",
+            "https://127.0.0.1:4443",
+            "https://10.0.0.5",
+            "https://192.168.1.20:8443",
+            "https://172.16.0.1",
+            "https://169.254.169.254", // cloud metadata endpoint
+            "https://100.64.0.1",      // CGNAT
+            "https://[::1]",
+            "https://[::ffff:127.0.0.1]",
+            "https://0.0.0.0",
+        ] {
+            let mut ms = joinable_room();
+            ms.service_url = url.into();
+            assert!(!is_joinable(&ms), "{url} must not be joinable");
+        }
+    }
+
+    #[test]
+    fn test_is_joinable_rejects_non_public_endpoint_host() {
+        let mut ms = joinable_room();
+        ms.endpoint_url = Some("https://192.168.1.20:4443".into());
+        assert!(!is_joinable(&ms));
+    }
+
+    #[test]
+    fn test_is_joinable_rejects_embedded_credentials() {
+        let mut ms = joinable_room();
+        ms.service_url = "https://user:secret@auth.example.com".into();
+        assert!(!is_joinable(&ms));
+        let mut ms = joinable_room();
+        ms.endpoint_url = Some("https://user:secret@stream.example.com".into());
+        assert!(!is_joinable(&ms));
+    }
+
+    #[test]
+    fn test_is_joinable_accepts_public_hosts_with_ports() {
+        let mut ms = joinable_room();
+        ms.service_url = "https://moq-auth.example.com:8443".into();
+        ms.endpoint_url = Some("https://moq.example.com:4443".into());
+        assert!(is_joinable(&ms));
     }
 
     #[test]

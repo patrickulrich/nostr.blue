@@ -529,16 +529,13 @@ pub async fn publish_internal_citation(
         tags.push(mime_tag);
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_INTERNAL_REF), cited_text).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("citation".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 /// Publish an external web citation (Kind 31)
@@ -582,16 +579,13 @@ pub async fn publish_external_citation(
         tags.push(mime_tag);
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_EXTERNAL_WEB), cited_text).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("citation".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 /// Publish a hardcopy citation (Kind 32)
@@ -639,16 +633,13 @@ pub async fn publish_hardcopy_citation(
         tags.push(mime_tag);
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_HARDCOPY), cited_text).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("citation".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 /// Publish a prompt/AI citation (Kind 33)
@@ -704,16 +695,13 @@ pub async fn publish_prompt_citation(
         tags.push(mime_tag);
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_PROMPT), cited_text).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("citation".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 #[cfg(test)]

@@ -372,18 +372,7 @@ pub fn PinNew() -> Element {
                     Link {
                         to: Route::PinBoardsHome {},
                         class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition",
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M15 19l-7-7 7-7",
-                            }
-                        }
+                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         span { class: "text-2xl", "+" }
@@ -438,6 +427,7 @@ pub fn PinNew() -> Element {
                                         span { class: "w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
                                     } else {
                                         svg {
+                                            "aria-hidden": "true",
                                             class: "w-4 h-4",
                                             fill: "none",
                                             stroke: "currentColor",
@@ -456,18 +446,7 @@ pub fn PinNew() -> Element {
                             div { class: "mt-2 flex items-center gap-2 text-sm",
                                 if has_valid_reference {
                                     span { class: "text-green-600 dark:text-green-400 flex items-center gap-1",
-                                        svg {
-                                            class: "w-4 h-4",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            view_box: "0 0 24 24",
-                                            path {
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                stroke_width: "2",
-                                                d: "M5 13l4 4L19 7",
-                                            }
-                                        }
+                                        crate::components::icons::CheckMarkAltIcon { class: "w-4 h-4".to_string() }
                                         "{current_detected.description()}"
                                     }
                                     if let Some(ref ct) = inferred_type {
@@ -558,18 +537,7 @@ pub fn PinNew() -> Element {
                                                         meta.image = None;
                                                         fetched_metadata.set(meta);
                                                     },
-                                                    svg {
-                                                        class: "w-4 h-4",
-                                                        fill: "none",
-                                                        stroke: "currentColor",
-                                                        view_box: "0 0 24 24",
-                                                        path {
-                                                            stroke_linecap: "round",
-                                                            stroke_linejoin: "round",
-                                                            stroke_width: "2",
-                                                            d: "M6 18L18 6M6 6l12 12",
-                                                        }
-                                                    }
+                                                    crate::components::icons::XMarkAltIcon { class: "w-4 h-4".to_string() }
                                                 }
                                             }
                                         }
@@ -582,7 +550,7 @@ pub fn PinNew() -> Element {
                                 }
                             }
                             MediaUploader {
-                                accept: "image/*".to_string(),
+                                accept: "image/*",
                                 on_upload: move |url: String| custom_image_url.set(Some(url)),
                                 button_label: if custom_image_url.read().is_some() || fetched_metadata.read().image.is_some() { "Replace image".to_string() } else { "Upload image".to_string() },
                             }
@@ -667,18 +635,7 @@ pub fn PinNew() -> Element {
                                                     key: "other-{idx}",
                                                     class: "flex items-center gap-2 p-3 bg-primary/5 border-2 border-primary rounded-lg",
                                                     div { class: "w-5 h-5 rounded bg-primary flex items-center justify-center shrink-0",
-                                                        svg {
-                                                            class: "w-3 h-3 text-primary-foreground",
-                                                            fill: "none",
-                                                            stroke: "currentColor",
-                                                            view_box: "0 0 24 24",
-                                                            path {
-                                                                stroke_linecap: "round",
-                                                                stroke_linejoin: "round",
-                                                                stroke_width: "3",
-                                                                d: "M5 13l4 4L19 7",
-                                                            }
-                                                        }
+                                                        crate::components::icons::CheckMarkAlt2Icon { class: "w-3 h-3 text-primary-foreground".to_string() }
                                                     }
                                                     span { class: "flex-1 text-xs font-mono truncate", "{board_addr_clone}" }
                                                     button {
@@ -689,18 +646,7 @@ pub fn PinNew() -> Element {
                                                             boards_list.retain(|b| b != &board_addr_clone);
                                                             other_boards.set(boards_list);
                                                         },
-                                                        svg {
-                                                            class: "w-4 h-4",
-                                                            fill: "none",
-                                                            stroke: "currentColor",
-                                                            view_box: "0 0 24 24",
-                                                            path {
-                                                                stroke_linecap: "round",
-                                                                stroke_linejoin: "round",
-                                                                stroke_width: "2",
-                                                                d: "M6 18L18 6M6 6l12 12",
-                                                            }
-                                                        }
+                                                        crate::components::icons::XMarkAltIcon { class: "w-4 h-4".to_string() }
                                                     }
                                                 }
                                             }
@@ -774,18 +720,7 @@ fn BoardCheckbox(board: Pinboard, is_selected: bool, on_toggle: EventHandler<Str
             div { class: "flex items-center gap-3",
                 div { class: if is_selected { "w-5 h-5 rounded border-2 border-primary bg-primary flex items-center justify-center shrink-0" } else { "w-5 h-5 rounded border-2 border-muted-foreground shrink-0" },
                     if is_selected {
-                        svg {
-                            class: "w-3 h-3 text-primary-foreground",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "3",
-                                d: "M5 13l4 4L19 7",
-                            }
-                        }
+                        crate::components::icons::CheckMarkAlt2Icon { class: "w-3 h-3 text-primary-foreground".to_string() }
                     }
                 }
                 div { class: "w-10 h-10 rounded-lg overflow-hidden bg-muted shrink-0",

@@ -44,7 +44,6 @@ pub fn load_from_nsec(nsec: &str) -> Result<(), String> {
 }
 
 /// Clear admin keys from storage and state.
-#[allow(dead_code)]
 pub fn clear() {
     let _ = crate::platform::storage::delete(ADMIN_NSEC_KEY);
     *ADMIN_KEYS.write() = None;

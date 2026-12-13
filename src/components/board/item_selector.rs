@@ -6,8 +6,10 @@ use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::pin_boards_store::{
     fetch_my_pinboards, publish_pin, PinContentType, PinInput, PinReference, Pinboard,
 };
-use dioxus::html::input_data::keyboard_types::Key;
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Props for PinToBoardModal
 #[derive(Props, Clone, PartialEq)]
 pub struct PinToBoardModalProps {
@@ -27,6 +29,7 @@ pub struct PinToBoardModalProps {
 /// Modal for selecting which board to pin content to
 #[component]
 pub fn PinToBoardModal(props: PinToBoardModalProps) -> Element {
+    let open = use_signal(|| true);
     let mut boards = use_signal(Vec::<Pinboard>::new);
     let mut loading = use_signal(|| true);
     let mut error_msg = use_signal(|| None::<String>);
@@ -95,148 +98,122 @@ pub fn PinToBoardModal(props: PinToBoardModalProps) -> Element {
     };
     let type_label = content_type.display_name().to_lowercase();
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50",
-            onclick: move |_| props.on_close.call(()),
-            div {
-                class: "bg-background border border-border rounded-lg p-6 max-w-md mx-4 w-full max-h-[80vh] overflow-hidden flex flex-col",
-                tabindex: "-1",
-                onmounted: move |_evt| {
-                    #[cfg(feature = "web")]
-                    {
-                        if let Some(html_element) = _evt.data().downcast::<web_sys::HtmlElement>() {
-                            let _ = html_element.focus();
-                        }
+        Modal {
+            open: open,
+            size: ModalSize::Md,
+            class: "bg-background p-6 mx-4 max-h-[80vh] overflow-hidden flex flex-col".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                props.on_close.call(());
+            })),
+            div { class: "flex justify-between items-center mb-4 shrink-0",
+                div {
+                    DialogTitle { class: "text-xl font-bold flex items-center gap-2",
+                        span { "Pin to Board" }
                     }
-                },
-                onkeydown: move |evt: KeyboardEvent| {
-                    if evt.key() == Key::Escape {
-                        evt.stop_propagation();
-                        props.on_close.call(());
-                    }
-                },
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex justify-between items-center mb-4 shrink-0",
-                    div {
-                        h2 { class: "text-xl font-bold flex items-center gap-2",
-                            span { "Pin to Board" }
-                        }
-                        p { class: "text-sm text-muted-foreground",
-                            "Add this {type_label} to your collection"
-                        }
-                    }
-                    button {
-                        class: "text-muted-foreground hover:text-foreground",
-                        onclick: move |_| props.on_close.call(()),
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M6 18L18 6M6 6l12 12",
-                            }
-                        }
+                    p { class: "text-sm text-muted-foreground",
+                        "Add this {type_label} to your collection"
                     }
                 }
-                if *success.read() {
-                    div { class: "p-4 bg-green-500/10 border border-green-500/20 rounded-lg text-green-600 text-center",
-                        div { class: "text-2xl mb-2", "Done!" }
-                        p { "Pinned successfully" }
-                    }
+                button {
+                    class: "text-muted-foreground hover:text-foreground",
+                    onclick: move |_| props.on_close.call(()),
+                    crate::components::icons::XMarkAltIcon { class: "w-5 h-5".to_string() }
                 }
-                if !*success.read() {
-                    if !*HAS_SIGNER.read() {
-                        div { class: "text-center py-8 text-muted-foreground",
-                            p { "Please sign in to pin content." }
-                        }
-                    } else if *loading.read() {
-                        div { class: "py-8 flex justify-center",
-                            div { class: "w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin" }
-                        }
-                    } else {
-                        div { class: "overflow-y-auto flex-1 -mx-2 px-2",
-                            div { class: "mb-4",
-                                label { class: "block text-sm font-medium mb-1", "Add a note (optional)" }
-                                textarea {
-                                    class: "w-full px-3 py-2 border border-border rounded-lg bg-background text-sm resize-none focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                    rows: "2",
-                                    placeholder: "Why are you pinning this?",
-                                    value: "{pin_note}",
-                                    oninput: move |evt| pin_note.set(evt.value()),
-                                }
-                            }
-                            if boards.read().is_empty() {
-                                div { class: "text-center py-4",
-                                    p { class: "text-muted-foreground mb-4",
-                                        "You don't have any boards yet."
-                                    }
-                                    p { class: "text-sm text-muted-foreground",
-                                        "Click \"Pin\" to save this to your profile, or create a board first."
-                                    }
-                                }
-                            } else {
-                                div { class: "mb-2",
-                                    label { class: "block text-sm font-medium mb-2",
-                                        "Select boards (optional)"
-                                    }
-                                    p { class: "text-xs text-muted-foreground mb-3",
-                                        "Leave unselected to save as a profile pin"
-                                    }
-                                }
-                                div { class: "space-y-2",
-                                    for board in boards.read().iter() {
-                                        BoardOption {
-                                            key: "{board.d_tag}",
-                                            board: board.clone(),
-                                            is_selected: selected_board_addrs.read().contains(&board.a_tag),
-                                            on_toggle: move |a_tag: String| {
-                                                let mut addrs = selected_board_addrs.read().clone();
-                                                if addrs.contains(&a_tag) {
-                                                    addrs.retain(|a| a != &a_tag);
-                                                } else {
-                                                    addrs.push(a_tag);
-                                                }
-                                                selected_board_addrs.set(addrs);
-                                            },
-                                        }
-                                    }
-                                }
+            }
+            if *success.read() {
+                div { class: "p-4 bg-green-500/10 border border-green-500/20 rounded-lg text-green-600 text-center",
+                    div { class: "text-2xl mb-2", "Done!" }
+                    p { "Pinned successfully" }
+                }
+            }
+            if !*success.read() {
+                if !*HAS_SIGNER.read() {
+                    div { class: "text-center py-8 text-muted-foreground",
+                        p { "Please sign in to pin content." }
+                    }
+                } else if *loading.read() {
+                    div { class: "py-8 flex justify-center",
+                        div { class: "w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin" }
+                    }
+                } else {
+                    div { class: "overflow-y-auto flex-1 -mx-2 px-2",
+                        div { class: "mb-4",
+                            label { class: "block text-sm font-medium mb-1", "Add a note (optional)" }
+                            textarea {
+                                class: "w-full px-3 py-2 border border-border rounded-lg bg-background text-sm resize-none focus:outline-hidden focus:ring-2 focus:ring-primary",
+                                rows: "2",
+                                placeholder: "Why are you pinning this?",
+                                value: "{pin_note}",
+                                oninput: move |evt| pin_note.set(evt.value()),
                             }
                         }
-                        if let Some(err) = error_msg.read().as_ref() {
-                            div { class: "mt-3 text-red-500 text-sm", "{err}" }
+                        if boards.read().is_empty() {
+                            div { class: "text-center py-4",
+                                p { class: "text-muted-foreground mb-4",
+                                    "You don't have any boards yet."
+                                }
+                                p { class: "text-sm text-muted-foreground",
+                                    "Click \"Pin\" to save this to your profile, or create a board first."
+                                }
+                            }
+                        } else {
+                            div { class: "mb-2",
+                                label { class: "block text-sm font-medium mb-2",
+                                    "Select boards (optional)"
+                                }
+                                p { class: "text-xs text-muted-foreground mb-3",
+                                    "Leave unselected to save as a profile pin"
+                                }
+                            }
+                            div { class: "space-y-2",
+                                for board in boards.read().iter() {
+                                    BoardOption {
+                                        key: "{board.d_tag}",
+                                        board: board.clone(),
+                                        is_selected: selected_board_addrs.read().contains(&board.a_tag),
+                                        on_toggle: move |a_tag: String| {
+                                            let mut addrs = selected_board_addrs.read().clone();
+                                            if addrs.contains(&a_tag) {
+                                                addrs.retain(|a| a != &a_tag);
+                                            } else {
+                                                addrs.push(a_tag);
+                                            }
+                                            selected_board_addrs.set(addrs);
+                                        },
+                                    }
+                                }
+                            }
                         }
-                        div { class: "mt-4 flex gap-2 justify-between items-center shrink-0",
-                            Link {
-                                to: Route::PinBoardNew {},
-                                class: "text-sm text-primary hover:underline",
+                    }
+                    if let Some(err) = error_msg.read().as_ref() {
+                        div { class: "mt-3 text-red-500 text-sm", "{err}" }
+                    }
+                    div { class: "mt-4 flex gap-2 justify-between items-center shrink-0",
+                        Link {
+                            to: Route::PinBoardNew {},
+                            class: "text-sm text-primary hover:underline",
+                            onclick: move |_| props.on_close.call(()),
+                            "+ New Board"
+                        }
+                        div { class: "flex gap-2",
+                            button {
+                                class: "px-4 py-2 text-sm text-muted-foreground hover:text-foreground",
+                                disabled: *saving.read(),
                                 onclick: move |_| props.on_close.call(()),
-                                "+ New Board"
+                                "Cancel"
                             }
-                            div { class: "flex gap-2",
-                                button {
-                                    class: "px-4 py-2 text-sm text-muted-foreground hover:text-foreground",
-                                    disabled: *saving.read(),
-                                    onclick: move |_| props.on_close.call(()),
-                                    "Cancel"
-                                }
-                                button {
-                                    class: "px-4 py-2 text-sm bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2",
-                                    disabled: *saving.read(),
-                                    onclick: handle_add,
-                                    if *saving.read() {
-                                        span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
-                                        "Pinning..."
+                            button {
+                                class: "px-4 py-2 text-sm bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2",
+                                disabled: *saving.read(),
+                                onclick: handle_add,
+                                if *saving.read() {
+                                    span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
+                                    "Pinning..."
+                                } else {
+                                    if selected_board_addrs.read().is_empty() {
+                                        "Pin to Profile"
                                     } else {
-                                        if selected_board_addrs.read().is_empty() {
-                                            "Pin to Profile"
-                                        } else {
-                                            "Pin"
-                                        }
+                                        "Pin"
                                     }
                                 }
                             }
@@ -258,18 +235,7 @@ fn BoardOption(board: Pinboard, is_selected: bool, on_toggle: EventHandler<Strin
             div { class: "flex items-center gap-3",
                 div { class: if is_selected { "w-5 h-5 rounded border-2 border-primary bg-primary flex items-center justify-center shrink-0" } else { "w-5 h-5 rounded border-2 border-muted-foreground shrink-0" },
                     if is_selected {
-                        svg {
-                            class: "w-3 h-3 text-primary-foreground",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "3",
-                                d: "M5 13l4 4L19 7",
-                            }
-                        }
+                        crate::components::icons::CheckMarkAlt2Icon { class: "w-3 h-3 text-primary-foreground".to_string() }
                     }
                 }
                 div { class: "w-10 h-10 rounded-lg overflow-hidden bg-muted shrink-0",
@@ -282,6 +248,7 @@ fn BoardOption(board: Pinboard, is_selected: bool, on_toggle: EventHandler<Strin
                     } else {
                         div { class: "w-full h-full flex items-center justify-center text-muted-foreground",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-5 h-5",
                                 fill: "none",
                                 stroke: "currentColor",
@@ -354,6 +321,7 @@ pub fn PinToBoardButton(props: PinToBoardButtonProps) -> Element {
             onclick: move |_| show_modal.set(true),
             title: "Pin to Board",
             svg {
+                "aria-hidden": "true",
                 class: if props.icon_only { "w-5 h-5" } else { "w-4 h-4" },
                 fill: "none",
                 stroke: "currentColor",

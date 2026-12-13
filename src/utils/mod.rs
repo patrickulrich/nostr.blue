@@ -40,34 +40,29 @@ pub use recipes::recipe_tags;
 pub mod article_meta;
 pub mod bolt11;
 pub mod content_filter;
-pub mod clipboard;
 pub mod custom_emoji;
 pub mod data_state;
 pub mod db_corruption;
 pub mod date_helpers;
 pub mod debounced_collector;
-pub mod download;
 pub mod duration;
 pub mod error;
 pub mod event;
 pub mod format;
 pub mod list_encryption;
 pub mod list_kinds;
-pub mod nip06;
-pub mod nip19;
-pub mod nip19_urls;
+pub mod media;
 pub mod mention_ranges;
 pub mod notification_nip78;
-pub mod media_session;
 pub mod path_validation;
 pub mod permissions;
 pub mod pin_metadata;
 pub mod profile_prefetch;
-pub mod nip66;
 pub mod pagination;
 pub mod relay;
 pub mod relay_output;
 pub mod repost;
+pub mod stories;
 pub mod text;
 pub mod time;
 pub mod timed_serializer;
@@ -81,6 +76,7 @@ pub mod sdk_compat;
 pub use data_state::DataState;
 pub use error::log_fetch_error;
 pub use format::{
+    html_escape,
     format_bytes, format_relative_time_or, format_sats_compact, safe_slice, truncate_pubkey,
 };
 #[cfg(feature = "cashu")]
@@ -89,7 +85,7 @@ pub use list_kinds::{get_item_count, get_list_icon, get_list_type_name};
 pub use path_validation::is_safe_path;
 pub use repost::{process_events_to_feed_items, FeedItem};
 pub use thread_tree::{
-    build_thread_tree, extract_root_event_id, filter_replies_to_descendants,
+    build_thread_tree, filter_replies_to_descendants,
     resolve_thread_root_id, ThreadNode,
 };
 pub use time::{format_commit_date, format_time_ago, safe_duration_millis};

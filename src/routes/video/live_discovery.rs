@@ -33,22 +33,19 @@ pub async fn load_following_live_streams(
                 "Failed to fetch contacts: {}, falling back to global feed",
                 e
             );
-            let (events, next_until, hit_limit) = load_global_live_streams(until, status).await?;
-            return Ok((events, next_until, hit_limit, true, None));
+            return Ok((Vec::new(), None, false, true, None));
         }
     };
 
     if contacts.is_empty() {
         log::info!("User doesn't follow anyone, showing global streams");
-        let (events, next_until, hit_limit) = load_global_live_streams(until, status).await?;
-        return Ok((events, next_until, hit_limit, true, None));
+        return Ok((Vec::new(), None, false, true, None));
     }
 
     let followed_pubkeys = parse_followed_pubkeys(&contacts);
     if followed_pubkeys.is_empty() {
         log::warn!("No valid contact pubkeys, falling back to global feed");
-        let (events, next_until, hit_limit) = load_global_live_streams(until, status).await?;
-        return Ok((events, next_until, hit_limit, true, None));
+        return Ok((Vec::new(), None, false, true, None));
     }
 
     let (events, next_until, hit_limit) =

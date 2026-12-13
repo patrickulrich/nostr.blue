@@ -607,19 +607,7 @@ pub fn DeflockMapContainer() -> Element {
             Link {
                 to: crate::routes::Route::Explore {},
                 class: "fixed top-4 left-4 z-[60] flex items-center justify-center w-10 h-10 rounded-full bg-black/60 backdrop-blur-md text-white hover:bg-black/80 transition",
-                svg {
-                    class: "w-5 h-5",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    fill: "none",
-                    view_box: "0 0 24 24",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    path {
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        d: "M15 19l-7-7 7-7",
-                    }
-                }
+                crate::components::icons::ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
             }
 
             // Centered camera-count pill — top-center, mirrors Places' "Places" pill.

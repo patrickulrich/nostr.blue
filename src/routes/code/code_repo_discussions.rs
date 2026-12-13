@@ -2,6 +2,7 @@
 //!
 //! View discussions for a repository.
 //! Follows patterns from code_repo_issues.rs.
+use crate::components::code::RepoTabNav;
 use crate::components::icons;
 use crate::routes::Route;
 use crate::services::git_hosting::discussions::fetch_repo_discussions;
@@ -11,6 +12,7 @@ use crate::utils::format_relative_time_or;
 use crate::utils::nip34::Discussion;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Category filter for discussions
 #[derive(Clone, Copy, PartialEq)]
 enum CategoryFilter {
@@ -47,21 +49,20 @@ pub fn CodeRepoDiscussions(naddr: String) -> Element {
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut active_filter = use_signal(|| CategoryFilter::All);
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
     use_effect(use_reactive(&naddr, move |n| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
+        let gen = request_gen.bump();
         discussions.set(vec![]);
         loading.set(true);
         error.set(None);
         spawn(async move {
             match fetch_repo_discussions(&n).await {
                 Ok(fetched) => {
-                    if *request_gen.peek() != gen {
+                    if request_gen.current() != gen {
                         return;
                     }
                     discussions.set(fetched);
@@ -69,7 +70,7 @@ pub fn CodeRepoDiscussions(naddr: String) -> Element {
                     loading.set(false);
                 }
                 Err(e) => {
-                    if *request_gen.peek() != gen {
+                    if request_gen.current() != gen {
                         return;
                     }
                     error.set(Some(e));
@@ -145,6 +146,10 @@ pub fn CodeRepoDiscussions(naddr: String) -> Element {
                         }
                     }
                 }
+            }
+            RepoTabNav {
+                naddr: naddr.clone(),
+                active_tab: "discussions".to_string(),
             }
             div { class: "p-4",
                 if let Some(err) = error.read().as_ref() {

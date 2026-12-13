@@ -1,174 +1,83 @@
+//! The media upload button: pick a file, choose the server and (for a
+//! picture) how far to compress it, and upload it to Blossom.
+
+use crate::components::BlossomServerSelect;
+use crate::hooks::{use_file_picker, FilePicked, FileSpec, PickedFile};
 use crate::stores::blossom_store;
-use crate::utils::format::display_server_url;
-use dioxus::events::FormData;
+use crate::utils::format::format_bytes;
 use dioxus::prelude::*;
-
-#[cfg(all(feature = "web", feature = "desktop"))]
-compile_error!("Cannot enable both 'web' and 'desktop' features");
-
-#[cfg(all(feature = "web", feature = "mobile_platform"))]
-compile_error!("Cannot enable both 'web' and 'mobile' features");
-
-#[cfg(all(feature = "desktop", feature = "mobile_platform"))]
-compile_error!("Cannot enable both 'desktop' and 'mobile' features");
-
-#[cfg(not(any(feature = "web", feature = "desktop", feature = "mobile_platform")))]
-compile_error!("Must enable exactly one of 'web', 'desktop', or 'mobile' feature");
-
-#[cfg(feature = "web")]
-use wasm_bindgen::JsCast;
-#[cfg(feature = "web")]
-use web_sys::HtmlInputElement;
 
 const DEFAULT_MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 
-fn ensure_within_upload_limit(size: usize, max_bytes: usize) -> Result<(), String> {
-    if size > max_bytes {
-        Err(format!(
-            "Selected file exceeds the {} MB upload limit",
-            max_bytes / (1024 * 1024)
-        ))
-    } else {
-        Ok(())
-    }
-}
 #[derive(Props, Clone, PartialEq)]
 pub struct MediaUploaderProps {
-    /// Callback when upload completes successfully
+    /// Called with the uploaded file's URL.
     pub on_upload: EventHandler<String>,
-    /// Optional label for the upload button
+    /// The upload button's label.
     #[props(default = "Upload Media".to_string())]
     pub button_label: String,
-    /// Unique ID for the file input (to avoid conflicts)
-    #[props(default = uuid::Uuid::new_v4().to_string())]
-    pub input_id: String,
-    /// Whether to show server selector (defaults to true)
+    /// Whether to show the server selector.
     #[props(default = true)]
     pub show_server_selector: bool,
-    /// Accept filter for the file picker (defaults to all files). Use
-    /// "image/*" for image-only contexts, "video/*" for video, etc.
-    #[props(default = "*/*".to_string())]
-    pub accept: String,
-    /// Maximum upload size in bytes (defaults to 10 MB). Increase for contexts
-    /// that handle larger files (e.g., audio/music at 100 MB).
+    /// What the picker offers: a file input's `accept` (`"image/*"`,
+    /// `".gif"`), anything by default.
+    #[props(default = "*/*")]
+    pub accept: &'static str,
+    /// The largest file taken, in bytes. Raise it where larger files belong
+    /// (music: 100 MB).
     #[props(default = DEFAULT_MAX_UPLOAD_BYTES)]
     pub max_bytes: usize,
 }
+
 #[component]
 pub fn MediaUploader(props: MediaUploaderProps) -> Element {
-    let mut selected_file = use_signal(|| None::<(String, Vec<u8>, String)>);
+    let mut selected_file = use_signal(|| None::<PickedFile>);
     let mut quality = use_signal(|| 80u8);
     let mut uploading = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let upload_progress = blossom_store::UPLOAD_PROGRESS.read();
-    let mut selected_server = use_signal(blossom_store::get_primary_server);
+    let selected_server = use_signal(blossom_store::get_primary_server);
     let show_server_selector = props.show_server_selector;
-    let accept = props.accept.clone();
-    let max_bytes = props.max_bytes;
-    let input_id = props.input_id.clone();
-    let input_id_for_handler = input_id.clone();
-    #[cfg(feature = "mobile_platform")]
-    let input_id_for_mobile_handler = input_id.clone();
-    #[cfg(feature = "desktop")]
-    let input_id_for_desktop_handler = input_id.clone();
-    let input_id_for_upload = input_id.clone();
-    let input_id_for_clear_handler = input_id.clone();
-    // `accept`/`max_bytes` are threaded into each platform picker. `accept` is a
-    // String so each `move` closure needs its own clone (mirroring `input_id`).
-    let accept_for_handler = accept.clone();
-    #[cfg(feature = "mobile_platform")]
-    let accept_for_mobile_handler = accept.clone();
-    #[cfg(feature = "desktop")]
-    let accept_for_desktop_handler = accept.clone();
-    let handle_file_select = move |evt: Event<FormData>| {
-        let input_id = input_id_for_handler.clone();
-        let accept = accept_for_handler.clone();
-        spawn(async move {
-            error.set(None);
-            #[cfg(feature = "web")]
-            {
-                let files = evt.files();
-                if files.is_empty() {
-                    return;
-                }
-                match read_file_as_bytes(&input_id, &accept, max_bytes).await {
-                    Ok((file_name, data, mime_type)) => {
-                        log::info!("File selected: {} ({} bytes)", file_name, data.len());
-                        selected_file.set(Some((file_name, data, mime_type)));
-                    }
-                    Err(e) => {
-                        log::error!("Failed to read file: {}", e);
-                        error.set(Some(format!("Failed to read file: {}", e)));
-                    }
-                }
-            }
-            #[cfg(feature = "mobile_platform")]
-            {
-                let _ = (evt, input_id, accept);
-                // Mobile uses its dedicated picker button path.
-            }
-            #[cfg(feature = "desktop")]
-            {
-                let _ = (evt, input_id, accept);
-                // Desktop uses its dedicated picker button path.
-            }
-        });
+    let spec = FileSpec {
+        accept: props.accept,
+        max_bytes: props.max_bytes,
     };
-    #[cfg(feature = "mobile_platform")]
-    let handle_mobile_pick = move |_| {
-        let input_id = input_id_for_mobile_handler.clone();
-        let accept = accept_for_mobile_handler.clone();
-        spawn(async move {
-            error.set(None);
-            match read_file_as_bytes(&input_id, &accept, max_bytes).await {
-                Ok((file_name, data, mime_type)) => {
-                    log::info!("File selected: {} ({} bytes)", file_name, data.len());
-                    selected_file.set(Some((file_name, data, mime_type)));
-                }
-                Err(e) => {
-                    log::error!("Failed to read file: {}", e);
-                    error.set(Some(format!("Failed to read file: {}", e)));
-                }
+    let picker = use_file_picker();
+
+    // What comes back from the picker, by either way it was opened.
+    // Both handlers write their signals through their own copies of them, so
+    // each is a plain `Fn` closure.
+    let picked = move |answer: FilePicked| {
+        let mut selected_file = selected_file;
+        let mut error = error;
+        match answer {
+            Ok(file) => {
+                log::info!("File selected: {} ({} bytes)", file.name, file.bytes.len());
+                selected_file.set(Some(file));
             }
-        });
-    };
-    #[cfg(not(feature = "mobile_platform"))]
-    let handle_mobile_pick = move |_| {};
-    #[cfg(feature = "desktop")]
-    let handle_desktop_pick = move |_| {
-        let input_id = input_id_for_desktop_handler.clone();
-        let accept = accept_for_desktop_handler.clone();
-        spawn(async move {
-            error.set(None);
-            match read_file_as_bytes(&input_id, &accept, max_bytes).await {
-                Ok((file_name, data, mime_type)) => {
-                    log::info!("File selected: {} ({} bytes)", file_name, data.len());
-                    selected_file.set(Some((file_name, data, mime_type)));
-                }
-                Err(e) => {
-                    log::error!("Failed to read file: {}", e);
-                    error.set(Some(format!("Failed to read file: {}", e)));
-                }
+            Err(reason) => {
+                log::error!("Failed to read file: {reason}");
+                error.set(Some(format!("Failed to read file: {reason}")));
             }
-        });
+        }
     };
-    #[cfg(not(feature = "desktop"))]
-    let handle_desktop_pick = move |_| {};
     let handle_upload = move |_| {
-        if let Some((_filename, data, mime_type)) = selected_file.read().clone() {
+        if let Some(file) = selected_file.read().clone() {
             let quality_val = *quality.read();
             let on_upload = props.on_upload;
-            let input_id_for_clear = input_id_for_upload.clone();
             let server_url = selected_server.read().clone();
-            let is_image = mime_type.starts_with("image/");
+            let is_image = file.mime_type.starts_with("image/");
             uploading.set(true);
             error.set(None);
             spawn(async move {
+                let PickedFile {
+                    bytes, mime_type, ..
+                } = file;
                 let result = if is_image {
-                    blossom_store::upload_image_with_meta(data, mime_type, quality_val, Some(server_url))
+                    blossom_store::upload_image_with_meta(bytes, mime_type, quality_val, Some(server_url))
                         .await
                 } else {
-                    blossom_store::upload_file_with_meta(data, mime_type, Some(server_url)).await
+                    blossom_store::upload_file_with_meta(bytes, mime_type, Some(server_url)).await
                 };
                 match result {
                     Ok(meta) => {
@@ -180,7 +89,7 @@ pub fn MediaUploader(props: MediaUploaderProps) -> Element {
                         on_upload.call(url);
                         selected_file.set(None);
                         uploading.set(false);
-                        clear_file_input(&input_id_for_clear);
+                        picker.clear();
                     }
                     Err(e) => {
                         log::error!("Upload failed: {}", e);
@@ -194,7 +103,7 @@ pub fn MediaUploader(props: MediaUploaderProps) -> Element {
     let handle_clear = move |_| {
         selected_file.set(None);
         error.set(None);
-        clear_file_input(&input_id_for_clear_handler);
+        picker.clear();
     };
     let quality_label = match *quality.read() {
         100 => "Original (No Compression)",
@@ -206,31 +115,22 @@ pub fn MediaUploader(props: MediaUploaderProps) -> Element {
         div { class: "space-y-3",
             if selected_file.read().is_none() {
                 div { class: "flex items-center justify-center w-full",
-                    if cfg!(feature = "mobile_platform") {
+                    // Off the web the platform's own picker opens; on the web the
+                    // label stands in for the page's file input below.
+                    if cfg!(any(feature = "mobile_platform", feature = "desktop")) {
                         button {
                             r#type: "button",
                             class: "flex flex-col items-center justify-center w-full h-32 border-2 border-border border-dashed rounded-lg bg-background hover:bg-muted transition",
-                            onclick: handle_mobile_pick,
+                            onclick: move |_| picker.pick(spec, picked),
                             div { class: "flex flex-col items-center justify-center pt-5 pb-6",
                                 span { class: "text-4xl mb-2", "📎" }
                                 p { class: "mb-2 text-sm text-muted-foreground",
-                                    span { class: "font-semibold", "Tap to upload" }
-                                }
-                                p { class: "text-xs text-muted-foreground",
-                                    "Any file type (images, video, audio, documents, etc.)"
-                                }
-                            }
-                        }
-                    } else if cfg!(feature = "desktop") {
-                        button {
-                            r#type: "button",
-                            class: "flex flex-col items-center justify-center w-full h-32 border-2 border-border border-dashed rounded-lg bg-background hover:bg-muted transition",
-                            onclick: handle_desktop_pick,
-                            div { class: "flex flex-col items-center justify-center pt-5 pb-6",
-                                span { class: "text-4xl mb-2", "📎" }
-                                p { class: "mb-2 text-sm text-muted-foreground",
-                                    span { class: "font-semibold text-foreground", "Click to upload" }
-                                    " from your device"
+                                    if cfg!(feature = "mobile_platform") {
+                                        span { class: "font-semibold", "Tap to upload" }
+                                    } else {
+                                        span { class: "font-semibold text-foreground", "Click to upload" }
+                                        " from your device"
+                                    }
                                 }
                                 p { class: "text-xs text-muted-foreground",
                                     "Any file type (images, video, audio, documents, etc.)"
@@ -250,25 +150,25 @@ pub fn MediaUploader(props: MediaUploaderProps) -> Element {
                                 }
                             }
                             input {
-                                id: "{props.input_id}",
+                                id: "{picker.input_id()}",
                                 class: "hidden",
                                 r#type: "file",
-                                accept: "{accept}",
-                                onchange: handle_file_select,
+                                accept: "{spec.accept}",
+                                onchange: move |_| picker.take_input(spec, picked),
                             }
                         }
                     }
                 }
             } else {
-                if let Some((filename, data, mime_type)) = selected_file.read().as_ref() {
+                if let Some(file) = selected_file.read().as_ref() {
                     div { class: "p-4 bg-card border border-border rounded-lg space-y-3",
                         div { class: "flex items-center justify-between",
                             div {
                                 p { class: "text-sm font-medium text-foreground",
-                                    "{filename}"
+                                    "{file.name}"
                                 }
                                 p { class: "text-xs text-muted-foreground",
-                                    "{format_file_size(data.len())}"
+                                    "{format_bytes(file.bytes.len())}"
                                 }
                             }
                             button {
@@ -278,7 +178,7 @@ pub fn MediaUploader(props: MediaUploaderProps) -> Element {
                                 "✕ Remove"
                             }
                         }
-                        if blossom_store::is_image_compressible(mime_type) {
+                        if blossom_store::is_image_compressible(&file.mime_type) {
                             div { class: "space-y-2",
                                 label { class: "block text-sm font-medium text-foreground",
                                     "Quality: {quality}% ({quality_label})"
@@ -303,26 +203,10 @@ pub fn MediaUploader(props: MediaUploaderProps) -> Element {
                             }
                         }
                         if show_server_selector {
-                            div { class: "space-y-2",
-                                label { class: "block text-sm font-medium text-foreground",
-                                    "Upload to"
-                                }
-                                select {
-                                    class: "w-full px-3 py-2 border border-border rounded-lg bg-background text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
-                                    disabled: *uploading.read(),
-                                    onchange: move |evt| {
-                                        selected_server.set(evt.value());
-                                    },
-                                    {
-                                        let servers = blossom_store::get_servers();
-                                        let current_server = selected_server.read().clone();
-                                        rsx! {
-                                            for server in servers.iter() {
-                                                option { value: "{server}", selected: *server == current_server, "{display_server_url(server)}" }
-                                            }
-                                        }
-                                    }
-                                }
+                            BlossomServerSelect {
+                                selected: selected_server,
+                                label: Some("Upload to".to_string()),
+                                disabled: *uploading.read(),
                             }
                         }
                         button {
@@ -350,180 +234,4 @@ pub fn MediaUploader(props: MediaUploaderProps) -> Element {
             }
         }
     }
-}
-/// Helper function to read file as bytes with specific input ID
-#[cfg(feature = "web")]
-async fn read_file_as_bytes(
-    input_id: &str,
-    accept: &str,
-    max_bytes: usize,
-) -> Result<(String, Vec<u8>, String), String> {
-    use js_sys::{ArrayBuffer, Uint8Array};
-    use wasm_bindgen_futures::JsFuture;
-    use web_sys::window;
-    let window = window().ok_or("No window")?;
-    let document = window.document().ok_or("No document")?;
-    let input = document
-        .get_element_by_id(input_id)
-        .ok_or("Input not found")?
-        .dyn_into::<HtmlInputElement>()
-        .map_err(|_| "Not an input element")?;
-    let file_list = input.files().ok_or("No files")?;
-    let file = file_list.get(0).ok_or("No file selected")?;
-    let file_name = file.name();
-    let mime_type = file.type_();
-    if !matches_accept_filter(accept, &mime_type, &file_name) {
-        return Err("Selected file type is not allowed".to_string());
-    }
-    let promise = file.array_buffer();
-    let file_size = file.size() as usize;
-    ensure_within_upload_limit(file_size, max_bytes)?;
-    let array_buffer = JsFuture::from(promise)
-        .await
-        .map_err(|_| "Failed to read file")?;
-    let array_buffer: ArrayBuffer = array_buffer.dyn_into().map_err(|_| "Not an ArrayBuffer")?;
-    let uint8_array = Uint8Array::new(&array_buffer);
-    let bytes = uint8_array.to_vec();
-    Ok((file_name, bytes, mime_type))
-}
-
-/// Stub for desktop platforms
-#[cfg(all(feature = "native", not(feature = "mobile_platform")))]
-async fn read_file_as_bytes(
-    _input_id: &str,
-    accept: &str,
-    max_bytes: usize,
-) -> Result<(String, Vec<u8>, String), String> {
-    let file_handle = rfd::FileDialog::new()
-        .set_title("Select media file")
-        .pick_file()
-        .ok_or("No file selected")?;
-    let file_name = file_handle
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("Invalid file name")?
-        .to_string();
-    let mime_type = mime_type_from_filename(&file_name);
-    if !matches_accept_filter(accept, &mime_type, &file_name) {
-        return Err("Selected file type is not allowed".to_string());
-    }
-    let file_path = file_handle.as_path().to_path_buf();
-    let metadata = std::fs::metadata(&file_path)
-        .map_err(|e| format!("Failed to inspect selected file: {}", e))?;
-    ensure_within_upload_limit(metadata.len() as usize, max_bytes)?;
-    let data = tokio::task::spawn_blocking(move || std::fs::read(file_path))
-        .await
-        .map_err(|e| format!("Failed to read selected file: {}", e))?
-        .map_err(|e| format!("Failed to read selected file: {}", e))?;
-    Ok((file_name, data, mime_type))
-}
-
-/// Mobile implementation - uses Android file picker via JNI
-#[cfg(feature = "mobile_platform")]
-async fn read_file_as_bytes(
-    _input_id: &str,
-    accept: &str,
-    max_bytes: usize,
-) -> Result<(String, Vec<u8>, String), String> {
-    let (bytes, mime_type) = crate::platform::mobile::pick_file().await?;
-    ensure_within_upload_limit(bytes.len(), max_bytes)?;
-    let extension = mime_type
-        .split('/')
-        .nth(1)
-        .map(|s| s.split(';').next().unwrap_or("bin"))
-        .unwrap_or("bin");
-    let filename = format!("upload.{}", extension);
-    if !matches_accept_filter(accept, &mime_type, &filename) {
-        return Err("Selected file type is not allowed".to_string());
-    }
-    Ok((filename, bytes, mime_type))
-}
-
-fn matches_accept_filter(accept: &str, mime_type: &str, filename: &str) -> bool {
-    let mime_type = mime_type.trim().to_lowercase();
-    let filename = filename.to_lowercase();
-    for token in accept.split(',').map(|s| s.trim().to_lowercase()) {
-        if token.is_empty() {
-            continue;
-        }
-        if token == "*/*" {
-            return true;
-        }
-        if let Some(prefix) = token.strip_suffix("/*") {
-            if mime_type.starts_with(&format!("{}/", prefix)) {
-                return true;
-            }
-            continue;
-        }
-        if token.starts_with('.') {
-            if filename.ends_with(&token) {
-                return true;
-            }
-            continue;
-        }
-        if mime_type == token {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(all(feature = "native", not(feature = "mobile_platform")))]
-fn mime_type_from_filename(filename: &str) -> String {
-    match filename
-        .rsplit('.')
-        .next()
-        .map(|ext| ext.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("mp4") => "video/mp4",
-        Some("mov") => "video/quicktime",
-        Some("webm") => "video/webm",
-        Some("mkv") => "video/x-matroska",
-        _ => "application/octet-stream",
-    }
-    .to_string()
-}
-/// Helper function to format file size
-fn format_file_size(bytes: usize) -> String {
-    const KB: usize = 1024;
-    const MB: usize = KB * 1024;
-    if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.1} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{} bytes", bytes)
-    }
-}
-/// Helper function to clear the file input element value
-#[cfg(feature = "web")]
-fn clear_file_input(input_id: &str) {
-    use web_sys::window;
-    if let Some(window) = window() {
-        if let Some(document) = window.document() {
-            if let Some(element) = document.get_element_by_id(input_id) {
-                if let Ok(input) = element.dyn_into::<HtmlInputElement>() {
-                    input.set_value("");
-                    log::debug!("Cleared file input: {}", input_id);
-                }
-            }
-        }
-    }
-}
-
-/// Stub for desktop platforms
-#[cfg(all(feature = "native", not(feature = "mobile_platform")))]
-fn clear_file_input(_input_id: &str) {
-    // No-op on desktop
-}
-
-/// Mobile: no-op (Android handles this differently)
-#[cfg(feature = "mobile_platform")]
-fn clear_file_input(_input_id: &str) {
-    // No-op on mobile
 }

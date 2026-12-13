@@ -15,12 +15,13 @@ use crate::utils::format_relative_time_or;
 use crate::utils::nip34::{Issue, IssueStatus, PullRequest, Repository};
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Repository insights page component
 #[component]
 pub fn CodeRepoInsights(naddr: String) -> Element {
     let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
-    let mut repo_gen = use_signal(|| 0u32);
+    let repo_gen = use_stale_guard();
     let naddr_for_render = naddr.clone();
 
     use_effect(use_reactive(&naddr, move |naddr| {
@@ -28,12 +29,11 @@ pub fn CodeRepoInsights(naddr: String) -> Element {
         if !client_initialized {
             return;
         }
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
+        let gen = repo_gen.bump();
         repo_result.set(None);
         spawn(async move {
             let result = fetch_repository(&naddr).await;
-            if *repo_gen.peek() != gen {
+            if repo_gen.current() != gen {
                 return;
             }
             repo_result.set(Some(result));
@@ -53,6 +53,7 @@ pub fn CodeRepoInsights(naddr: String) -> Element {
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         // Pie chart icon for insights
                         svg {
+                            "aria-hidden": "true",
                             class: "w-5 h-5",
                             xmlns: "http://www.w3.org/2000/svg",
                             width: "24",
@@ -94,14 +95,13 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
     let mut prs = use_signal(Vec::<PullRequest>::new);
     let mut commit_count = use_signal(|| None::<usize>);
     let mut data_loading = use_signal(|| true);
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
     let mut issues_error = use_signal(|| None::<String>);
     let mut prs_error = use_signal(|| None::<String>);
     let mut commits_error = use_signal(|| None::<String>);
 
     use_effect(use_reactive((&naddr, &repo), move |(n, r)| {
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
+        let gen = request_gen.bump();
         data_loading.set(true);
         issues.set(Vec::new());
         prs.set(Vec::new());
@@ -122,7 +122,7 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
             // Fetch issues, PRs, and commits in parallel
             let (issues_result, prs_result, commits_result) =
                 futures::join!(fetch_repo_issues(&n), fetch_repo_prs(&n), commit_future);
-            if *request_gen.peek() != gen {
+            if request_gen.current() != gen {
                 return;
             }
             match issues_result {
@@ -320,20 +320,7 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
                 // Recent Activity Timeline
                 div { class: "pt-6",
                     h2 { class: "text-lg font-semibold mb-4 flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5 text-muted-foreground",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "12", cy: "12", r: "10" }
-                            polyline { points: "12 6 12 12 16 14" }
-                        }
+                        crate::components::icons::ClockIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                         "Recent Activity"
                     }
                     ActivityTimeline {
@@ -345,22 +332,7 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
                 // Contributors Overview
                 div { class: "pt-6",
                     h2 { class: "text-lg font-semibold mb-4 flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5 text-muted-foreground",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" }
-                            circle { cx: "9", cy: "7", r: "4" }
-                            path { d: "M23 21v-2a4 4 0 0 0-3-3.87" }
-                            path { d: "M16 3.13a4 4 0 0 1 0 7.75" }
-                        }
+                        crate::components::icons::UsersRoundIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                         "Maintainers"
                     }
                     ContributorsOverview { repo: repo.clone() }
@@ -549,7 +521,7 @@ fn ContributorCard(pubkey: String, is_owner: bool) -> Element {
 
     rsx! {
         Link {
-            to: Route::AddressViewer { address: crate::utils::nip19_urls::profile_route_id(&pubkey) },
+            to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey) },
             class: "flex items-center gap-3 p-4 bg-card border border-border rounded-lg hover:bg-accent/50 transition",
             if let Some(pic) = &picture {
                 if !*img_failed.read() {
@@ -594,21 +566,7 @@ fn ErrorState(message: String) -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-destructive",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    line { x1: "12", y1: "8", x2: "12", y2: "12" }
-                    line { x1: "12", y1: "16", x2: "12.01", y2: "16" }
-                }
+                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "Failed to load insights" }
             p { class: "text-muted-foreground text-sm mb-4", "{message}" }

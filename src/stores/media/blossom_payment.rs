@@ -16,7 +16,7 @@ use nostr_blossom::client::{BlossomPaymentProof, BlossomPaymentRequest};
 use crate::stores::media::blossom_uri::sanitize_server_text;
 
 /// Hard cap on automatic payments — refused before any wallet interaction
-/// (Amethyst's `MAX_PAYMENT_SATS` rail).
+/// (a hard-sats rail).
 pub const MAX_PAYMENT_SATS: u64 = 10_000;
 
 /// How long a pending operation waits for the user to complete payment
@@ -70,7 +70,7 @@ pub static BLOSSOM_PAYMENT_PROMPT: GlobalSignal<Option<PaymentPrompt>> = Signal:
 static BLOSSOM_PAYMENT_PROOFS: GlobalSignal<HashMap<String, BlossomPaymentProof>> =
     Signal::global(HashMap::new);
 /// Guards against a malicious server looping pay→402→prompt: at most one
-/// prompt per (server, blob) per app session (Amethyst's prompt ledger).
+/// prompt per (server, blob) per app session (a per-session prompt ledger).
 static ANSWERED_PROMPTS: GlobalSignal<std::collections::HashSet<String>> =
     Signal::global(std::collections::HashSet::new);
 

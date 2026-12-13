@@ -1,7 +1,8 @@
 //! Code Pull Request Card Component
 //!
 //! Displays NIP-34 Git patches/PRs in cards.
-use super::status_badge::{status_color_class, BadgeSize, CodeStatusBadge, StatusDisplayContext};
+use super::entry_card::CodeEntryCard;
+use super::status_badge::{status_color_class, StatusDisplayContext};
 use crate::routes::Route;
 use crate::utils::format::truncate_commit;
 use crate::utils::nip34::PullRequest;
@@ -9,46 +10,38 @@ use dioxus::prelude::*;
 /// Pull request card component for lists
 #[component]
 pub fn CodePullCard(pr: PullRequest) -> Element {
-    let title = pr.display_title();
+    let footer_labels = pr.labels.clone();
     rsx! {
-        Link {
-            to: Route::AddressViewer {
-                address: crate::utils::nip19_urls::note_route_id(&pr.event_id, None),
-            },
-            class: "block p-4 border border-border rounded-lg hover:bg-accent/50 transition",
-            div { class: "flex items-start gap-3",
-                CodeStatusBadge {
-                    status: pr.status,
-                    size: BadgeSize::Small,
-                    context: StatusDisplayContext::PullRequest,
+        CodeEntryCard {
+            address: crate::utils::nips::nip19_urls::note_route_id(&pr.event_id, None),
+            status: pr.status,
+            context: StatusDisplayContext::PullRequest,
+            title: pr.display_title(),
+            meta: rsx! {
+                span { "#{pr.event_id_short()}" }
+                span { "·" }
+                span { "by {pr.pubkey_display()}" }
+                if let Some(ref commit) = pr.commit {
+                    span { "·" }
+                    span { class: "font-mono text-xs", "{truncate_commit(commit)}" }
                 }
-                div { class: "flex-1 min-w-0",
-                    h3 { class: "font-medium text-foreground line-clamp-2", "{title}" }
-                    div { class: "mt-1 flex items-center gap-2 text-sm text-muted-foreground",
-                        span { "#{pr.event_id_short()}" }
-                        span { "·" }
-                        span { "by {pr.pubkey_display()}" }
-                        if let Some(ref commit) = pr.commit {
-                            span { "·" }
-                            span { class: "font-mono text-xs", "{truncate_commit(commit)}" }
+            },
+            footer: Some(rsx! {
+                div { class: "mt-2 flex items-center gap-2",
+                    if pr.is_cover_letter {
+                        span { class: "px-2 py-0.5 text-xs rounded-full bg-blue-500/10 text-blue-500 border border-blue-500/20",
+                            "Cover Letter"
+                        }
+                    }
+                    for (idx , label) in footer_labels.iter().enumerate() {
+                        span {
+                            key: "{idx}_{label}",
+                            class: "px-2 py-0.5 text-xs rounded-full bg-accent text-accent-foreground",
+                            "{label}"
                         }
                     }
                 }
-            }
-            div { class: "mt-2 flex items-center gap-2",
-                if pr.is_cover_letter {
-                    span { class: "px-2 py-0.5 text-xs rounded-full bg-blue-500/10 text-blue-500 border border-blue-500/20",
-                        "Cover Letter"
-                    }
-                }
-                for (idx , label) in pr.labels.iter().enumerate() {
-                    span {
-                        key: "{idx}_{label}",
-                        class: "px-2 py-0.5 text-xs rounded-full bg-accent text-accent-foreground",
-                        "{label}"
-                    }
-                }
-            }
+            }),
         }
     }
 }
@@ -59,10 +52,11 @@ pub fn CodePullRow(pr: PullRequest) -> Element {
     rsx! {
         Link {
             to: Route::AddressViewer {
-                address: crate::utils::nip19_urls::note_route_id(&pr.event_id, None),
+                address: crate::utils::nips::nip19_urls::note_route_id(&pr.event_id, None),
             },
             class: "flex items-center gap-3 p-2 hover:bg-accent/50 transition rounded",
             svg {
+                "aria-hidden": "true",
                 class: format!("w-4 h-4 {}", status_color_class(pr.status)),
                 xmlns: "http://www.w3.org/2000/svg",
                 width: "24",

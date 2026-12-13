@@ -6,12 +6,6 @@ use stores::{
 };
 use stores::mostro;
 
-#[cfg(all(feature = "web", feature = "native"))]
-compile_error!("Cannot enable both 'web' and 'native' features simultaneously");
-
-#[cfg(not(any(feature = "web", feature = "native")))]
-compile_error!("Must enable either 'web' or 'native' feature");
-
 mod components;
 mod context;
 mod error;
@@ -155,10 +149,83 @@ fn persist_panic_to_local_storage(info: &std::panic::PanicHookInfo<'_>) {
     web_sys::console::error_1(&js_val);
     web_sys::console::log_1(&js_val);
     if let Some(window) = web_sys::window() {
+        // A panic hook must not depend on the app's storage layer: if that
+        // is what panicked, the report would be lost with it.
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "panic hook: must not depend on the app's storage layer"
+        )]
         if let Ok(Some(storage)) = window.local_storage() {
             let _ = storage.set_item("__rust_panic__", &full);
         }
     }
+}
+
+/// How long the post-restore watcher waits for the unified preference blob
+/// loads to settle before giving up (the post-login pipeline can legitimately
+/// take ~45s on a cold start: relay connect poll + NIP-65 fetch + two
+/// quorum-EOSE fetches).
+const PREFS_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Bounded second chance for the unified preference blobs after a session
+/// restore.
+///
+/// `run_post_login_init` loads `nostr.blue/prefs` and `nostr.blue/p2p` once.
+/// If either ends in `Failed` (relays not applied yet, fetch error), the
+/// app-shell retry effect in `App` only covers the *legacy* NIP-78 loaders,
+/// so the unified blobs stayed unloaded for the whole session — and the
+/// version watchers stay disabled (`Loaded` gate). This polls both load
+/// states for up to [`PREFS_RETRY_WINDOW`] and re-runs a failed load
+/// exactly once per blob. Only the session restored at boot is covered; a
+/// later interactive login gets a fresh `run_post_login_init`.
+fn spawn_unified_prefs_load_retry() {
+    use crate::stores::ui::sidebar_store::Nip78LoadState;
+    use crate::stores::user_prefs::{MOSTRO_PREFS_LOAD_STATE, USER_PREFS_STATE};
+    crate::platform::spawn::spawn_forever_catch_unwind("prefs_load_retry", async move {
+        const POLL_MS: u32 = 500;
+        let started = instant::Instant::now();
+        let (mut retried_main, mut retried_mostro) = (false, false);
+        loop {
+            // Read-only / logged-out restore: `load_*` are no-ops there.
+            if !auth_store::is_authenticated() {
+                return;
+            }
+            // Main first, then p2p: the main blob may restore the Mostro
+            // identity the p2p blob is encrypted with.
+            if !retried_main && USER_PREFS_STATE.peek().is_failed() {
+                retried_main = true;
+                log::info!("Retrying failed unified prefs load (nostr.blue/prefs, once)");
+                let _ = crate::stores::user_prefs::load::load_user_prefs().await;
+            }
+            if !retried_mostro && MOSTRO_PREFS_LOAD_STATE.peek().is_failed() {
+                retried_mostro = true;
+                log::info!("Retrying failed unified prefs load (nostr.blue/p2p, once)");
+                let _ = crate::stores::user_prefs::load::load_mostro_prefs().await;
+            }
+            let main_done = retried_main
+                || !matches!(
+                    &*USER_PREFS_STATE.peek(),
+                    Nip78LoadState::Pending | Nip78LoadState::Loading
+                );
+            let mostro_done = retried_mostro
+                || !matches!(
+                    &*MOSTRO_PREFS_LOAD_STATE.peek(),
+                    Nip78LoadState::Pending | Nip78LoadState::Loading
+                );
+            if main_done && mostro_done {
+                return;
+            }
+            if started.elapsed() > PREFS_RETRY_WINDOW {
+                let main_state = USER_PREFS_STATE.peek().clone();
+                let p2p_state = MOSTRO_PREFS_LOAD_STATE.peek().clone();
+                log::info!(
+                    "Unified prefs load retry: window elapsed (main={main_state:?}, p2p={p2p_state:?}), giving up"
+                );
+                return;
+            }
+            crate::platform::timer::sleep_ms(POLL_MS).await;
+        }
+    });
 }
 
 #[component]
@@ -238,6 +305,8 @@ fn App() -> Element {
         reactions_store::init_reactions_from_cache();
         relay::init_local_relays_from_cache();
         settings_store::init_settings_from_cache();
+        stores::code_store::load_watched_repos();
+        stores::code_store::load_forked_repos();
         stores::weather::location_store::init_from_cache();
         stores::weather::weather_store::init_from_cache();
         stores::weather::weather_settings::init_settings();
@@ -256,6 +325,12 @@ fn App() -> Element {
                         relay::coverage::start_provenance_recorder(client);
                     }
                     auth_store::restore_session_async().await;
+                    // The boot-time restore has returned on every path
+                    // (signer attached, password prompt raised, or restore
+                    // failed): pre-signer waits may now conclude "no
+                    // signer" without racing the restore.
+                    *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
+                    spawn_unified_prefs_load_retry();
                     // Mostro + Cashu terms checks moved into `run_post_login_init`
                     // (after `wait_for_user_relays`) so the kind 30078 fetches hit
                     // the user's NIP-65 outbox relays. Running them here raced the
@@ -278,6 +353,9 @@ fn App() -> Element {
                 Err(e) => {
                     log::error!("Failed to initialize client: {}", e);
                     *nostr_client::CLIENT_INITIALIZED.write() = true;
+                    // No session can be restored without a client: release
+                    // the boot-time pre-signer waiters.
+                    *crate::stores::user_prefs::AUTH_RESTORING.write() = false;
                 }
             }
         });
@@ -291,61 +369,30 @@ fn App() -> Element {
             if !connected || !is_authenticated {
                 return;
             }
-            // Use peek() (not read()) so these checks don't subscribe the
-            // effect to the state signals. Otherwise every state transition
-            // (Loading → Failed → Loading → ...) re-triggers the effect,
-            // creating a tight retry loop.
-            let sidebar_failed = sidebar_store::SIDEBAR_STATE.peek().is_failed();
-            let reactions_failed = reactions_store::REACTIONS_STATE.peek().is_failed();
-            let settings_failed = settings_store::SETTINGS_STATE.peek().is_failed();
-            let p2p_failed = stores::ui::p2p_settings::MOSTRO_SETTINGS_STATE
-                .peek()
-                .is_failed();
-            let ai_failed = stores::ui::ai_provider_store::AI_PROVIDER_STATE
-                .peek()
-                .is_failed();
-            if sidebar_failed
-                || reactions_failed
-                || settings_failed
-                || p2p_failed
-                || ai_failed
-            {
-                // Backoff: don't retry more than once per 60s, even if
-                // RELAY_CONNECTED flaps from the health poll.
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static LAST_RETRY_MS: AtomicU64 = AtomicU64::new(0);
-                let now = crate::platform::timestamp::now_millis();
-                let last = LAST_RETRY_MS.load(Ordering::Relaxed);
-                if now.wrapping_sub(last) < 60_000 {
-                    return;
-                }
-                LAST_RETRY_MS.store(now, Ordering::Relaxed);
-
-                log::info!("Retrying failed NIP-78 loads");
-                spawn(async move {
-                    if sidebar_store::SIDEBAR_STATE.peek().is_failed() {
-                        sidebar_store::load_sidebar_preferences().await;
-                    }
-                    if reactions_store::REACTIONS_STATE.peek().is_failed() {
-                        reactions_store::load_preferred_reactions().await;
-                    }
-                    if settings_store::SETTINGS_STATE.peek().is_failed() {
-                        let _ = settings_store::load_settings().await;
-                    }
-                    if stores::ui::p2p_settings::MOSTRO_SETTINGS_STATE
-                        .peek()
-                        .is_failed()
-                    {
-                        let _ = stores::ui::p2p_settings::load_settings().await;
-                    }
-                    if stores::ui::ai_provider_store::AI_PROVIDER_STATE
-                        .peek()
-                        .is_failed()
-                    {
-                        stores::ui::ai_provider_store::sync_provider_state_from_relays().await;
-                    }
-                });
+            // The trigger and the retry share one rule — a legacy loader is
+            // only a source while its slot's unified blob was not applied —
+            // and both live with that rule (`user_prefs::migration`). `peek()`
+            // (not `read()`) so this check does not subscribe the effect to
+            // the state signals: every transition would otherwise re-trigger
+            // it, in a tight retry loop.
+            if !crate::stores::user_prefs::migration::legacy_load_failed() {
+                return;
             }
+            // Backoff: don't retry more than once per 60s, even if
+            // RELAY_CONNECTED flaps from the health poll.
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LAST_RETRY_MS: AtomicU64 = AtomicU64::new(0);
+            let now = crate::platform::timestamp::now_millis();
+            let last = LAST_RETRY_MS.load(Ordering::Relaxed);
+            if now.wrapping_sub(last) < 60_000 {
+                return;
+            }
+            LAST_RETRY_MS.store(now, Ordering::Relaxed);
+
+            log::info!("Retrying failed NIP-78 loads");
+            spawn(async move {
+                crate::stores::user_prefs::migration::retry_failed_legacy_loads().await;
+            });
         },
     ));
     let tailwind_css: Option<Asset> = option_asset!("/public/tailwind.css");
@@ -359,8 +406,8 @@ fn App() -> Element {
         }
         components::password_modal::PasswordModal {}
         components::MediaLightbox {}
-        components::mostro_toast_drainer::MostroBackgroundToastDrainer {}
-        components::publish_notice_drainer::PublishNoticeDrainer {}
+        components::GlobalToastDrainer {}
+        components::mostro::MostroBackgroundUpkeep {}
         components::mostro_deeplink_handler::MostroDeepLinkHandler {}
     }
 }

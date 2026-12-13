@@ -250,18 +250,7 @@ fn TranscriptView(props: TranscriptViewProps) -> Element {
                                 button {
                                     class: "p-1 rounded hover:bg-muted text-muted-foreground",
                                     onclick: move |_| search_query.set(String::new()),
-                                    svg {
-                                        class: "w-3 h-3",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        view_box: "0 0 24 24",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M6 18L18 6M6 6l12 12",
-                                        }
-                                    }
+                                    crate::components::icons::XMarkAlt3Icon { class: "w-3 h-3".to_string() }
                                 }
                             }
                         }
@@ -275,6 +264,7 @@ fn TranscriptView(props: TranscriptViewProps) -> Element {
                         auto_scroll_enabled.set(!current);
                     },
                     svg {
+                        "aria-hidden": "true",
                         class: "w-3.5 h-3.5",
                         fill: "none",
                         stroke: "currentColor",

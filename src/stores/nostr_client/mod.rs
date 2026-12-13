@@ -4,7 +4,7 @@
 //! It is organized into submodules for different concerns:
 //!
 //! - `error` - Error types for client operations
-//! - `types` - Shared types (PublishResult, MuteListTags)
+//! - `types` - Shared types (PublishResult, tag conversion)
 //! - `signals` - Reactive state signals (GlobalSignal definitions)
 //! - `fetching` - Event fetching strategies
 //! - `streaming` - Progressive event streaming
@@ -51,7 +51,7 @@ use nostr_ndb::NdbDatabase;
 use nostr_sdk::prelude::*;
 use nostr_sdk::client::Client;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 mod articles;
 mod contacts;
@@ -89,8 +89,9 @@ pub use articles::{
     publish_article_tracked, ARTICLES_PAGINATION_WINDOW_SECS,
 };
 pub use contacts::{
-    fetch_contacts, follow_user, follow_users_batch, is_following, publish_contacts,
-    publish_contacts_tracked, unfollow_user, warm_contacts_cache,
+    fetch_contacts, fetch_followed_pubkeys, follow_user, follow_users_batch, is_following,
+    publish_contacts, publish_contacts_tracked, unfollow_user, warm_contacts_cache,
+    FollowedAuthors,
 };
 pub use custom_nips::{
     fetch_custom_nip_by_naddr, fetch_custom_nips, generate_custom_nip_naddr, publish_custom_nip,
@@ -110,18 +111,19 @@ pub use fetching::{
     fetch_events_from_connected_relays_background,
     fetch_events_from_connected_relays_background_with_client, fetch_events_from_relays,
     fetch_events_quorum, fetch_metadata_from_indexers, fetch_metadata_targeted,
+    fetch_newest_with_quorum,
     fetch_page_per_relay, fetch_profile_events_db, fetch_profile_events_from_relays,
     fetch_profile_events_from_relays_direct, fetch_profile_events_targeted,
     fetch_radio_events, fetch_radio_events_multi, fetch_nest_events, fetch_topic_events,
-    parse_event_id, parse_metadata_content, query_nest_db_cache, ParsedEventId, RelayPageResult,
+    parse_metadata_content, query_nest_db_cache, RelayPageResult,
 };
 pub(crate) use fetching::fetch_events_from_connected_relays_with_client;
 #[cfg(feature = "native")]
 pub use fetching::fetch_events_ndb_first;
 pub use media::{
-    publish_picture, publish_picture_tracked, publish_video, publish_video_tracked,
-    publish_voice_message, publish_voice_message_reply, publish_voice_message_reply_tracked,
-    publish_voice_message_tracked,
+    publish_picture, publish_picture_tracked, publish_story_tracked, publish_video,
+    publish_video_tracked, publish_voice_message, publish_voice_message_reply,
+    publish_voice_message_reply_tracked, publish_voice_message_tracked,
 };
 pub use muting::{
     block_user, get_blocked_users, get_mute_list_data, get_muted_posts, get_muted_words,
@@ -148,7 +150,8 @@ pub use signals::{
     MUTE_BLOCK_INVALIDATE, NOSTR_CLIENT,
 };
 pub use streaming::{
-    stream_events_batched, stream_events_collected, stream_events_from_connected_relays_batched,
+    stream_events_batched, stream_events_collected, stream_events_from,
+    stream_events_from_connected_relays_batched,
     stream_events_immediate, stream_events_immediate_with_origin, stream_events_with_callback,
     stream_profile_events_from_relays,
     stream_video_events_from_connected_relays_batched,
@@ -158,12 +161,49 @@ pub use workouts::{publish_workout, publish_workout_tracked};
 pub use compat::{db_contact_profiles, db_contacts_public_keys, db_metadata, fetch_metadata};
 pub use eose::{fetch_quorum_threshold, realtime_liveness_threshold};
 /// Cross-platform async sleep helper (Dioxus pattern: compile-time cfg)
-pub async fn platform_sleep_ms(ms: u64) {
-    #[cfg(target_arch = "wasm32")]
-    gloo_timers::future::TimeoutFuture::new(ms as u32).await;
-    #[cfg(not(target_arch = "wasm32"))]
-    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+/// Client generation: bumped inside `rebuild_client`'s client-swap critical
+/// section. App-lifetime consumer loops (dispatcher, EOSE tracker, coverage
+/// provenance, health) capture it when they attach to a client and compare
+/// it after their stream ends, so a loop that ended because of a rebuild it
+/// already observed re-attaches immediately instead of sleeping first.
+pub static CLIENT_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static CLIENT_REBUILT: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+/// Re-attach watchdog: a consumer that missed its notification (it was not
+/// yet waiting when the rebuild happened, and the generation check raced)
+/// still re-attaches after this long instead of hanging.
+const CLIENT_REBUILD_WATCHDOG_MS: u64 = 30_000;
+
+/// The current client generation.
+pub fn client_generation() -> u64 {
+    CLIENT_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
 }
+
+/// Wait until the client has been rebuilt since `seen`, or the watchdog
+/// fires. Returns immediately when a rebuild already happened.
+pub async fn wait_for_client_rebuild(seen: u64) {
+    use futures::FutureExt;
+    // Register interest BEFORE checking, so a rebuild that lands between
+    // the check and the wait still wakes this future.
+    let notified = CLIENT_REBUILT.notified();
+    tokio::pin!(notified);
+    if notified.as_mut().enable() {
+        // A notification was already pending.
+        return;
+    }
+    if client_generation() != seen {
+        return;
+    }
+    let watchdog = crate::platform::timer::sleep_ms(CLIENT_REBUILD_WATCHDOG_MS as u32);
+    let mut notified = notified.as_mut().fuse();
+    futures::select! {
+        _ = notified => {}
+        _ = watchdog.fuse() => {
+            log::debug!("client rebuild wait hit the watchdog; re-attaching anyway");
+        }
+    }
+}
+
 /// Wait for `HAS_SIGNER` to flip true, polling at 50ms intervals.
 /// Mirrors `relay::wait_for_user_relays` (connection.rs) — callers poll in
 /// bounded windows and decide whether to retry or give up.
@@ -197,7 +237,7 @@ pub async fn wait_for_gate(
     log::debug!("{context}: waiting (polling every {poll_ms}ms, bounded by {timeout:?})...");
     let start = instant::Instant::now();
     while !gate() && start.elapsed() < timeout {
-        platform_sleep_ms(poll_ms).await;
+        crate::platform::timer::sleep_ms(poll_ms as u32).await;
     }
     let ready = gate();
     if ready {
@@ -892,11 +932,15 @@ async fn rebuild_client(
     bootstrap_relay_pool(&new_client).await;
     new_client.connect().await;
     let old = NOSTR_CLIENT.read().clone();
+    // Increment before swapping the signal so every reactive observer woken
+    // by `NOSTR_CLIENT` immediately reads the incremented generation.
+    CLIENT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     set_nostr_client(Some(new_client.clone()));
+    CLIENT_REBUILT.notify_waiters();
     if let Some(old_client) = old {
         // Give re-readers a moment to observe the new signal, then stop the
         // old pool. Streams end, stale tasks wind down.
-        platform_sleep_ms(150).await;
+        crate::platform::timer::sleep_ms(150).await;
         old_client.shutdown().await;
         log::info!("Old client shut down after rebuild");
     }
@@ -1002,6 +1046,9 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
         }
     }
     relay::start_health_poll(client.clone());
+    // The admission policy runs on SDK relay threads: keep its relay mirrors
+    // in sync with the reactive relay configuration.
+    crate::services::admission_policy::spawn_relay_mirror_sync();
     crate::stores::notification_dispatcher::NotificationDispatcher::init(client.clone());
     if let Some(dispatcher) = crate::stores::notification_dispatcher::NotificationDispatcher::instance() {
         dispatcher.start_listener();
@@ -1026,6 +1073,9 @@ pub fn get_signer() -> Option<SignerType> {
 /// NIP-42 authenticator built from the signer (shared database + gossip
 /// store survive the rebuild).
 pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
+    // A new session: relay refusals from the previous one do not apply, and
+    // auth-required refusals must wait for the SDK's NIP-42 handshake.
+    crate::stores::relay::refusal::reset_for_session(true);
     log::info!("Setting signer: {}", signer.backend_name());
     get_client().ok_or("Client not initialized")?;
     let nostr_signer = signer.as_nostr_signer();
@@ -1053,7 +1103,24 @@ pub async fn set_signer(signer: SignerType) -> std::result::Result<(), String> {
 /// Switch to read-only mode (removes signer)
 pub async fn set_read_only() -> std::result::Result<(), String> {
     log::info!("Switching to read-only mode");
+    crate::stores::relay::refusal::reset_for_session(false);
     get_client().ok_or("Client not initialized")?;
+    // Deliver the publish queue while the signer's relay pool still exists:
+    // the queued events are already signed, but the client rebuilt below has
+    // neither the signer's write relays nor a signer for NIP-42 AUTH. The
+    // drain is bounded; whatever remains stays queued (per account) and is
+    // retried at the next login.
+    let undelivered =
+        crate::stores::publish_queue::drain_before_shutdown(std::time::Duration::from_secs(8)).await;
+    if undelivered > 0 {
+        log::warn!("{undelivered} queued events could not be delivered before sign-out");
+        crate::stores::publish_queue::push_notice(
+            crate::stores::publish_queue::PublishNotice::Undelivered { count: undelivered },
+        );
+    }
+    // What the drain left is persisted for the account; none of it stays in
+    // memory for the next login to merge into and publish.
+    crate::stores::publish_queue::forget_in_memory();
     rebuild_client(None).await?;
     *HAS_SIGNER.write() = false;
     *CURRENT_SIGNER.write() = None;
@@ -1061,10 +1128,6 @@ pub async fn set_read_only() -> std::result::Result<(), String> {
     if let Some(client) = get_client() {
         relay::pool::reset_pool_to_defaults(&client).await;
     }
-    if let Err(e) = crate::stores::publish_queue::processor::process_once_guarded().await {
-        log::warn!("Flush before read-only failed: {}", e);
-    }
-    crate::stores::publish_queue::stop_processor();
     log::info!("Switched to read-only mode");
     Ok(())
 }

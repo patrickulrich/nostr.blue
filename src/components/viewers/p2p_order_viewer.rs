@@ -39,6 +39,7 @@ pub fn P2POrderViewer(naddr: String) -> Element {
                             navigator.go_back();
                         },
                         svg {
+                            "aria-hidden": "true",
                             class: "w-5 h-5",
                             xmlns: "http://www.w3.org/2000/svg",
                             fill: "none",
@@ -153,7 +154,7 @@ fn OrderDetailContent(order: P2POrder) -> Element {
                 }
                 Link {
                     to: Route::Profile {
-                        pubkey: crate::utils::nip19_urls::profile_route_id(&order.pubkey),
+                        pubkey: crate::utils::nips::nip19_urls::profile_route_id(&order.pubkey),
                     },
                     class: "text-sm text-primary hover:underline mt-2 inline-block",
                     "View Profile"
@@ -167,20 +168,23 @@ fn OrderDetailContent(order: P2POrder) -> Element {
                 if order.platform.as_deref() == Some("mostro") {
                     TakeMostroButton { order: order.clone() }
                 } else if let Some(source) = &order.source {
-                    a {
-                        href: "{source}",
-                        target: "_blank",
-                        rel: "noopener noreferrer",
-                        class: "text-sm text-primary hover:underline flex items-center gap-1",
-                        "View on platform"
-                        svg {
-                            class: "w-4 h-4",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path { d: "M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" }
+                    if let Some(href) = crate::utils::validation::safe_external_href(source) {
+                        a {
+                            href: "{href}",
+                            target: "_blank",
+                            rel: "noopener noreferrer",
+                            class: "text-sm text-primary hover:underline flex items-center gap-1",
+                            "View on platform"
+                            svg {
+                                "aria-hidden": "true",
+                                class: "w-4 h-4",
+                                xmlns: "http://www.w3.org/2000/svg",
+                                fill: "none",
+                                view_box: "0 0 24 24",
+                                stroke: "currentColor",
+                                stroke_width: "2",
+                                path { d: "M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" }
+                            }
                         }
                     }
                 }

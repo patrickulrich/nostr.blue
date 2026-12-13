@@ -18,6 +18,8 @@ use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_stale_guard::StaleGuard;
 
 /// Grid cells rendered per incremental chunk in the All/Flags tabs.
 const GRID_CHUNK_SIZE: usize = 240;
@@ -351,15 +353,15 @@ fn complete_tone_long_press(
 }
 
 /// Cancel a pending long-press (touchmove / touchend / touchcancel).
-fn cancel_tone_press(mut generation: Signal<u32>) {
-    generation.with_mut(|g| *g = g.wrapping_add(1));
+fn cancel_tone_press(generation: StaleGuard) {
+    generation.bump();
 }
 
 /// End a touch press; if a long-press already opened the tone menu, suppress
 /// the follow-up click event the browser would otherwise synthesize.
 fn end_tone_press(
     evt: TouchEvent,
-    generation: Signal<u32>,
+    generation: StaleGuard,
     mut consumed: Signal<bool>,
 ) {
     if *consumed.read() {
@@ -388,7 +390,7 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
     let mut is_mobile = use_signal(|| false);
     let mut failed_images: Signal<HashSet<String>> = use_signal(HashSet::new);
     let mut tone_menu: Signal<Option<Vec<String>>> = use_signal(|| None);
-    let mut tone_press_generation = use_signal(|| 0u32);
+    let tone_press_generation = use_stale_guard();
     // `None` until the canvas probe resolves (or its 100ms timeout fires).
     // `Some(false)` enables the "US-KY" fallback labels under subdivision
     // glyphs on platforms whose emoji font cannot render tag sequences.
@@ -402,7 +404,7 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
     let mut grid_chunk = use_signal(|| GRID_CHUNK_SIZE);
     let grid_loading = use_signal(|| false);
     let mut grid_has_more = use_signal(|| false);
-    let mut grid_generation = use_signal(|| 0u64);
+    let grid_generation = use_stale_guard();
     let sentinel_id = use_infinite_scroll_with_generation(
         move || {
             grid_chunk.with_mut(|chunk| *chunk = chunk.saturating_add(GRID_CHUNK_SIZE));
@@ -495,7 +497,7 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
         let _ = selected_category.read();
         let _ = subdivision_render_support.read();
         grid_chunk.set(GRID_CHUNK_SIZE);
-        grid_generation.with_mut(|generation| *generation = generation.wrapping_add(1));
+        grid_generation.bump();
     });
 
     // Keep `has_more` in sync with the active tab's total item count (the
@@ -634,6 +636,7 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                 },
                 if props.icon_only {
                     svg {
+                        "aria-hidden": "true",
                         xmlns: "http://www.w3.org/2000/svg",
                         class: "w-5 h-5",
                         width: "24",
@@ -769,11 +772,10 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                                                                 let tone_glyph = touch_glyph.clone();
                                                                 move |_| {
                                                                     tone_pending_glyph.set(Some(tone_glyph.clone()));
-                                                                    let token = tone_press_generation.peek().wrapping_add(1);
-                                                                    tone_press_generation.set(token);
+                                                                    let token = tone_press_generation.bump();
                                                                     spawn(async move {
                                                                         sleep_ms(DEFAULT_LONG_PRESS_MS).await;
-                                                                        if *tone_press_generation.peek() == token {
+                                                                        if tone_press_generation.current() == token {
                                                                             complete_tone_long_press(
                                                                                 tone_pending_glyph.peek().clone(),
                                                                                 tone_menu,
@@ -1051,11 +1053,10 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                                                                 let tone_glyph = touch_glyph.clone();
                                                                 move |_| {
                                                                     tone_pending_glyph.set(Some(tone_glyph.clone()));
-                                                                    let token = tone_press_generation.peek().wrapping_add(1);
-                                                                    tone_press_generation.set(token);
+                                                                    let token = tone_press_generation.bump();
                                                                     spawn(async move {
                                                                         sleep_ms(DEFAULT_LONG_PRESS_MS).await;
-                                                                        if *tone_press_generation.peek() == token {
+                                                                        if tone_press_generation.current() == token {
                                                                             complete_tone_long_press(
                                                                                 tone_pending_glyph.peek().clone(),
                                                                                 tone_menu,
@@ -1145,11 +1146,10 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
                                                                     let tone_glyph = touch_glyph.clone();
                                                                     move |_| {
                                                                         tone_pending_glyph.set(Some(tone_glyph.clone()));
-                                                                        let token = tone_press_generation.peek().wrapping_add(1);
-                                                                        tone_press_generation.set(token);
+                                                                        let token = tone_press_generation.bump();
                                                                         spawn(async move {
                                                                             sleep_ms(DEFAULT_LONG_PRESS_MS).await;
-                                                                            if *tone_press_generation.peek() == token {
+                                                                            if tone_press_generation.current() == token {
                                                                                 complete_tone_long_press(
                                                                                     tone_pending_glyph.peek().clone(),
                                                                                     tone_menu,

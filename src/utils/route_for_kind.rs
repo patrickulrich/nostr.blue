@@ -1,6 +1,6 @@
 use crate::routes::Route;
 use crate::stores::ui::settings_store::get_canonical_external_origin;
-use crate::utils::nip19_urls::note_route_id_with_kind;
+use crate::utils::nips::nip19_urls::note_route_id_with_kind;
 use nostr::nips::nip19::{Nip19, ToBech32};
 use nostr_sdk::prelude::*;
 
@@ -54,16 +54,24 @@ pub fn share_url_for_event(event: &Event) -> String {
 }
 
 pub fn content_label_for_event(event: &Event) -> &'static str {
-    content_label_for_kind(event.kind.as_u16())
+    let kind = event.kind.as_u16();
+    // A recipe is a kind-30023 article with a cooking tag: the kind alone says "Article".
+    if kind == 30023 && crate::utils::recipes::recipe::is_recipe_event(event) {
+        return "Recipe";
+    }
+    content_label_for_kind(kind)
 }
 
 pub fn content_label_for_kind(kind: u16) -> &'static str {
     match kind {
+        1 => "Note",
+        6 => "Repost",
+        7 => "Reaction",
         30..=33 => "Citation",
         20 => "Photo",
         21 | 22 | 34235 | 34236 => "Video",
         1040 => "Voice Message",
-        1068 => "Poll",
+        1068 | crate::utils::nips::zap_poll::KIND_ZAP_POLL => "Poll",
         1301 => "Workout",
         10133 => "Payment Targets",
         33401 => "Exercise Template",
@@ -79,7 +87,8 @@ pub fn content_label_for_kind(kind: u16) -> &'static str {
         30002 => "Relay List",
         30003 => "Bookmark Set",
         30004 => "Curation Set",
-        30040 => "Publication",
+        30040 | 30041 => "Publication",
+        30067 => "Pinboard",
         54 => "Podcast Episode",
         30054 => "Podcast Episode",
         10154 => "Podcast",
@@ -93,6 +102,7 @@ pub fn content_label_for_kind(kind: u16) -> &'static str {
         31237 => "Radio Station",
         31922 | 31923 => "Event",
         34139 => "Playlist",
+        31337 | 32267 => "Music",
         34550 => "Community",
         // NIP-B0 (name matches the SDK's kind table).
         39701 => "Web Bookmark",
@@ -162,7 +172,7 @@ pub fn section_from_kind(kind: u16) -> Option<ContentSection> {
         34550 => Some(ContentSection::Community),
         38383 => Some(ContentSection::P2P),
         39089 => Some(ContentSection::Packs),
-        1 | 6 | 1059 | 1068 | 1111 => None,
+        1 | 6 | 1059 | 1068 | 1111 | crate::utils::nips::zap_poll::KIND_ZAP_POLL => None,
         20 => None,
         1040 => None,
         _ => None,

@@ -15,6 +15,7 @@
 //! with wiki articles that use Markdown instead of AsciiDoc.
 //!
 //! Uses ammonia for HTML sanitization to prevent XSS.
+use crate::utils::{html_escape, slugify};
 use super::markdown::{render_markdown, sanitize_html};
 use crate::utils::nip54::render_wikilinks_to_html;
 use crate::utils::nkbip03::{
@@ -223,7 +224,7 @@ fn render_headings(content: &str) -> String {
         .replace_all(content, |caps: &regex::Captures| {
             let level = caps.get(1).map(|m| m.as_str().len()).unwrap_or(1);
             let text = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            let id = slugify_heading(text);
+            let id = slugify(text);
             format!(r#"<h{} id="{}">{}</h{}>"#, level, id, text, level)
         })
         .to_string()
@@ -480,17 +481,19 @@ fn render_italic(content: &str) -> String {
         .replace_all(content, |caps: &regex::Captures| {
             let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
             let text = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let leading = if full.starts_with('_') {
-                ""
+            // The boundary characters are taken by char from the original
+            // match, so a multi-byte neighbor can never be split.
+            let leading: String = if full.starts_with('_') {
+                String::new()
             } else {
-                &full[..1]
+                full.chars().next().map(String::from).unwrap_or_default()
             };
-            let trailing = if full.ends_with('_') {
-                ""
+            let trailing: String = if full.ends_with('_') {
+                String::new()
             } else {
-                &full[full.len() - 1..]
+                full.chars().next_back().map(String::from).unwrap_or_default()
             };
-            format!("{}<em>{}</em>{}", leading, text, trailing)
+            format!("{leading}<em>{text}</em>{trailing}")
         })
         .to_string()
 }
@@ -509,25 +512,6 @@ fn render_mono(content: &str) -> String {
 fn render_line_breaks(content: &str) -> String {
     LINE_BREAK_REGEX.replace_all(content, "<br>\n").to_string()
 }
-/// Simple HTML escaping
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-/// Generate a slug from heading text for anchor IDs
-fn slugify_heading(text: &str) -> String {
-    text.to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
-}
 /// Extract plain text from content with automatic format detection (for previews)
 ///
 /// Detects whether content is Markdown or AsciiDoc and strips formatting accordingly.
@@ -540,42 +524,45 @@ pub fn content_to_plain_text(content: &str) -> String {
 }
 /// Extract plain text from Markdown (for previews)
 pub fn markdown_to_plain_text(content: &str) -> String {
-    let mut text = content.to_string();
-    let code_block_regex = Regex::new(r"(?s)```[^\n]*\n.*?```").unwrap();
-    text = code_block_regex.replace_all(&text, " ").to_string();
-    let inline_code_regex = Regex::new(r"`([^`]+)`").unwrap();
-    text = inline_code_regex.replace_all(&text, "$1").to_string();
-    let heading_regex = Regex::new(r"(?m)^#{1,6}\s+(.+)$").unwrap();
-    text = heading_regex.replace_all(&text, "$1 ").to_string();
-    let bold_double_star = Regex::new(r"\*\*([^*]+)\*\*").unwrap();
-    text = bold_double_star.replace_all(&text, "$1").to_string();
-    let bold_double_under = Regex::new(r"__([^_]+)__").unwrap();
-    text = bold_double_under.replace_all(&text, "$1").to_string();
-    let italic_star = Regex::new(r"\*([^*\n]+)\*").unwrap();
-    text = italic_star.replace_all(&text, "$1").to_string();
-    let italic_under = Regex::new(r"(?:^|[^a-zA-Z0-9])_([^_\n]+)_(?:[^a-zA-Z0-9]|$)").unwrap();
-    text = italic_under.replace_all(&text, " $1 ").to_string();
-    let link_regex = Regex::new(r"\[([^\]]+)\]\([^)]+\)").unwrap();
-    text = link_regex.replace_all(&text, "$1").to_string();
-    let image_regex = Regex::new(r"!\[([^\]]*)\]\([^)]+\)").unwrap();
-    text = image_regex.replace_all(&text, "$1").to_string();
-    let wikilink_regex = Regex::new(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]").unwrap();
-    text = wikilink_regex
-        .replace_all(&text, |caps: &regex::Captures| {
-            caps.get(2)
-                .map(|m| m.as_str())
-                .unwrap_or(caps.get(1).map(|m| m.as_str()).unwrap_or(""))
-                .to_string()
+    static STRIPPINGS: once_cell::sync::Lazy<Vec<(Regex, Option<&'static str>)>> =
+        once_cell::sync::Lazy::new(|| {
+        [
+            (r"(?s)```[^\n]*\n.*?```", Some(" ")),
+            (r"`([^`]+)`", Some("$1")),
+            (r"(?m)^#{1,6}\s+(.+)$", Some("$1 ")),
+            (r"\*\*([^*]+)\*\*", Some("$1")),
+            (r"__([^_]+)__", Some("$1")),
+            (r"\*([^*\n]+)\*", Some("$1")),
+            (r"(?:^|[^a-zA-Z0-9])_([^_\n]+)_(?:[^a-zA-Z0-9]|$)", Some(" $1 ")),
+            (r"\[([^\]]+)\]\([^)]+\)", Some("$1")),
+            (r"!\[([^\]]*)\]\([^)]+\)", Some("$1")),
+            // A wikilink reads as its alias, or as its target when it has none.
+            (r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]", None),
+            (r"(?m)^>\s*(.*)$", Some("$1 ")),
+            (r"(?m)^[\s]*[-*+]\s+(.+)$", Some("$1 ")),
+            (r"(?m)^[\s]*\d+\.\s+(.+)$", Some("$1 ")),
+            (r"(?m)^[-*_]{3,}$", Some(" ")),
+        ]
+        .into_iter()
+        .map(|(pattern, replacement)| {
+            (Regex::new(pattern).expect("markdown stripping regex"), replacement)
         })
-        .to_string();
-    let blockquote_regex = Regex::new(r"(?m)^>\s*(.*)$").unwrap();
-    text = blockquote_regex.replace_all(&text, "$1 ").to_string();
-    let list_regex = Regex::new(r"(?m)^[\s]*[-*+]\s+(.+)$").unwrap();
-    text = list_regex.replace_all(&text, "$1 ").to_string();
-    let ordered_list_regex = Regex::new(r"(?m)^[\s]*\d+\.\s+(.+)$").unwrap();
-    text = ordered_list_regex.replace_all(&text, "$1 ").to_string();
-    let hr_regex = Regex::new(r"(?m)^[-*_]{3,}$").unwrap();
-    text = hr_regex.replace_all(&text, " ").to_string();
+        .collect()
+    });
+    let mut text = content.to_string();
+    for (regex, replacement) in STRIPPINGS.iter() {
+        text = match replacement {
+            Some(replacement) => regex.replace_all(&text, *replacement).to_string(),
+            None => regex
+                .replace_all(&text, |caps: &regex::Captures| {
+                    caps.get(2)
+                        .or_else(|| caps.get(1))
+                        .map_or("", |m| m.as_str())
+                        .to_string()
+                })
+                .to_string(),
+        };
+    }
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 /// Extract plain text from AsciiDoc (for previews)
@@ -598,6 +585,12 @@ pub fn asciidoc_to_text(content: &str) -> String {
     text = HR_REGEX.replace_all(&text, " ").to_string();
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+/// Copy `content` to the clipboard as its readers see it: rendered, and
+/// styled ([`render_content_styled`]).
+pub async fn copy_formatted_content(content: &str) -> Result<(), String> {
+    crate::platform::clipboard::copy_to_clipboard(&render_content_styled(content)).await
+}
+
 /// Wrap rendered HTML in a styled container
 #[allow(dead_code)]
 pub fn wrap_with_prose_styles(html: &str) -> String {
@@ -822,9 +815,9 @@ mod tests {
     }
     #[test]
     fn test_slugify_heading() {
-        assert_eq!(slugify_heading("Hello World"), "hello-world");
+        assert_eq!(slugify("Hello World"), "hello-world");
         assert_eq!(
-            slugify_heading("Chapter 1: Introduction"),
+            slugify("Chapter 1: Introduction"),
             "chapter-1-introduction"
         );
     }

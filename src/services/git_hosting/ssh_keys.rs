@@ -89,16 +89,13 @@ pub async fn publish_ssh_key(title: &str, public_key: &str) -> Result<EventId, S
         .tag(Tag::custom("fingerprint",
             vec![fingerprint],
         ));
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id;
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::GitHosting,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id;
     Ok(event_id)
 }
 /// Compute an SSH fingerprint from an OpenSSH public key string.
@@ -130,14 +127,11 @@ pub async fn delete_ssh_key(event_id: EventId) -> Result<(), String> {
         .id(event_id)
         .reason("SSH key deleted");
     let builder = request.into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::GitHosting,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     Ok(())
 }

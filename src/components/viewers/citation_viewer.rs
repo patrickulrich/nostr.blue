@@ -2,6 +2,7 @@
 //!
 //! Discovery/management page for NKBIP-03 citations.
 //! Shows user's citations grouped by type with search and filtering.
+use crate::components::viewers::ViewerHeader;
 use std::time::Duration;
 
 use crate::components::citation::card::{CitationCard, CitationCardSkeleton};
@@ -12,9 +13,11 @@ use crate::stores::citation_store::{
     cache_citation, fetch_citations_by_author, get_cached_citation, parse_citation_event,
     search_citations, CachedCitation, CitationGroup, USER_CITATIONS,
 };
-use crate::stores::nostr_client::fetching::{fetch_event_targeted, parse_event_id};
+use crate::stores::nostr_client::fetching::fetch_event_targeted;
+use crate::utils::nips::nip19::parse_event_id;
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Tab selection for the Citations page
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum CitationsTab {
@@ -287,9 +290,8 @@ pub fn CitationViewer(naddr: String) -> Element {
     let mut citation = use_signal(|| None::<CachedCitation>);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
 
-    let navigator = use_navigator();
 
     let client_init = *nostr_client::CLIENT_INITIALIZED.read();
     use_effect(use_reactive(
@@ -298,8 +300,7 @@ pub fn CitationViewer(naddr: String) -> Element {
             if !client_initialized {
                 return;
             }
-            let current_id = request_id.peek().wrapping_add(1);
-            request_id.set(current_id);
+            let current_id = request_id.bump();
             loading.set(true);
             error.set(None);
             citation.set(None);
@@ -307,7 +308,7 @@ pub fn CitationViewer(naddr: String) -> Element {
                 let parsed = match parse_event_id(&id) {
                     Some(p) => p,
                     None => {
-                        if *request_id.peek() != current_id {
+                        if request_id.current() != current_id {
                             return;
                         }
                         error.set(Some("Invalid citation identifier".to_string()));
@@ -319,7 +320,7 @@ pub fn CitationViewer(naddr: String) -> Element {
 
                 // Cache-first.
                 if let Some(cached) = get_cached_citation(&event_id_hex) {
-                    if *request_id.peek() != current_id {
+                    if request_id.current() != current_id {
                         return;
                     }
                     citation.set(Some(cached));
@@ -331,7 +332,7 @@ pub fn CitationViewer(naddr: String) -> Element {
                     Ok(Some(event)) => {
                         let kind = event.kind.as_u16();
                         if !matches!(kind, 30..=33) {
-                            if *request_id.peek() != current_id {
+                            if request_id.current() != current_id {
                                 return;
                             }
                             error.set(Some(format!("Not a citation (kind {})", kind)));
@@ -340,19 +341,19 @@ pub fn CitationViewer(naddr: String) -> Element {
                         }
                         if let Some(c) = parse_citation_event(&event) {
                             cache_citation(c.clone());
-                            if *request_id.peek() != current_id {
+                            if request_id.current() != current_id {
                                 return;
                             }
                             citation.set(Some(c));
-                        } else if *request_id.peek() == current_id {
+                        } else if request_id.current() == current_id {
                             error.set(Some("Failed to parse citation".to_string()));
                         }
-                        if *request_id.peek() == current_id {
+                        if request_id.current() == current_id {
                             loading.set(false);
                         }
                     }
                     Ok(None) => {
-                        if *request_id.peek() != current_id {
+                        if request_id.current() != current_id {
                             return;
                         }
                         error.set(Some("Citation not found".to_string()));
@@ -360,7 +361,7 @@ pub fn CitationViewer(naddr: String) -> Element {
                     }
                     Err(e) => {
                         log::error!("Failed to fetch citation: {}", e);
-                        if *request_id.peek() != current_id {
+                        if request_id.current() != current_id {
                             return;
                         }
                         error.set(Some(e));
@@ -381,26 +382,9 @@ pub fn CitationViewer(naddr: String) -> Element {
 
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 bg-background/95 backdrop-blur z-20 border-b border-border",
-                div { class: "flex items-center gap-4 px-4 py-3",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-lg transition",
-                        onclick: move |_| navigator.go_back(),
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M15 19l-7-7 7-7",
-                            }
-                        }
-                    }
-                    h1 { class: "text-xl font-bold", "Citation" }
-                }
+            ViewerHeader {
+                back_to: None,
+                title: "Citation".to_string(),
             }
 
             if loading_val {

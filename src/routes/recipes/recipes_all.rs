@@ -7,6 +7,7 @@ use crate::routes::Route;
 use crate::stores::nostr_client;
 use crate::stores::recipe_store::{self, CachedRecipe};
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 const PAGE_SIZE: usize = 24;
 #[component]
 pub fn RecipesAll() -> Element {
@@ -16,7 +17,7 @@ pub fn RecipesAll() -> Element {
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut error = use_signal(|| None::<String>);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     use_effect(move || {
         if !*nostr_client::CLIENT_INITIALIZED.read() {
             return;
@@ -27,7 +28,7 @@ pub fn RecipesAll() -> Element {
             // The error branch replaces the grid (unmounting the sentinel)
             // while `has_more` stays true; bump so a retry re-attaches the
             // observer to the re-mounted sentinel.
-            feed_reset_generation += 1;
+            feed_reset_generation.bump();
             match recipe_store::fetch_recipes(PAGE_SIZE, None).await {
                 Ok(fetched_recipes) => {
                     let valid: Vec<CachedRecipe> = fetched_recipes
@@ -104,19 +105,7 @@ pub fn RecipesAll() -> Element {
                             Link {
                                 to: Route::RecipesHome {},
                                 class: "p-2 hover:bg-muted rounded-full transition-colors",
-                                svg {
-                                    class: "w-5 h-5",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M15 19l-7-7 7-7",
-                                    }
-                                }
+                                crate::components::icons::ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
                             }
                             h1 { class: "text-xl font-bold", "All Recipes" }
                         }
@@ -124,6 +113,7 @@ pub fn RecipesAll() -> Element {
                             to: Route::RecipeNew {},
                             class: "px-4 py-2 bg-primary text-primary-foreground rounded-full font-medium hover:bg-primary/90 transition-colors flex items-center gap-2",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",
@@ -150,7 +140,7 @@ pub fn RecipesAll() -> Element {
                             onclick: move |_| {
                                 loading.set(true);
                                 error.set(None);
-                                feed_reset_generation += 1;
+                                feed_reset_generation.bump();
                             },
                             "Try Again"
                         }

@@ -1,17 +1,22 @@
 //! Highlights Feed Page (NIP-84 Kind 9802)
 //!
 //! Displays a feed of highlights with Following/Global toggle.
-use crate::components::{ClientInitializing, HighlightCard, HighlightCardSkeleton};
-use crate::hooks::use_infinite_scroll_with_generation;
+use crate::components::{ClientInitializing, HighlightCard, HighlightCardSkeleton, LoadMoreNotice};
+use crate::hooks::{use_paginated_feed, FeedPage, Paint};
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip84::{self, Highlight};
 use dioxus::prelude::*;
 use nostr::key::PublicKey;
+
+/// How many highlights a page holds, in both feeds.
+const PAGE_SIZE: usize = 30;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum FeedType {
     Following,
     Global,
 }
+
 impl FeedType {
     fn label(&self) -> &'static str {
         match self {
@@ -20,127 +25,56 @@ impl FeedType {
         }
     }
 }
+
+/// A page of highlights; the next starts just before its last.
+fn highlights_page(highlights: Vec<Highlight>) -> FeedPage<Highlight> {
+    FeedPage::sized(highlights, |highlight: &Highlight| highlight.created_at.saturating_sub(1), PAGE_SIZE)
+}
+
 #[component]
 pub fn Highlights() -> Element {
-    let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-    let mut highlights = use_signal(Vec::<Highlight>::new);
-    let mut loading = use_signal(|| false);
-    let mut error = use_signal(|| None::<String>);
-    let mut refresh_trigger = use_signal(|| 0);
-    let mut feed_type = use_signal(|| FeedType::Following);
+    let mut requested_feed = use_signal(|| FeedType::Following);
+    let mut effective_feed = use_signal(|| FeedType::Following);
     let mut show_dropdown = use_signal(|| false);
-    let mut has_more = use_signal(|| true);
-    let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut request_id = use_signal(|| 0u32);
-    let mut fallback_in_progress = use_signal(|| false);
-    let mut feed_reset_generation = use_signal(|| 0u64);
-    use_effect(move || {
-        let _ = refresh_trigger.read();
-        let current_feed_type = *feed_type.read();
-        let is_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !is_initialized {
-            return;
-        }
-        if *fallback_in_progress.peek() {
-            fallback_in_progress.set(false);
-            return;
-        }
-        loading.set(true);
-        error.set(None);
-        // The error/empty branches replace the list (unmounting the sentinel)
-        // while `has_more` stays true. Bump the generation so a refresh or
-        // feed-type switch re-attaches the observer to the re-mounted sentinel.
-        feed_reset_generation += 1;
-        oldest_timestamp.set(None);
-        has_more.set(true);
-        let current_id = *request_id.peek() + 1;
-        request_id.set(current_id);
-        spawn(async move {
-            let result = match current_feed_type {
-                FeedType::Following => load_following_highlights(None).await,
-                FeedType::Global => load_global_highlights(None).await.map(|h| (h, false)),
-            };
-            if *request_id.peek() != current_id {
-                log::debug!("Discarding stale highlights result");
-                return;
-            }
-            match result {
-                Ok((new_highlights, did_fallback)) => {
-                    if did_fallback {
-                        fallback_in_progress.set(true);
-                        feed_type.set(FeedType::Global);
-                    }
-                    if let Some(last) = new_highlights.last() {
-                        oldest_timestamp.set(Some(last.created_at.saturating_sub(1)));
-                    }
-                    has_more.set(new_highlights.len() >= 30);
-                    highlights.set(new_highlights);
-                    loading.set(false);
-                }
-                Err(e) => {
-                    error.set(Some(e));
-                    loading.set(false);
-                }
-            }
-        });
-    });
-    let load_more = move || {
-        if *loading.read() || !*has_more.read() {
-            return;
-        }
-        let until = *oldest_timestamp.read();
-        let current_feed_type = *feed_type.read();
-        loading.set(true);
-        let current_id = *request_id.peek() + 1;
-        request_id.set(current_id);
-        spawn(async move {
-            let result = match current_feed_type {
-                FeedType::Following => match load_following_highlights(until).await {
-                    Ok((highlights, did_fallback)) => {
-                        if did_fallback {
-                            log::info!(
-                                    "Pagination fallback detected, returning empty to preserve feed type"
-                                );
-                            Ok(Vec::new())
-                        } else {
-                            Ok(highlights)
+    let current_type = *requested_feed.read();
+    let feed = use_paginated_feed(
+        current_type,
+        || true,
+        move |current: FeedType, until: Option<u64>, paint: Paint<Highlight>| {
+            let mut effective_feed = effective_feed;
+            async move {
+                match current {
+                    FeedType::Global => {
+                        let page = highlights_page(nip84::fetch_global_highlights(PAGE_SIZE, until).await?);
+                        if until.is_none() {
+                            paint.if_current(|| effective_feed.set(FeedType::Global));
                         }
+                        Ok(page)
                     }
-                    Err(e) => Err(e),
-                },
-                FeedType::Global => load_global_highlights(until).await,
-            };
-            if *request_id.peek() != current_id {
-                log::debug!("Discarding stale load_more highlights result");
-                return;
-            }
-            match result {
-                Ok(new_highlights) => {
-                    let existing_ids: std::collections::HashSet<_> =
-                        highlights.read().iter().map(|h| h.event.id).collect();
-                    let unique: Vec<_> = new_highlights
-                        .iter()
-                        .filter(|h| !existing_ids.contains(&h.event.id))
-                        .cloned()
-                        .collect();
-                    if let Some(last) = new_highlights.last() {
-                        oldest_timestamp.set(Some(last.created_at.saturating_sub(1)));
-                    }
-                    has_more.set(new_highlights.len() >= 30 && !unique.is_empty());
-                    highlights.write().extend(unique);
-                    loading.set(false);
-                }
-                Err(e) => {
-                    log::error!("Failed to load more highlights: {}", e);
-                    loading.set(false);
-                    has_more.set(false);
+                    FeedType::Following => match load_following_highlights(until).await {
+                        // Nobody followed to show: the global feed stands
+                        // in for the first page, and the toggle says so.
+                        Ok((highlights, true)) if until.is_none() => {
+                            paint.if_current(|| effective_feed.set(FeedType::Global));
+                            Ok(highlights_page(highlights))
+                        }
+                        // While paging, the feed keeps its type and ends here.
+                        Ok((_, true)) => Ok(highlights_page(Vec::new())),
+                        Ok((highlights, false)) => {
+                            if until.is_none() {
+                                paint.if_current(|| effective_feed.set(FeedType::Following));
+                            }
+                            Ok(highlights_page(highlights))
+                        }
+                        Err(e) => Err(e),
+                    },
                 }
             }
-        });
-    };
-    let sentinel_id =
-        use_infinite_scroll_with_generation(load_more, has_more, loading, feed_reset_generation);
-    if !client_initialized {
+        },
+        |highlight: &Highlight| highlight.event.id,
+    );
+
+    if !*feed.ready.read() {
         return rsx! {
             ClientInitializing {}
         };
@@ -154,8 +88,9 @@ pub fn Highlights() -> Element {
                         button {
                             class: "px-3 py-1.5 rounded-lg bg-accent hover:bg-accent/80 flex items-center gap-2 text-sm font-medium transition-colors",
                             onclick: move |_| show_dropdown.toggle(),
-                            "{feed_type.read().label()}"
+                            "{effective_feed.read().label()}"
                             svg {
+                                "aria-hidden": "true",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 class: "w-4 h-4",
                                 fill: "none",
@@ -174,18 +109,18 @@ pub fn Highlights() -> Element {
                                 class: "absolute right-0 mt-2 w-40 bg-card border border-border rounded-lg shadow-lg z-50",
                                 onclick: move |_| show_dropdown.set(false),
                                 button {
-                                    class: if *feed_type.read() == FeedType::Following { "w-full px-4 py-2 text-left hover:bg-accent rounded-t-lg transition-colors bg-accent/50" } else { "w-full px-4 py-2 text-left hover:bg-accent rounded-t-lg transition-colors" },
+                                    class: if *effective_feed.read() == FeedType::Following { "w-full px-4 py-2 text-left hover:bg-accent rounded-t-lg transition-colors bg-accent/50" } else { "w-full px-4 py-2 text-left hover:bg-accent rounded-t-lg transition-colors" },
                                     onclick: move |_| {
-                                        feed_type.set(FeedType::Following);
-                                        refresh_trigger.set(refresh_trigger() + 1);
+                                        requested_feed.set(FeedType::Following);
+                                        effective_feed.set(FeedType::Following);
                                     },
                                     "Following"
                                 }
                                 button {
-                                    class: if *feed_type.read() == FeedType::Global { "w-full px-4 py-2 text-left hover:bg-accent rounded-b-lg transition-colors bg-accent/50" } else { "w-full px-4 py-2 text-left hover:bg-accent rounded-b-lg transition-colors" },
+                                    class: if *effective_feed.read() == FeedType::Global { "w-full px-4 py-2 text-left hover:bg-accent rounded-b-lg transition-colors bg-accent/50" } else { "w-full px-4 py-2 text-left hover:bg-accent rounded-b-lg transition-colors" },
                                     onclick: move |_| {
-                                        feed_type.set(FeedType::Global);
-                                        refresh_trigger.set(refresh_trigger() + 1);
+                                        requested_feed.set(FeedType::Global);
+                                        effective_feed.set(FeedType::Global);
                                     },
                                     "Global"
                                 }
@@ -195,20 +130,20 @@ pub fn Highlights() -> Element {
                 }
             }
             div { class: "flex-1 p-4 max-w-[600px] mx-auto w-full",
-                if let Some(err) = error.read().as_ref() {
+                if let Some(err) = feed.error.read().as_ref() {
                     div { class: "text-center py-8 text-destructive", "Error loading highlights: {err}" }
-                } else if *loading.read() && highlights.read().is_empty() {
+                } else if (*feed.loading.read() || !*feed.settled.read()) && feed.items.read().is_empty() {
                     div { class: "space-y-4",
                         for _ in 0..5 {
                             HighlightCardSkeleton {}
                         }
                     }
-                } else if highlights.read().is_empty() {
+                } else if feed.items.read().is_empty() {
                     div { class: "text-center py-12 text-muted-foreground",
                         div { class: "text-4xl mb-4", "📝" }
                         h2 { class: "text-lg font-semibold mb-2", "No highlights found" }
                         p { class: "text-sm",
-                            if *feed_type.read() == FeedType::Following {
+                            if *effective_feed.read() == FeedType::Following {
                                 "People you follow haven't shared any highlights yet."
                             } else {
                                 "No highlights available. Be the first to highlight something!"
@@ -217,17 +152,22 @@ pub fn Highlights() -> Element {
                     }
                 } else {
                     div { class: "space-y-4",
-                        for highlight in highlights.read().iter() {
+                        for highlight in feed.items.read().iter() {
                             HighlightCard {
                                 key: "{highlight.event.id}",
                                 event: highlight.event.clone(),
                             }
                         }
-                        div { id: "{sentinel_id}", class: "h-4" }
-                        if *loading.read() && !highlights.read().is_empty() {
+                        if feed.load_more_error.read().is_some() {
+                            LoadMoreNotice {
+                                on_retry: move |_| feed.retry_load_more.call(()),
+                            }
+                        }
+                        div { id: "{feed.sentinel_id}", class: "h-4" }
+                        if (*feed.loading.read() || *feed.loading_more.read()) && !feed.items.read().is_empty() {
                             div { class: "py-4", HighlightCardSkeleton {} }
                         }
-                        if !*has_more.read() && !highlights.read().is_empty() {
+                        if !*feed.has_more.read() && !feed.items.read().is_empty() {
                             div { class: "text-center py-8 text-muted-foreground text-sm",
                                 "You've reached the end"
                             }
@@ -238,8 +178,10 @@ pub fn Highlights() -> Element {
         }
     }
 }
-/// Load highlights from people the user follows
-/// Returns (highlights, did_fallback) where did_fallback is true if we fell back to global
+
+/// Load highlights from people the user follows.
+/// Returns `(highlights, did_fallback)`, the second true when the global
+/// feed stood in — there is nobody followed to show.
 async fn load_following_highlights(until: Option<u64>) -> Result<(Vec<Highlight>, bool), String> {
     let pubkey_hex = match auth_store::get_pubkey() {
         Some(pk) => pk,
@@ -277,10 +219,11 @@ async fn load_following_highlights(until: Option<u64>) -> Result<(Vec<Highlight>
         let highlights = load_global_highlights(until).await?;
         return Ok((highlights, true));
     }
-    let highlights = nip84::fetch_highlights_by_authors(authors, 30, until).await?;
+    let highlights = nip84::fetch_highlights_by_authors(authors, PAGE_SIZE, until).await?;
     Ok((highlights, false))
 }
+
 /// Load global highlights (discovery feed)
 async fn load_global_highlights(until: Option<u64>) -> Result<Vec<Highlight>, String> {
-    nip84::fetch_global_highlights(30, until).await
+    nip84::fetch_global_highlights(PAGE_SIZE, until).await
 }

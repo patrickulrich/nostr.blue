@@ -26,7 +26,7 @@ use crate::stores::{auth_store, nostr_client, profiles};
 use crate::utils::format::format_sats_compact;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
-use nostr::prelude::Timestamp;
+use crate::platform::timestamp::now_secs;
 
 /// Tiles per rail track.
 const RAIL_SIZE: usize = 12;
@@ -34,10 +34,6 @@ const RAIL_SIZE: usize = 12;
 const DAY: u64 = 24 * 60 * 60;
 /// The boost rails rank over the trailing week.
 const BOOST_WINDOW_DAYS: u64 = 7;
-
-fn now_secs() -> u64 {
-    Timestamp::now().as_secs()
-}
 
 fn plural_s(n: usize) -> &'static str {
     if n == 1 {

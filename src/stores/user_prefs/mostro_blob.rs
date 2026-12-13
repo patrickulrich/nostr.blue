@@ -1,13 +1,19 @@
 //! [`MostroPrefsBlob`] — unified Mostro preferences encrypted to self via
 //! the Mostro identity key (sync NIP-44).
 
+use std::sync::Mutex;
+
+use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::stores::mostro::creation_ledger::CreationLedgerEntry;
 use crate::stores::mostro::node_config::MostroNodeConfig;
 use crate::stores::mostro::trade_store::Trade;
 use crate::stores::ui::p2p_settings::MostroSettings;
-use crate::stores::user_prefs::MAX_RECENT_TRADES;
+use crate::stores::user_prefs::apply::BlobSource;
+use crate::stores::user_prefs::encrypt;
+use crate::stores::user_prefs::save::{PendingSave, Queue};
+use crate::stores::user_prefs::{BlobSlot, BoxFuture, PrefsBlob, MAX_RECENT_TRADES, MOSTRO_SLOT};
 
 /// Unified Mostro preference blob.
 ///
@@ -117,5 +123,153 @@ impl MostroPrefsBlob {
         let mut merged: Vec<Trade> = by_order.into_values().collect();
         merged.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
         merged
+    }
+}
+
+/// This blob's save queue (see [`super::save`]).
+static QUEUE: Mutex<PendingSave<MostroPrefsBlob>> = Mutex::new(PendingSave::new());
+
+impl PrefsBlob for MostroPrefsBlob {
+    const SLOT: BlobSlot = MOSTRO_SLOT;
+
+    /// Snapshot the current Mostro-related GlobalSignals into a
+    /// [`MostroPrefsBlob`].
+    fn snapshot() -> Self {
+        let settings = crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.read().clone();
+        let node_config =
+            crate::stores::mostro::node_config::MOSTRO_NODE_CONFIG.read().clone();
+        // Clone the whole store and let `bound_trades` sort + cap: taking the
+        // first [`MAX_RECENT_TRADES`] entries in storage order (as before) can
+        // drop the newest trades when the store is not sorted.
+        let recent_trades = crate::stores::mostro::trade_store::TRADES.read().clone();
+        let creation_ledger = crate::stores::mostro::creation_ledger::CREATION_LEDGER
+            .read()
+            .clone();
+
+        let mut blob = MostroPrefsBlob {
+            version: 1,
+            settings,
+            node_config,
+            recent_trades,
+            archive_cursor: carry_forward_archive_cursor(),
+            creation_ledger,
+        };
+        // Newest-first, capped at the UI-visible `MAX_RECENT_TRADES`. The
+        // spillover is not archived yet (nothing publishes the archive d-tag).
+        let _spillover = blob.bound_trades();
+        debug_assert!(blob.recent_trades.len() <= MAX_RECENT_TRADES);
+        blob
+    }
+
+    /// Apply the Mostro blob to existing per-store GlobalSignals.
+    fn apply(&self, source: BlobSource) {
+        // Settings.
+        let settings = self.settings.clone();
+        let _ = crate::platform::storage::set_string(
+            "nostr_blue_p2p_settings",
+            &serde_json::to_string(&settings).unwrap_or_default(),
+        );
+        *crate::stores::ui::p2p_settings::MOSTRO_SETTINGS.write() = settings;
+
+        // Node config.
+        if let Some(ref cfg) = self.node_config {
+            *crate::stores::mostro::node_config::MOSTRO_NODE_CONFIG.write() = Some(cfg.clone());
+        }
+
+        // Trades — merge with any existing local trades.
+        if !self.recent_trades.is_empty() {
+            let local = crate::stores::mostro::trade_store::TRADES.read().clone();
+            let merged = MostroPrefsBlob::merge_trades(&local, &self.recent_trades);
+            *crate::stores::mostro::trade_store::TRADES.write() = merged;
+        }
+
+        // Creation ledger — merge remote entries into the local signal (union by
+        // (trade_index, role) / (order_id, role), keeping the newer). This
+        // restores the durable "orders I own" handle across devices.
+        if !self.creation_ledger.is_empty() {
+            let mut local =
+                crate::stores::mostro::creation_ledger::CREATION_LEDGER.read().clone();
+            for entry in &self.creation_ledger {
+                let role = entry.role;
+                let idx = entry.trade_index;
+                if let Some(existing) = local.iter_mut().find(|e| {
+                    (idx.is_some() && e.trade_index == idx && e.role == role)
+                        || (e.order_id == entry.order_id && e.role == role)
+                }) {
+                    // Keep the confirmed/UUID'd version if either side has it.
+                    if entry.confirmed && !existing.confirmed {
+                        *existing = entry.clone();
+                    }
+                } else {
+                    local.push(entry.clone());
+                }
+            }
+            // Re-sort newest-first + bound (mirror append() invariants).
+            local.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+            local.truncate(200);
+            *crate::stores::mostro::creation_ledger::CREATION_LEDGER.write() = local;
+        }
+
+        log::debug!(
+            "apply (mostro): applied from {:?} ({} trades, node_config={}, ledger={})",
+            source,
+            self.recent_trades.len(),
+            self.node_config.is_some(),
+            self.creation_ledger.len()
+        );
+    }
+
+    fn seal(&self) -> BoxFuture<Result<nostr::event::EventBuilder, String>> {
+        let blob = self.clone();
+        let d_tag = Self::SLOT.d_tag;
+        Box::pin(async move { encrypt::build_encrypted_mostro_event_builder(d_tag, &blob) })
+    }
+
+    fn open(content: String) -> BoxFuture<Result<Self, String>> {
+        Box::pin(async move { encrypt::decrypt_from_self_mostro(&content) })
+    }
+
+    fn queue() -> Queue<Self> {
+        &QUEUE
+    }
+}
+
+/// Pick the archival-spillover cursor to write into a fresh snapshot.
+///
+/// `archive_cursor` is wire-format-only today: nothing publishes
+/// `nostr.blue/p2p/trades-archive`, so there is no signal to read. Rather
+/// than resetting it to `None` on every save (which would clobber a cursor
+/// another client set), carry forward the value from the last relay-loaded
+/// blob — the loader caches it per pubkey under the slot's cache prefix.
+fn carry_forward_archive_cursor() -> Option<String> {
+    let pubkey = crate::stores::nostr_client::get_cached_pubkey().ok()?;
+    let cache_key = format!("{}{pubkey}", MOSTRO_SLOT.cache_prefix);
+    archive_cursor_from_cache(crate::platform::storage::get::<String>(&cache_key).ok())
+}
+
+/// Pure: extract `archive_cursor` from a cached blob JSON (if any).
+pub(crate) fn archive_cursor_from_cache(cached_json: Option<String>) -> Option<String> {
+    cached_json
+        .and_then(|json| serde_json::from_str::<MostroPrefsBlob>(&json).ok())
+        .and_then(|blob| blob.archive_cursor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_cursor_is_carried_forward_from_the_cached_blob() {
+        let blob = MostroPrefsBlob {
+            archive_cursor: Some("1700000000:abc".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&blob).expect("serialize");
+        assert_eq!(
+            archive_cursor_from_cache(Some(json)),
+            Some("1700000000:abc".to_string())
+        );
+        assert_eq!(archive_cursor_from_cache(Some("not json".to_string())), None);
+        assert_eq!(archive_cursor_from_cache(None), None);
     }
 }

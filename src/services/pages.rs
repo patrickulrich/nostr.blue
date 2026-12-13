@@ -265,17 +265,12 @@ pub async fn delete_pages_manifest(
 
     let builder = EventBuilder::new(Kind::from(5), "Delete nsite manifest").tags(tags);
 
-    let signed = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign deletion: {}", e))?;
-
-    crate::stores::publish_queue::enqueue(
-        signed,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Nsite,
-        None,
-        HashMap::new(),
     )
-    .await;
+    .await
+    .map_err(|e| format!("Failed to sign deletion: {}", e))?;
 
     Ok(())
 }

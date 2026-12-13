@@ -146,7 +146,6 @@ static LEVEL_POLL_TASK: GlobalSignal<Option<dioxus_core::Task>> = Signal::global
 
 /// Replace the whole state with defaults and cancel all background tasks.
 /// Called when the viewer unmounts (`use_drop`) or when switching rooms.
-#[allow(dead_code)]
 pub fn reset() {
     for task_sig in [&HEARTBEAT_TASK, &CLIFF_TASK, &JWT_REFRESH_TASK, &LEVEL_POLL_TASK] {
         if let Some(t) = task_sig.write().take() {
@@ -165,7 +164,7 @@ pub fn init_for_room(naddr: &str) {
             t.cancel();
         }
     }
-    let parsed = crate::utils::nip19::parse_naddr(naddr).ok();
+    let parsed = crate::utils::nips::nip19::parse_naddr(naddr).ok();
     let coordinate = parsed
         .as_ref()
         .map(|p| format!("{}:{}:{}", p.kind, p.pubkey, p.identifier))

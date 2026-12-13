@@ -5,6 +5,7 @@ use crate::routes::Route;
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::recipe_store;
 use dioxus::prelude::*;
+use crate::components::ApiAuthRequiredState;
 #[component]
 pub fn RecipeNew() -> Element {
     let navigator = use_navigator();
@@ -50,18 +51,7 @@ pub fn RecipeNew() -> Element {
                     Link {
                         to: Route::RecipesHome {},
                         class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition",
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M15 19l-7-7 7-7",
-                            }
-                        }
+                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         span { class: "text-2xl", "🍳" }
@@ -72,14 +62,10 @@ pub fn RecipeNew() -> Element {
             if !*nostr_client::CLIENT_INITIALIZED.read() {
                 ClientInitializing {}
             } else if !*HAS_SIGNER.read() {
-                div { class: "p-4",
-                    div { class: "flex flex-col items-center justify-center py-12 text-center",
-                        span { class: "text-5xl mb-4", "🔐" }
-                        h2 { class: "text-xl font-semibold mb-2", "Sign In Required" }
-                        p { class: "text-muted-foreground mb-4",
-                            "You need to sign in to create a recipe"
-                        }
-                    }
+                ApiAuthRequiredState {
+                    description: Some("You need to sign in to create a recipe".to_string()),
+                    back_to: Some(Route::RecipesHome {}),
+                    back_label: "Back to Recipes".to_string(),
                 }
             } else {
                 div { class: "p-4 max-w-2xl mx-auto",

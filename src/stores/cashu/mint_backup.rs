@@ -58,10 +58,8 @@ pub struct MintBackup {
 impl MintBackup {
     /// Create a new mint backup with the current timestamp.
     pub fn new(mints: Vec<MintUrl>) -> Self {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        // Platform clock: `std::time::SystemTime` panics under WASM.
+        let timestamp = crate::platform::timestamp::now_secs();
         Self { mints, timestamp }
     }
 }

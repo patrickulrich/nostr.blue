@@ -1,5 +1,5 @@
-use crate::components::{ArticleCard, ArticleCardSkeleton, ClientInitializing};
-use crate::hooks::use_infinite_scroll_with_generation;
+use crate::components::{ArticleCard, ArticleCardSkeleton, ClientInitializing, LoadMoreNotice};
+use crate::hooks::{use_paginated_feed, FeedPage, Paint};
 use crate::stores::feed_cache::FeedCacheKey;
 use crate::stores::relay::{self, USER_RELAYS_APPLIED};
 use crate::stores::{auth_store, feed_cache, nostr_client};
@@ -25,228 +25,41 @@ impl FeedType {
 }
 #[component]
 pub fn Articles() -> Element {
-    let mut articles = use_signal(Vec::<Event>::new);
-    let mut loading = use_signal(|| false);
-    let mut error = use_signal(|| None::<String>);
-    let mut refresh_trigger = use_signal(|| 0);
-    let mut feed_type = use_signal(|| FeedType::Following);
+    let mut requested_feed = use_signal(|| FeedType::Following);
+    let mut effective_feed = use_signal(|| FeedType::Following);
     let mut show_dropdown = use_signal(|| false);
-    let mut has_more = use_signal(|| true);
-    let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut request_id = use_signal(|| 0u32);
-    let mut last_loaded_trigger = use_signal(|| (0u32, FeedType::Following));
     let mut optimistic_articles = use_signal(Vec::<Event>::new);
-    let mut articles_reset_generation = use_signal(|| 0u64);
-    use_effect(move || {
-        let refresh = *refresh_trigger.read();
-        let current_feed_type = *feed_type.read();
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        let has_signer = *nostr_client::HAS_SIGNER.read();
-        let relays_applied = *USER_RELAYS_APPLIED.read();
-        if !client_initialized {
-            return;
-        }
-        // Relay readiness gate (mirrors routes/dms.rs): for signed-in users,
-        // wait until the NIP-65 relay list is applied so the fetch targets
-        // the full pool instead of racing it with only DEFAULT_RELAYS.
-        if has_signer && !relays_applied {
-            return;
-        }
-        let (last_refresh, last_feed) = *last_loaded_trigger.peek();
-        let has_data = !articles.peek().is_empty();
-        let feed_type_changed = current_feed_type != last_feed;
-        let refresh_changed = refresh != last_refresh;
-        if has_data && !feed_type_changed && !refresh_changed {
-            log::debug!(
-                "Skipping articles feed re-load: data already present, no intentional change"
-            );
-            return;
-        }
-        last_loaded_trigger.set((refresh, current_feed_type));
-        let current_id = *request_id.peek() + 1;
-        request_id.set(current_id);
-        // Intentional reload: reset pagination state. The generation bump
-        // re-attaches the infinite-scroll observer (the loading branch may
-        // unmount the sentinel — see `use_infinite_scroll_with_generation`).
-        // `loading` is released here: an in-flight page from the previous
-        // feed is invalidated by `request_id` and must not clear the flag
-        // itself (mirrors the kind-1 home feed's stale-token discipline).
-        articles_reset_generation += 1;
-        loading.set(false);
-        if !has_data {
-            loading.set(true);
-        }
-        error.set(None);
-        oldest_timestamp.set(None);
-        has_more.set(true);
-        spawn(async move {
-            if *request_id.peek() != current_id {
-                log::debug!("Discarding stale articles feed request {}", current_id);
-                return;
-            }
-            // No-op when logged out or already applied; the effect gate above
-            // makes this a defensive second check for mid-flight transitions.
-            relay::wait_for_user_relays(Duration::from_secs(10), "articles feed").await;
-            let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
-            let cache_key = match current_feed_type {
-                FeedType::Following => FeedCacheKey::Articles { pubkey: pubkey_str },
-                FeedType::Global => FeedCacheKey::ArticlesGlobal,
-            };
-            let cached_items = feed_cache::load_cached_feed(&cache_key, 100)
-                .await
-                .unwrap_or_default();
-            if *request_id.peek() != current_id {
-                log::debug!("Discarding stale articles request after cache load");
-                return;
-            }
-            if !cached_items.is_empty() {
-                log::info!("Loaded {} articles from cache", cached_items.len());
-                let cached_events: Vec<Event> =
-                    cached_items.iter().map(|i| i.event().clone()).collect();
-                // Cursor: exclusive floor of the raw page (min created_at - 1).
-                if let Some(oldest) = cached_events
-                    .iter()
-                    .map(|e| e.created_at.as_secs())
-                    .min()
-                {
-                    oldest_timestamp.set(Some(oldest.saturating_sub(1)));
-                }
-                articles.set(cached_events);
-            }
-            let result = match current_feed_type {
-                FeedType::Following => load_following_articles(None).await,
-                FeedType::Global => load_articles(None).await.map(|e| (e, false)),
-            };
-            if *request_id.peek() != current_id {
-                log::debug!("Discarding stale articles request after network load");
-                return;
-            }
-            match result {
-                Ok((feed_events, did_fallback)) => {
-                    let effective_cache_key = if did_fallback {
-                        log::info!("No contacts, switched to Global articles feed");
-                        feed_type.set(FeedType::Global);
-                        FeedCacheKey::ArticlesGlobal
-                    } else {
-                        cache_key.clone()
-                    };
-                    // Cursor: exclusive floor of the raw page. Pages come
-                    // back newest-first from the loaders; use min for safety.
-                    if !feed_events.is_empty() {
-                        if let Some(oldest) = feed_events
-                            .iter()
-                            .map(|e| e.created_at.as_secs())
-                            .min()
-                        {
-                            oldest_timestamp.set(Some(oldest.saturating_sub(1)));
-                        }
-                    }
-                    let feed_items: Vec<FeedItem> = feed_events
-                        .iter()
-                        .map(|e| FeedItem::OriginalPost(e.clone()))
-                        .collect();
-                    spawn(async move {
-                        let _ =
-                            feed_cache::store_feed_items(&effective_cache_key, &feed_items).await;
-                        let _ = feed_cache::run_eviction_if_needed().await;
-                    });
-                    // Progress-based: a sparse (sub-limit) page still walks
-                    // back one window on the next scroll; only a truly empty
-                    // page ends the feed. Pages are the union across relays,
-                    // so "fewer than the limit" says nothing about depth.
-                    has_more.set(!feed_events.is_empty());
-                    articles.set(feed_events);
-                    loading.set(false);
-                }
-                Err(e) => {
-                    if cached_items.is_empty() {
-                        error.set(Some(e));
-                    } else {
-                        log::warn!("Network error but showing cached articles: {}", e);
-                    }
-                    loading.set(false);
-                }
-            }
-        });
-    });
-    let load_more = move || {
-        if *loading.read() || !*has_more.read() {
-            return;
-        }
-        let until = *oldest_timestamp.read();
-        let current_feed_type = *feed_type.read();
-        // Snapshot the request generation: `request_id` is bumped on every
-        // intentional reload (refresh / feed switch). If that happens while
-        // this page is in flight, the result belongs to the previous feed
-        // and must be discarded WITHOUT touching any signal (the reset
-        // block owns `loading` and the list).
-        let current_id = *request_id.peek();
-        loading.set(true);
-        spawn(async move {
-            let result = match current_feed_type {
-                FeedType::Following => match load_following_articles(until).await {
-                    Ok((events, did_fallback)) => {
-                        if did_fallback {
-                            log::info!(
-                                "Pagination fallback detected, ending pagination to preserve feed type"
-                            );
-                            Ok(Vec::new())
-                        } else {
-                            Ok(events)
-                        }
-                    }
-                    Err(e) => Err(e),
-                },
-                FeedType::Global => load_articles(until).await,
-            };
-            if *request_id.peek() != current_id {
-                log::debug!(
-                    "Discarding stale articles page (request {} superseded)",
-                    current_id
-                );
-                return;
-            }
-            match result {
-                Ok(new_articles) => {
-                    if new_articles.is_empty() {
-                        log::info!("No more articles from relays, reached end of feed");
-                        has_more.set(false);
-                        loading.set(false);
-                        return;
-                    }
-                    if let Some(oldest) = new_articles
-                        .iter()
-                        .map(|e| e.created_at.as_secs())
-                        .min()
-                    {
-                        oldest_timestamp.set(Some(oldest.saturating_sub(1)));
-                    }
-                    has_more.set(true);
-                    // Id-level append only; address dedup and ordering are
-                    // the render memo's job, so append order doesn't matter.
-                    let mut current = articles.read().clone();
-                    let existing_ids: HashSet<_> = current.iter().map(|e| e.id).collect();
-                    for article in new_articles {
-                        if !existing_ids.contains(&article.id) {
-                            current.push(article);
-                        }
-                    }
-                    articles.set(current);
-                    loading.set(false);
-                }
-                Err(e) => {
-                    log::error!("Failed to load more articles: {}", e);
-                    loading.set(false);
-                }
-            }
-        });
-    };
-    let sentinel_id = use_infinite_scroll_with_generation(
-        load_more,
-        has_more,
-        loading,
-        articles_reset_generation,
+
+    // The articles of the chosen feed: what the cache holds as soon as the
+    // page opens, then the relays' answer in its place. The next page starts
+    // just before the oldest article of this one; an empty page ends the feed.
+    let current_type = *requested_feed.read();
+    let feed = use_paginated_feed(
+        current_type,
+        // Signed in, the user's own relays are "the relays": wait for them.
+        || {
+            let has_signer = *nostr_client::HAS_SIGNER.read();
+            let relays_applied = *USER_RELAYS_APPLIED.read();
+            !(has_signer && !relays_applied)
+        },
+        move |current: FeedType, until: Option<u64>, paint: Paint<Event>| {
+            let effective_feed = effective_feed;
+            async move { articles_page(current, until, paint, effective_feed).await }
+        },
+        |article: &Event| article.id,
     );
+    let refresh = feed.refresh;
+    let retry_load_more = feed.retry_load_more;
+    let articles = feed.items;
+    let loading = feed.loading;
+    let loading_more = feed.loading_more;
+    let ready = feed.ready;
+    let settled = feed.settled;
+    let error = feed.error;
+    let load_more_error = feed.load_more_error;
+    let has_more = feed.has_more;
+    let sentinel_id = feed.sentinel_id.clone();
+
     use_effect(move || {
         let queued = feed_cache::OPTIMISTIC_FEED_INSERTS.read().clone();
         if queued.is_empty() {
@@ -294,7 +107,7 @@ pub fn Articles() -> Element {
                                 let current = *show_dropdown.read();
                                 show_dropdown.set(!current);
                             },
-                            "📚 {feed_type.read().label()}"
+                            "📚 {effective_feed.read().label()}"
                             span { class: "text-sm",
                                 if *show_dropdown.read() {
                                     "▲"
@@ -308,7 +121,8 @@ pub fn Articles() -> Element {
                                 button {
                                     class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
                                     onclick: move |_| {
-                                        feed_type.set(FeedType::Following);
+                                        requested_feed.set(FeedType::Following);
+                                        effective_feed.set(FeedType::Following);
                                         show_dropdown.set(false);
                                     },
                                     div {
@@ -317,7 +131,7 @@ pub fn Articles() -> Element {
                                             "Articles from people you follow"
                                         }
                                     }
-                                    if *feed_type.read() == FeedType::Following {
+                                    if *effective_feed.read() == FeedType::Following {
                                         span { "✓" }
                                     }
                                 }
@@ -325,7 +139,8 @@ pub fn Articles() -> Element {
                                 button {
                                     class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
                                     onclick: move |_| {
-                                        feed_type.set(FeedType::Global);
+                                        requested_feed.set(FeedType::Global);
+                                        effective_feed.set(FeedType::Global);
                                         show_dropdown.set(false);
                                     },
                                     div {
@@ -334,7 +149,7 @@ pub fn Articles() -> Element {
                                             "Articles from across the network"
                                         }
                                     }
-                                    if *feed_type.read() == FeedType::Global {
+                                    if *effective_feed.read() == FeedType::Global {
                                         span { "✓" }
                                     }
                                 }
@@ -344,8 +159,7 @@ pub fn Articles() -> Element {
                     button {
                         class: "text-sm px-3 py-1 rounded-lg hover:bg-accent transition",
                         onclick: move |_| {
-                            let current = *refresh_trigger.peek();
-                            refresh_trigger.set(current + 1);
+                            refresh.call(());
                         },
                         "↻ Refresh"
                     }
@@ -357,15 +171,17 @@ pub fn Articles() -> Element {
                     button {
                         class: "mt-2 px-3 py-1 bg-destructive text-destructive-foreground rounded-lg",
                         onclick: move |_| {
-                            let current = *refresh_trigger.peek();
-                            refresh_trigger.set(current + 1);
+                            refresh.call(());
                         },
                         "Try Again"
                     }
                 }
             }
             div { class: "p-4",
-                if !*nostr_client::CLIENT_INITIALIZED.read() || (is_loading && article_list.is_empty()) {
+                if !*ready.read()
+                    || ((is_loading || (!*settled.read() && error_msg.is_none()))
+                        && article_list.is_empty())
+                {
                     ClientInitializing {}
                 } else if article_list.is_empty() {
                     div { class: "text-center py-12",
@@ -377,8 +193,7 @@ pub fn Articles() -> Element {
                         button {
                             class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90",
                             onclick: move |_| {
-                                let current = *refresh_trigger.peek();
-                                refresh_trigger.set(current + 1);
+                                refresh.call(());
                             },
                             "Refresh"
                         }
@@ -390,10 +205,15 @@ pub fn Articles() -> Element {
                         }
                     }
                     if *has_more.read() {
+                        if load_more_error.read().is_some() {
+                            LoadMoreNotice {
+                                on_retry: move |_| retry_load_more.call(()),
+                            }
+                        }
                         div {
                             id: "{sentinel_id}",
                             class: "h-20 flex items-center justify-center",
-                            if is_loading {
+                            if *loading_more.read() {
                                 div { class: "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 w-full",
                                     for _ in 0..3 {
                                         ArticleCardSkeleton {}
@@ -411,6 +231,87 @@ pub fn Articles() -> Element {
         }
     }
 }
+/// Just before the oldest of `events` — an exclusive floor, so the page that
+/// holds it is not asked for again.
+fn oldest_before(events: &[Event]) -> Option<u64> {
+    events
+        .iter()
+        .map(|event| event.created_at.as_secs())
+        .min()
+        .map(|oldest| oldest.saturating_sub(1))
+}
+
+/// One page of a feed's articles. The first paints what the cache holds
+/// before it asks the relays; when they then fail, what was painted stays,
+/// and the feed pages on from it. Nobody followed to show turns the feed
+/// Global — on the first page; while paging, the feed keeps its type and
+/// ends here instead.
+async fn articles_page(
+    current: FeedType,
+    until: Option<u64>,
+    paint: Paint<Event>,
+    mut effective_feed: Signal<FeedType>,
+) -> Result<FeedPage<Event>, String> {
+    let first = until.is_none();
+    let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
+    let cache_key = match *effective_feed.peek() {
+        FeedType::Following => FeedCacheKey::Articles { pubkey: pubkey_str },
+        FeedType::Global => FeedCacheKey::ArticlesGlobal,
+    };
+    let mut cached_cursor = None;
+    if first {
+        // No-op when logged out or already applied.
+        relay::wait_for_user_relays(Duration::from_secs(10), "articles feed").await;
+        let cached_items = feed_cache::load_cached_feed(&cache_key, 100)
+            .await
+            .unwrap_or_default();
+        if !cached_items.is_empty() {
+            log::info!("Loaded {} articles from cache", cached_items.len());
+            let cached: Vec<Event> = cached_items.iter().map(|item| item.event().clone()).collect();
+            cached_cursor = oldest_before(&cached);
+            paint.call(cached);
+        }
+    }
+    let fetched = match current {
+        FeedType::Following => match load_following_articles(until).await {
+            Ok((_, true)) if !first => Ok((Vec::new(), false)),
+            fetched => fetched,
+        },
+        FeedType::Global => load_articles(until).await.map(|events| (events, false)),
+    };
+    let (events, fell_back) = match fetched {
+        Ok(fetched) => fetched,
+        Err(e) if cached_cursor.is_some() => {
+            log::warn!("Network error but showing cached articles: {}", e);
+            return Ok(FeedPage::keep_painted(cached_cursor, Some(true)));
+        }
+        Err(e) => return Err(e),
+    };
+    paint.if_current(|| {
+        if fell_back {
+            log::info!("No contacts, switched to Global articles feed");
+            effective_feed.set(FeedType::Global);
+        } else if first {
+            effective_feed.set(current);
+        }
+    });
+    let cache_key = if fell_back { FeedCacheKey::ArticlesGlobal } else { cache_key };
+    let feed_items: Vec<FeedItem> = events
+        .iter()
+        .map(|e| FeedItem::OriginalPost(e.clone()))
+        .collect();
+    spawn(async move {
+        let _ = feed_cache::store_feed_items(&cache_key, &feed_items).await;
+        let _ = feed_cache::run_eviction_if_needed().await;
+    });
+    // Progress-based: a sparse (sub-limit) page still walks back one window
+    // on the next scroll; only a truly empty page ends the feed. Pages are
+    // the union across relays, so "fewer than the limit" says nothing
+    // about depth.
+    let next = oldest_before(&events);
+    Ok(FeedPage::ending_at(events, |_: &Event| 0, Some(true)).with_next(next))
+}
+
 /// Dedup key for an article event: address (kind:pubkey:identifier) for
 /// addressable events, event id as fallback for malformed ones.
 fn article_address_key(event: &Event) -> String {

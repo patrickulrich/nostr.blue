@@ -1,7 +1,7 @@
 //! Mostro chat attachment encryption — spec-compatible format.
 //!
 //! Phase 5.1 (C7): migrated from nostr.blue's bespoke format to the
-//! wire format used by mostro-cli, mostrix, and mostro/mobile:
+//! wire format used by the reference CLI, client and mobile implementations:
 //!
 //! - **Nonce encoding**: hex (24 chars = 12 bytes). Was base64.
 //! - **Blob layout**: `[nonce(12) || ciphertext(N) || tag(16)]` uploaded as
@@ -27,7 +27,7 @@ const MAX_FILE_SIZE: usize = 25 * 1024 * 1024;
 const TAG_SIZE: usize = 16; // ChaCha20-Poly1305 auth tag
 
 /// Spec-compatible attachment metadata carried inside the chat text
-/// message as JSON. Matches the format used by mostro-cli, mostrix, and
+/// message as JSON. Matches the format used by the reference CLI, client and
 /// mostro/mobile for cross-client interop.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AttachmentMeta {
@@ -161,7 +161,7 @@ pub fn decrypt_attachment_legacy(
 ///
 /// Previously this applied a domain-separation hash
 /// (`SHA-256("mostro-chat-attachment-key-v1" || shared_secret)`), which
-/// was incompatible with mostro-cli/mostrix/mobile. The spec uses the
+/// was incompatible with the reference CLI/client/mobile. The spec uses the
 /// raw ECDH shared secret directly.
 pub fn attachment_key_from_shared_secret(secret: &[u8; 32]) -> [u8; 32] {
     *secret

@@ -2,15 +2,18 @@
 //! Displays a chapter with verse selection and highlighting
 use crate::components::bible_commentary_panel::BibleCommentaryPanel;
 use crate::components::bible_cross_ref_panel::BibleCrossRefPanel;
-use crate::components::content_share_modal::{ContentShareModal, ContentType};
-use crate::components::icons::{SparklesIcon, VolumeIcon};
-use crate::components::{ConfirmModal, HighlightModal};
-use crate::routes::Route;
+use crate::components::scripture::{
+    PassageDialogs, PassageSelectionToolbar, ReadingVoice, ScriptureAudioMenu,
+};
+use crate::components::{ShareKind, ShareTarget};
+use crate::hooks::{use_passage_actions, use_stale_guard};
 use crate::services::bible_api::format_selected_verses_reference;
 use crate::services::bible_api::verse_to_plain_text;
-use crate::stores::ai_chat_seed_store::{queue_ai_chat_seed, AiChatSeedPayload};
+use crate::services::bible_api::ChapterResponse;
+use crate::stores::audio::music_player::{self, MusicTrack};
+use crate::stores::audio::nostr_music::TrackSource;
 use crate::stores::bible_store::{self, ChapterContent, VerseContent};
-use crate::stores::{ai_chat_store, auth_store};
+use crate::stores::auth_store;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use std::collections::HashMap;
@@ -72,161 +75,66 @@ fn parse_chapter_api_link(api_link: &str) -> Option<(String, String, u32)> {
         chapter,
     ))
 }
-#[component]
-fn BibleAudioMenu(
-    audio_links: Option<HashMap<String, String>>,
-    translation: String,
-    book: String,
-    book_name: String,
-    chapter: u32,
-    next_chapter_api_link: Option<String>,
-) -> Element {
-    let links = match &audio_links {
-        Some(l) if !l.is_empty() => l,
-        _ => return VNode::empty(),
-    };
-
-    let mut is_open = use_signal(|| false);
-
-    rsx! {
-        div { class: "relative",
-            button {
-                class: "p-1.5 hover:bg-muted rounded-lg transition text-muted-foreground",
-                title: "Audio",
-                onclick: move |evt: MouseEvent| {
-                    evt.stop_propagation();
-                    is_open.toggle();
-                },
-                VolumeIcon { class: "w-4 h-4".to_string() }
-            }
-
-            if is_open() {
-                div {
-                    class: "fixed inset-0 z-40",
-                    onclick: move |evt: MouseEvent| {
-                        evt.stop_propagation();
-                        is_open.set(false);
-                    },
-                }
-
-                div { class: "absolute right-0 mt-2 w-56 bg-background border border-border rounded-lg shadow-lg z-50 py-1",
-                    p { class: "px-4 py-1.5 text-xs font-medium text-muted-foreground uppercase tracking-wide", "Audio Versions" }
-                    div { class: "h-px bg-border mx-2 my-1" }
-
-                    for (reader, url) in links.iter() {
-                        {
-                            let url_clone = url.clone();
-                            let reader_clone = reader.clone();
-                            let trans_id = translation.clone();
-                            let book_id = book.clone();
-                            let b_name = book_name.clone();
-                            let next_link = next_chapter_api_link.clone();
-                            let reader_label = reader.clone();
-                            rsx! {
-                                button {
-                                    key: "{reader}",
-                                    class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2.5",
-                                    onclick: move |evt: MouseEvent| {
-                                        evt.stop_propagation();
-                                        is_open.set(false);
-                                        play_bible_chapter_audio(
-                                            &trans_id,
-                                            &book_id,
-                                            &b_name,
-                                            chapter,
-                                            &reader_clone,
-                                            &url_clone,
-                                        );
-                                        if let Some(ref nl) = next_link {
-                                            spawn_prefetch_bible_audio(
-                                                nl.clone(),
-                                                reader_clone.clone(),
-                                                trans_id.clone(),
-                                                3,
-                                            );
-                                        }
-                                    },
-                                    svg {
-                                        class: "w-4 h-4 text-muted-foreground shrink-0",
-                                        view_box: "0 0 24 24",
-                                        fill: "currentColor",
-                                        polygon { points: "8,5 19,12 8,19" }
-                                    }
-                                    span { class: "text-sm", "{reader_label}" }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+/// The chapter's audio, as the menu's voices: a reader for each audio
+/// version, in name order.
+fn audio_voices(links: &HashMap<String, String>) -> Vec<ReadingVoice> {
+    let mut voices: Vec<ReadingVoice> = links
+        .keys()
+        .map(|reader| ReadingVoice {
+            id: reader.clone(),
+            label: reader.clone(),
+        })
+        .collect();
+    voices.sort_by(|a, b| a.label.cmp(&b.label));
+    voices
 }
 
 /// Bible Chapter Reading View
 #[component]
 pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element {
-    let navigator = navigator();
-    let translation_for_copy = translation.clone();
-    let translation_for_ai = translation.clone();
-    let translation_for_highlight = translation.clone();
-    let translation_for_display = translation.clone();
-    let translation_for_verse_lookup = translation.clone();
-    let translation_for_share = translation.clone();
-    let book_for_display = book.clone();
-    let book_for_highlight = book.clone();
-    let book_for_verse_lookup = book.clone();
-    let book_for_share = book.clone();
     let mut selected_verses = use_signal(Vec::<u32>::new);
     let mut show_toolbar = use_signal(|| false);
-    let mut show_share_modal = use_signal(|| false);
-    let mut share_title = use_signal(String::new);
-    let mut share_url = use_signal(String::new);
-    let mut share_content = use_signal(String::new);
-    let mut highlight_feedback = use_signal(|| None::<(bool, String)>);
-    let mut show_highlight_modal = use_signal(|| false);
-    let mut pending_highlight_text = use_signal(String::new);
-    let mut pending_highlight_reference = use_signal(String::new);
-    let mut show_ai_chat_confirm = use_signal(|| false);
-    let mut pending_ai_chat_seed = use_signal(|| None::<AiChatSeedPayload>);
+    let actions = use_passage_actions();
+    let mut active_tab = use_signal(|| "bible");
+    let mut chapter_data = use_signal(|| None::<Result<ChapterResponse, String>>);
     let is_authenticated = auth_store::is_authenticated();
     let toast = consume_toast();
-    let mut active_tab = use_signal(|| "bible");
-    let current_key = format!("{}/{}/{}", translation, book, chapter);
-    let mut loaded_key = use_signal(String::new);
-    let mut chapter_data: Signal<
-        Option<Result<crate::services::bible_api::ChapterResponse, String>>,
-    > = use_signal(|| None);
-    if *loaded_key.peek() != current_key {
-        loaded_key.set(current_key.clone());
-        selected_verses.set(Vec::new());
-        show_toolbar.set(false);
-        chapter_data.set(None);
-        let t = translation.clone();
-        let b = book.clone();
-        let c = chapter;
-        let request_key = current_key.clone();
-        spawn(async move {
-            let result = bible_store::load_chapter(&t, &b, c).await;
-            if *loaded_key.peek() != request_key {
-                return;
-            }
-            let load_succeeded = result.is_ok();
-            chapter_data.set(Some(result));
-            if load_succeeded {
-                spawn(async move {
-                    let _ = bible_store::fetch_chapter_highlights(&t, &b, c).await;
-                });
-                if auth_store::is_authenticated() {
-                    if let Ok(pubkey) = crate::stores::nostr_client::get_cached_pubkey() {
-                        spawn(async move {
-                            let _ = bible_store::fetch_user_highlights(&pubkey).await;
-                        });
-                    }
+    let load = use_stale_guard();
+    let retry = use_stale_guard();
+
+    // The chapter, loaded again when it changes or the reader asks for it
+    // again. A load that lands after that is dropped as the previous one's,
+    // and the highlights are fetched for a chapter that is on the page.
+    use_effect(
+        use_reactive((&translation, &book, &chapter), move |(translation, book, chapter)| {
+            retry.track();
+            let stamp = load.bump();
+            selected_verses.set(Vec::new());
+            show_toolbar.set(false);
+            chapter_data.set(None);
+            spawn(async move {
+                let result = bible_store::load_chapter(&translation, &book, chapter).await;
+                if load.is_stale(stamp) {
+                    return;
                 }
-            }
-        });
-    }
+                let on_the_page = result.is_ok();
+                chapter_data.set(Some(result));
+                if on_the_page {
+                    let chapter_highlights =
+                        bible_store::fetch_chapter_highlights(&translation, &book, chapter);
+                    let user_highlights = async {
+                        if auth_store::is_authenticated() {
+                            if let Ok(pubkey) = crate::stores::nostr_client::get_cached_pubkey() {
+                                let _ = bible_store::fetch_user_highlights(&pubkey).await;
+                            }
+                        }
+                    };
+                    let _ = futures::join!(chapter_highlights, user_highlights);
+                }
+            });
+        }),
+    );
+
     let mut handle_verse_click = move |verse_num: u32| {
         let mut current = selected_verses.read().clone();
         if current.contains(&verse_num) {
@@ -243,7 +151,7 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
         show_toolbar.set(false);
     };
     let copy_verses = {
-        let translation = translation_for_copy;
+        let translation = translation.clone();
         let selected_verses_for_copy = selected_verses;
         let mut selected_verses_for_clear = selected_verses;
         let mut show_toolbar_for_clear = show_toolbar;
@@ -280,31 +188,17 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
             }
         }
     };
-    let open_highlight_modal = {
-        let translation = translation_for_highlight.clone();
-        move |_| {
-            if let Some(Ok(ref data)) = *chapter_data.read() {
-                let verses = selected_verses.read().clone();
-                if verses.is_empty() {
-                    return;
-                }
-                let book_name = data.book.common_name.clone();
-                let verse_text_map = build_verse_text_map(&data.chapter.content);
-                let mut text_parts = Vec::new();
-                for v in &verses {
-                    if let Some(text) = verse_text_map.get(v) {
-                        text_parts.push(text.clone());
-                    }
-                }
-                let reference =
-                    format_selected_verses_reference(&book_name, chapter, &verses, &translation);
-                let verse_text = text_parts.join(" ");
-                pending_highlight_text.set(verse_text);
-                pending_highlight_reference.set(reference);
-                show_highlight_modal.set(true);
-            }
-        }
-    };
+    let selected_count = selected_verses.read().len();
+    // Each handler that names the passage holds its own copy of where it is.
+    let translation_for_audio = translation.clone();
+    let book_for_audio = book.clone();
+    let translation_for_ai = translation.clone();
+    let translation_for_highlight = translation.clone();
+    let translation_for_share = translation.clone();
+    let book_for_share = book.clone();
+    let translation_for_publish = translation.clone();
+    let book_for_publish = book.clone();
+
     rsx! {
         div { class: "flex flex-col h-full",
             div { class: "sticky top-0 bg-background/95 backdrop-blur z-10 border-b border-border",
@@ -313,19 +207,7 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                         Link {
                             to: crate::routes::Route::BibleHome {},
                             class: "p-2 hover:bg-muted rounded-lg transition",
-                            svg {
-                                xmlns: "http://www.w3.org/2000/svg",
-                                class: "w-5 h-5",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M15 19l-7-7 7-7",
-                                }
-                            }
+                            crate::components::icons::ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
                         }
                         div { class: "text-center flex-1",
                             match &*chapter_data.read() {
@@ -342,22 +224,27 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                                     }
                                 },
                                 _ => rsx! {
-                                    h1 { class: "text-xl font-bold", "{book_for_display} {chapter}" }
+                                    h1 { class: "text-xl font-bold", "{book} {chapter}" }
                                 },
                             }
                         }
                         div { class: "flex gap-1 items-center",
                             if let Some(Ok(data)) = &*chapter_data.read() {
-                                BibleAudioMenu {
-                                    audio_links: data.this_chapter_audio_links.clone(),
-                                    translation: translation_for_display.clone(),
-                                    book: book.clone(),
-                                    book_name: data.book.common_name.clone(),
-                                    chapter: chapter,
-                                    next_chapter_api_link: data.next_chapter_api_link.clone(),
+                                ScriptureAudioMenu {
+                                    heading: "Audio Versions".to_string(),
+                                    voices: data.this_chapter_audio_links.as_ref()
+                                        .map(audio_voices)
+                                        .unwrap_or_default(),
+                                    on_pick: move |reader: String| {
+                                        play_chapter_audio(
+                                            chapter_data,
+                                            &translation_for_audio,
+                                            &book_for_audio,
+                                            chapter,
+                                            &reader,
+                                        );
+                                    },
                                 }
-                            }
-                            if let Some(Ok(data)) = &*chapter_data.read() {
                                 if let Some(ref prev_link) = data.previous_chapter_api_link {
                                     if let Some((prev_trans, prev_book, prev_ch)) = parse_chapter_api_link(prev_link) {
                                         Link {
@@ -367,19 +254,7 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                                                 chapter: prev_ch,
                                             },
                                             class: "p-2 hover:bg-muted rounded-lg transition",
-                                            svg {
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                class: "w-5 h-5",
-                                                fill: "none",
-                                                view_box: "0 0 24 24",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M15 19l-7-7 7-7",
-                                                }
-                                            }
+                                            crate::components::icons::ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
                                         }
                                     }
                                 }
@@ -392,19 +267,7 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                                                 chapter: next_ch,
                                             },
                                             class: "p-2 hover:bg-muted rounded-lg transition",
-                                            svg {
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                class: "w-5 h-5",
-                                                fill: "none",
-                                                view_box: "0 0 24 24",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M9 5l7 7-7 7",
-                                                }
-                                            }
+                                            crate::components::icons::ChevronRightAltIcon { class: "w-5 h-5".to_string() }
                                         }
                                     }
                                 }
@@ -451,7 +314,7 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                                 button {
                                     class: "mt-4 px-4 py-2 bg-primary text-primary-foreground rounded-lg",
                                     onclick: move |_| {
-                                        loaded_key.set(String::new());
+                                        retry.bump();
                                     },
                                     "Try Again"
                                 }
@@ -468,8 +331,9 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                                     for content in data.chapter.content.iter() {
                                         match content {
                                             ChapterContent::Heading { content: heading_content } => {
+                                                let heading = heading_content.join(" ");
                                                 rsx! {
-                                                    h3 { class: "text-lg font-semibold mt-6 mb-3 text-muted-foreground", {heading_content.join(" ")} }
+                                                    h3 { class: "text-lg font-semibold mt-6 mb-3 text-muted-foreground", "{heading}" }
                                                 }
                                             }
                                             ChapterContent::LineBreak => {
@@ -481,8 +345,8 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                                                 let verse_num = *number;
                                                 let is_selected = selected_verses.read().contains(&verse_num);
                                                 let is_highlighted = bible_store::is_verse_highlighted(
-                                                    &translation_for_verse_lookup,
-                                                    &book_for_verse_lookup,
+                                                    &translation,
+                                                    &book,
                                                     chapter,
                                                     verse_num,
                                                 );
@@ -495,6 +359,7 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                                                         key: "verse-{verse_num}",
                                                         tabindex: 0,
                                                         role: "button",
+                                                        aria_pressed: "{is_selected}",
                                                         class: "cursor-pointer rounded px-0.5 transition-colors inline focus:outline-hidden focus:ring-2 focus:ring-primary",
                                                         class: if is_selected { "bg-primary/20 ring-2 ring-primary" } else if is_highlighted { "bg-yellow-100 dark:bg-yellow-900/30" } else { "" },
                                                         onclick: move |_| handle_verse_click(verse_num),
@@ -537,20 +402,20 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                                             }
                                         }
                                     }
-                                }
-                                if !data.chapter.footnotes.is_empty() {
-                                    div { class: "mt-8 pt-4 border-t border-border",
-                                        h4 { class: "font-medium mb-2", "Footnotes" }
-                                        div { class: "space-y-1 text-sm text-muted-foreground",
-                                            for footnote in data.chapter.footnotes.iter() {
-                                                div { key: "fn-{footnote.note_id}",
-                                                    span { class: "text-blue-500", "[{footnote.note_id}] " }
-                                                    "{footnote.text}"
+                                    }
+                                    if !data.chapter.footnotes.is_empty() {
+                                        div { class: "mt-8 pt-4 border-t border-border",
+                                            h4 { class: "font-medium mb-2", "Footnotes" }
+                                            div { class: "space-y-1 text-sm text-muted-foreground",
+                                                for footnote in data.chapter.footnotes.iter() {
+                                                    div { key: "fn-{footnote.note_id}",
+                                                        span { class: "text-blue-500", "[{footnote.note_id}] " }
+                                                        "{footnote.text}"
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                }
                                 } else if current_tab == "commentary" {
                                     BibleCommentaryPanel {
                                         translation: translation.clone(),
@@ -569,264 +434,142 @@ pub fn BibleChapter(translation: String, book: String, chapter: u32) -> Element 
                     }
                 }
             }
-            if *show_toolbar.read() && !selected_verses.read().is_empty() {
-                div { class: "fixed bottom-20 left-1/2 -translate-x-1/2 bg-card border border-border rounded-xl shadow-lg p-3 z-50",
-                    div { class: "flex items-center gap-3",
-                        span { class: "text-sm text-muted-foreground",
-                            "{selected_verses.read().len()} selected"
-                        }
-                        div { class: "w-px h-6 bg-border" }
-                        button {
-                            class: "p-2 hover:bg-muted rounded-lg transition",
-                            title: "Copy verses",
-                            onclick: copy_verses,
-                            svg {
-                                xmlns: "http://www.w3.org/2000/svg",
-                                class: "w-5 h-5",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z",
-                                }
+            if *show_toolbar.read() && selected_count > 0 {
+                PassageSelectionToolbar {
+                    count: selected_count,
+                    unit: "verses",
+                    on_copy: copy_verses,
+                    on_ask_ai: move |_| {
+                        if let Some(Ok(ref data)) = *chapter_data.read() {
+                            let verses = selected_verses.read().clone();
+                            if verses.is_empty() {
+                                return;
                             }
+                            let book_name = &data.book.common_name;
+                            let verse_text_map = build_verse_text_map(&data.chapter.content);
+                            let reference = format_selected_verses_reference(
+                                book_name,
+                                chapter,
+                                &verses,
+                                &translation_for_ai,
+                            );
+                            let message =
+                                format_bible_context_for_ai(&reference, &verses, &verse_text_map);
+                            actions.ask_ai("bible", reference, message);
                         }
-                        button {
-                            class: "p-2 hover:bg-muted rounded-lg transition",
-                            title: "Ask AI about these verses",
-                            onclick: move |_| {
-                                if let Some(Ok(ref data)) = *chapter_data.read() {
-                                    let verses = selected_verses.read().clone();
-                                    if verses.is_empty() {
-                                        return;
-                                    }
-
-                                    let book_name = &data.book.common_name;
-                                    let verse_text_map = build_verse_text_map(&data.chapter.content);
-                                    let reference = format_selected_verses_reference(
-                                        book_name,
-                                        chapter,
-                                        &verses,
-                                        &translation_for_ai,
-                                    );
-                                    let message =
-                                        format_bible_context_for_ai(&reference, &verses, &verse_text_map);
-                                    let payload = AiChatSeedPayload {
-                                        source: "bible".to_string(),
-                                        title_hint: Some(reference),
-                                        message,
-                                    };
-                                    let nav = navigator;
-                                    spawn(async move {
-                                        let account_key = ai_chat_store::current_account_key();
-                                        match ai_chat_store::load_chat_state(&account_key).await {
-                                            Ok(state)
-                                                if ai_chat_store::has_saved_conversation_context(&state) =>
-                                            {
-                                                pending_ai_chat_seed.set(Some(payload));
-                                                show_ai_chat_confirm.set(true);
-                                            }
-                                            Ok(_) => {
-                                                queue_ai_chat_seed(payload);
-                                                nav.push(Route::AIChat {});
-                                            }
-                                            Err(err) => {
-                                                log::warn!(
-                                                    "Failed to load AI chat state before Bible seed: {err}"
-                                                );
-                                                queue_ai_chat_seed(payload);
-                                                nav.push(Route::AIChat {});
-                                            }
-                                        }
-                                    });
-                                }
-                            },
-                            SparklesIcon { class: "w-5 h-5".to_string() }
-                        }
-                        if is_authenticated {
-                            button {
-                                class: "p-2 hover:bg-muted rounded-lg transition",
-                                title: "Highlight verses",
-                                onclick: open_highlight_modal,
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    class: "w-5 h-5 text-yellow-500",
-                                    fill: "currentColor",
-                                    view_box: "0 0 24 24",
-                                    path { d: "M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" }
-                                }
-                            }
-                            button {
-                                class: "p-2 hover:bg-muted rounded-lg transition",
-                                title: "Share verses",
-                                onclick: move |_| {
-                                    if let Some(Ok(ref data)) = *chapter_data.read() {
-                                        let verses = selected_verses.read().clone();
-                                        if verses.is_empty() {
-                                            return;
-                                        }
-                                        let book_name = &data.book.common_name;
-                                        let verse_text_map = build_verse_text_map(&data.chapter.content);
-                                        let mut text_parts = Vec::new();
-                                        for v in verses.iter() {
-                                            if let Some(text) = verse_text_map.get(v) {
-                                                text_parts.push(format!("{} {}", v, text));
-                                            }
-                                        }
-                                        let verse_text = text_parts.join(" ");
-                                        let reference = format_selected_verses_reference(
-                                            book_name,
-                                            chapter,
-                                            &verses,
-                                            &translation_for_share,
-                                        );
-                                        let url = format!(
-                                            "https://nostr.blue/bible/{}/{}/{}",
-                                            urlencoding::encode(&translation_for_share),
-                                            urlencoding::encode(&book_for_share),
-                                            chapter,
-                                        );
-                                        share_title.set(reference);
-                                        share_url.set(url);
-                                        share_content.set(verse_text);
-                                        show_share_modal.set(true);
-                                    }
-                                },
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    class: "w-5 h-5",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z",
-                                    }
-                                }
-                            }
-                        }
-                        button {
-                            class: "p-2 hover:bg-muted rounded-lg transition",
-                            title: "Clear selection",
-                            onclick: clear_selection,
-                            svg {
-                                xmlns: "http://www.w3.org/2000/svg",
-                                class: "w-5 h-5",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M6 18L18 6M6 6l12 12",
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some((success, message)) = highlight_feedback.read().clone() {
-                div {
-                    class: "fixed bottom-36 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg shadow-lg text-sm font-medium",
-                    class: if success { "bg-green-100 text-green-800 dark:bg-green-900/50 dark:text-green-200" } else { "bg-red-100 text-red-800 dark:bg-red-900/50 dark:text-red-200" },
-                    "{message}"
-                }
-            }
-            if *show_share_modal.read() {
-                ContentShareModal {
-                    title: share_title.read().clone(),
-                    url: share_url.read().clone(),
-                    content_type: ContentType::BibleVerse,
-                    image_url: None,
-                    content: Some(share_content.read().clone()),
-                    on_close: move |_| show_share_modal.set(false),
-                }
-            }
-            if *show_ai_chat_confirm.read() {
-                ConfirmModal {
-                    title: "Start a new AI chat?".to_string(),
-                    message: "This opens AI Chat with the selected verses as context and switches away from your current saved conversation.".to_string(),
-                    confirm_text: Some("Start new chat".to_string()),
-                    cancel_text: Some("Cancel".to_string()),
-                    on_confirm: move |_| {
-                        if let Some(payload) = pending_ai_chat_seed.read().clone() {
-                            queue_ai_chat_seed(payload);
-                            navigator.push(Route::AIChat {});
-                        }
-                        pending_ai_chat_seed.set(None);
-                        show_ai_chat_confirm.set(false);
                     },
-                    on_cancel: move |_| {
-                        pending_ai_chat_seed.set(None);
-                        show_ai_chat_confirm.set(false);
-                    },
+                    on_highlight: is_authenticated.then_some(EventHandler::new(move |_| {
+                        if let Some(Ok(ref data)) = *chapter_data.read() {
+                            let verses = selected_verses.read().clone();
+                            if verses.is_empty() {
+                                return;
+                            }
+                            let book_name = data.book.common_name.clone();
+                            let verse_text_map = build_verse_text_map(&data.chapter.content);
+                            let mut text_parts = Vec::new();
+                            for v in &verses {
+                                if let Some(text) = verse_text_map.get(v) {
+                                    text_parts.push(text.clone());
+                                }
+                            }
+                            let reference =
+                                format_selected_verses_reference(&book_name, chapter, &verses, &translation_for_highlight);
+                            actions.highlight(text_parts.join(" "), reference);
+                        }
+                    })),
+                    on_share: is_authenticated.then_some(EventHandler::new(move |_| {
+                        if let Some(Ok(ref data)) = *chapter_data.read() {
+                            let verses = selected_verses.read().clone();
+                            if verses.is_empty() {
+                                return;
+                            }
+                            let book_name = &data.book.common_name;
+                            let verse_text_map = build_verse_text_map(&data.chapter.content);
+                            let mut text_parts = Vec::new();
+                            for v in verses.iter() {
+                                if let Some(text) = verse_text_map.get(v) {
+                                    text_parts.push(format!("{} {}", v, text));
+                                }
+                            }
+                            let verse_text = text_parts.join(" ");
+                            let reference = format_selected_verses_reference(
+                                book_name,
+                                chapter,
+                                &verses,
+                                &translation_for_share,
+                            );
+                            let url = format!(
+                                "https://nostr.blue/bible/{}/{}/{}",
+                                urlencoding::encode(&translation_for_share),
+                                urlencoding::encode(&book_for_share),
+                                chapter,
+                            );
+                            actions.share(ShareTarget::content(
+                                reference,
+                                url,
+                                ShareKind::BibleVerse,
+                                None,
+                                Some(verse_text),
+                            ));
+                        }
+                    })),
+                    on_clear: clear_selection,
                 }
             }
-            if *show_highlight_modal.read() {
-                {
-                    let translation = translation_for_highlight.clone();
-                    let book = book_for_highlight.clone();
-                    rsx! {
-                        HighlightModal {
-                            content: pending_highlight_text.read().clone(),
-                            reference: pending_highlight_reference.read().clone(),
-                            on_confirm: move |comment: Option<String>| {
-                                let text = pending_highlight_text.read().clone();
-                                let reference = pending_highlight_reference.read().clone();
-                                let translation = translation.clone();
-                                let book = book.clone();
-                                spawn(async move {
-                                    match bible_store::create_highlight(
-                                            &text,
-                                            &reference,
-                                            &translation,
-                                            &book,
-                                            chapter,
-                                            comment.as_deref(),
-                                        )
-                                        .await
-                                    {
-                                        Ok(_) => {
-                                            log::info!("Highlight created");
-                                            highlight_feedback.set(Some((true, "Highlight saved".to_string())));
-                                            spawn(async move {
-                                                crate::platform::timer::sleep_ms(2000).await;
-                                                highlight_feedback.set(None);
-                                            });
-                                        }
-                                        Err(e) => {
-                                            log::error!("Failed to create highlight: {}", e);
-                                            highlight_feedback.set(Some((false, format!("Failed: {}", e))));
-                                            spawn(async move {
-                                                crate::platform::timer::sleep_ms(4000).await;
-                                                highlight_feedback.set(None);
-                                            });
-                                        }
-                                    }
-                                });
-                                selected_verses.set(Vec::new());
-                                show_toolbar.set(false);
-                                show_highlight_modal.set(false);
-                            },
-                            on_cancel: move |_| {
-                                show_highlight_modal.set(false);
-                            },
-                        }
-                    }
-                }
+            PassageDialogs {
+                actions,
+                on_highlight: move |comment: Option<String>| {
+                    let Some((text, reference)) = actions.take_highlight() else { return };
+                    // Cloned here, at the call: a handler is `FnMut`, and
+                    // cannot hand what it holds to the task it starts.
+                    let translation = translation_for_publish.clone();
+                    let book = book_for_publish.clone();
+                    spawn(async move {
+                        let outcome = bible_store::create_highlight(
+                            &text,
+                            &reference,
+                            &translation,
+                            &book,
+                            chapter,
+                            comment.as_deref(),
+                        )
+                        .await
+                        .map(|_| ());
+                        actions.highlight_outcome(outcome);
+                    });
+                    selected_verses.set(Vec::new());
+                    show_toolbar.set(false);
+                },
             }
         }
     }
 }
 
-use crate::stores::audio::music_player::{self, MusicTrack};
-use crate::stores::audio::nostr_music::TrackSource;
+/// Plays the chapter in `reader`'s version, and lines up the next chapter's
+/// — from the copy on the page, which says where each is.
+fn play_chapter_audio(
+    chapter_data: Signal<Option<Result<ChapterResponse, String>>>,
+    translation: &str,
+    book: &str,
+    chapter: u32,
+    reader: &str,
+) {
+    let loaded = chapter_data.read();
+    let Some(Ok(data)) = loaded.as_ref() else {
+        return;
+    };
+    let Some(url) = data
+        .this_chapter_audio_links
+        .as_ref()
+        .and_then(|links| links.get(reader).cloned())
+    else {
+        return;
+    };
+    play_bible_chapter_audio(translation, book, &data.book.common_name, chapter, reader, &url);
+    if let Some(next_link) = data.next_chapter_api_link.clone() {
+        spawn_prefetch_bible_audio(next_link, reader.to_string(), translation.to_string(), 3);
+    }
+}
 
 fn build_bible_track(
     translation: &str,
@@ -889,13 +632,12 @@ fn spawn_prefetch_bible_audio(
         return;
     }
     spawn(async move {
-        let client = reqwest::Client::new();
         let url = if next_api_link.starts_with("http") {
             next_api_link.clone()
         } else {
             format!("https://bible.helloao.org{}", next_api_link)
         };
-        match client.get(&url).send().await {
+        match crate::platform::http::get_with_timeout(&url, "prefetch the next chapter").await {
             Ok(resp) => match resp.json::<crate::services::bible_api::ChapterResponse>().await {
                 Ok(data) => {
                     if let Some(ref audio_links) = data.this_chapter_audio_links {

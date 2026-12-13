@@ -3,14 +3,12 @@
 //! On web, uses `wasm_bindgen_futures::spawn_local`.
 //! On native (desktop/mobile), uses `tokio::spawn`.
 //!
-//! Prefer `dioxus::prelude::spawn` when inside a Dioxus component context.
+//! Prefer `dioxus::prelude::spawn` when inside a Dioxus component context —
+//! but NEVER inside `use_drop`: the task is bound to the component's scope,
+//! which is being torn down, so it is dropped before it is ever polled and
+//! the cleanup silently never runs. Use `spawn_forever_catch_unwind` there
+//! (root scope).
 //! Use this for fire-and-forget tasks outside of component scope.
-
-#[cfg(all(feature = "web", feature = "native"))]
-compile_error!("Cannot enable both 'web' and 'native' features simultaneously");
-
-#[cfg(not(any(feature = "web", feature = "native")))]
-compile_error!("Must enable either 'web' or 'native' feature");
 
 #[cfg(feature = "native")]
 pub fn spawn_detached<F>(future: F)
@@ -28,6 +26,10 @@ where
     wasm_bindgen_futures::spawn_local(future);
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a caught panic must not depend on the app's storage layer: if that is what panicked, the report would be lost with it"
+)]
 fn log_caught_panic(name: &str, panic: Box<dyn std::any::Any>) {
     let msg = panic
         .downcast_ref::<&str>()

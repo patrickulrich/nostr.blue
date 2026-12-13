@@ -600,16 +600,13 @@ pub async fn publish_drive(
         tags.push(mime_tag);
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_DRIVE), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("directory".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 /// Publish a new directory
@@ -654,16 +651,13 @@ pub async fn publish_directory(
         tags.push(mime_tag);
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_DIRECTORY), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("directory".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 /// Publish a symlink
@@ -703,16 +697,13 @@ pub async fn publish_symlink(
         tags.push(mime_tag);
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_SYMLINK), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("directory".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 /// Navigate into a directory

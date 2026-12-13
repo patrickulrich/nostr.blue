@@ -1,3 +1,4 @@
+use crate::components::viewers::ViewerHeader;
 use crate::components::{
     ClientInitializing, ThreadedComment, VoiceMessageCard, VoiceReplyComposer,
 };
@@ -113,16 +114,10 @@ pub fn VoiceViewer(voice_id: String) -> Element {
 
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center gap-3",
-                    Link {
-                        to: crate::routes::Route::VoiceMessages {
-                        },
-                        class: "hover:bg-accent p-2 rounded-full transition",
-                        "← Back"
-                    }
-                    h2 { class: "text-xl font-bold", "Voice Message" }
-                }
+            ViewerHeader {
+                back_to: Some(crate::routes::Route::VoiceMessages {}),
+                back_label: "Back".to_string(),
+                title: "Voice Message".to_string(),
             }
             div { class: "max-w-[600px] mx-auto",
                 if !*nostr_client::CLIENT_INITIALIZED.read()

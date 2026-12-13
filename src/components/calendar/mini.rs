@@ -103,19 +103,7 @@ pub fn MiniCalendar(props: MiniCalendarProps) -> Element {
                     class: "p-1 hover:bg-accent rounded transition",
                     aria_label: "Previous month",
                     onclick: go_prev_month,
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            d: "M15 19l-7-7 7-7",
-                        }
-                    }
+                    crate::components::icons::ChevronLeftAlt2Icon { class: "w-4 h-4".to_string() }
                 }
                 button {
                     class: "text-sm font-medium hover:bg-accent px-2 py-1 rounded transition",
@@ -126,19 +114,7 @@ pub fn MiniCalendar(props: MiniCalendarProps) -> Element {
                     class: "p-1 hover:bg-accent rounded transition",
                     aria_label: "Next month",
                     onclick: go_next_month,
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            d: "M9 5l7 7-7 7",
-                        }
-                    }
+                    crate::components::icons::ChevronRightAltIcon { class: "w-4 h-4".to_string() }
                 }
             }
             div { class: "grid grid-cols-7 mb-1",

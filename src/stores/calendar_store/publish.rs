@@ -1,16 +1,9 @@
+use crate::utils::event::build_naddr;
 use super::*;
 
-/// Helper to encode naddr (simplified)
+/// The date's `naddr`, or its raw `kind:pubkey:d` coordinate when the key is not hex.
 pub(super) fn encode_naddr(kind: u16, pubkey: &str, d_tag: &str) -> String {
-    use nostr::nips::nip01::Coordinate;
-    use nostr::nips::nip19::ToBech32;
-    if let Ok(pk) = PublicKey::from_hex(pubkey) {
-        let coord = Coordinate::new(Kind::Custom(kind), pk).identifier(d_tag);
-        if let Ok(bech32) = coord.to_bech32() {
-            return bech32;
-        }
-    }
-    format!("{}:{}:{}", kind, pubkey, d_tag)
+    build_naddr(kind, pubkey, d_tag).unwrap_or_else(|| format!("{}:{}:{}", kind, pubkey, d_tag))
 }
 
 async fn enqueue_event_builder(
@@ -473,17 +466,13 @@ pub async fn delete_calendar_event(coordinate: &str) -> StdResult<String, String
         .map_err(|e| format!("Invalid coordinate '{}': {}", coordinate, e))?;
     let deletion_request = EventDeletionRequest::new().coordinate(coord);
     let builder = deletion_request.into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign deletion: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Calendar,
-        None,
-        std::collections::HashMap::new(),
     )
-    .await;
+    .await
+    .map_err(|e| format!("Failed to sign deletion: {}", e))?;
+    let event_id = event.id.to_hex();
     CALENDAR_EVENTS_CACHE.write().pop(coordinate);
     LIVE_EVENTS_CACHE.write().pop(coordinate);
     Ok(event_id)

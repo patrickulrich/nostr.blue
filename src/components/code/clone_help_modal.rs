@@ -1,9 +1,12 @@
 //! Clone Help Modal Component
 //!
 //! Shows tabbed clone instructions for SSH, HTTP(S), and Nostr protocols.
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 
 fn is_ssh_clone_url(url: &str) -> bool {
     if url.starts_with("ssh://") {
@@ -33,6 +36,7 @@ pub fn CloneHelpModal(
     naddr: String,
     on_close: EventHandler<()>,
 ) -> Element {
+    let open = use_signal(|| true);
     let initial_tab = if clone_urls
         .iter()
         .any(|u| u.starts_with("https://") || u.starts_with("http://"))
@@ -70,109 +74,100 @@ pub fn CloneHelpModal(
     let nostr_url = format!("nostr:{}", naddr);
 
     rsx! {
-        // Backdrop
-        div {
-            class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm",
-            onclick: move |_| on_close.call(()),
-        }
-        // Modal
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center p-4",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-background border border-border rounded-lg p-6 w-full max-w-lg shadow-lg",
-                role: "dialog",
-                aria_modal: "true",
-                aria_labelledby: "clone-help-title",
-                onclick: move |evt| evt.stop_propagation(),
-                // Header
-                div { class: "flex justify-between items-center mb-4",
-                    h2 { id: "clone-help-title", class: "text-lg font-bold", "Clone Repository" }
-                    button {
-                        class: "p-1 hover:bg-accent rounded transition text-muted-foreground hover:text-foreground",
-                        aria_label: "Close",
-                        r#type: "button",
-                        onclick: move |_| on_close.call(()),
-                        "X"
-                    }
+        Modal {
+            open: open,
+            size: ModalSize::Lg,
+            class: "bg-background p-6 shadow-lg".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            // Header
+            div { class: "flex justify-between items-center mb-4",
+                DialogTitle { class: "text-lg font-bold", "Clone Repository" }
+                button {
+                    class: "p-1 hover:bg-accent rounded transition text-muted-foreground hover:text-foreground",
+                    aria_label: "Close",
+                    r#type: "button",
+                    onclick: move |_| on_close.call(()),
+                    "X"
                 }
-                // Tabs
-                div {
-                    class: "flex gap-1 mb-4 border-b border-border",
-                    role: "tablist",
-                    onkeydown: {
-                        let has_git = !git_urls.is_empty();
-                        move |e: KeyboardEvent| {
-                            let tabs: Vec<&str> = if has_git {
-                                vec!["https", "ssh", "git", "nostr"]
-                            } else {
-                                vec!["https", "ssh", "nostr"]
-                            };
-                            let current = *active_tab.read();
-                            let idx = tabs.iter().position(|t| *t == current).unwrap_or(0);
-                            let new_idx = match e.key() {
-                                Key::ArrowRight => Some((idx + 1) % tabs.len()),
-                                Key::ArrowLeft => Some(if idx == 0 { tabs.len() - 1 } else { idx - 1 }),
-                                Key::Home => Some(0),
-                                Key::End => Some(tabs.len() - 1),
-                                _ => None,
-                            };
-                            if let Some(i) = new_idx {
-                                e.prevent_default();
-                                active_tab.set(tabs[i]);
+            }
+            // Tabs
+            div {
+                class: "flex gap-1 mb-4 border-b border-border",
+                role: "tablist",
+                onkeydown: {
+                    let has_git = !git_urls.is_empty();
+                    move |e: KeyboardEvent| {
+                        let tabs: Vec<&str> = if has_git {
+                            vec!["https", "ssh", "git", "nostr"]
+                        } else {
+                            vec!["https", "ssh", "nostr"]
+                        };
+                        let current = *active_tab.read();
+                        let idx = tabs.iter().position(|t| *t == current).unwrap_or(0);
+                        let new_idx = match e.key() {
+                            Key::ArrowRight => Some((idx + 1) % tabs.len()),
+                            Key::ArrowLeft => Some(if idx == 0 { tabs.len() - 1 } else { idx - 1 }),
+                            Key::Home => Some(0),
+                            Key::End => Some(tabs.len() - 1),
+                            _ => None,
+                        };
+                        if let Some(i) = new_idx {
+                            e.prevent_default();
+                            active_tab.set(tabs[i]);
+                        }
+                    }
+                },
+                TabButton { label: "HTTP(S)", tab_id: "https", active_tab: active_tab }
+                TabButton { label: "SSH", tab_id: "ssh", active_tab: active_tab }
+                if !git_urls.is_empty() {
+                    TabButton { label: "Git", tab_id: "git", active_tab: active_tab }
+                }
+                TabButton { label: "Nostr", tab_id: "nostr", active_tab: active_tab }
+            }
+            // Tab content
+            div {
+                class: "space-y-3",
+                role: "tabpanel",
+                id: "clone-panel-{active_tab}",
+                aria_labelledby: "clone-tab-{active_tab}",
+                match *active_tab.read() {
+                    "ssh" => rsx! {
+                        if ssh_urls.is_empty() {
+                            p { class: "text-sm text-muted-foreground py-4 text-center", "No SSH clone URLs available." }
+                        } else {
+                            for url in ssh_urls.iter() {
+                                CloneUrlRow { key: "{url}", url: url.to_string() }
+                            }
+                        }
+                        p { class: "text-xs text-muted-foreground mt-2",
+                            "Make sure you have an SSH key configured."
+                        }
+                    },
+                    "git" => rsx! {
+                        for url in git_urls.iter() {
+                            CloneUrlRow { key: "{url}", url: url.to_string() }
+                        }
+                        p { class: "text-xs text-muted-foreground mt-2",
+                            "Git protocol is read-only and unencrypted."
+                        }
+                    },
+                    "nostr" => rsx! {
+                        CloneUrlRow { url: nostr_url.clone() }
+                        p { class: "text-xs text-muted-foreground mt-2",
+                            "Use a Nostr-aware Git client like ngit to clone via the Nostr network."
+                        }
+                    },
+                    _ => rsx! {
+                        if https_urls.is_empty() {
+                            p { class: "text-sm text-muted-foreground py-4 text-center", "No HTTP(S) clone URLs available." }
+                        } else {
+                            for url in https_urls.iter() {
+                                CloneUrlRow { key: "{url}", url: url.to_string() }
                             }
                         }
                     },
-                    TabButton { label: "HTTP(S)", tab_id: "https", active_tab: active_tab }
-                    TabButton { label: "SSH", tab_id: "ssh", active_tab: active_tab }
-                    if !git_urls.is_empty() {
-                        TabButton { label: "Git", tab_id: "git", active_tab: active_tab }
-                    }
-                    TabButton { label: "Nostr", tab_id: "nostr", active_tab: active_tab }
-                }
-                // Tab content
-                div {
-                    class: "space-y-3",
-                    role: "tabpanel",
-                    id: "clone-panel-{active_tab}",
-                    aria_labelledby: "clone-tab-{active_tab}",
-                    match *active_tab.read() {
-                        "ssh" => rsx! {
-                            if ssh_urls.is_empty() {
-                                p { class: "text-sm text-muted-foreground py-4 text-center", "No SSH clone URLs available." }
-                            } else {
-                                for url in ssh_urls.iter() {
-                                    CloneUrlRow { key: "{url}", url: url.to_string() }
-                                }
-                            }
-                            p { class: "text-xs text-muted-foreground mt-2",
-                                "Make sure you have an SSH key configured."
-                            }
-                        },
-                        "git" => rsx! {
-                            for url in git_urls.iter() {
-                                CloneUrlRow { key: "{url}", url: url.to_string() }
-                            }
-                            p { class: "text-xs text-muted-foreground mt-2",
-                                "Git protocol is read-only and unencrypted."
-                            }
-                        },
-                        "nostr" => rsx! {
-                            CloneUrlRow { url: nostr_url.clone() }
-                            p { class: "text-xs text-muted-foreground mt-2",
-                                "Use a Nostr-aware Git client like ngit to clone via the Nostr network."
-                            }
-                        },
-                        _ => rsx! {
-                            if https_urls.is_empty() {
-                                p { class: "text-sm text-muted-foreground py-4 text-center", "No HTTP(S) clone URLs available." }
-                            } else {
-                                for url in https_urls.iter() {
-                                    CloneUrlRow { key: "{url}", url: url.to_string() }
-                                }
-                            }
-                        },
-                    }
                 }
             }
         }
@@ -231,6 +226,7 @@ fn CloneUrlRow(url: String) -> Element {
                     });
                 },
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",

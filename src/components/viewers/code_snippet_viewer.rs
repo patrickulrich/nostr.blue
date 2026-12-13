@@ -1,17 +1,17 @@
 //! Code Snippet Detail Page
 //!
 //! View a single NIP-C0 code snippet (Kind 1337).
-use crate::components::icons;
+use crate::components::viewers::ViewerHeader;
 use crate::routes::Route;
 use crate::services::git_hosting::fetch_snippet_by_id;
 use crate::stores::{nostr_client, profiles::PROFILE_CACHE};
 use crate::utils::format_relative_time_or;
 use crate::utils::nip34::DisplaySnippet;
 use dioxus::prelude::*;
+use crate::components::CopyButton;
 /// Code snippet detail page component
 #[component]
 pub fn CodeSnippetViewer(note_id: String) -> Element {
-    let copied = use_signal(|| false);
     let mut snippet_result = use_signal(|| None::<Result<DisplaySnippet, String>>);
     let note_id_for_effect = note_id.clone();
     use_effect(move || {
@@ -27,67 +27,22 @@ pub fn CodeSnippetViewer(note_id: String) -> Element {
     });
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center justify-between",
-                    div { class: "flex items-center gap-3",
-                        Link {
-                            to: Route::CodeSnippets {},
-                            class: "text-muted-foreground hover:text-foreground",
-                            dangerous_inner_html: icons::ARROW_LEFT,
-                        }
-                        h1 { class: "text-xl font-bold flex items-center gap-2",
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                polyline { points: "16 18 22 12 16 6" }
-                                polyline { points: "8 6 2 12 8 18" }
-                            }
-                            "Snippet"
-                        }
-                    }
-                }
+            ViewerHeader {
+                back_to: Some(Route::CodeSnippets {}),
+                title: "Snippet".to_string(),
+                title_icon: rsx! {
+                    crate::components::icons::CodeBracketIcon { class: "w-5 h-5".to_string() }
+                },
             }
             div { class: "p-4",
                 match &*snippet_result.read() {
                     Some(Ok(s)) => rsx! {
-                        SnippetContent { snippet: s.clone(), copied }
+                        SnippetContent { snippet: s.clone() }
                     },
                     Some(Err(e)) => rsx! {
                         div { class: "text-center py-12",
                             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                                svg {
-                                    class: "w-8 h-8 text-destructive",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    circle { cx: "12", cy: "12", r: "10" }
-                                    line {
-                                        x1: "12",
-                                        y1: "8",
-                                        x2: "12",
-                                        y2: "12",
-                                    }
-                                    line {
-                                        x1: "12",
-                                        y1: "16",
-                                        x2: "12.01",
-                                        y2: "16",
-                                    }
-                                }
+                                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
                             }
                             h3 { class: "font-semibold text-lg mb-2", "Snippet Not Found" }
                             p { class: "text-muted-foreground text-sm mb-4", "{e}" }
@@ -103,42 +58,19 @@ pub fn CodeSnippetViewer(note_id: String) -> Element {
     }
 }
 #[component]
-fn SnippetContent(snippet: DisplaySnippet, copied: Signal<bool>) -> Element {
+fn SnippetContent(snippet: DisplaySnippet) -> Element {
     let author_profile = PROFILE_CACHE.read().peek(&snippet.pubkey).cloned();
     let display_name = author_profile
         .as_ref()
         .and_then(|p| p.resolved_name())
         .unwrap_or_else(|| snippet.pubkey_display());
-    #[allow(unused_variables)]
-    let code_for_copy = snippet.code.clone();
-    let handle_copy = move |_| {
-        #[cfg(feature = "web")]
-        {
-            let window = web_sys::window().unwrap();
-            let navigator = window.navigator();
-            let clipboard = navigator.clipboard();
-            let code_to_copy = code_for_copy.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                let _ =
-                    wasm_bindgen_futures::JsFuture::from(clipboard.write_text(&code_to_copy)).await;
-            });
-        }
-        copied.set(true);
-        spawn(async move {
-            #[cfg(feature = "web")]
-            {
-                crate::platform::timer::sleep_ms(2000).await;
-            }
-            copied.set(false);
-        });
-    };
     rsx! {
         div { class: "space-y-6",
             div { class: "flex items-start justify-between",
                 div { class: "flex items-center gap-3",
                     Link {
                         to: Route::Profile {
-                            pubkey: crate::utils::nip19_urls::profile_route_id(&snippet.pubkey),
+                            pubkey: crate::utils::nips::nip19_urls::profile_route_id(&snippet.pubkey),
                         },
                         class: "w-10 h-10 rounded-full bg-muted flex items-center justify-center overflow-hidden",
                         if let Some(picture) = author_profile.as_ref().and_then(|p| p.picture.as_ref()) {
@@ -154,7 +86,7 @@ fn SnippetContent(snippet: DisplaySnippet, copied: Signal<bool>) -> Element {
                     div {
                         Link {
                             to: Route::Profile {
-                                pubkey: crate::utils::nip19_urls::profile_route_id(&snippet.pubkey),
+                                pubkey: crate::utils::nips::nip19_urls::profile_route_id(&snippet.pubkey),
                             },
                             class: "font-medium hover:underline",
                             "{display_name}"
@@ -202,48 +134,13 @@ fn SnippetContent(snippet: DisplaySnippet, copied: Signal<bool>) -> Element {
                             "code"
                         }
                     }
-                    button {
-                        class: "px-3 py-1 text-xs rounded bg-accent hover:bg-accent/80 transition flex items-center gap-1",
-                        onclick: handle_copy,
-                        if *copied.read() {
-                            svg {
-                                class: "w-3 h-3 text-green-500",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                polyline { points: "20 6 9 17 4 12" }
-                            }
-                            "Copied!"
-                        } else {
-                            svg {
-                                class: "w-3 h-3",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                rect {
-                                    x: "9",
-                                    y: "9",
-                                    width: "13",
-                                    height: "13",
-                                    rx: "2",
-                                    ry: "2",
-                                }
-                                path { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }
-                            }
-                            "Copy"
-                        }
+                    CopyButton {
+                        value: snippet.code.clone(),
+                        label: "Copy".to_string(),
+                        copied_label: "Copied!".to_string(),
+                        title: "Copy the code".to_string(),
+                        icon: true,
+                        class: "px-3 py-1 text-xs rounded bg-accent hover:bg-accent/80 transition flex items-center gap-1".to_string(),
                     }
                 }
                 pre { class: "p-4 overflow-x-auto text-sm font-mono bg-background",
@@ -265,27 +162,16 @@ fn SnippetContent(snippet: DisplaySnippet, copied: Signal<bool>) -> Element {
                 }
             }
             if let Some(repo) = &snippet.repo {
-                div {
-                    a {
-                        href: "{repo}",
-                        target: "_blank",
-                        rel: "noopener noreferrer",
-                        class: "inline-flex items-center gap-2 text-sm text-primary hover:underline",
-                        svg {
-                            class: "w-4 h-4",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.28 1.15-.28 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" }
-                            path { d: "M9 18c-4.51 2-5-2-7-2" }
+                if let Some(href) = crate::utils::validation::safe_external_href(repo) {
+                    div {
+                        a {
+                            href: "{href}",
+                            target: "_blank",
+                            rel: "noopener noreferrer",
+                            class: "inline-flex items-center gap-2 text-sm text-primary hover:underline",
+                            crate::components::icons::GithubIcon { class: "w-4 h-4".to_string() }
+                            "View Repository"
                         }
-                        "View Repository"
                     }
                 }
             }

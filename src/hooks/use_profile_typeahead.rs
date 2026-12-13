@@ -212,7 +212,7 @@ pub fn use_profile_typeahead(
 
             // Full identifiers (npub/nprofile/hex) — outbox metadata fetch,
             // never NIP-50 full-text search.
-            if crate::utils::nip19_urls::parse_profile_id(&q).is_some() {
+            if crate::utils::nips::nip19::parse_pubkey(&q).is_some() {
                 is_searching.set(true);
                 let mut override_sig = override_results;
                 let mut searching_sig = is_searching;

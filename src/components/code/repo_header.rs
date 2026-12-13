@@ -22,20 +22,7 @@ pub fn RepoHeader(
     let display_name = repo.name.clone().unwrap_or_else(|| repo.id.clone());
     rsx! {
         div { class: "flex items-center gap-2 text-lg",
-            svg {
-                class: "w-4 h-4 text-muted-foreground shrink-0",
-                xmlns: "http://www.w3.org/2000/svg",
-                width: "24",
-                height: "24",
-                view_box: "0 0 24 24",
-                fill: "none",
-                stroke: "currentColor",
-                stroke_width: "2",
-                stroke_linecap: "round",
-                stroke_linejoin: "round",
-                path { d: "M4 19.5A2.5 2.5 0 0 1 6.5 17H20" }
-                path { d: "M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" }
-            }
+            crate::components::icons::BookClosedIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
             div { class: "w-5 h-5 rounded-full overflow-hidden ring-2 ring-primary shrink-0",
                 {
                     let valid_picture = picture_url
@@ -61,7 +48,7 @@ pub fn RepoHeader(
             }
             Link {
                 to: Route::AddressViewer {
-                    address: crate::utils::nip19_urls::profile_route_id(&repo.pubkey),
+                    address: crate::utils::nips::nip19_urls::profile_route_id(&repo.pubkey),
                 },
                 class: "text-primary hover:underline cursor-pointer",
                 "{owner_name}"
@@ -96,7 +83,7 @@ pub fn RepoHeaderCompact(
         div { class: "flex items-center gap-1.5 text-sm flex-wrap",
             Link {
                 to: Route::AddressViewer {
-                    address: crate::utils::nip19_urls::profile_route_id(&repo.pubkey),
+                    address: crate::utils::nips::nip19_urls::profile_route_id(&repo.pubkey),
                 },
                 class: "text-primary hover:underline",
                 "{owner_name}"

@@ -22,7 +22,7 @@ pub const FEED_LIMIT: usize = 33;
 /// Larger than the initial-load `FEED_LIMIT` on purpose: a correctly
 /// cursored page walks into fresh territory, so a bigger page cuts the
 /// number of full-author REQs (and relay subscription pressure) ~3x.
-/// Amethyst's home REQ uses `min(authors * 10, 500)`; NIP-67 notes relays
+/// A common home REQ sizing is `min(authors * 10, 500)`; NIP-67 notes relays
 /// commonly cap around 500 events per filter regardless of the requested
 /// limit.
 pub const PAGINATION_LIMIT: usize = 100;
@@ -35,7 +35,7 @@ const NDB_FEED_LIMIT: usize = 200;
 /// BEFORE classification. Replies and comments the feed rules drop never
 /// make it into `items`, but they still bound the next page's cursor —
 /// without them a page full of classified-away events would look "empty"
-/// and end pagination early (Amethyst's pager: "a relay returning fewer
+/// and end pagination early (the short-page rule: "a relay returning fewer
 /// is its own cap, NOT exhaustion — only an empty page ends a relay").
 #[derive(Debug, Clone, Default)]
 pub struct FeedPage {
@@ -1093,8 +1093,9 @@ pub async fn fetch_quick_global_posts(
     Ok(feed_items)
 }
 
-pub async fn prefetch_author_metadata(feed_items: &[FeedItem]) {
-    use crate::utils::profile_prefetch;
+/// The authors a page puts on screen — a post's, and a repost's both the
+/// original author's and the reposter's — sorted and deduplicated.
+pub fn author_pubkeys(feed_items: &[FeedItem]) -> Vec<PublicKey> {
     let mut pubkeys = Vec::new();
     for item in feed_items {
         match item {
@@ -1123,6 +1124,13 @@ pub async fn prefetch_author_metadata(feed_items: &[FeedItem]) {
     }
     pubkeys.sort();
     pubkeys.dedup();
+    pubkeys
+}
+
+/// Prefetch the metadata of a page's authors.
+pub async fn prefetch_author_metadata(feed_items: &[FeedItem]) {
+    use crate::utils::profile_prefetch;
+    let pubkeys = author_pubkeys(feed_items);
     // Update the global feed-pubkey set for the periodic sweep safety net.
     {
         let pk_set: HashSet<String> = pubkeys.iter().map(|pk| pk.to_hex()).collect();
@@ -1131,46 +1139,18 @@ pub async fn prefetch_author_metadata(feed_items: &[FeedItem]) {
     profile_prefetch::prefetch_pubkeys(pubkeys).await;
 }
 
+/// [`prefetch_author_metadata`], then each author's write relays resolved
+/// into the outbox coverage map — for a feed that routes by author.
 pub async fn prefetch_author_metadata_with_relays(feed_items: &[FeedItem]) {
     use crate::stores::relay::coverage;
-    use crate::utils::profile_prefetch;
-    let mut pubkeys = Vec::new();
-    for item in feed_items {
-        match item {
-            FeedItem::OriginalPost(event) => {
-                pubkeys.push(event.pubkey);
-            }
-            FeedItem::Repost {
-                original,
-                reposted_by,
-                ..
-            } => {
-                pubkeys.push(original.pubkey);
-                pubkeys.push(*reposted_by);
-            }
-            FeedItem::Composite {
-                underlying,
-                reposts,
-                ..
-            } => {
-                pubkeys.push(underlying.pubkey);
-                for r in reposts {
-                    pubkeys.push(r.by);
-                }
-            }
-        }
-    }
-    pubkeys.sort();
-    pubkeys.dedup();
-    profile_prefetch::prefetch_pubkeys(pubkeys.clone()).await;
-    let pk_hexes: Vec<String> = pubkeys.iter().map(|pk| pk.to_hex()).collect();
+    prefetch_author_metadata(feed_items).await;
+    let pk_hexes: Vec<String> = author_pubkeys(feed_items)
+        .iter()
+        .map(|pk| pk.to_hex())
+        .collect();
     dioxus::prelude::spawn(async move {
         for pk_hex in pk_hexes {
-            let _ = coverage::resolve_user_relays(
-                &pk_hex,
-                coverage::RelayPurpose::Write,
-            )
-            .await;
+            let _ = coverage::resolve_user_relays(&pk_hex, coverage::RelayPurpose::Write).await;
         }
     });
 }
@@ -1253,25 +1233,24 @@ pub async fn load_relay_feed(
         Some(c) => c,
         None => return Err(NostrBlueError::Other("Client not initialized".to_string())),
     };
-    for url in &relay_urls {
-        let relay_url = match nostr::types::url::RelayUrl::parse(url) {
-            Ok(u) => u,
-            Err(_) => continue,
-        };
-        let relays = client.relays().await;
-        if !relays.contains_key(&relay_url) {
-            drop(relays);
-            if let Err(e) = client
-                .add_relay(url)
-                .capabilities(nostr_sdk::relay::RelayCapabilities::READ)
-                .await
-            {
-                log::warn!("Failed to add read relay {}: {}", url, e);
-                continue;
-            }
+    // Subscription targets, GOSSIP-only: a READ member inherits every
+    // pool-wide subscription, and the default READ|WRITE membership check
+    // used here missed GOSSIP-only members (re-adding READ on top of them).
+    let members: std::collections::HashSet<nostr::types::url::RelayUrl> =
+        client.relays().all().await.into_keys().collect();
+    let diff = crate::stores::relay::room_relays::diff_pool_membership(&relay_urls, &members);
+    for relay_url in &diff.to_add {
+        if let Err(e) = client
+            .add_relay(relay_url.clone())
+            .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
+            .await
+        {
+            log::warn!("Failed to add relay feed relay {}: {}", relay_url, e);
         }
-        if let Err(e) = client.connect_relay(url).await {
-            log::warn!("Failed to connect relay {}: {}", url, e);
+    }
+    for relay_url in &diff.targets {
+        if let Err(e) = client.connect_relay(relay_url.clone()).await {
+            log::warn!("Failed to connect relay {}: {}", relay_url, e);
         }
     }
     let mut filter = Filter::new().kinds(feed_kinds()).limit(RELAY_FEED_LIMIT);

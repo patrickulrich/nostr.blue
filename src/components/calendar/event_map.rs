@@ -10,6 +10,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 static EVENT_MAP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -63,7 +64,7 @@ pub fn EventMap(props: EventMapProps) -> Element {
     let mut processed_event_ids = use_signal(String::new);
     let mut geocode_cancelled = use_signal(|| false);
     let mut unmounted = use_signal(|| false);
-    let mut geocode_gen = use_signal(|| 0u32);
+    let geocode_gen = use_stale_guard();
     use_drop(move || {
         geocode_cancelled.set(true);
         unmounted.set(true);
@@ -198,7 +199,7 @@ pub fn EventMap(props: EventMapProps) -> Element {
                 return;
             }
             if events_for_geocode.is_empty() {
-                geocode_gen.with_mut(|g| *g = g.wrapping_add(1));
+                geocode_gen.bump();
                 processed_event_ids.set(key);
                 geocoded_events.set(Vec::new());
                 geocode_error_message.set(None);
@@ -215,8 +216,8 @@ pub fn EventMap(props: EventMapProps) -> Element {
                 return;
             }
             processed_event_ids.set(key.clone());
-            geocode_gen.with_mut(|g| *g = g.wrapping_add(1));
-            let this_gen = *geocode_gen.peek();
+            geocode_gen.bump();
+            let this_gen = geocode_gen.current();
             loading_geo.set(true);
             geocode_error_message.set(None);
             unresolved_locations.set(Vec::new());
@@ -232,20 +233,20 @@ pub fn EventMap(props: EventMapProps) -> Element {
                 const BATCH_SIZE: usize = 5;
                 const BATCH_DELAY_MS: u32 = 200;
                 for (idx, event) in events_to_process.iter().enumerate() {
-                    if *geocode_gen.read() != this_gen {
+                    if geocode_gen.current() != this_gen {
                         log::debug!("Geocoding generation superseded before processing batch");
                         return;
                     }
                     if *geocode_cancelled.read() {
                         log::debug!("Geocoding cancelled, stopping processing");
-                        if *geocode_gen.read() == this_gen {
+                        if geocode_gen.current() == this_gen {
                             loading_geo.set(false);
                         }
                         return;
                     }
                     if idx > 0 && idx % BATCH_SIZE == 0 {
                         crate::platform::timer::sleep_ms(BATCH_DELAY_MS).await;
-                        if *geocode_gen.read() != this_gen {
+                        if geocode_gen.current() != this_gen {
                             log::debug!("Geocoding generation superseded after batch delay");
                             return;
                         }
@@ -303,12 +304,12 @@ pub fn EventMap(props: EventMapProps) -> Element {
                 }
                 if *geocode_cancelled.read() {
                     log::debug!("Geocoding cancelled, not updating signals");
-                    if *geocode_gen.read() == this_gen {
+                    if geocode_gen.current() == this_gen {
                         loading_geo.set(false);
                     }
                     return;
                 }
-                if *geocode_gen.read() != this_gen {
+                if geocode_gen.current() != this_gen {
                     log::debug!("Geocoding generation stale, discarding results");
                     return;
                 }
@@ -479,19 +480,7 @@ pub fn EventMap(props: EventMapProps) -> Element {
             if let Some(ref err) = *leaflet_error.read() {
                 div { class: "absolute inset-0 flex items-center justify-center bg-background/80",
                     div { class: "text-center p-4",
-                        svg {
-                            class: "w-12 h-12 mx-auto text-red-500 mb-2",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "1.5",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z",
-                            }
-                        }
+                        crate::components::icons::ExclamationCircleIcon { class: "w-12 h-12 mx-auto text-red-500 mb-2".to_string() }
                         p { class: "text-red-600 dark:text-red-400", "{err}" }
                     }
                 }
@@ -519,19 +508,7 @@ pub fn EventMap(props: EventMapProps) -> Element {
             {
                 div { class: "absolute inset-0 flex items-center justify-center bg-background/80",
                     div { class: "text-center p-4",
-                        svg {
-                            class: "w-12 h-12 mx-auto text-amber-500 mb-2",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "1.5",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z",
-                            }
-                        }
+                        crate::components::icons::ExclamationCircleIcon { class: "w-12 h-12 mx-auto text-amber-500 mb-2".to_string() }
                         p { class: "text-sm font-medium text-foreground", "We couldn't map these event locations" }
                         if let Some(message) = geocode_error_message.read().as_ref() {
                             p { class: "mt-1 text-sm text-muted-foreground", "{message}" }
@@ -549,19 +526,7 @@ pub fn EventMap(props: EventMapProps) -> Element {
                 div { class: "absolute inset-0 flex items-center justify-center bg-background/80",
                     div { class: "text-center p-4",
                         if let Some(message) = geocode_error_message.read().as_ref() {
-                            svg {
-                                class: "w-12 h-12 mx-auto text-amber-500 mb-2",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "1.5",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z",
-                                }
-                            }
+                            crate::components::icons::ExclamationCircleIcon { class: "w-12 h-12 mx-auto text-amber-500 mb-2".to_string() }
                             p { class: "text-sm font-medium text-foreground", "Map data is temporarily incomplete" }
                             p { class: "mt-1 text-sm text-muted-foreground", "{message}" }
                         }
@@ -591,6 +556,7 @@ pub fn EventMap(props: EventMapProps) -> Element {
                 div { class: "absolute inset-0 flex items-center justify-center bg-background/80",
                     div { class: "text-center p-4",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-12 h-12 mx-auto text-muted-foreground mb-2",
                             xmlns: "http://www.w3.org/2000/svg",
                             fill: "none",
@@ -673,13 +639,7 @@ fn format_popup_time(event: &UnifiedEvent) -> String {
     }
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
+use crate::utils::html_escape;
 
 #[component]
 pub fn EventMapSkeleton() -> Element {

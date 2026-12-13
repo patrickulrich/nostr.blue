@@ -65,15 +65,24 @@ pub fn get_month_from_date(date: &str) -> u32 {
         .unwrap_or(0)
 }
 
-/// Convert a date to days since civil epoch (Hinnant algorithm)
-/// Used for efficient date arithmetic without chrono
-#[allow(dead_code)]
+/// Days since 0000-03-01 (Hinnant's algorithm). The scale
+/// [`civil_from_days`] reads back; for a day count against the Unix epoch
+/// use [`unix_days_from_civil`].
 pub fn days_from_civil(y: i32, m: i32, d: i32) -> i32 {
     let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
     365 * y + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + d - 1
 }
 
-/// Convert days since civil epoch back to date (Hinnant algorithm)
+/// Days from 0000-03-01 to 1970-01-01.
+const CIVIL_TO_UNIX_EPOCH_DAYS: i32 = 719_468;
+
+/// Days between 1970-01-01 and the date (0 for that date), for date
+/// arithmetic without chrono. Negative before the epoch.
+pub fn unix_days_from_civil(y: i32, m: i32, d: i32) -> i32 {
+    days_from_civil(y, m, d) - CIVIL_TO_UNIX_EPOCH_DAYS
+}
+
+/// Convert days since the civil epoch (0000-03-01) back to date (Hinnant algorithm)
 #[allow(dead_code)]
 pub fn civil_from_days(g: i32) -> (i32, i32, i32) {
     let y = (10000 * (g as i64) + 14780) / 3652425;
@@ -172,5 +181,21 @@ mod tests {
     fn get_month_dates_accepts_year_9999() {
         let dates = get_month_dates("9999-12-15");
         assert_eq!(dates.len(), 42);
+    }
+}
+
+#[cfg(test)]
+mod unix_days_tests {
+    use super::*;
+
+    #[test]
+    fn unix_days_count_from_1970() {
+        assert_eq!(unix_days_from_civil(1970, 1, 1), 0);
+        assert_eq!(unix_days_from_civil(1970, 1, 2), 1);
+        assert_eq!(unix_days_from_civil(1969, 12, 31), -1);
+        // A leap day counts, and the year after it is 366 days on.
+        assert_eq!(unix_days_from_civil(1972, 2, 29), 789);
+        assert_eq!(unix_days_from_civil(1973, 1, 1), 1096);
+        assert_eq!(unix_days_from_civil(2000, 3, 1), 11017);
     }
 }

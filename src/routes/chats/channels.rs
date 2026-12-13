@@ -10,6 +10,7 @@ use crate::utils::truncate_pubkey;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
 use std::collections::HashSet;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 const PAGE_SIZE: usize = 50;
 
@@ -29,15 +30,15 @@ pub fn Chats() -> Element {
     let mut search_query = use_signal(String::new);
     let mut search_results = use_signal(|| None::<Vec<Channel>>);
     let mut search_loading = use_signal(|| false);
-    let mut search_version = use_signal(|| 0u32);
-    let mut load_request_id = use_signal(|| 0u32);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let search_version = use_stale_guard();
+    let load_request_id = use_stale_guard();
+    let feed_reset_generation = use_stale_guard();
     // Entering/leaving search mode (search_results Some/None) swaps the list
     // for the search UI and can unmount the sentinel while `has_more` stays
     // true; bump the generation to re-attach the observer.
     use_effect(move || {
         let _ = search_results.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
 
     // Initial load
@@ -45,13 +46,12 @@ pub fn Chats() -> Element {
         if !*client_ready.read() {
             return;
         }
-        let current_id = load_request_id.peek().wrapping_add(1);
-        load_request_id.set(current_id);
+        let current_id = load_request_id.bump();
         spawn(async move {
             loading.set(true);
             match fetch_channels_page(PAGE_SIZE, None).await {
                 Ok(parsed) => {
-                    if *load_request_id.peek() != current_id {
+                    if load_request_id.current() != current_id {
                         return;
                     }
                     if let Some(last) = parsed.last() {
@@ -61,7 +61,7 @@ pub fn Chats() -> Element {
                 }
                 Err(e) => log::error!("Failed to fetch channels: {}", e),
             }
-            if *load_request_id.peek() == current_id {
+            if load_request_id.current() == current_id {
                 loading.set(false);
             }
         });
@@ -71,31 +71,28 @@ pub fn Chats() -> Element {
     use_effect(move || {
         let query = search_query.read().clone();
         if query.len() < 2 {
-            search_version.with_mut(|v| *v = v.wrapping_add(1));
+            search_version.bump();
             search_results.set(None);
             search_loading.set(false);
             return;
         }
-        let version = search_version.with_mut(|v| {
-            *v = v.wrapping_add(1);
-            *v
-        });
+        let version = search_version.bump();
         search_loading.set(true);
         spawn(async move {
             crate::platform::timer::sleep_ms(300).await;
-            if *search_version.peek() != version {
+            if search_version.current() != version {
                 return;
             }
             match search_channels(&query, 50).await {
                 Ok(results) => {
-                    if *search_version.peek() == version {
+                    if search_version.current() == version {
                         search_results.set(Some(results));
                         search_loading.set(false);
                     }
                 }
                 Err(e) => {
                     log::error!("Channel search failed: {}", e);
-                    if *search_version.peek() == version {
+                    if search_version.current() == version {
                         search_loading.set(false);
                     }
                 }
@@ -186,25 +183,7 @@ pub fn Chats() -> Element {
                     }
                     // Search input
                     div { class: "relative",
-                        svg {
-                            class: "absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "11", cy: "11", r: "8" }
-                            line {
-                                x1: "21",
-                                y1: "21",
-                                x2: "16.65",
-                                y2: "16.65",
-                            }
-                        }
+                        crate::components::icons::MagnifierAltIcon { class: "absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground".to_string() }
                         input {
                             class: "w-full pl-10 pr-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
                             r#type: "text",

@@ -136,7 +136,7 @@ fn TrendingNoteItem(note: TrendingNote) -> Element {
     rsx! {
         Link {
             to: Route::AddressViewer {
-                address: crate::utils::nip19_urls::note_route_id(&note_bech32, Some(&author_pubkey)),
+                address: crate::utils::nips::nip19_urls::note_route_id(&note_bech32, Some(&author_pubkey)),
             },
             class: "block px-4 py-3 hover:bg-accent/50 transition-colors border-b border-border last:border-0",
             div { class: "flex gap-3",

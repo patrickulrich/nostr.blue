@@ -7,13 +7,9 @@
 //! - Chapters list with images and links
 //! - Zap/reaction buttons (Nostr episodes)
 //! - Share functionality
-use crate::components::{
-    icons, ContentShareModal, ContentType, DisplayEpisode, FeaturedSoundbite, InlineCredits,
-    PodcastChapters, PodcastPersons, PodcastSoundbites, PodcastTranscript, V4VBoostButton, V4VInfo,
-};
-use crate::routes::podcast::podcast_shared_states::{
-    PodcastApiAuthRequiredState, PodcastApiInitializingState,
-};
+use crate::components::viewers::ViewerHeader;
+use crate::components::{icons, DisplayEpisode, FeaturedSoundbite, InlineCredits, PodcastChapters, PodcastPersons, PodcastSoundbites, PodcastTranscript, V4VBoostButton, V4VInfo};
+use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::podcast_rss::{self, format_duration};
 use crate::stores::{music_player, music_player::MusicPlayerStateStoreExt, nostr_client, nostr_music};
@@ -21,6 +17,8 @@ use crate::utils::podcast::{self, PodcastMetadata};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Filter, FromBech32, Kind, PublicKey};
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 
 enum RssEpisodeDetailState {
     Initializing,
@@ -40,21 +38,18 @@ pub fn PodcastEpisodeViewer(props: PodcastNostrEpisodeDetailProps) -> Element {
     let naddr = props.naddr.clone();
     let mut episode_data = use_signal(|| None::<Result<(DisplayEpisode, PodcastMetadata), String>>);
     let mut loading = use_signal(|| true);
-    let mut load_generation = use_signal(|| 0u32);
+    let load_generation = use_stale_guard();
     use_effect(move || {
         let naddr = naddr.clone();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let generation = load_generation.with_mut(|current| {
-            *current = current.wrapping_add(1);
-            *current
-        });
+        let generation = load_generation.bump();
         loading.set(true);
         spawn(async move {
             let result = fetch_nostr_episode(&naddr).await;
-            if *load_generation.read() != generation {
+            if load_generation.current() != generation {
                 return;
             }
             episode_data.set(Some(result));
@@ -120,17 +115,15 @@ pub fn PodcastRssEpisodeDetail(props: PodcastRssEpisodeDetailProps) -> Element {
             EpisodeDetailHeader {}
             match &*episode_data.read() {
                 Some(RssEpisodeDetailState::Initializing) => rsx! {
-                    PodcastApiInitializingState {
+                    PodcastIndexInitializingState {
                         item_label: "episode",
-                    }
+                        }
                 },
                 Some(RssEpisodeDetailState::Loaded(episode)) => rsx! {
                     EpisodeDetailContent { episode: (**episode).clone(), podcast_metadata: None }
                 },
                 Some(RssEpisodeDetailState::AuthRequired) => rsx! {
-                    PodcastApiAuthRequiredState {
-                        item_label: "episode",
-                    }
+                    {podcast_index_auth_required("episode", Route::PodcastHome {}, "Back To Podcasts")}
                 },
                 Some(RssEpisodeDetailState::Error(e)) => rsx! {
                     div { class: "p-4 text-center",
@@ -149,15 +142,9 @@ pub fn PodcastRssEpisodeDetail(props: PodcastRssEpisodeDetailProps) -> Element {
 #[component]
 fn EpisodeDetailHeader() -> Element {
     rsx! {
-        div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-            div { class: "p-4 flex items-center gap-4",
-                Link {
-                    to: Route::PodcastHome {},
-                    class: "p-2 hover:bg-muted rounded-full transition",
-                    dangerous_inner_html: icons::ARROW_LEFT,
-                }
-                h1 { class: "text-xl font-bold", "Episode" }
-            }
+        ViewerHeader {
+            back_to: Some(Route::PodcastHome {}),
+            title: "Episode".to_string(),
         }
     }
 }
@@ -365,11 +352,14 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                 };
                 rsx! {
                     if *show_share_modal.read() {
-                        ContentShareModal {
-                            title: format!("{} - {}", episode.title, episode.podcast_title),
-                            url: share_url,
-                            content_type: ContentType::PodcastEpisode,
-                            image_url: episode.image.clone().or(episode.podcast_image.clone()),
+                        ShareModal {
+                            target: ShareTarget::content(
+                                format!("{} - {}", episode.title, episode.podcast_title),
+                                share_url,
+                                ShareKind::PodcastEpisode,
+                                episode.image.clone().or(episode.podcast_image.clone()),
+                                None,
+                            ),
                             on_close: move |_| show_share_modal.set(false),
                         }
                     }
@@ -549,7 +539,7 @@ async fn fetch_nostr_episode(addr: &str) -> Result<(DisplayEpisode, PodcastMetad
         }
         _ => {
             // nevent / note / hex (NIP-F4 kind 54)
-            let parsed = crate::stores::nostr_client::fetching::parse_event_id(addr)
+            let parsed = crate::utils::nips::nip19::parse_event_id(addr)
                 .ok_or_else(|| format!("Invalid episode address: {}", addr))?;
             crate::stores::nostr_client::fetching::fetch_event_targeted(
                 parsed,

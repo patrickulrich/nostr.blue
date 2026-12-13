@@ -14,13 +14,16 @@ use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Tag};
 use nostr_sdk::prelude::{PublicKey, RelayUrl};
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::ApiAuthRequiredState;
+use crate::components::ConfirmModal;
 /// Repository settings page component
 #[component]
 pub fn CodeRepoSettings(naddr: String) -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let nav = use_navigator();
     let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
-    let mut repo_gen = use_signal(|| 0u32);
+    let repo_gen = use_stale_guard();
     let mut form_initialized = use_signal(|| false);
     let mut repo_name = use_signal(String::new);
     let mut repo_description = use_signal(String::new);
@@ -48,8 +51,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
         if !client_initialized {
             return;
         }
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
+        let gen = repo_gen.bump();
         repo_result.set(None);
         form_initialized.set(false);
         repo_name.set(String::new());
@@ -74,7 +76,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
         new_topic.set(String::new());
         spawn(async move {
             let result = fetch_repository(&n).await;
-            if *repo_gen.peek() == gen {
+            if repo_gen.current() == gen {
                 repo_result.set(Some(result));
             }
         });
@@ -109,7 +111,11 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
     };
     if !auth.is_authenticated {
         return rsx! {
-            NotAuthenticatedState { naddr: naddr.clone() }
+ApiAuthRequiredState {
+                description: Some("Connect with your Nostr identity to manage repository settings.".to_string()),
+                back_to: Some(Route::AddressViewer { address: naddr.clone() }),
+                back_label: "Back to Repository".to_string(),
+            }
         };
     }
     if !is_owner && matches!(repo_result.read().as_ref(), Some(Ok(_))) {
@@ -289,6 +295,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                         }
                         h1 { class: "text-xl font-bold flex items-center gap-2",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-5 h-5",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 width: "24",
@@ -311,6 +318,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                         onclick: handle_save,
                         if *is_saving.read() {
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4 animate-spin",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",
@@ -339,20 +347,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
             div { class: "p-4 max-w-2xl mx-auto space-y-6",
                 if *save_success.read() {
                     div { class: "p-4 bg-green-500/10 border border-green-500/20 rounded-lg text-green-600 dark:text-green-400 text-sm flex items-center gap-2",
-                        svg {
-                            class: "w-4 h-4",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M22 11.08V12a10 10 0 1 1-5.93-9.14" }
-                            polyline { points: "22 4 12 14.01 9 11.01" }
-                        }
+                        crate::components::icons::CheckCircleIcon { class: "w-4 h-4".to_string() }
                         "Settings saved successfully!"
                     }
                 }
@@ -445,21 +440,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                                     div {
                                         key: "{relay}",
                                         class: "flex items-center gap-2 p-2 bg-muted rounded-lg group",
-                                        svg {
-                                            class: "w-4 h-4 text-muted-foreground shrink-0",
-                                            xmlns: "http://www.w3.org/2000/svg",
-                                            width: "24",
-                                            height: "24",
-                                            view_box: "0 0 24 24",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            circle { cx: "12", cy: "12", r: "10" }
-                                            line { x1: "2", y1: "12", x2: "22", y2: "12" }
-                                            path { d: "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" }
-                                        }
+                                        crate::components::icons::CodeProfileViewerIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
                                         span { class: "flex-1 text-sm font-mono truncate", "{relay}" }
                                         button {
                                             class: "p-1 text-muted-foreground hover:text-destructive hover:bg-accent rounded opacity-0 group-hover:opacity-100 transition",
@@ -468,20 +449,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                                                 let mut list = relay_list.write();
                                                 list.remove(index);
                                             },
-                                            svg {
-                                                class: "w-4 h-4",
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                width: "24",
-                                                height: "24",
-                                                view_box: "0 0 24 24",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                                line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                            }
+                                            crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
                                         }
                                     }
                                 }
@@ -547,20 +515,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                                             div {
                                                 key: "{pubkey}",
                                                 class: "flex items-center gap-2 p-2 bg-muted rounded-lg group",
-                                                svg {
-                                                    class: "w-4 h-4 text-muted-foreground shrink-0",
-                                                    xmlns: "http://www.w3.org/2000/svg",
-                                                    width: "24",
-                                                    height: "24",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "none",
-                                                    stroke: "currentColor",
-                                                    stroke_width: "2",
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                                                    circle { cx: "12", cy: "7", r: "4" }
-                                                }
+                                                crate::components::icons::UserRoundIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
                                                 div { class: "flex-1 min-w-0",
                                                     span { class: "text-sm font-medium truncate block", "{display_name}" }
                                                     span { class: "text-xs text-muted-foreground font-mono truncate block", "{truncate_pubkey(pubkey)}" }
@@ -572,20 +527,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                                                         let mut list = maintainer_list.write();
                                                         list.remove(index);
                                                     },
-                                                    svg {
-                                                        class: "w-4 h-4",
-                                                        xmlns: "http://www.w3.org/2000/svg",
-                                                        width: "24",
-                                                        height: "24",
-                                                        view_box: "0 0 24 24",
-                                                        fill: "none",
-                                                        stroke: "currentColor",
-                                                        stroke_width: "2",
-                                                        stroke_linecap: "round",
-                                                        stroke_linejoin: "round",
-                                                        line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                                        line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                                    }
+                                                    crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
                                                 }
                                             }
                                         }
@@ -673,20 +615,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                                                 let mut list = topics_list.write();
                                                 list.remove(index);
                                             },
-                                            svg {
-                                                class: "w-3 h-3",
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                width: "24",
-                                                height: "24",
-                                                view_box: "0 0 24 24",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                                line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                            }
+                                            crate::components::icons::CloseIcon { class: "w-3 h-3".to_string() }
                                         }
                                     }
                                 }
@@ -726,6 +655,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                         div { class: "space-y-4 pt-6 border-t border-border",
                             h2 { class: "font-semibold text-lg flex items-center gap-2",
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-5 h-5",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     width: "24",
@@ -759,20 +689,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                                             div {
                                                 key: "{pubkey}",
                                                 class: "flex items-center gap-3 p-3 bg-muted/50 rounded-lg group",
-                                                svg {
-                                                    class: "w-4 h-4 text-muted-foreground shrink-0",
-                                                    xmlns: "http://www.w3.org/2000/svg",
-                                                    width: "24",
-                                                    height: "24",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "none",
-                                                    stroke: "currentColor",
-                                                    stroke_width: "2",
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                                                    circle { cx: "12", cy: "7", r: "4" }
-                                                }
+                                                crate::components::icons::UserRoundIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
                                                 div { class: "flex-1 min-w-0",
                                                     span { class: "text-sm font-medium truncate block", "{display_name}" }
                                                     span { class: "text-xs text-muted-foreground font-mono truncate block", "{pk_short}" }
@@ -786,20 +703,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                                                             let mut splits = zap_splits.write();
                                                             splits.remove(idx);
                                                         },
-                                                        svg {
-                                                            class: "w-4 h-4",
-                                                            xmlns: "http://www.w3.org/2000/svg",
-                                                            width: "24",
-                                                            height: "24",
-                                                            view_box: "0 0 24 24",
-                                                            fill: "none",
-                                                            stroke: "currentColor",
-                                                            stroke_width: "2",
-                                                            stroke_linecap: "round",
-                                                            stroke_linejoin: "round",
-                                                            line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                                            line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                                        }
+                                                        crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
                                                     }
                                                 }
                                             }
@@ -899,20 +803,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                         // Milestones section
                         div { class: "space-y-4 pt-6 border-t border-border",
                             h2 { class: "font-semibold text-lg flex items-center gap-2",
-                                svg {
-                                    class: "w-5 h-5",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    path { d: "M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z" }
-                                    line { x1: "4", y1: "22", x2: "4", y2: "15" }
-                                }
+                                crate::components::icons::FlagIcon { class: "w-5 h-5".to_string() }
                                 "Milestones"
                                 span { class: "text-xs text-muted-foreground bg-muted px-2 py-0.5 rounded-full",
                                     "{milestones.read().len()}"
@@ -926,20 +817,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                                     div {
                                         key: "{ms.id}",
                                         class: "flex items-center gap-3 p-3 bg-muted/50 rounded-lg group",
-                                        svg {
-                                            class: "w-4 h-4 text-muted-foreground shrink-0",
-                                            xmlns: "http://www.w3.org/2000/svg",
-                                            width: "24",
-                                            height: "24",
-                                            view_box: "0 0 24 24",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            path { d: "M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z" }
-                                            line { x1: "4", y1: "22", x2: "4", y2: "15" }
-                                        }
+                                        crate::components::icons::FlagIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
                                         div { class: "flex-1 min-w-0",
                                             span { class: "text-sm font-medium truncate block", "{ms.name}" }
                                             if !ms.description.is_empty() {
@@ -953,20 +831,7 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                                                 let mut list = milestones.write();
                                                 list.remove(idx);
                                             },
-                                            svg {
-                                                class: "w-4 h-4",
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                width: "24",
-                                                height: "24",
-                                                view_box: "0 0 24 24",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                                line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                            }
+                                            crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
                                         }
                                     }
                                 }
@@ -1087,68 +952,17 @@ pub fn CodeRepoSettings(naddr: String) -> Element {
                 }
             }
             if *show_delete_confirm.read() {
-                DeleteConfirmModal {
-                    repo_name: repo_name.read().clone(),
+                ConfirmModal {
+                    title: "Remove Repository?".to_string(),
+                    message: format!(
+                        "Remove \"{}\" from your list? The repository will remain on the Nostr network.",
+                        repo_name.read()
+                    ),
+                    confirm_text: Some("Remove".to_string()),
                     on_cancel: move |_| show_delete_confirm.set(false),
                     on_confirm: move |_| {
                         let _ = nav.push(Route::CodeRepositories {});
                     },
-                }
-            }
-        }
-    }
-}
-#[component]
-fn DeleteConfirmModal(
-    repo_name: String,
-    on_cancel: EventHandler<MouseEvent>,
-    on_confirm: EventHandler<MouseEvent>,
-) -> Element {
-    rsx! {
-        div {
-            class: "fixed inset-0 z-40 bg-black/50 backdrop-blur-sm",
-            onclick: move |e| on_cancel.call(e),
-        }
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center",
-            onclick: move |e| on_cancel.call(e),
-            div {
-                class: "bg-background border border-border rounded-lg p-6 max-w-md w-full mx-4 shadow-xl",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "w-12 h-12 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                    svg {
-                        class: "w-6 h-6 text-destructive",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M3 6h18" }
-                        path { d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" }
-                        path { d: "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" }
-                    }
-                }
-                h3 { class: "text-lg font-semibold text-center mb-2", "Remove Repository?" }
-                p { class: "text-sm text-muted-foreground text-center mb-6",
-                    "Remove \""
-                    span { class: "font-medium text-foreground", "{repo_name}" }
-                    "\" from your list? The repository will remain on the Nostr network."
-                }
-                div { class: "flex gap-3",
-                    button {
-                        class: "flex-1 py-2 border border-border rounded-lg font-medium hover:bg-muted transition",
-                        onclick: move |e| on_cancel.call(e),
-                        "Cancel"
-                    }
-                    button {
-                        class: "flex-1 py-2 bg-destructive text-destructive-foreground rounded-lg font-medium hover:opacity-90 transition",
-                        onclick: move |e| on_confirm.call(e),
-                        "Remove"
-                    }
                 }
             }
         }
@@ -1167,46 +981,13 @@ fn LoadingSkeleton() -> Element {
     }
 }
 #[component]
-fn NotAuthenticatedState(naddr: String) -> Element {
-    rsx! {
-        div { class: "min-h-screen flex items-center justify-center p-4",
-            div { class: "text-center max-w-md",
-                div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                    svg {
-                        class: "w-10 h-10 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                        circle { cx: "12", cy: "7", r: "4" }
-                    }
-                }
-                h2 { class: "font-semibold text-xl mb-2", "Sign In Required" }
-                p { class: "text-muted-foreground mb-6",
-                    "Connect with your Nostr identity to manage repository settings."
-                }
-                Link {
-                    to: Route::AddressViewer { address: naddr },
-                    class: "text-primary hover:underline",
-                    "Back to Repository"
-                }
-            }
-        }
-    }
-}
-#[component]
 fn NotOwnerState(naddr: String) -> Element {
     rsx! {
         div { class: "min-h-screen flex items-center justify-center p-4",
             div { class: "text-center max-w-md",
                 div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
                     svg {
+                        "aria-hidden": "true",
                         class: "w-10 h-10 text-muted-foreground",
                         xmlns: "http://www.w3.org/2000/svg",
                         width: "24",

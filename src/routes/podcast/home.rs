@@ -13,7 +13,7 @@ use crate::routes::podcast::discovery::{
     BoostedEpisodesRail, BoostedShowsRail, FollowsBoostsRail, LanguageRails, NewValueFeedsRail,
     NostrShowsRail, TopBoostersRail, TrendingRail,
 };
-use crate::routes::podcast::podcast_shared_states::PodcastApiInitializingState;
+use crate::components::PodcastIndexInitializingState;
 use crate::routes::Route;
 use crate::services::podcast_index;
 use crate::stores::{auth_store, nostr_client, podcast_subscription};
@@ -110,7 +110,7 @@ pub fn PodcastHome() -> Element {
             }
             div { class: "p-4",
                 if !*nostr_client::CLIENT_INITIALIZED.read() {
-                    PodcastApiInitializingState { item_label: "podcasts" }
+                    PodcastIndexInitializingState { item_label: "podcasts" }
                 } else if !submitted_query.read().is_empty() {
                     PodcastSearchResults {
                         query: submitted_query.read().clone(),
@@ -1797,18 +1797,7 @@ fn SubscribedFeedCard(props: SubscribedFeedCardProps) -> Element {
                 if *is_removing.read() {
                     span { class: "text-xs", "..." }
                 } else {
-                    svg {
-                        class: "w-4 h-4",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        view_box: "0 0 24 24",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            d: "M6 18L18 6M6 6l12 12",
-                        }
-                    }
+                    crate::components::icons::XMarkAlt3Icon { class: "w-4 h-4".to_string() }
                 }
             }
         }

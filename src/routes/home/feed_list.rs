@@ -38,6 +38,7 @@ pub struct FeedListBodyProps {
     pub counts_signal: Signal<HashMap<String, InteractionCounts>>,
     pub cached_muted_posts: Option<Rc<HashSet<String>>>,
     pub cached_blocked_users: Option<Rc<HashSet<String>>>,
+    pub cached_muted_words: Option<Rc<HashSet<String>>>,
 }
 
 // Hand-written instead of derived: the items fast path is pointer equality
@@ -50,6 +51,7 @@ impl PartialEq for FeedListBodyProps {
             && self.counts_signal == other.counts_signal
             && self.cached_muted_posts == other.cached_muted_posts
             && self.cached_blocked_users == other.cached_blocked_users
+            && self.cached_muted_words == other.cached_muted_words
     }
 }
 
@@ -76,6 +78,7 @@ pub fn FeedListBody(props: FeedListBodyProps) -> Element {
                             collapsible: true,
                             cached_muted_posts: props.cached_muted_posts.clone(),
                             cached_blocked_users: props.cached_blocked_users.clone(),
+                            cached_muted_words: props.cached_muted_words.clone(),
                         }
                     }
                 }

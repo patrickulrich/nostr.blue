@@ -109,7 +109,7 @@ pub use enriched_history::{
     KeysetInfo, SwapDetails, SwapReason, TransactionType as HistoryTransactionType,
 };
 #[allow(unused_imports)]
-pub use events::queue_event_for_retry;
+pub use events::enqueue_cashu_event;
 #[allow(unused_imports)]
 pub use fees::{
     calculate_proof_fee, compare_mint_fees, estimate_htlc_fee, estimate_multisig_fee,
@@ -193,8 +193,7 @@ pub use signals::*;
 #[allow(unused_imports)]
 pub use spending_conditions::{
     build_sig_all_message_for_melt, build_sig_all_message_for_swap, create_multisig_sig_all,
-    create_p2pk_sig_all, sign_sig_all_message, verify_sig_all_signatures, ExtendedConditions,
-    SigFlag,
+    create_p2pk_sig_all, sign_sig_all_message, ExtendedConditions, SigFlag,
 };
 #[allow(unused_imports)]
 pub use swap::{execute_swap, swap_optimize_denominations, swap_refresh, SwapOptions, SwapResult};

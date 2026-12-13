@@ -11,7 +11,7 @@
 //!   that actually landed. Dioxus signals have no equality short-circuit
 //!   (every write re-runs every subscriber), so callers skip the signal
 //!   write entirely when nothing landed: `if landed == 0 { return; }`.
-//!   This is the Amethyst `equalImmutableLists` lesson translated to
+//!   This is the equal-list-means-no-change lesson translated to
 //!   dioxus-signals semantics.
 //! - **Bounded size** — [`FeedList::trim_oldest`] drops the oldest tail
 //!   beyond a cap (used when accepting prepended posts, where the user is
@@ -29,7 +29,7 @@ use crate::feeds::types::FeedItem;
 use nostr::event::EventId;
 use std::collections::HashSet;
 
-/// Default live-item cap for feed surfaces (Amethyst trims to 500; we keep
+/// Default live-item cap for feed surfaces (the common feed cap is 500; we keep
 /// headroom because our pagination model refetches instead of rescanning a
 /// local store).
 pub const DEFAULT_FEED_CAP: usize = 1000;

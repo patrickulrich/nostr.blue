@@ -1,9 +1,8 @@
 use crate::components::icons::ArrowLeftIcon;
 use crate::components::{
-    AlbumCard, AlbumCardSkeleton, ArtistCard, ArtistCardSkeleton, TrackCard, UnifiedTrackCard,
-    UnifiedTrackCardSkeleton,
+    AlbumCard, AlbumCardSkeleton, ArtistCard, ArtistCardSkeleton, TrackCard, TrackCardSkeleton,
 };
-use crate::routes::Route;
+use crate::services::music_explore::{ExploreAlbum, ExploreArtist};
 use crate::services::podcast_index;
 use crate::services::wavlake::{WavlakeAPI, WavlakePlaylist, WavlakeSearchResult, WavlakeTrack};
 use crate::stores::music_player::{self, MusicTrack};
@@ -270,7 +269,7 @@ pub fn MusicSearch(q: String) -> Element {
                         div { class: "space-y-1",
                             if either_loading && unified_tracks().is_empty() {
                                 for _ in 0..8 {
-                                    UnifiedTrackCardSkeleton {}
+                                    TrackCardSkeleton {}
                                 }
                             } else if !either_loading && unified_tracks().is_empty() {
                                 div { class: "text-center py-12 text-muted-foreground",
@@ -290,7 +289,7 @@ pub fn MusicSearch(q: String) -> Element {
                                     }
                                 }
                                 for track in unified_tracks().iter() {
-                                    UnifiedTrackCard {
+                                    TrackCard {
                                         key: "{track.id}",
                                         track: track.clone(),
                                         show_album: true,
@@ -322,13 +321,19 @@ pub fn MusicSearch(q: String) -> Element {
                                     }
                                 }
                                 for artist in artist_results.read().iter() {
-                                    ArtistCard { key: "{artist.id}", result: artist.clone() }
+                                    ArtistCard {
+                                        key: "{artist.id}",
+                                        artist: ExploreArtist::Wavlake {
+                                            id: artist.id.clone(),
+                                            name: artist.name.clone(),
+                                            art_url: artist.artist_art_url.clone().unwrap_or_default(),
+                                        },
+                                    }
                                 }
-                                for (pubkey , profile) in nostr_artist_results.read().iter() {
-                                    NostrArtistCard {
+                                for (pubkey , _profile) in nostr_artist_results.read().iter() {
+                                    ArtistCard {
                                         key: "{pubkey}",
-                                        pubkey: pubkey.clone(),
-                                        profile: profile.clone(),
+                                        artist: ExploreArtist::Nostr { pubkey: pubkey.clone() },
                                     }
                                 }
                             }
@@ -347,7 +352,15 @@ pub fn MusicSearch(q: String) -> Element {
                                 }
                             } else {
                                 for album in album_results.read().iter() {
-                                    AlbumCard { key: "{album.id}", result: album.clone() }
+                                    AlbumCard {
+                                        key: "{album.id}",
+                                        album: ExploreAlbum::Wavlake {
+                                            id: album.id.clone(),
+                                            title: album.name.clone(),
+                                            art_url: album.album_art_url.clone().unwrap_or_default(),
+                                            artist: album.artist.clone().unwrap_or_else(|| "Album".to_string()),
+                                        },
+                                    }
                                 }
                             }
                         }
@@ -440,7 +453,7 @@ pub fn MusicSearch(q: String) -> Element {
                                         for track in pl.tracks.iter() {
                                             TrackCard {
                                                 key: "{track.id}",
-                                                track: track.clone(),
+                                                track: track.clone().into(),
                                                 show_album: true,
                                             }
                                         }
@@ -450,42 +463,6 @@ pub fn MusicSearch(q: String) -> Element {
                         }
                     },
                 }
-            }
-        }
-    }
-}
-/// Card component for displaying nostr music artists in search results
-#[component]
-fn NostrArtistCard(pubkey: String, profile: profiles::Profile) -> Element {
-    let artist_name = profile.get_display_name();
-    let artist_image = profile.picture.clone().unwrap_or_else(|| {
-        format!(
-            "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-            pubkey
-        )
-    });
-    rsx! {
-        Link {
-            to: Route::MusicArtist {
-                artist_id: pubkey.clone(),
-            },
-            class: "flex items-center gap-3 p-3 hover:bg-muted/50 rounded-lg transition group",
-            div { class: "relative shrink-0",
-                img {
-                    src: "{artist_image}",
-                    alt: "{artist_name}",
-                    class: "w-14 h-14 rounded-full object-cover",
-                    loading: "lazy",
-                }
-                div {
-                    class: "absolute -top-1 -right-1 w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold bg-purple-500/20 text-purple-400",
-                    title: "Nostr Artist",
-                    "N"
-                }
-            }
-            div { class: "flex-1 min-w-0",
-                div { class: "font-medium text-sm truncate", "{artist_name}" }
-                div { class: "text-xs text-muted-foreground truncate", "Nostr Music Artist" }
             }
         }
     }

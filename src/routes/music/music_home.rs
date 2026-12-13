@@ -1,5 +1,5 @@
 use crate::components::{
-    DiscoveryTab, DiscoveryTabs, LoginModal, UnifiedTrackCard, UnifiedTrackCardSkeleton,
+    DiscoveryTab, DiscoveryTabs, LoginModal, TrackCard, TrackCardSkeleton,
 };
 use super::{MusicExplore, MusicLibrarySection};
 use crate::services::podcast_index;
@@ -347,19 +347,7 @@ pub fn MusicHome() -> Element {
                 button {
                     class: "absolute right-3 top-1/2 -translate-y-1/2 p-2 hover:bg-muted rounded-full transition text-muted-foreground",
                     onclick: move |_| handle_search(()),
-                    svg {
-                        xmlns: "http://www.w3.org/2000/svg",
-                        class: "w-5 h-5",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            d: "M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z",
-                        }
-                    }
+                    crate::components::icons::SearchCircleIcon { class: "w-5 h-5".to_string() }
                 }
             }
             DiscoveryTabs {
@@ -459,25 +447,12 @@ pub fn MusicHome() -> Element {
                     }
                     if *chart_loading.read() {
                         for i in 0..8 {
-                            UnifiedTrackCardSkeleton { key: "{i}" }
+                            TrackCardSkeleton { key: "{i}" }
                         }
                     } else if *chart_auth_required.read() {
                         div { class: "text-center py-16",
                             div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                                svg {
-                                    class: "w-10 h-10 text-muted-foreground",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    rect { x: "3", y: "11", width: "18", height: "10", rx: "2" }
-                                    path { d: "M7 11V7a5 5 0 0 1 10 0v4" }
-                                }
+                                crate::components::icons::SharedStatesIcon { class: "w-10 h-10 text-muted-foreground".to_string() }
                             }
                             h2 { class: "font-semibold text-xl mb-2", "Sign In Required" }
                             p { class: "text-muted-foreground mb-6",
@@ -492,19 +467,7 @@ pub fn MusicHome() -> Element {
                     } else if let Some(ref err) = *chart_error.read() {
                         div { class: "text-center py-16",
                             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    class: "w-8 h-8 text-destructive",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z",
-                                    }
-                                }
+                                crate::components::icons::WarningTriangleAltIcon { class: "w-8 h-8 text-destructive".to_string() }
                             }
                             p { class: "text-destructive font-medium", "Failed to load V4V Music Chart" }
                             p { class: "text-sm text-muted-foreground mt-1 max-w-md mx-auto",
@@ -514,19 +477,7 @@ pub fn MusicHome() -> Element {
                     } else if chart_tracks.read().is_empty() {
                         div { class: "text-center py-16",
                             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    class: "w-8 h-8 text-muted-foreground",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3",
-                                    }
-                                }
+                                crate::components::icons::MusicNotesAlt2Icon { class: "w-8 h-8 text-muted-foreground".to_string() }
                             }
                             p { class: "text-muted-foreground font-medium", "No chart data available" }
                             p { class: "text-sm text-muted-foreground/70 mt-1",
@@ -552,7 +503,7 @@ pub fn MusicHome() -> Element {
                                                 "#{rank}"
                                             }
                                             div { class: "flex-1 min-w-0",
-                                                UnifiedTrackCard {
+                                                TrackCard {
                                                     key: "{track.id}",
                                                     track: track.clone(),
                                                     show_album: true,
@@ -561,17 +512,7 @@ pub fn MusicHome() -> Element {
                                                 }
                                             }
                                             div { class: "flex items-center gap-1 text-xs font-medium text-amber-500 shrink-0 pr-2",
-                                                svg {
-                                                    xmlns: "http://www.w3.org/2000/svg",
-                                                    class: "w-3.5 h-3.5",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "none",
-                                                    stroke: "currentColor",
-                                                    stroke_width: "2",
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    polygon { points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2" }
-                                                }
+                                                crate::components::icons::ZapFilledIcon { class: "w-3.5 h-3.5".to_string() }
                                                 span { "{boosts}" }
                                             }
                                         }
@@ -583,24 +524,12 @@ pub fn MusicHome() -> Element {
                 } else {
                     if *loading.read() {
                         for i in 0..8 {
-                            UnifiedTrackCardSkeleton { key: "{i}" }
+                            TrackCardSkeleton { key: "{i}" }
                         }
                     } else if unified_tracks.read().is_empty() {
                         div { class: "text-center py-16",
                             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    class: "w-8 h-8 text-muted-foreground",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3",
-                                    }
-                                }
+                                crate::components::icons::MusicNotesAlt2Icon { class: "w-8 h-8 text-muted-foreground".to_string() }
                             }
                             p { class: "text-muted-foreground font-medium", "No tracks found" }
                             p { class: "text-sm text-muted-foreground/70 mt-1",
@@ -616,7 +545,7 @@ pub fn MusicHome() -> Element {
                                 let tracks = Arc::new(unified_tracks.read().clone());
                                 rsx! {
                                     for track in tracks.iter() {
-                                        UnifiedTrackCard {
+                                        TrackCard {
                                             key: "{track.id}",
                                             track: track.clone(),
                                             show_album: true,

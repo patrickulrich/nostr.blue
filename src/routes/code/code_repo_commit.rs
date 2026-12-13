@@ -15,6 +15,7 @@ use dioxus::prelude::*;
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Single commit detail with diff
 #[derive(Debug, Clone, PartialEq)]
@@ -71,7 +72,7 @@ struct GitHubCommitFile {
 pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
     let mut commit_result = use_signal(|| None::<Result<CommitDetail, String>>);
 
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
 
     let client_ready = *nostr_client::CLIENT_INITIALIZED.read();
     use_effect(use_reactive(
@@ -80,12 +81,11 @@ pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
             if !initialized {
                 return;
             }
-            let current_id = request_id.peek().wrapping_add(1);
-            request_id.set(current_id);
+            let current_id = request_id.bump();
             commit_result.set(None);
             spawn(async move {
                 let result = fetch_repository(&n).await;
-                if *request_id.peek() != current_id {
+                if request_id.current() != current_id {
                     return;
                 }
                 match &result {
@@ -98,7 +98,7 @@ pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
                                 parsed_any = true;
                                 match fetch_commit_detail(&owner, &repo_name, &s).await {
                                     Ok(detail) => {
-                                        if *request_id.peek() != current_id {
+                                        if request_id.current() != current_id {
                                             return;
                                         }
                                         commit_result.set(Some(Ok(detail)));
@@ -113,7 +113,7 @@ pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
                             }
                         }
                         if !found {
-                            if *request_id.peek() != current_id {
+                            if request_id.current() != current_id {
                                 return;
                             }
                             let msg = if parsed_any && !last_err.is_empty() {
@@ -125,7 +125,7 @@ pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
                         }
                     }
                     Err(e) => {
-                        if *request_id.peek() != current_id {
+                        if request_id.current() != current_id {
                             return;
                         }
                         commit_result.set(Some(Err(format!("Failed to fetch repository: {}", e))));
@@ -153,21 +153,7 @@ pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
                     }
                     div {
                         h1 { class: "text-xl font-bold flex items-center gap-2",
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "3" }
-                                line { x1: "3", y1: "12", x2: "9", y2: "12" }
-                                line { x1: "15", y1: "12", x2: "21", y2: "12" }
-                            }
+                            crate::components::icons::GitCommitHorizontalIcon { class: "w-5 h-5".to_string() }
                             "Commit"
                         }
                         p { class: "text-sm text-muted-foreground font-mono",
@@ -195,21 +181,7 @@ pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
                     Some(Err(e)) => rsx! {
                         div { class: "text-center py-12",
                             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                                svg {
-                                    class: "w-8 h-8 text-destructive",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    circle { cx: "12", cy: "12", r: "10" }
-                                    line { x1: "12", y1: "8", x2: "12", y2: "12" }
-                                    line { x1: "12", y1: "16", x2: "12.01", y2: "16" }
-                                }
+                                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
                             }
                             h3 { class: "font-semibold text-lg mb-2", "Failed to load commit" }
                             p { class: "text-muted-foreground text-sm", "{e}" }

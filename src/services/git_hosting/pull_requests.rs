@@ -16,16 +16,13 @@ async fn send_and_ensure_published(
     builder: EventBuilder,
     action: &str,
 ) -> Result<EventId, String> {
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("{action}: {e}"))?;
-    let event_id = event.id;
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::GitHosting,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("{action}: {e}"))?;
+    let event_id = event.id;
     Ok(event_id)
 }
 

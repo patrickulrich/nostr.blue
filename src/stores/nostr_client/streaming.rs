@@ -53,6 +53,49 @@ where
     log::info!("Stream completed: received {} events", count);
     Ok(count)
 }
+/// Stream one filter's events for `timeout`, as they arrive, handing each
+/// `(relay, event)` to `on_event`. Returns how many were handed over.
+///
+/// `SubTarget::Targeted` names the relays — the connected search relays for
+/// a NIP-50 query; `SubTarget::Auto` lets the pool route it. A relay that
+/// fails mid-stream yields `Err` items, which are logged and skipped: one
+/// failing relay does not abort the stream.
+pub async fn stream_events_from<F>(
+    client: &Client,
+    target: crate::stores::subscription_manager::SubTarget,
+    timeout: std::time::Duration,
+    mut on_event: F,
+) -> std::result::Result<usize, String>
+where
+    F: FnMut(RelayUrl, nostr::event::Event),
+{
+    use crate::stores::subscription_manager::SubTarget;
+    use futures::StreamExt;
+    let stream = match target {
+        SubTarget::Auto(filter) => client.stream_events(filter),
+        SubTarget::Targeted(targets) => client.stream_events(targets),
+        SubTarget::AutoMulti(_) => {
+            return Err("stream_events_from: one filter per call; merge them first".to_string())
+        }
+    }
+    .timeout(timeout)
+    .await
+    .map_err(|e| format!("Failed to create event stream: {}", e))?;
+    let mut stream = stream;
+    let mut count = 0;
+    // 0.45 stream items are `(RelayUrl, Result<Event, Error>)` tuples.
+    while let Some((url, result)) = stream.next().await {
+        match result {
+            Ok(event) => {
+                on_event(url, event);
+                count += 1;
+            }
+            Err(e) => log::warn!("Stream item from {url} failed: {e}"),
+        }
+    }
+    Ok(count)
+}
+
 /// Stream events with gossip routing, calling a callback for each batch
 ///
 /// This function is optimized for progressive UI updates. It:
@@ -300,7 +343,8 @@ where
     // in-stream Err items in 0.45 and don't need this retry.)
     let mut stream = None;
     for attempt in 1..=2 {
-        // READ-capability filter (mirrors user_prefs/fetch.rs): DISCOVERY-only
+        // READ-capability filter (the quorum-EOSE fetches rely on the same
+        // rule): DISCOVERY-only
         // indexer relays are connected pool members but never serve
         // subscribe/stream REQs — the SDK's targeted stream resolves purely
         // by URL, so this filter is the sole gate.

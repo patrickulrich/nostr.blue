@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 #[cfg(feature = "web")]
 use wasm_bindgen::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[cfg(feature = "web")]
 #[wasm_bindgen(inline_js = r#"
 export function scrollChatToBottom(elementId) {
@@ -186,7 +187,7 @@ pub fn LiveChat(stream_author_pubkey: String, stream_d_tag: String, #[props(defa
     use_drop(move || {
         let to_cleanup = ephemeral_cleanup.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if !to_cleanup.is_empty() {
-            spawn(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("live_chat_cleanup", async move {
                 if let Some(client) = get_client() {
                     cleanup_ephemeral_relays(&client, &to_cleanup).await;
                 }
@@ -194,21 +195,18 @@ pub fn LiveChat(stream_author_pubkey: String, stream_d_tag: String, #[props(defa
         }
     });
     let mut is_first_load = use_signal(|| true);
-    let mut chat_scroll_gen = use_signal(|| 0u32);
+    let chat_scroll_gen = use_stale_guard();
     use_effect(use_reactive(
         (&stream_author_pubkey, &stream_d_tag),
         move |_| {
             is_first_load.set(true);
-            chat_scroll_gen.with_mut(|gen| *gen = gen.wrapping_add(1));
+            chat_scroll_gen.bump();
         },
     ));
     use_effect(move || {
         let msg_count = messages.read().len();
         let container_id = chat_id_for_auto_scroll.clone();
-        let scroll_gen = chat_scroll_gen.with_mut(|gen| {
-            *gen = gen.wrapping_add(1);
-            *gen
-        });
+        let scroll_gen = chat_scroll_gen.bump();
         spawn(async move {
             crate::platform::timer::sleep_ms(50).await;
             #[cfg(feature = "web")]
@@ -220,14 +218,14 @@ pub fn LiveChat(stream_author_pubkey: String, stream_d_tag: String, #[props(defa
                     scrollChatToBottom(&container_id);
                     did_scroll = true;
                 }
-                if did_scroll && msg_count > 0 && *chat_scroll_gen.read() == scroll_gen {
+                if did_scroll && msg_count > 0 && chat_scroll_gen.current() == scroll_gen {
                     is_first_load.set(false);
                 }
             }
             #[cfg(not(feature = "web"))]
             {
                 let _ = (&container_id, msg_count);
-                if msg_count > 0 && *chat_scroll_gen.read() == scroll_gen {
+                if msg_count > 0 && chat_scroll_gen.current() == scroll_gen {
                     is_first_load.set(false);
                 }
             }
@@ -523,7 +521,7 @@ fn ChatMessage(
             div { class: "flex gap-3",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&author_pk_for_display),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pk_for_display),
                     },
                     class: "shrink-0",
                     if let Some(pic_url) = author_picture.read().as_ref() {
@@ -547,7 +545,7 @@ fn ChatMessage(
                     div { class: "flex items-baseline gap-2",
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nip19_urls::profile_route_id(&author_pk_for_display),
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&author_pk_for_display),
                             },
                             class: "font-semibold text-sm hover:underline truncate",
                             "{author_name.read()}"

@@ -8,6 +8,7 @@
 //! - Kind 34235: Horizontal video (addressable)
 //! - Kind 34236: Vertical video (addressable)
 
+use crate::utils::event::{imeta_fields, imeta_tags, tag_value};
 use nostr::event::Kind;
 
 // Regular video kinds
@@ -59,19 +60,48 @@ pub fn is_addressable_video(kind: u16) -> bool {
     kind == VIDEO_HORIZONTAL_ADDR || kind == VIDEO_VERTICAL_ADDR
 }
 
+/// What a NIP-71 video event says about itself: its `title` tag and the
+/// `imeta` fields a card or a viewer shows. Where several `imeta` tags or
+/// fields name the same thing, the last one wins.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VideoEventMeta {
+    pub url: Option<String>,
+    /// The `imeta` `image`: the poster.
+    pub thumbnail: Option<String>,
+    pub title: Option<String>,
+    /// The `imeta` `duration`, as written.
+    pub duration: Option<String>,
+    /// The `imeta` `dim`, as written.
+    pub dimensions: Option<String>,
+}
+
+/// Read a video event's [`VideoEventMeta`].
+pub fn video_event_meta(event: &nostr::event::Event) -> VideoEventMeta {
+    let mut meta = VideoEventMeta {
+        title: tag_value(event, "title"),
+        ..Default::default()
+    };
+    for (key, value) in imeta_tags(event).flat_map(imeta_fields) {
+        match key {
+            "url" => meta.url = Some(value.to_string()),
+            "image" => meta.thumbnail = Some(value.to_string()),
+            "duration" => meta.duration = Some(value.to_string()),
+            "dim" => meta.dimensions = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    meta
+}
+
 /// Extract the primary video URL from an event for deduplication
 /// Returns the URL from the first imeta tag, or falls back to content field
 pub fn get_video_url(event: &nostr::event::Event) -> Option<String> {
     // Try imeta tag first (NIP-71 standard)
-    for tag in event.tags.iter() {
-        let tag_slice = tag.as_slice();
-        if tag_slice.first().map(|s| s.as_str()) == Some("imeta") {
-            for field in tag_slice.iter().skip(1) {
-                if let Some(url) = field.strip_prefix("url ") {
-                    return Some(url.to_string());
-                }
-            }
-        }
+    let from_imeta = imeta_tags(event)
+        .flat_map(imeta_fields)
+        .find_map(|(key, url)| (key == "url").then(|| url.to_string()));
+    if from_imeta.is_some() {
+        return from_imeta;
     }
     // Fallback: check if content is a URL
     let content = event.content.trim();

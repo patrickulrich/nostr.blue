@@ -1,104 +1,99 @@
-# NKBIP-04
+<!-- NKBIP-04: current text of event ab98e31246223f187339ff675e53c58195d498fcfdde8d6e8993a96959255ab8 (kind 30817, d=nkbip-04); fetched from relays 2026-12-01. Reference in registry.rs `event`. -->
+# Public/Private Directories
 
-## Directory System Specification
+This NKBIP-04 spec describes a Nostr directory system, modeled after kind `30040` publication indexes and inspired by UNIX directories.
 
-[NKBIP-04](/wiki/nkbip-04), a NEP based upon [NKBIP-01](/wiki/nkbip-01)
+> **UNIX directory system**
+>
+> On UNIX, a directory is a list of names that point at files. Some of those files are themselves directories, so the lists nest into a tree. Opening a directory "folder" means reading that list; a nested directory is just another name in that list.
 
-This NIP defines the basic structure for building a directory system out of Nostr events, so that events can be organized as _files_ and _folders_. The basic structure consists of a drive event `kind:30042`, where the top-level directory shall be mounted, and any directory `kind:30045` events (similar to the index `kind:30040`, but with a different purpose) contained therein, that are the root folder-events in the drive. This creates a forward-tracing directory structure, which is the minimal implementation.
+Kind `30045` is that list on Nostr. It uses a similar structure as a `30040` from [[NKBIP-01]]: `content` empty by default (ciphertext only for private members), a `d` tag, a `title` tag, and child `a` / `e` tags. Nested directories are 30045s listed among those `a` tags.
 
-Kind 30041 is the default file kind and is defined in NKBIP-01, but any kind can be contained in a directory. Directories MAY be nested. All of these events are addressable and replaceable, and MUST contain an `d` tag.
+## Directory Event
 
-A backward-tracing structure, with full directory functionality and optimal performance, can be created by adding:
+### Kind `30045` MUST
 
-* tracebacks: `kind:30043` event, which is related to a `kind:30045`, and contains the parent-directory link
-* symlinks: `kind:30044` event, which is a symbolic link to a particular file or directory. Hard symbolic links are to `e` tagged events, and soft symbolic links are to `a` tagged events. The difference being that addressable events (those with `d` tags and 3xxxxx kind numbers) can be replaced, without breaking the link.
+* contain a `d` tag unique for kind + pubkey, normalized to a [[NIP-54]] style slug. This is the directory ID.
+* not refer to themselves with `a` / `e` tags
 
-![diagram of Nostr filestystem events](https://i.nostr.build/cJLZaqtqKiUlRcs4.png)
+### MAY
 
-**Event Structure**
+* have zero or more child tags, using the standard [[NIP-01]] tag format, followed by an optional, human-readable label
+* contain a `title` tag, the display name shown on the directory
+* contain _private members_ (files and directories) as ciphertext in the `content` field, analogous to [[NIP-51]]
 
-Drive event:
+### Further hints
 
-* The `a` tags MUST be an ordered list of root `30045` index events.
-* The `content` field MUST be empty.
+* Use `a` tags for addressable children and subdirectories.
+* Use `a` tags without d-tags for replaceable events, such as profile kind `0`.
+* Use `e` tags for events that are not replaceable (e.g. external files or short text notes).
+* Any kind MAY be a child. A kind `30045` child is a subdirectory.
+* Tag order is the default display order, but your client may choose to display them in a different order or allow sorting by the label or created_at timestamp.
+* Private members are a JSON array of a/e tags (same shape as public child tags), stringified and NIP-44-encrypted to the author, stored in `content`. Public directories keep `content` empty.
 
-``` json
+### Example of a public directory
+
+```json
 {
-  "kind": 30042,
-  "pubkey": "<drive-owner-pubkey>",
+  "kind": 30045,
+  "pubkey": "f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca",
+  "content": "",
   "tags": [
-    ["d", "<drive-identifier>"],
-    ["description", "<human readable description of the content of the drive>"],
-    ["a", "<30045:pubkey:dtag>", "<relay hint>"],
-    ["a", "<30045:pubkey:dtag>", "<relay hint>"],
-    ["a", "<30045:pubkey:dtag>", "<relay hint>"],
-    ["a", "<30045:pubkey:dtag>", "<relay hint>"],
-    
-  ],
-  "content": ""
+    ["d", "planning-2026"],
+    ["title", "Alice's Spring 2026 Planning"],
+    ["a", "30045:f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca:planning-january", "wss://relay.example.com", "January"],
+    ["a", "30045:f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca:planning-february", "wss://relay.example.com", "February"],
+    ["a", "30045:f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca:planning-march", "wss://relay.example.com", "March"],
+    ["a", "30045:f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca:planning-april", "wss://relay.example.com", "April"],
+    ["e", "5c83da77af1dec6d7289834998ad7aafbd9e2191396d75ec3cc27f5a77226f36", "wss://relay.example.com", "f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca", "Spring Overview"],
+    ["a", "0:f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca:", "wss://relay.example.com", "My vacation profile"]
+  ]
 }
 ```
 
-Directory event:
+### Example of a mixed public/private directory
 
-* Contains `a` and/or `e` tags of the files and subdirectories contained therein
-* The `content` field MUST be empty.
-* The order is the default for the initial display, but MUST NOT be essential to any functionality, so that sorting the directory content doesn't break any use case.
-
-``` json
+```json
 {
-    "id": "<event_id>",
-    "pubkey": "<event_originator_pubkey>",
-    "created_at": 1725087283,
-    "kind": 30045,
-    "tags": [
-        ["d", "<directory-identifier>"],
-        ["a", "<kind:pubkey:dtag>", "<relay hint>", "<event id>"],
-        ["a", "<kind:pubkey:dtag>", "<relay hint>", "<event id>"],
-        ["e", "<original_event_id>", "<relay_url>", "<pubkey>"],
-        ["a", "<30045:pubkey:dtag>", "<relay hint>", "<event id>"],
-    ],
-    "sig": "<event_signature>"
-}
-```
-
-Traceback event:
-
-* The `a` tag MUST be a `30045` index event, to which the traceback is linked.
-* The `A` tag MUST be a `30045` index event, which is the parent event of the linked index.
-* The `content` field MUST be empty.
-
-``` json
-{
-  "kind": 30043,
-  "pubkey": "<drive-owner-pubkey>",
+  "kind": 30045,
+  "pubkey": "f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca",
+  "content": "<nip44-ciphertext>",
   "tags": [
-    ["d", "<traceback-identifier>"],
-    ["a", "<30045:pubkey:dtag>", "<relay hint>", "link"],
-    ["A", "<30045:pubkey:dtag>", "<relay hint>", "parent"],    
-  ],
-  "content": ""
+    ["d", "work"],
+    ["title", "Work"],
+    ["a", "30040:f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca:public-report", "wss://relay.example.com", "Public report"]
+  ]
 }
 ```
 
+After NIP-44 decryption, `content` is:
 
-Symlink event:
-
-* The first `a` or `e` tag MUST be the event, that is the target of the symlink.
-* The `A` tag MUST be the 30045, that contains the event context, and MAY be the same event as the first.
-* The second `A` tag MUST be the `30042` drive event, that the symlink should begin at.
-* The `content` field MUST be empty.
-
-``` json
-{
-  "kind": 30044,
-  "pubkey": "<drive-owner-pubkey>",
-  "tags": [
-    ["d", "<symlink-identifier>"],
-    ["a", "<30041:pubkey:dtag>", "<relay hint>", "target"],
-    ["A", "<30045:pubkey:dtag>", "<relay hint>", "context"],
-    ["A", "<30042:pubkey:dtag>", "<relay hint>", "drive"],    
-  ],
-  "content": ""
-}
+```json
+[["a","30045:f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca:secret-drafts","wss://relay.example.com","Secret drafts"],["e","5c83da77af1dec6d7289834998ad7aafbd9e2191396d75ec3cc27f5a77226f36","wss://relay.example.com","f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca","Private note"]]
 ```
+
+### A simple example structure
+
+ * /root
+ * /root/media
+ * /root/media/images
+ * /root/media/music
+ * /root/media/videos
+ * /root/my-book-collection
+ * /root/documents
+ * /root/documents/specifications
+ * /root/documents/wiki-pages
+ * /root/documents/articles
+ * /root/documents/articles/recipes
+ * /root/documents/notes
+ * /root/web-bookmarks
+
+## Client Recommendations
+
+* Walk nested directories with a cycle/depth guard.
+* Refer to external files with kind `1063` file metadata events.
+* Link to websites with kind `39701` web bookmarks.
+* Render directories in GUIs as a tree of directory and file icons, but differentiate between Nostr-native events and external files that are merely referenced in an event.
+* If the client can’t decrypt/handle private members, leave `content` unchanged on replace. A replace with empty `content` deletes any private members in that directory.
+* Public tags + private decrypted tags together are the full directory member list. If you cannot decrypt `content`, then show public members only.
+* When creating the first directory for a npub, also create a `root` directory and place the new directory inside of it. They can delete the root, if they want, afterward.

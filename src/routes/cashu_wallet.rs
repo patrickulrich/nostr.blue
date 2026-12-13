@@ -102,7 +102,8 @@ pub fn CashuWallet() -> Element {
                     }
                 }
             } else if *terms_status == Some(false) {
-                crate::components::CashuTermsModal {
+                crate::components::TermsAcceptanceModal {
+                    terms: crate::components::Terms::CashuWallet,
                     on_accept: move |_| {
                         spawn(async move {
                             if let Err(e) = cashu::init_wallet().await {

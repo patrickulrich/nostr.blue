@@ -29,6 +29,15 @@
 //!    `LAST_PUBLISHED_EVENT_ID` so the subscription handler can skip
 //!    phantom-decrypt prompts on NIP-07/46/55.
 //!
+//! ## Two blobs, one implementation
+//!
+//! Everything that differs between the two blobs is either data — the
+//! d-tag, the cache prefix, the debounce, the signals holding its markers:
+//! a [`BlobSlot`] — or one of the five [`PrefsBlob`] methods (which signals
+//! it persists, which key encrypts it). `load`, `save` and `sidecar` are
+//! each written once, generically over the blob type; the load, save and
+//! subscription paths used to exist twice, once per blob.
+//!
 //! ## Encryption tracks
 //!
 //! The split between async (main signer) and sync (Mostro key) is forced by
@@ -38,10 +47,10 @@
 //!
 //! ## Migration
 //!
-//! Phase 1 (dual-read): the unified blob is read first; if absent, legacy
-//! d-tags are fetched in parallel and assembled into a blob. Phase 2
-//! (write migration): all saves write the unified blob. Phase 4 (cleanup):
-//! legacy reads removed.
+//! The unified blobs are the record. At login they are read first; the
+//! legacy per-store d-tags are read only where a blob did not supply the
+//! data ([`migration`] has the order and the reason it matters). Every
+//! save writes the unified blob.
 
 // Phase 0: foundational infrastructure not yet wired into the app.
 // These items become live in Phase 1 (dual-read migration).
@@ -50,8 +59,8 @@
 pub mod apply;
 pub mod blob;
 pub mod encrypt;
-pub mod fetch;
 pub mod load;
+pub mod migration;
 pub mod mostro_blob;
 pub mod save;
 pub mod sidecar;
@@ -59,6 +68,9 @@ pub mod sidecar;
 mod tests;
 
 use dioxus::prelude::*;
+use std::time::Duration;
+
+use apply::BlobSource;
 
 /// Re-export `Nip78LoadState` for convenience. Defined in `sidebar_store`
 /// today; will be hoisted here during Phase 4 cleanup.
@@ -71,8 +83,15 @@ pub const MOSTRO_PREFS_D_TAG: &str = "nostr.blue/p2p";
 /// d-tag for archival trade spillover (overflow beyond the bounded 50).
 pub const TRADES_ARCHIVE_D_TAG: &str = "nostr.blue/p2p/trades-archive";
 /// Maximum number of trades kept in the active Mostro blob. Older trades
-/// spill to [`TRADES_ARCHIVE_D_TAG`].
+/// spill to [`TRADES_ARCHIVE_D_TAG`]. This is the UI-visible cap on the
+/// synced trade history (`MostroPrefsBlob::bound_trades` bounds with it).
 pub const MAX_RECENT_TRADES: usize = 50;
+
+/// Sidebar schema version written into new blobs. Matches
+/// `SidebarPreferencesData::default()` / `migrate_to_v2` (the v2 format
+/// lists every sidebar item); the snapshot previously copied the unrelated
+/// app-settings version here.
+pub const SIDEBAR_SCHEMA_VERSION: u32 = 2;
 
 /// localStorage key prefix (namespaced with pubkey at runtime).
 pub const PREFS_CACHE_PREFIX: &str = "nostr.blue/prefs/";
@@ -98,3 +117,130 @@ pub static LAST_PUBLISHED_MOSTRO_EVENT_ID: GlobalSignal<Option<nostr::event::Eve
     Signal::global(|| None);
 pub static MOSTRO_PREFS_LOAD_STATE: GlobalSignal<Nip78LoadState> =
     Signal::global(Nip78LoadState::default);
+
+/// The live cross-device subscription of each blob (see `sidecar`).
+static MAIN_SUBSCRIPTION: GlobalSignal<
+    Option<crate::stores::subscription_manager::SpawnedSubscription>,
+> = Signal::global(|| None);
+static MOSTRO_SUBSCRIPTION: GlobalSignal<
+    Option<crate::stores::subscription_manager::SpawnedSubscription>,
+> = Signal::global(|| None);
+
+/// True from process start until `restore_session_async` has returned
+/// (`main.rs` flips it on both the success and failure paths).
+///
+/// `auth_store::get_pubkey()` is populated from localStorage synchronously
+/// at boot, so "has a pubkey" says nothing about whether a signer will
+/// attach: that is only known once the session restore finished (or the
+/// client failed to initialise). Components that gate on a signer should
+/// wait for `!auth_restoring()` before concluding "no signer" and falling
+/// back to logged-out behaviour during the boot window.
+pub static AUTH_RESTORING: GlobalSignal<bool> = Signal::global(|| true);
+
+/// Whether the boot-time session restore is still running.
+pub fn auth_restoring() -> bool {
+    *AUTH_RESTORING.peek()
+}
+
+// ─── Slot descriptor + blob trait ───────────────────────────────────────
+
+/// An owned future. The trait's encrypt and decrypt run on either the async
+/// main signer or the sync Mostro key; a trait method needs one signature.
+pub type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'static>>;
+
+/// Everything that differs between the two preference blobs and is not
+/// code: where the blob lives, how it is cached, how long its saves wait,
+/// and the signals that record its markers.
+///
+/// The differences that *are* code live on [`PrefsBlob`].
+#[derive(Clone, Copy)]
+pub struct BlobSlot {
+    /// Short name for logs (`"main"`, `"mostro"`).
+    pub name: &'static str,
+    /// d-tag of the kind 30078 event.
+    pub d_tag: &'static str,
+    /// localStorage key prefix of the decrypted-blob cache (per pubkey).
+    pub cache_prefix: &'static str,
+    /// How long a save waits for further edits before publishing.
+    pub debounce: Duration,
+    /// Name of the debounce task in panic logs.
+    pub debounce_task: &'static str,
+    /// Event id of the last event applied from this slot.
+    pub event_id: &'static GlobalSignal<Option<nostr::event::EventId>>,
+    /// Event id of the most recent event *we* published from this slot.
+    pub last_published: &'static GlobalSignal<Option<nostr::event::EventId>>,
+    /// Load state of this slot.
+    pub load_state: &'static GlobalSignal<Nip78LoadState>,
+    /// The slot's live cross-device subscription.
+    pub subscription: &'static GlobalSignal<Option<crate::stores::subscription_manager::SpawnedSubscription>>,
+}
+
+/// `GlobalSignal` is not `Debug` (it is only ever used through a
+/// reference), so the descriptor prints what identifies a slot.
+impl std::fmt::Debug for BlobSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobSlot")
+            .field("name", &self.name)
+            .field("d_tag", &self.d_tag)
+            .field("cache_prefix", &self.cache_prefix)
+            .field("debounce", &self.debounce)
+            .finish()
+    }
+}
+
+/// The slot of [`blob::UserPrefsBlob`] (`nostr.blue/prefs`).
+///
+/// 2 s debounce: the signer round-trip is expensive on NIP-07/46/55, so
+/// rapid edits coalesce into one encrypt + publish.
+pub const MAIN_SLOT: BlobSlot = BlobSlot {
+    name: "main",
+    d_tag: PREFS_D_TAG,
+    cache_prefix: PREFS_CACHE_PREFIX,
+    debounce: Duration::from_millis(2000),
+    debounce_task: "user_prefs_main_debounce",
+    event_id: &USER_PREFS_EVENT_ID,
+    last_published: &LAST_PUBLISHED_EVENT_ID,
+    load_state: &USER_PREFS_STATE,
+    subscription: &MAIN_SUBSCRIPTION,
+};
+
+/// The slot of [`mostro_blob::MostroPrefsBlob`] (`nostr.blue/p2p`).
+///
+/// 500 ms debounce: sync encryption, no signer round-trip, so a tighter
+/// window is affordable.
+pub const MOSTRO_SLOT: BlobSlot = BlobSlot {
+    name: "mostro",
+    d_tag: MOSTRO_PREFS_D_TAG,
+    cache_prefix: MOSTRO_PREFS_CACHE_PREFIX,
+    debounce: Duration::from_millis(500),
+    debounce_task: "user_prefs_mostro_debounce",
+    event_id: &MOSTRO_PREFS_EVENT_ID,
+    last_published: &LAST_PUBLISHED_MOSTRO_EVENT_ID,
+    load_state: &MOSTRO_PREFS_LOAD_STATE,
+    subscription: &MOSTRO_SUBSCRIPTION,
+};
+
+/// What the two preference blobs have in common, so that one implementation
+/// can load, save and subscribe for either of them.
+pub trait PrefsBlob:
+    serde::Serialize + serde::de::DeserializeOwned + Clone + Send + Sync + Sized + 'static
+{
+    /// The slot this blob is stored in.
+    const SLOT: BlobSlot;
+
+    /// Read the GlobalSignals this blob persists.
+    fn snapshot() -> Self;
+
+    /// Write the blob back into those GlobalSignals.
+    fn apply(&self, source: BlobSource);
+
+    /// Serialize and encrypt for the slot's key, as a kind 30078 event
+    /// builder carrying the slot's d-tag.
+    fn seal(&self) -> BoxFuture<Result<nostr::event::EventBuilder, String>>;
+
+    /// Decrypt and parse the content of one of the slot's events.
+    fn open(content: String) -> BoxFuture<Result<Self, String>>;
+
+    /// The slot's save queue (see [`save`]).
+    fn queue() -> save::Queue<Self>;
+}

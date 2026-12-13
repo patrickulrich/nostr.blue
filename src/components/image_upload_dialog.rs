@@ -121,10 +121,9 @@ pub fn ImageUploadDialog(props: ImageUploadDialogProps) -> Element {
                             } else {
                                 div { class: "p-6",
                                     MediaUploader {
-                                        accept: "image/*".to_string(),
+                                        accept: "image/*",
                                         on_upload: handle_upload,
                                         button_label: "Select Image".to_string(),
-                                        input_id: "image-dialog-upload".to_string(),
                                         show_server_selector: true,
                                     }
                                 }
@@ -205,6 +204,7 @@ pub fn ImageUploadDialog(props: ImageUploadDialogProps) -> Element {
                         onclick: handle_insert,
                         disabled: !can_insert || is_uploading,
                         svg {
+                            "aria-hidden": "true",
                             class: "w-4 h-4",
                             fill: "none",
                             stroke: "currentColor",

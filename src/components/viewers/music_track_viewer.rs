@@ -11,14 +11,14 @@
 //! - Nostr tracks (naddr1... format, kind 36787)
 //! - RSS Music tracks (rss:{feed_id}:{episode_id} format)
 
-use crate::components::{icons, ContentShareModal, ContentType};
-use crate::routes::podcast::podcast_shared_states::{
-    PodcastApiAuthRequiredState, PodcastApiInitializingState,
-};
+use crate::components::viewers::ViewerHeader;
+use crate::components::{icons};
+use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::{podcast_index, wavlake::WavlakeAPI};
 use crate::stores::{music_player, music_player::MusicPlayerStateStoreExt, nostr_client, nostr_music, profiles};
 use dioxus::prelude::*;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 
 const AUTH_REQUIRED_SENTINEL: &str = "__auth_required__";
 const INITIALIZING_SENTINEL: &str = "__initializing__";
@@ -65,10 +65,10 @@ pub fn MusicTrackViewer(track_id: ReadSignal<String>) -> Element {
                     TrackDetailContent { track: *track }
                 },
                 TrackDetailState::AuthRequired => rsx! {
-                    PodcastApiAuthRequiredState { item_label: "track" }
+                    {podcast_index_auth_required("track", Route::MusicHome {}, "Back to Music")}
                 },
                 TrackDetailState::Initializing => rsx! {
-                    PodcastApiInitializingState { item_label: "track" }
+                    PodcastIndexInitializingState { item_label: "track" }
                 },
                 TrackDetailState::Error(e) => rsx! {
                     div { class: "p-4 text-center",
@@ -88,15 +88,9 @@ pub fn MusicTrackViewer(track_id: ReadSignal<String>) -> Element {
 #[component]
 fn TrackDetailHeader() -> Element {
     rsx! {
-        div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-            div { class: "p-4 flex items-center gap-4",
-                Link {
-                    to: Route::MusicHome {},
-                    class: "p-2 hover:bg-muted rounded-full transition",
-                    dangerous_inner_html: icons::ARROW_LEFT,
-                }
-                h1 { class: "text-xl font-bold", "Track" }
-            }
+        ViewerHeader {
+            back_to: Some(Route::MusicHome {}),
+            title: "Track".to_string(),
         }
     }
 }
@@ -277,11 +271,14 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
 
             // Share modal
             if *show_share_modal.read() {
-                ContentShareModal {
-                    title: format!("{} - {}", track.title, track.artist),
-                    url: share_url.clone(),
-                    content_type: ContentType::MusicTrack,
-                    image_url: track.album_art_url.clone(),
+                ShareModal {
+                    target: ShareTarget::content(
+                        format!("{} - {}", track.title, track.artist),
+                        share_url.clone(),
+                        ShareKind::MusicTrack,
+                        track.album_art_url.clone(),
+                        None,
+                    ),
                     on_close: move |_| show_share_modal.set(false),
                 }
             }
@@ -430,7 +427,7 @@ fn TrackDetailSkeleton() -> Element {
 pub(crate) async fn fetch_track(id: &str) -> Result<music_player::MusicTrack, String> {
     if id.starts_with("naddr1") {
         // Nostr track (kind 36787)
-        let parsed = crate::utils::nip19::parse_naddr(id)?;
+        let parsed = crate::utils::nips::nip19::parse_naddr(id)?;
         let nostr_track = nostr_music::fetch_nostr_track_by_coordinate(&parsed.pubkey, &parsed.identifier, parsed.relay_hints)
             .await?
             .ok_or("Track not found")?;
@@ -480,7 +477,7 @@ fn get_artist_route(track: &music_player::MusicTrack) -> Option<Route> {
             artist_id: artist_id.clone(),
         }),
         nostr_music::TrackSource::Nostr { pubkey, .. } => Some(Route::Profile {
-            pubkey: crate::utils::nip19_urls::profile_route_id(pubkey),
+            pubkey: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
         }),
         nostr_music::TrackSource::RssMusic { artist, .. } => artist.as_ref().map(|a| Route::MusicRssArtist {
             artist: a.clone(),

@@ -172,19 +172,7 @@ pub fn Calendar() -> Element {
                                 button {
                                     class: "p-2 hover:bg-accent rounded-lg transition",
                                     onclick: go_prev,
-                                    svg {
-                                        class: "w-5 h-5",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M15 19l-7-7 7-7",
-                                        }
-                                    }
+                                    crate::components::icons::ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
                                 }
                                 button {
                                     class: "px-3 py-1.5 text-sm font-medium border border-border hover:bg-accent rounded-lg transition",
@@ -194,19 +182,7 @@ pub fn Calendar() -> Element {
                                 button {
                                     class: "p-2 hover:bg-accent rounded-lg transition",
                                     onclick: go_next,
-                                    svg {
-                                        class: "w-5 h-5",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M9 5l7 7-7 7",
-                                        }
-                                    }
+                                    crate::components::icons::ChevronRightAltIcon { class: "w-5 h-5".to_string() }
                                 }
                                 h1 { class: "text-xl font-semibold ml-4", "{month_header}" }
                             }
@@ -243,19 +219,7 @@ pub fn Calendar() -> Element {
                                                 }
                                             }
                                         },
-                                        svg {
-                                            class: "w-4 h-4",
-                                            xmlns: "http://www.w3.org/2000/svg",
-                                            fill: "none",
-                                            view_box: "0 0 24 24",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            path {
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                d: "M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3",
-                                            }
-                                        }
+                                        crate::components::icons::DownloadArrowIcon { class: "w-4 h-4".to_string() }
                                         "Export"
                                     }
                                     button {
@@ -284,55 +248,19 @@ pub fn Calendar() -> Element {
                                                 }
                                             }
                                         },
-                                        svg {
-                                            class: "w-5 h-5",
-                                            xmlns: "http://www.w3.org/2000/svg",
-                                            fill: "none",
-                                            view_box: "0 0 24 24",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            path {
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                d: "M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3",
-                                            }
-                                        }
+                                        crate::components::icons::DownloadArrowIcon { class: "w-5 h-5".to_string() }
                                     }
                                 }
                                 Link {
                                     to: Route::CalendarEventNew { edit_naddr: None },
                                     class: "hidden sm:flex items-center gap-2 px-3 py-1.5 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                                    svg {
-                                        class: "w-4 h-4",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M12 4.5v15m7.5-7.5h-15",
-                                        }
-                                    }
+                                    crate::components::icons::PlusSignAltIcon { class: "w-4 h-4".to_string() }
                                     "Create"
                                 }
                                 Link {
                                     to: Route::CalendarEventNew { edit_naddr: None },
                                     class: "sm:hidden p-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                                    svg {
-                                        class: "w-5 h-5",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M12 4.5v15m7.5-7.5h-15",
-                                        }
-                                    }
+                                    crate::components::icons::PlusSignAltIcon { class: "w-5 h-5".to_string() }
                                 }
                                 div { class: "flex items-center gap-1 lg:hidden bg-muted rounded-lg p-1",
                                     button {
@@ -379,19 +307,7 @@ pub fn Calendar() -> Element {
                         div { class: "flex-1 flex items-center justify-center p-8",
                             div { class: "text-center max-w-md",
                                 div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                                    svg {
-                                        class: "w-8 h-8 text-muted-foreground",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "1.5",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M6.75 3v2.25M17.25 3v2.25M3 18.75V7.5a2.25 2.25 0 012.25-2.25h13.5A2.25 2.25 0 0121 7.5v11.25m-18 0A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75m-18 0v-7.5A2.25 2.25 0 015.25 9h13.5A2.25 2.25 0 0121 11.25v7.5",
-                                        }
-                                    }
+                                    crate::components::icons::CalendarDaysIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
                                 }
                                 h3 { class: "text-lg font-medium mb-2", "Your Personal Calendar" }
                                 p { class: "text-muted-foreground mb-4",

@@ -85,16 +85,13 @@ pub async fn publish_reaction_tracked(
             log::warn!("Failed to parse custom emoji URL: {}", url_str);
         }
     }
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign reaction: {}", e))?;
-    let event_id = event.id.to_hex();
-    let queue_id = crate::stores::publish_queue::enqueue(
-        event,
+    let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Reaction,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign reaction: {}", e))?;
+    let event_id = event.id.to_hex();
     let result = PublishResult::queued(queue_id, event_id);
     log::info!("Reaction queued: {}", result.event_id);
     Ok(result)

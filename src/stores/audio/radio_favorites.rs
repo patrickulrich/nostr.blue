@@ -15,7 +15,11 @@
 //! radio relays carry the default READ|WRITE flags, so the queue's fast-path
 //! delivers to them alongside the user's write relays (identical to
 //! `publish_station`). Kind 30078 is addressable, so rapid heart-toggles
-//! coalesce.
+//! coalesce. The first favorite creates the list; after that a toggle is a
+//! delta on the list's newest verified version
+//! (`replaceable_publish::publish_verified_replaceable`), never a rebuild
+//! from the set in memory — so a favorite added on another device, or a tag
+//! this client does not write, survives the edit.
 //!
 //! # Load lifecycle
 //!
@@ -39,6 +43,9 @@
 //!   pool's relay map is force-cleared, so `subscribe` errors out.
 
 use crate::stores::nostr_client;
+use crate::stores::replaceable_publish::{
+    publish_verified_replaceable, wait_for_delivery, ListMutation,
+};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use std::collections::HashSet;
@@ -268,19 +275,32 @@ fn apply_list_event(state: &mut RadioFavoritesState, event: &nostr::event::Event
         .map(|s| s.to_string())
         .unwrap_or_default();
     state.list_coordinate = Some(format!("30078:{}:{}", event.pubkey.to_hex(), d));
-    state.favorites = event
-        .tags
-        .iter()
-        .filter_map(|t| {
-            let slice = t.as_slice();
-            if slice.first().map(|s| s.as_str()) == Some("a") {
-                slice.get(1).map(|s| s.to_string())
-            } else {
-                None
-            }
-        })
-        .filter(|coord| coord.starts_with("31237:"))
-        .collect();
+    state.favorites = favorites_from_tags(event.tags.iter());
+}
+
+/// The stations a list's tags favorite: the `a` entries that name a station.
+/// Only `tag[1]` is read, as the list is written (and as WaveFunc reads it).
+fn favorites_from_tags<'a>(tags: impl IntoIterator<Item = &'a Tag>) -> HashSet<String> {
+    tags.into_iter()
+        .filter(|tag| tag.kind() == "a")
+        .filter_map(|tag| tag.content())
+        .filter(|coordinate| coordinate.starts_with("31237:"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The change to an existing list that favorites `coordinate`.
+fn add_favorite(coordinate: &str) -> ListMutation {
+    ListMutation::add(Tag::custom("a", [coordinate.to_string()]))
+}
+
+/// The change that unfavorites it: every `a` entry naming it, and nothing
+/// else.
+fn remove_favorite(coordinate: &str) -> ListMutation {
+    let coordinate = coordinate.to_string();
+    ListMutation::remove_where(move |tag| {
+        tag.kind() == "a" && tag.content() == Some(coordinate.as_str())
+    })
 }
 
 /// Build the list event tags: `d`, `l` label, `name`, NIP-31 `alt`, then
@@ -303,21 +323,18 @@ fn build_list_tags(d_tag: &str, name: &str, favorites: &HashSet<String>) -> Vec<
 
 /// Toggle a station in the user's favorites list.
 ///
-/// Ensures the existing list is loaded first (so the first toggle in a
-/// session doesn't clobber a previously published list), creates the
-/// default list on the first favorite, and returns the station's new
+/// Ensures the existing list is loaded first — the first toggle of a session
+/// must not create a second list beside one the user already has — creates
+/// the default list on the first favorite, and returns the station's new
 /// favorite state (`true` = now favorited). Toggles are serialized through
-/// an async mutex so concurrent toggles can't compute from a stale base
-/// set.
+/// an async mutex, and each is delivered before the signal moves, so two
+/// rapid toggles cannot both compute from the same list.
 pub async fn toggle_favorite(
     station: &crate::utils::radio::RadioStation,
 ) -> std::result::Result<bool, String> {
     if !*nostr_client::HAS_SIGNER.read() {
         return Err("Sign in to favorite stations".to_string());
     }
-    // Hold the lock for the whole read-modify-write cycle, and re-read the
-    // list state after acquiring so a serialized second toggle builds on
-    // the first one's result.
     let _guard = toggle_lock().lock().await;
     if !RADIO_FAVORITES.read().status.is_loaded() {
         let _ = load().await;
@@ -326,40 +343,28 @@ pub async fn toggle_favorite(
         return Err("Couldn't load your favorites from relays — try again".to_string());
     }
     let pubkey = nostr_client::get_cached_pubkey()?;
-
-    let (d_tag, mut favorites, currently_favorite) = {
+    let coordinate = station.coordinate.clone();
+    let (d_tag, has_list, currently_favorite) = {
         let state = RADIO_FAVORITES.read();
         let d = state
             .list_coordinate
             .as_ref()
             .and_then(|c| c.split(':').nth(2).map(|s| s.to_string()))
             .unwrap_or_default();
-        let currently = state.favorites.contains(&station.coordinate);
-        (d, state.favorites.clone(), currently)
+        (d, state.list_coordinate.is_some(), state.favorites.contains(&coordinate))
     };
+    let now_favorite = !currently_favorite;
 
-    let now_favorite = if currently_favorite {
-        favorites.remove(&station.coordinate);
-        false
-    } else {
-        favorites.insert(station.coordinate.clone());
-        true
-    };
-
-    // WaveFunc uses a random uuid as the list d-tag; keep ours on edit.
+    // WaveFunc uses a random uuid as the list d-tag; a list we create gets
+    // one too, and an existing one keeps its own.
     let d_tag = if d_tag.is_empty() {
         uuid::Uuid::new_v4().to_string()
     } else {
         d_tag
     };
 
-    let content = serde_json::json!({ "name": DEFAULT_LIST_NAME }).to_string();
-    let builder = EventBuilder::new(Kind::from(30078), content)
-        .tags(build_list_tags(&d_tag, DEFAULT_LIST_NAME, &favorites));
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {e}"))?;
-
+    // The radio relays are not among the user's write relays; the queue's
+    // fast path delivers to them only once they are connected.
     if let Some(client) = nostr_client::get_client() {
         crate::stores::relay::ensure_radio_relays_connected_bounded(
             &client,
@@ -367,13 +372,48 @@ pub async fn toggle_favorite(
         )
         .await;
     }
-    crate::stores::publish_queue::enqueue_and_await(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Other("radio".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await?;
+
+    let (favorites, event_id) = if !has_list {
+        // No list yet, as the completed load established: create the default
+        // one, in the shape the module docs describe.
+        let mut favorites = RADIO_FAVORITES.read().favorites.clone();
+        favorites.insert(coordinate.clone());
+        let content = serde_json::json!({ "name": DEFAULT_LIST_NAME }).to_string();
+        let builder = EventBuilder::new(Kind::from(30078), content)
+            .tags(build_list_tags(&d_tag, DEFAULT_LIST_NAME, &favorites));
+        let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
+            .await
+            .map_err(|e| format!("Failed to sign: {e}"))?;
+        let event_id = event.id;
+        crate::stores::publish_queue::enqueue_and_await(
+            event,
+            crate::stores::publish_queue::types::QueueEventType::Other("radio".to_string()),
+            None,
+            std::collections::HashMap::new(),
+        )
+        .await?;
+        (favorites, event_id)
+    } else {
+        // An edit is a delta on the list's newest verified version. The
+        // signal is then read off what was published, not off what was in
+        // memory.
+        let mutation = if now_favorite {
+            add_favorite(&coordinate)
+        } else {
+            remove_favorite(&coordinate)
+        };
+        let published = publish_verified_replaceable(
+            Kind::from(30078),
+            Some(d_tag.clone()),
+            mutation,
+            crate::stores::publish_queue::types::QueueEventType::Other("radio".to_string()),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        wait_for_delivery(published.event_id, "radio favorites").await;
+        (favorites_from_tags(published.tags.iter()), published.event_id)
+    };
+    log::info!("Favorites list {d_tag} is event {event_id}");
 
     let mut state = RADIO_FAVORITES.write();
     state.favorites = favorites;
@@ -392,6 +432,7 @@ pub fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stores::replaceable_publish::preview_mutation;
 
     fn list_event(d: &str, coords: &[&str], created_at: u64) -> nostr::event::Event {
         let mut tags = vec![
@@ -451,6 +492,51 @@ mod tests {
         assert_eq!(slices[3][0], "alt");
         assert_eq!(slices[4], vec!["a".to_string(), "31237:aa:a".to_string()]);
         assert_eq!(slices[5], vec!["a".to_string(), "31237:aa:z".to_string()]);
+    }
+
+    /// An edit is one entry's worth: the other favorites, the list's own
+    /// tags and anything another client put there stay, and the first
+    /// favorite of a list carries the `d` tag the publisher gives it.
+    #[test]
+    fn a_toggle_is_one_entry_of_a_delta() {
+        let base = list_event("uuid-1", &["31237:aa:st-1", "31237:bb:st-2"], 100);
+        let added = preview_mutation(
+            Some(&base),
+            &add_favorite("31237:cc:st-3"),
+            Some("uuid-1"),
+        );
+        assert_eq!(
+            favorites_from_tags(added.iter()),
+            HashSet::from([
+                "31237:aa:st-1".to_string(),
+                "31237:bb:st-2".to_string(),
+                "31237:cc:st-3".to_string(),
+            ])
+        );
+        // d, l, name and the fixture's non-station `a` entry are still there.
+        assert_eq!(added.iter().filter(|tag| tag.kind() != "a").count(), 3);
+        assert_eq!(added.iter().filter(|tag| tag.kind() == "a").count(), 4);
+
+        let removed = preview_mutation(
+            Some(&base),
+            &remove_favorite("31237:aa:st-1"),
+            Some("uuid-1"),
+        );
+        assert_eq!(
+            favorites_from_tags(removed.iter()),
+            HashSet::from(["31237:bb:st-2".to_string()])
+        );
+        // Adding a favorite that is already there changes nothing.
+        assert_eq!(
+            preview_mutation(Some(&base), &add_favorite("31237:aa:st-1"), Some("uuid-1")),
+            base.tags.to_vec()
+        );
+
+        let first = preview_mutation(None, &add_favorite("31237:aa:st-1"), Some("new-list"));
+        assert_eq!(
+            first.iter().map(|t| t.as_slice().to_vec()).collect::<Vec<_>>(),
+            vec![vec!["d", "new-list"], vec!["a", "31237:aa:st-1"]]
+        );
     }
 
     #[test]

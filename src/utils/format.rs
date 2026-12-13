@@ -2,18 +2,6 @@
 //!
 //! Provides formatting functions for display strings.
 
-#[cfg(all(feature = "web", feature = "desktop"))]
-compile_error!("Cannot enable both 'web' and 'desktop' features");
-
-#[cfg(all(feature = "web", feature = "mobile_platform"))]
-compile_error!("Cannot enable both 'web' and 'mobile' features");
-
-#[cfg(all(feature = "desktop", feature = "mobile_platform"))]
-compile_error!("Cannot enable both 'desktop' and 'mobile' features");
-
-#[cfg(not(any(feature = "web", feature = "desktop", feature = "mobile_platform")))]
-compile_error!("Must enable exactly one of 'web', 'desktop', or 'mobile' feature");
-
 /// Format server URL for user-friendly display
 /// Removes protocol prefixes and trailing slashes
 pub fn display_server_url(url: &str) -> String {
@@ -48,6 +36,30 @@ pub fn safe_slice(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// The nearest valid UTF-8 char boundary at or before `byte_idx`.
+///
+/// Snapping a caret or a slice index this way is what keeps multi-byte
+/// characters — Hebrew, Greek, emoji — from panicking a slice or being cut
+/// in half. `byte_idx` past the end clamps to the end.
+pub fn floor_char_boundary(s: &str, byte_idx: usize) -> usize {
+    let mut idx = byte_idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// The nearest valid UTF-8 char boundary at or after `byte_idx` — the
+/// other end of a slice whose start was snapped with
+/// [`floor_char_boundary`]. `byte_idx` past the end clamps to the end.
+pub fn ceil_char_boundary(s: &str, byte_idx: usize) -> usize {
+    let mut idx = byte_idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
 /// Format bytes into a human-readable binary size string.
 pub fn format_bytes(bytes: usize) -> String {
     let units = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
@@ -62,6 +74,18 @@ pub fn format_bytes(bytes: usize) -> String {
     } else {
         format!("{value:.1} {}", units[unit_index])
     }
+}
+/// Format a millisatoshi amount as satoshis with at most three decimal places
+/// and no trailing zeros (e.g., `0` -> `"0"`, `500` -> `"0.5"`, `1_250` -> `"1.25"`, `21_000` -> `"21"`).
+pub fn msats_to_sats_string(msats: u64) -> String {
+    let whole = msats / 1_000;
+    let frac = msats % 1_000;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let frac_str = format!("{frac:03}");
+    let trimmed = frac_str.trim_end_matches('0');
+    format!("{whole}.{trimmed}")
 }
 /// Format satoshi amount with thousands separator (e.g., 1,234,567)
 pub fn format_sats_with_separator(sats: u64) -> String {
@@ -129,11 +153,11 @@ pub fn truncate_pubkey(pubkey: &str) -> String {
 }
 /// Truncates a git commit hash to the first 7 characters
 /// Standard short-form for git commits (e.g., "abc1234")
+///
+/// Char-boundary safe: commit hashes come from remote NIP-34 events, and a
+/// crafted value with multibyte characters must not panic the client.
 pub fn truncate_commit(hash: &str) -> String {
-    if hash.len() <= 7 {
-        return hash.to_string();
-    }
-    hash[..7].to_string()
+    safe_slice(hash, 7).to_string()
 }
 /// Truncates text at a word boundary to avoid breaking words
 /// Returns text with "..." suffix if truncated
@@ -155,7 +179,6 @@ pub fn truncate_with_word_break(text: &str, max_chars: usize) -> String {
 }
 /// Shortens a URL for display by stripping protocol and truncating
 /// Uses UTF-8 safe character-based slicing to avoid panic on multi-byte chars
-#[cfg(feature = "cashu")]
 pub fn shorten_url(url: &str, max_len: usize) -> String {
     let url = url
         .trim_start_matches("https://")
@@ -197,16 +220,10 @@ pub fn format_relative_time(timestamp: u64) -> Option<String> {
     if timestamp > now.saturating_add(86400) {
         return None;
     }
-    let diff = now.saturating_sub(timestamp);
-    Some(match diff {
-        0..=59 => "just now".to_string(),
-        60..=3599 => format!("{}m ago", diff / 60),
-        3600..=86399 => format!("{}h ago", diff / 3600),
-        86400..=604799 => format!("{}d ago", diff / 86400),
-        604800..=2591999 => format!("{}w ago", diff / 604800),
-        2592000..=31535999 => format!("{}mo ago", diff / 2592000),
-        _ => format!("{}y ago", diff / 31536000),
-    })
+    Some(crate::utils::time::elapsed_phrase(
+        now.saturating_sub(timestamp),
+        true,
+    ))
 }
 /// Format a Unix timestamp as relative time, with a fallback for invalid timestamps
 ///
@@ -289,5 +306,73 @@ pub fn generate_unique_id() -> String {
         use rand::Rng;
         let bytes: [u8; 16] = rand::thread_rng().gen();
         bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    }
+}
+
+/// `text` as HTML text, or as a double-quoted attribute value: `&`, `<`,
+/// `>`, `"` and `'` become their entities.
+pub fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn char_boundary_snaps() {
+        // h(1) + é(2) + l + l + o
+        assert_eq!(floor_char_boundary("h\u{e9}llo", 100), 6);
+        assert_eq!(floor_char_boundary("h\u{e9}llo", 1), 1);
+        assert_eq!(floor_char_boundary("h\u{e9}llo", 2), 1, "inside é (2 bytes)");
+        assert_eq!(floor_char_boundary("\u{1F600}", 2), 0, "inside emoji");
+        assert_eq!(floor_char_boundary("", 3), 0);
+
+        assert_eq!(ceil_char_boundary("h\u{e9}llo", 2), 3, "inside é: on to the next char");
+        assert_eq!(ceil_char_boundary("\u{1F600}", 2), 4);
+        assert_eq!(ceil_char_boundary("h\u{e9}llo", 100), 6);
+        assert_eq!(ceil_char_boundary("h\u{e9}llo", 1), 1);
+        // A slice between the two snaps never panics: slicing at a
+        // non-boundary would, so every pair of offsets getting through the
+        // loop is the assertion.
+        let text = "a\u{1F600}b\u{e9}";
+        for start in 0..=text.len() {
+            for end in 0..=text.len() {
+                let from = floor_char_boundary(text, start);
+                let _slice = &text[from..ceil_char_boundary(text, end).max(from)];
+            }
+        }
+    }
+    use super::*;
+
+    #[test]
+    fn truncate_commit_keeps_the_short_form() {
+        assert_eq!(truncate_commit("abc1234def5678"), "abc1234");
+        assert_eq!(truncate_commit("abc1234"), "abc1234");
+        assert_eq!(truncate_commit("abc"), "abc");
+        assert_eq!(truncate_commit(""), "");
+    }
+
+    /// T9: `msats_to_sats_string` formats exact millisatoshis with up to 3 decimals and no trailing zeros.
+    #[test]
+    fn t9_msats_to_sats_string_formatting() {
+        assert_eq!(msats_to_sats_string(0), "0");
+        assert_eq!(msats_to_sats_string(500), "0.5");
+        assert_eq!(msats_to_sats_string(1_000), "1");
+        assert_eq!(msats_to_sats_string(1_250), "1.25");
+        assert_eq!(msats_to_sats_string(21_000), "21");
+        assert_eq!(msats_to_sats_string(1), "0.001");
+        assert_eq!(msats_to_sats_string(1_005), "1.005");
+    }
+
+    #[test]
+    fn truncate_commit_does_not_panic_on_multibyte_hash() {
+        // Each emoji is 4 bytes; byte 7 falls inside the second one, so the
+        // cut backs off to the preceding char boundary instead of panicking.
+        assert_eq!(truncate_commit("🌍🌍🌍🌍abc"), "🌍");
+        assert_eq!(truncate_commit("éééééééé"), "ééé");
     }
 }

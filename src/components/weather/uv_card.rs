@@ -1,3 +1,4 @@
+use crate::components::weather::WeatherMetricCard;
 use dioxus::prelude::*;
 use crate::services::weather::units::*;
 
@@ -17,12 +18,9 @@ pub fn UvCard(uv_index: f64) -> Element {
     };
 
     rsx! {
-        div { class: "bg-card border border-border rounded-2xl p-3 aspect-square flex flex-col overflow-hidden relative",
-            div { class: "flex items-center justify-center gap-1.5 text-sm font-medium text-foreground",
-                crate::components::icons::SunIcon { class: "w-4 h-4".to_string() }
-                span { class: "truncate", "UV index" }
-            }
-            div { class: "flex-1 flex flex-col items-center justify-center min-h-0",
+        WeatherMetricCard {
+            title: "UV index",
+            icon: rsx! { crate::components::icons::SunIcon { class: "w-4 h-4".to_string() } },
                 div { class: "text-5xl font-bold text-foreground", "{uv_index:.1}" }
                 div { class: "text-sm text-muted-foreground mt-1", "{level.label()}" }
                 div { class: "flex items-center gap-1.5 mt-3",
@@ -39,7 +37,6 @@ pub fn UvCard(uv_index: f64) -> Element {
                         }
                     }
                 }
-            }
         }
     }
 }

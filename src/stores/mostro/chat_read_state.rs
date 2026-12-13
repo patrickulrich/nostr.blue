@@ -47,7 +47,7 @@ pub fn mark_read(order_id: &str, channel: &str) {
 pub fn unread_count(
     order_id: &str,
     channel: &str,
-    messages: &[crate::components::mostro::trade_chat::ChatMsg],
+    messages: &[super::chat_log::ChatMsg],
 ) -> usize {
     let last_read_at = get_last_read_at(order_id, channel).unwrap_or(0);
     messages
@@ -66,7 +66,7 @@ pub fn total_unread_count() -> usize {
     let trades = crate::stores::mostro::trade_store::all_trades_for_daemon();
     let mut total = 0usize;
     for trade in &trades {
-        let msgs = crate::components::mostro::trade_chat::load_chat_messages(&trade.order_id);
+        let msgs = super::chat_log::load_chat_messages(&trade.order_id);
         total += unread_count(&trade.order_id, PEER, &msgs);
         // Dispute chat messages are stored per dispute_id, but the
         // trade record carries it. Skip if no dispute.
@@ -80,7 +80,7 @@ pub fn total_unread_count() -> usize {
 
 /// Load dispute chat messages by dispute id. Dispute chat storage uses
 /// the same `mostro/dispute-chat/{id}` pattern as trade chat.
-fn load_dispute_chat_messages(dispute_id: &str) -> Vec<crate::components::mostro::trade_chat::ChatMsg> {
+fn load_dispute_chat_messages(dispute_id: &str) -> Vec<super::chat_log::ChatMsg> {
     let key = format!("mostro/dispute-chat/{dispute_id}");
     crate::platform::storage::get::<String>(&key)
         .ok()
@@ -105,7 +105,7 @@ pub fn reset_all() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::mostro::trade_chat::ChatMsg;
+    use super::super::chat_log::ChatMsg;
 
     fn msg(timestamp: i64, is_me: bool) -> ChatMsg {
         ChatMsg {

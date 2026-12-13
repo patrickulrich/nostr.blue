@@ -9,7 +9,7 @@
 //! `PayToTargetPanel` is the full payment surface used inside the zap modal:
 //! a QR of the preferred URI (scannable by wallet apps), a copyable address,
 //! and an "Open in …" handoff button.
-use crate::components::icons::{BitcoinIcon, QrCodeIcon, WalletLineIcon, ZapIcon};
+use crate::components::icons::{BitcoinIcon, QrCodeIcon, WalletIcon, ZapIcon};
 use crate::hooks::use_long_press;
 use crate::hooks::use_payto_targets;use crate::platform::payto::open_payment_uri;
 use crate::utils::nips::nipa3::{
@@ -17,9 +17,9 @@ use crate::utils::nips::nipa3::{
 };
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions, Toasts};
-use qrcode::render::svg;
-use qrcode::QrCode;
 use std::time::Duration;
+use crate::components::qr_code::is_encodable;
+use crate::components::QrCodeSvg;
 
 async fn copy_address(address: String, label: String, toast: Toasts) {
     match crate::platform::clipboard::copy_to_clipboard(&address).await {
@@ -203,7 +203,7 @@ fn PayToChip(
             } else if is_lightning {
                 ZapIcon { class: "w-3.5 h-3.5".to_string() }
             } else {
-                WalletLineIcon { class: "w-3.5 h-3.5".to_string() }
+                WalletIcon { class: "w-3.5 h-3.5".to_string() }
             }
             span { "{ticker}" }
             span { class: "font-mono opacity-70 max-w-[180px] truncate", "{display}" }
@@ -222,13 +222,6 @@ pub fn PayToTargetPanel(target: PayToTarget) -> Element {
     // QR encodes the preferred URI so wallet apps can act on a scan;
     // bare address for types without a scheme.
     let qr_value = uri.clone().unwrap_or_else(|| target.address.clone());
-    let qr_svg = QrCode::new(qr_value.as_bytes()).ok().map(|code| {
-        code.render::<svg::Color>()
-            .min_dimensions(220, 220)
-            .dark_color(svg::Color("#000000"))
-            .light_color(svg::Color("#ffffff"))
-            .build()
-    });
 
     let copy_address_value = target.address.clone();
     let copy_label = label.clone();
@@ -249,10 +242,14 @@ pub fn PayToTargetPanel(target: PayToTarget) -> Element {
     rsx! {
         div { class: "space-y-4",
             div { class: "flex justify-center",
-                if let Some(qr_string) = qr_svg {
+                if is_encodable(&qr_value) {
                     div {
                         class: "p-3 bg-white rounded-xl",
-                        dangerous_inner_html: "{qr_string}",
+                        QrCodeSvg {
+                            value: qr_value.clone(),
+                            label: "A QR code with the payment address".to_string(),
+                            class: "w-[220px] h-[220px]".to_string(),
+                        }
                     }
                 } else {
                     div { class: "p-4 bg-muted rounded-xl text-sm text-muted-foreground",
@@ -274,7 +271,7 @@ pub fn PayToTargetPanel(target: PayToTarget) -> Element {
                     class: "w-full flex items-center justify-center gap-2 bg-primary text-primary-foreground px-4 py-2 rounded hover:bg-primary/90 transition",
                     r#type: "button",
                     onclick: on_open,
-                    WalletLineIcon { class: "w-4 h-4".to_string() }
+                    WalletIcon { class: "w-4 h-4".to_string() }
                     "Open in {label}"
                 }
             } else {

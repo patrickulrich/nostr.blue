@@ -1,5 +1,5 @@
-use crate::components::{ClientInitializing, PhotoCard};
-use crate::hooks::use_infinite_scroll_with_generation;
+use crate::components::{ClientInitializing, LoadMoreNotice, PhotoCard, StoriesRail};
+use crate::hooks::{use_paginated_feed, FeedPage, Paint};
 use crate::stores::feed_cache::FeedCacheKey;
 use crate::stores::{auth_store, feed_cache, nostr_client};
 use crate::utils::FeedItem;
@@ -21,208 +21,39 @@ impl FeedType {
 }
 #[component]
 pub fn Photos() -> Element {
-    let mut events = use_signal(Vec::<Event>::new);
-    let mut loading = use_signal(|| false);
-    let mut error = use_signal(|| None::<String>);
-    let mut refresh_trigger = use_signal(|| 0);
-    let mut feed_type = use_signal(|| FeedType::Following);
+    let mut requested_feed = use_signal(|| FeedType::Following);
+    let mut effective_feed = use_signal(|| FeedType::Following);
     let mut show_dropdown = use_signal(|| false);
-    let mut has_more = use_signal(|| true);
-    let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut request_id = use_signal(|| 0u32);
-    let mut last_loaded_trigger = use_signal(|| (0u32, FeedType::Following));
-    let mut feed_reset_generation = use_signal(|| 0u64);
-    let mut pagination_error = use_signal(|| false);
-    use_effect(move || {
-        let refresh = *refresh_trigger.read();
-        let current_feed_type = *feed_type.read();
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            return;
-        }
-        // Signer + relay readiness gate (canonical pattern, ref
-        // routes/dms.rs): must run BEFORE the last_loaded_trigger dedup-set
-        // below so this deferred re-run still counts as a fresh load.
-        let has_signer = *nostr_client::HAS_SIGNER.read();
-        let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
-        if has_signer && !user_relays_applied {
-            return;
-        }
-        let (last_refresh, last_feed) = *last_loaded_trigger.peek();
-        let has_data = !events.peek().is_empty();
-        let feed_type_changed = current_feed_type != last_feed;
-        let refresh_changed = refresh != last_refresh;
-        if has_data && !feed_type_changed && !refresh_changed {
-            log::debug!(
-                "Skipping photos feed re-load: data already present, no intentional change"
-            );
-            return;
-        }
-        last_loaded_trigger.set((refresh, current_feed_type));
-        let current_id = *request_id.peek() + 1;
-        request_id.set(current_id);
-        loading.set(true);
-        if feed_type_changed {
-            events.set(Vec::new());
-            // Unmounts the sentinel: re-attach the infinite-scroll observer to
-            // the node that mounts once the new feed's data arrives.
-            feed_reset_generation += 1;
-        }
-        error.set(None);
-        pagination_error.set(false);
-        oldest_timestamp.set(None);
-        has_more.set(true);
-        spawn(async move {
-            if *request_id.peek() != current_id {
-                log::debug!("Discarding stale photos feed request {}", current_id);
-                return;
-            }
-            let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
-            let cache_key = match current_feed_type {
-                FeedType::Following => FeedCacheKey::Photos { pubkey: pubkey_str },
-                FeedType::Global => FeedCacheKey::PhotosGlobal,
-            };
-            let cached_items = feed_cache::load_cached_feed(&cache_key, 100)
-                .await
-                .unwrap_or_default();
-            if *request_id.peek() != current_id {
-                log::debug!("Discarding stale photos request after cache load");
-                return;
-            }
-            if !cached_items.is_empty() {
-                log::info!("Loaded {} photos from cache", cached_items.len());
-                let cached_events: Vec<Event> =
-                    cached_items.iter().map(|i| i.event().clone()).collect();
-                if let Some(oldest_event) = cached_events.last() {
-                    oldest_timestamp.set(Some(oldest_event.created_at.as_secs()));
-                }
-                events.set(cached_events);
-            }
-            if *request_id.peek() != current_id {
-                log::debug!("Discarding stale photos request before network");
-                return;
-            }
-            let result = match current_feed_type {
-                FeedType::Following => load_following_photos(None).await,
-                FeedType::Global => load_global_photos(None).await.map(|e| (e, false)),
-            };
-            if *request_id.peek() != current_id {
-                log::debug!("Discarding stale photos request after network");
-                return;
-            }
-            match result {
-                Ok((photo_events, did_fallback)) => {
-                    let effective_cache_key = if did_fallback {
-                        log::info!("No contacts, switched to Global photos feed");
-                        feed_type.set(FeedType::Global);
-                        FeedCacheKey::PhotosGlobal
-                    } else {
-                        cache_key.clone()
-                    };
-                    let feed_items: Vec<FeedItem> = photo_events
-                        .iter()
-                        .map(|e| FeedItem::OriginalPost(e.clone()))
-                        .collect();
-                    let cache_key_for_store = effective_cache_key;
-                    spawn(async move {
-                        let _ =
-                            feed_cache::store_feed_items(&cache_key_for_store, &feed_items).await;
-                        let _ = feed_cache::run_eviction_if_needed().await;
-                    });
-                    if let Some(last_event) = photo_events.last() {
-                        oldest_timestamp.set(Some(last_event.created_at.as_secs()));
-                    }
-                    has_more.set(true);
-                    events.set(photo_events);
-                    loading.set(false);
-                }
-                Err(e) => {
-                    if cached_items.is_empty() {
-                        error.set(Some(e));
-                    } else {
-                        log::warn!("Network error but showing cached photos: {}", e);
-                    }
-                    loading.set(false);
-                }
-            }
-        });
-    });
-    let load_more = move || {
-        if *loading.read() || !*has_more.read() {
-            return;
-        }
-        // Cached events can paint before user relays are applied — don't
-        // paginate against DEFAULT relays in that window (the load effect's
-        // gate re-fires the full network load once ready).
-        if *nostr_client::HAS_SIGNER.peek() && !*crate::stores::relay::USER_RELAYS_APPLIED.peek()
-        {
-            return;
-        }
-        let until = match *oldest_timestamp.read() {
-            Some(ts) => ts,
-            None => return,
-        };
-        let current_feed_type = *feed_type.read();
-        loading.set(true);
-        spawn(async move {
-            let result = match current_feed_type {
-                FeedType::Following => match load_following_photos(Some(until)).await {
-                    Ok((events, did_fallback)) => {
-                        if did_fallback {
-                            // A fallback during pagination is virtually always a
-                            // transient contacts-fetch failure (a permanent
-                            // no-contacts case switches the feed to Global at
-                            // initial load). Treat it as an error rather than an
-                            // empty page so `has_more` isn't killed and the user
-                            // can retry.
-                            log::warn!(
-                                "Following-photos pagination fell back to global (likely transient contacts failure); preserving feed and offering retry"
-                            );
-                            pagination_error.set(true);
-                            loading.set(false);
-                            return;
-                        }
-                        Ok(events)
-                    }
-                    Err(e) => Err(e),
-                },
-                FeedType::Global => load_global_photos(Some(until)).await,
-            };
-            match result {
-                Ok(new_events) => {
-                    if new_events.is_empty() {
-                        has_more.set(false);
-                        loading.set(false);
-                        return;
-                    }
-                    let current = events.read().clone();
-                    let existing_ids: std::collections::HashSet<_> =
-                        current.iter().map(|e| e.id).collect();
-                    let unique_events: Vec<_> = new_events
-                        .iter()
-                        .filter(|e| !existing_ids.contains(&e.id))
-                        .cloned()
-                        .collect();
-                    if let Some(last_event) = new_events.last() {
-                        oldest_timestamp.set(Some(last_event.created_at.as_secs()));
-                    }
-                    if !unique_events.is_empty() {
-                        let mut updated = current;
-                        updated.extend(unique_events);
-                        events.set(updated);
-                    }
-                    pagination_error.set(false);
-                    loading.set(false);
-                }
-                Err(e) => {
-                    log::error!("Failed to load more photos: {}", e);
-                    loading.set(false);
-                }
-            }
-        });
-    };
-    let sentinel_id =
-        use_infinite_scroll_with_generation(load_more, has_more, loading, feed_reset_generation);
+
+    // The photos of the chosen feed: what the cache holds as soon as the
+    // page opens, then the relays' answer in its place. Where the next page
+    // starts, and whether there is one, come from the relays' page itself.
+    let current_type = *requested_feed.read();
+    let feed = use_paginated_feed(
+        current_type,
+        // Signed in, the user's own relays are "the relays": wait for them.
+        || {
+            let has_signer = *nostr_client::HAS_SIGNER.read();
+            let relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+            !(has_signer && !relays_applied)
+        },
+        move |current: FeedType, until: Option<u64>, paint: Paint<Event>| {
+            let effective_feed = effective_feed;
+            async move { photos_page(current, until, paint, effective_feed).await }
+        },
+        |photo: &Event| photo.id,
+    );
+    let refresh = feed.refresh;
+    let retry_load_more = feed.retry_load_more;
+    let events = feed.items;
+    let loading = feed.loading;
+    let loading_more = feed.loading_more;
+    let ready = feed.ready;
+    let settled = feed.settled;
+    let error = feed.error;
+    let load_more_error = feed.load_more_error;
+    let has_more = feed.has_more;
+    let sentinel_id = feed.sentinel_id.clone();
     rsx! {
         div { class: "min-h-screen",
             div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
@@ -234,7 +65,7 @@ pub fn Photos() -> Element {
                                 let current = *show_dropdown.read();
                                 show_dropdown.set(!current);
                             },
-                            "📷 {feed_type.read().label()}"
+                            "📷 {effective_feed.read().label()}"
                             span { class: "text-sm",
                                 if *show_dropdown.read() {
                                     "▲"
@@ -248,7 +79,8 @@ pub fn Photos() -> Element {
                                 button {
                                     class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
                                     onclick: move |_| {
-                                        feed_type.set(FeedType::Following);
+                                        requested_feed.set(FeedType::Following);
+                                        effective_feed.set(FeedType::Following);
                                         show_dropdown.set(false);
                                     },
                                     div {
@@ -257,7 +89,7 @@ pub fn Photos() -> Element {
                                             "Photos from people you follow"
                                         }
                                     }
-                                    if *feed_type.read() == FeedType::Following {
+                                    if *effective_feed.read() == FeedType::Following {
                                         span { "✓" }
                                     }
                                 }
@@ -265,7 +97,8 @@ pub fn Photos() -> Element {
                                 button {
                                     class: "w-full px-4 py-3 text-left hover:bg-accent transition flex items-center justify-between",
                                     onclick: move |_| {
-                                        feed_type.set(FeedType::Global);
+                                        requested_feed.set(FeedType::Global);
+                                        effective_feed.set(FeedType::Global);
                                         show_dropdown.set(false);
                                     },
                                     div {
@@ -274,7 +107,7 @@ pub fn Photos() -> Element {
                                             "Photos from everyone"
                                         }
                                     }
-                                    if *feed_type.read() == FeedType::Global {
+                                    if *effective_feed.read() == FeedType::Global {
                                         span { "✓" }
                                     }
                                 }
@@ -283,13 +116,10 @@ pub fn Photos() -> Element {
                     }
                     button {
                         class: "p-2 hover:bg-accent rounded-full transition disabled:opacity-50",
-                        disabled: *loading.read(),
-                        onclick: move |_| {
-                            let current = *refresh_trigger.read();
-                            refresh_trigger.set(current + 1);
-                        },
+                        disabled: *loading.read() || *loading_more.read(),
+                        onclick: move |_| refresh.call(()),
                         title: "Refresh feed",
-                        if *loading.read() {
+                        if *loading.read() || *loading_more.read() {
                             span { class: "inline-block w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" }
                         } else {
                             "🔄"
@@ -298,10 +128,10 @@ pub fn Photos() -> Element {
                 }
             }
             div { class: "p-4",
-                if !*nostr_client::CLIENT_INITIALIZED.read()
-                    || (*nostr_client::HAS_SIGNER.read()
-                        && !*crate::stores::relay::USER_RELAYS_APPLIED.read())
-                    || (*loading.read() && events.read().is_empty())
+                StoriesRail {}
+                if !*ready.read()
+                    || ((*loading.read() || (!*settled.read() && error.read().is_none()))
+                        && events.read().is_empty())
                 {
                     ClientInitializing {}
                 } else if let Some(err) = error.read().as_ref() {
@@ -334,23 +164,15 @@ pub fn Photos() -> Element {
                         }
                     }
                     if *has_more.read() {
-                        if *pagination_error.read() && !*loading.read() {
-                            div { class: "p-4 text-center",
-                                button {
-                                    class: "text-sm text-muted-foreground hover:text-foreground underline transition",
-                                    onclick: move |_| {
-                                        pagination_error.set(false);
-                                        let current = *refresh_trigger.read();
-                                        refresh_trigger.set(current + 1);
-                                    },
-                                    "Couldn't load more — tap to retry"
-                                }
+                        if load_more_error.read().is_some() {
+                            LoadMoreNotice {
+                                on_retry: move |_| retry_load_more.call(()),
                             }
                         }
                         div {
                             id: "{sentinel_id}",
                             class: "p-8 flex justify-center",
-                            if *loading.read() {
+                            if *loading.read() || *loading_more.read() {
                                 span { class: "flex items-center gap-2 text-muted-foreground",
                                     span { class: "inline-block w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" }
                                     "Loading more photos..."
@@ -365,9 +187,90 @@ pub fn Photos() -> Element {
         }
     }
 }
-/// Load following photos feed (NIP-68 kind 20 events from followed users)
-/// Returns (events, did_fallback) where did_fallback indicates if we fell back to global.
-async fn load_following_photos(until: Option<u64>) -> Result<(Vec<Event>, bool), String> {
+/// One page of a feed's photos. The first paints what the cache holds
+/// before it asks the relays; when they then fail, what was painted stays,
+/// and the feed pages on from it. Nobody followed to show turns the feed
+/// Global — on the first page. While paging, a fallback is virtually always
+/// a transient contacts-fetch failure (a permanent no-contacts case turned
+/// the feed Global at the first page): it is reported, and the list offers
+/// to try again.
+async fn photos_page(
+    current: FeedType,
+    until: Option<u64>,
+    paint: Paint<Event>,
+    mut effective_feed: Signal<FeedType>,
+) -> Result<FeedPage<Event>, String> {
+    let first = until.is_none();
+    let pubkey_str = auth_store::get_pubkey().unwrap_or_default();
+    let cache_key = match *effective_feed.peek() {
+        FeedType::Following => FeedCacheKey::Photos { pubkey: pubkey_str },
+        FeedType::Global => FeedCacheKey::PhotosGlobal,
+    };
+    let mut cached_cursor = None;
+    if first {
+        let cached_items = feed_cache::load_cached_feed(&cache_key, 100)
+            .await
+            .unwrap_or_default();
+        if !cached_items.is_empty() {
+            log::info!("Loaded {} photos from cache", cached_items.len());
+            // Stories live in the rail, never in the grid. The cursor
+            // follows the oldest photo kept.
+            let mut cached: Vec<Event> = cached_items.iter().map(|item| item.event().clone()).collect();
+            crate::utils::stories::without_stories(&mut cached);
+            cached_cursor = cached
+                .last()
+                .map(|event| event.created_at.as_secs().saturating_sub(1));
+            paint.call(cached);
+        }
+    }
+    let fetched = match current {
+        FeedType::Following => match load_following_photos(until).await {
+            Ok((_, true, _, _)) if !first => {
+                log::warn!(
+                    "Following-photos pagination fell back to global (likely transient contacts failure); preserving feed and offering retry"
+                );
+                return Err("Could not read the next page of photos from people you follow".to_string());
+            }
+            fetched => fetched,
+        },
+        FeedType::Global => load_global_photos(until).await,
+    };
+    let (events, fell_back, cursor, reached_end) = match fetched {
+        Ok(fetched) => fetched,
+        Err(e) if cached_cursor.is_some() => {
+            log::warn!("Network error but showing cached photos: {}", e);
+            return Ok(FeedPage::keep_painted(cached_cursor, Some(true)));
+        }
+        Err(e) => return Err(e),
+    };
+    paint.if_current(|| {
+        if fell_back {
+            log::info!("No contacts, switched to Global photos feed");
+            effective_feed.set(FeedType::Global);
+        } else if first {
+            effective_feed.set(current);
+        }
+    });
+    let cache_key = if fell_back { FeedCacheKey::PhotosGlobal } else { cache_key };
+    let feed_items: Vec<FeedItem> = events
+        .iter()
+        .map(|event| FeedItem::OriginalPost(event.clone()))
+        .collect();
+    spawn(async move {
+        let _ = feed_cache::store_feed_items(&cache_key, &feed_items).await;
+        let _ = feed_cache::run_eviction_if_needed().await;
+    });
+    // Cursor and end verdict come from the raw page, not from how many
+    // photos survived story exclusion.
+    Ok(FeedPage::ending_at(events, |_: &Event| 0, Some(!reached_end)).with_next(cursor))
+}
+
+/// Load following photos feed (NIP-68 kind 20 events from followed users).
+/// Returns (events, did_fallback, cursor, reached_end): `did_fallback`
+/// indicates a fall back to global; `cursor` is the raw page tail minus
+/// one (stories excluded from the kept list still advance it);
+/// `reached_end` means the raw page was short.
+async fn load_following_photos(until: Option<u64>) -> Result<PhotosPage, String> {
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     log::info!(
         "Loading following photos feed for {} (until: {:?})",
@@ -382,13 +285,13 @@ async fn load_following_photos(until: Option<u64>) -> Result<(Vec<Event>, bool),
                 e
             );
             let global = load_global_photos(until).await?;
-            return Ok((global, true));
+            return Ok((global.0, true, global.2, global.3));
         }
     };
     if contacts.is_empty() {
         log::info!("User doesn't follow anyone, showing global photos");
         let global = load_global_photos(until).await?;
-        return Ok((global, true));
+        return Ok((global.0, true, global.2, global.3));
     }
     log::info!("User follows {} accounts", contacts.len());
     let mut authors = Vec::new();
@@ -400,37 +303,28 @@ async fn load_following_photos(until: Option<u64>) -> Result<(Vec<Event>, bool),
     if authors.is_empty() {
         log::warn!("No valid contact pubkeys, falling back to global feed");
         let global = load_global_photos(until).await?;
-        return Ok((global, true));
+        return Ok((global.0, true, global.2, global.3));
     }
-    let mut filter = Filter::new()
-        .kind(Kind::Custom(20))
-        .authors(authors)
-        .limit(50);
-    if let Some(until_ts) = until {
-        filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
-    }
-    log::info!(
-        "Fetching photo events from {} followed accounts",
-        filter.authors.as_ref().map(|a| a.len()).unwrap_or(0)
-    );
-    let mut events = Vec::new();
-    let stream_result =
-        nostr_client::stream_events_immediate(filter, Duration::from_secs(10), |event| {
-            events.push(event);
-        })
-        .await;
-    match stream_result {
-        Ok(_) => {
+    log::info!("Fetching photo events from {} followed accounts", authors.len());
+    let author_list = authors;
+    let page = load_photo_pages(until, move |until| {
+        let mut filter = Filter::new()
+            .kind(Kind::Custom(20))
+            .authors(author_list.clone())
+            .limit(PHOTO_PAGE_LIMIT);
+        if let Some(until_ts) = until {
+            filter = filter.until(Timestamp::from(until_ts));
+        }
+        filter
+    })
+    .await;
+    match page {
+        Ok((events, cursor, reached_end)) => {
             log::info!("Loaded {} photo events from following", events.len());
-            let mut seen = std::collections::HashSet::new();
-            events.retain(|e| seen.insert(e.id));
-            events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-            events.truncate(50);
             if events.is_empty() {
                 log::info!("No photos from followed users");
-                return Ok((Vec::new(), false));
             }
-            Ok((events, false))
+            Ok((events, false, cursor, reached_end))
         }
         Err(e) => {
             log::error!(
@@ -438,30 +332,106 @@ async fn load_following_photos(until: Option<u64>) -> Result<(Vec<Event>, bool),
                 e
             );
             let global = load_global_photos(until).await?;
-            Ok((global, true))
+            Ok((global.0, true, global.2, global.3))
         }
     }
 }
-async fn load_global_photos(until: Option<u64>) -> Result<Vec<Event>, String> {
+
+async fn load_global_photos(until: Option<u64>) -> Result<PhotosPage, String> {
     log::info!("Loading global photos feed (until: {:?})...", until);
-    let mut filter = Filter::new().kind(Kind::Custom(20)).limit(50);
-    if let Some(until_ts) = until {
-        filter = filter.until(Timestamp::from(until_ts.saturating_sub(1)));
-    } else {
-        let since = Timestamp::now() - Duration::from_secs(86400 * 7);
-        filter = filter.since(since);
+    let (events, cursor, reached_end) = load_photo_pages(until, |until| {
+        let mut filter = Filter::new().kind(Kind::Custom(20)).limit(PHOTO_PAGE_LIMIT);
+        if let Some(until_ts) = until {
+            filter = filter.until(Timestamp::from(until_ts));
+        } else {
+            let since = Timestamp::now() - Duration::from_secs(86400 * 7);
+            filter = filter.since(since);
+        }
+        filter
+    })
+    .await?;
+    log::info!("Loaded {} global photo events", events.len());
+    Ok((events, false, cursor, reached_end))
+}
+
+/// One page of a photos feed.
+type PhotosPage = (Vec<Event>, bool, Option<u64>, bool);
+
+/// Events requested per page. A relay returning the full page means it may
+/// hold more; a short page means it has nothing older.
+const PHOTO_PAGE_LIMIT: usize = 50;
+/// A full raw page that keeps fewer non-stories than this is story-heavy:
+/// the next page is fetched at once so the grid does not look empty.
+const PHOTO_SPARSE_KEEP_MIN: usize = 10;
+/// Follow-up fetches per load when pages stay story-heavy.
+const PHOTO_FOLLOW_UP_ROUNDS: usize = 3;
+
+/// Walk photo pages: the cursor comes from the raw (pre-exclusion) tail so
+/// excluded stories never stall paging; only a short raw page ends the
+/// feed; a full page that keeps too few triggers the next, at most
+/// [`PHOTO_FOLLOW_UP_ROUNDS`] times. Returns (kept events, cursor,
+/// reached_end).
+async fn load_photo_pages<F>(until: Option<u64>, build: F) -> Result<(Vec<Event>, Option<u64>, bool), String>
+where
+    F: Fn(Option<u64>) -> Filter,
+{
+    let mut kept = Vec::new();
+    let mut until = until;
+    let mut cursor = None;
+    let mut reached_end = false;
+    for round in 0..=PHOTO_FOLLOW_UP_ROUNDS {
+        let page = fetch_photo_page(build(until)).await?;
+        let kept_before = kept.len();
+        kept.extend(page.events);
+        let kept_this = kept.len() - kept_before;
+        cursor = page.cursor;
+        reached_end = page.reached_end;
+        until = page.cursor;
+        if reached_end
+            || kept_this >= PHOTO_SPARSE_KEEP_MIN
+            || round == PHOTO_FOLLOW_UP_ROUNDS
+            || until.is_none()
+        {
+            break;
+        }
+        log::info!(
+            "Photos: a full page kept only {kept_this} non-stories; fetching the next page"
+        );
     }
-    log::info!("Fetching global photo events with filter: {:?}", filter);
-    let mut events = Vec::new();
+    Ok((kept, cursor, reached_end))
+}
+
+/// One raw page: streamed, deduplicated, newest first, capped at
+/// [`PHOTO_PAGE_LIMIT`]; the cursor and end verdict are taken from the raw
+/// page before stories are removed.
+async fn fetch_photo_page(filter: Filter) -> Result<PhotoPage, String> {
+    let mut raw = Vec::new();
     nostr_client::stream_events_immediate(filter, Duration::from_secs(10), |event| {
-        events.push(event);
+        raw.push(event);
     })
     .await
     .map_err(|e| format!("Failed to load photos: {}", e))?;
-    log::info!("Loaded {} global photo events", events.len());
     let mut seen = std::collections::HashSet::new();
-    events.retain(|e| seen.insert(e.id));
-    events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    events.truncate(50);
-    Ok(events)
+    raw.retain(|e| seen.insert(e.id));
+    raw.sort_by_key(|b| std::cmp::Reverse(b.created_at));
+    raw.truncate(PHOTO_PAGE_LIMIT);
+    let cursor = raw
+        .last()
+        .map(|e| e.created_at.as_secs().saturating_sub(1));
+    let reached_end = raw.len() < PHOTO_PAGE_LIMIT;
+    crate::utils::stories::without_stories(&mut raw);
+    Ok(PhotoPage {
+        events: raw,
+        cursor,
+        reached_end,
+    })
+}
+
+struct PhotoPage {
+    /// Non-story events, newest first.
+    events: Vec<Event>,
+    /// The raw tail's timestamp minus one.
+    cursor: Option<u64>,
+    /// The raw page was short.
+    reached_end: bool,
 }

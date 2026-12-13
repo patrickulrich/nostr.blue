@@ -41,6 +41,7 @@ pub fn CodeStatusBadge(
             "Open",
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{icon_class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -60,6 +61,7 @@ pub fn CodeStatusBadge(
             applied_text,
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{icon_class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",
@@ -80,31 +82,7 @@ pub fn CodeStatusBadge(
             "bg-red-500/10 text-red-500 border-red-500/20",
             "Closed",
             rsx! {
-                svg {
-                    class: "{icon_class}",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    line {
-                        x1: "15",
-                        y1: "9",
-                        x2: "9",
-                        y2: "15",
-                    }
-                    line {
-                        x1: "9",
-                        y1: "9",
-                        x2: "15",
-                        y2: "15",
-                    }
-                }
+                crate::components::icons::XCircleIcon { class: icon_class.to_string() }
             },
         ),
         IssueStatus::Draft => (
@@ -112,6 +90,7 @@ pub fn CodeStatusBadge(
             "Draft",
             rsx! {
                 svg {
+                    "aria-hidden": "true",
                     class: "{icon_class}",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",

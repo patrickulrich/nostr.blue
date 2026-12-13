@@ -11,6 +11,10 @@ use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
 use std::time::Duration;
+use crate::components::Modal;
+use crate::components::modal::DialogTitle;
+use crate::components::modal::ModalAnchor;
+use crate::components::modal::ModalSize;
 
 fn get_relay_hint(parent_tags: &nostr::event::Tags) -> String {
     for tag in parent_tags.iter() {
@@ -32,6 +36,7 @@ pub fn ReplyComposer(
     on_close: EventHandler<()>,
     on_success: EventHandler<NostrEvent>,
 ) -> Element {
+    let open = use_signal(|| true);
     let has_signer = *HAS_SIGNER.read();
     let mut show_discard = use_signal(|| false);
     let toast = consume_toast();
@@ -205,60 +210,49 @@ pub fn ReplyComposer(
     let ctx_for_discard = draft_ctx.clone();
 
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-start justify-center overflow-y-auto",
-            onclick: move |_| try_close(),
-            div {
-                class: "bg-background border border-border rounded-lg shadow-xl w-full max-w-2xl m-4 mt-20",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex items-center justify-between p-4 border-b border-border",
-                    h2 { class: "text-xl font-bold", "{header_title}" }
-                    button {
-                        class: "text-muted-foreground hover:text-foreground transition",
-                        onclick: move |_| try_close(),
-                        svg {
-                            xmlns: "http://www.w3.org/2000/svg",
-                            class: "w-6 h-6",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M6 18L18 6M6 6l12 12",
-                            }
+        Modal {
+            open: open,
+            anchor: ModalAnchor::Top,
+            size: ModalSize::Xl,
+            class: "bg-background".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                try_close();
+            })),
+            div { class: "flex items-center justify-between p-4 border-b border-border",
+                DialogTitle { class: "text-xl font-bold", "{header_title}" }
+                button {
+                    class: "text-muted-foreground hover:text-foreground transition",
+                    onclick: move |_| try_close(),
+                    crate::components::icons::XMarkAlt2Icon { class: "w-6 h-6".to_string() }
+                }
+            }
+            if is_note {
+                div { class: "p-4 bg-muted border-b border-border",
+                    div { class: "text-sm text-muted-foreground mb-2",
+                        "Replying to @{short_author}"
+                    }
+                    div { class: "text-sm text-foreground line-clamp-3 overflow-hidden",
+                        RichContent {
+                            content: reply_content.clone(),
+                            tags: reply_tags.clone(),
                         }
                     }
                 }
-                if is_note {
-                    div { class: "p-4 bg-muted border-b border-border",
-                        div { class: "text-sm text-muted-foreground mb-2",
-                            "Replying to @{short_author}"
-                        }
-                        div { class: "text-sm text-foreground line-clamp-3 overflow-hidden",
-                            RichContent {
-                                content: reply_content.clone(),
-                                tags: reply_tags.clone(),
-                            }
-                        }
-                    }
+            }
+            if !has_signer {
+                div { class: "text-center py-8 text-muted-foreground p-4",
+                    p { "Sign in to reply" }
                 }
-                if !has_signer {
-                    div { class: "text-center py-8 text-muted-foreground p-4",
-                        p { "Sign in to reply" }
-                    }
-                } else {
-                    div { class: "p-4",
-                        ComposerBody {
-                            editor,
-                            placeholder,
-                            textarea_rows: 6,
-                            publish_label,
-                            on_publish: handle_publish,
-                            on_cancel: move |_| try_close(),
-                            thread_participants: Some(thread_participants.clone()),
-                        }
+            } else {
+                div { class: "p-4",
+                    ComposerBody {
+                        editor,
+                        placeholder,
+                        textarea_rows: 6,
+                        publish_label,
+                        on_publish: handle_publish,
+                        on_cancel: move |_| try_close(),
+                        thread_participants: Some(thread_participants.clone()),
                     }
                 }
             }

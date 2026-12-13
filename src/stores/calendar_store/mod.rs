@@ -85,6 +85,13 @@ pub fn get_cached_event_by_naddr(naddr: &str) -> Option<CalendarEvent> {
 }
 /// Cache a calendar event
 pub fn cache_event(event: CalendarEvent) {
+    if CALENDAR_EVENTS_CACHE
+        .read()
+        .peek(&event.coordinate)
+        .is_some_and(|existing| existing.created_at >= event.created_at)
+    {
+        return;
+    }
     {
         let mut hashtags = ALL_EVENT_HASHTAGS.write();
         for tag in &event.hashtags {
@@ -139,6 +146,12 @@ pub fn cache_calendar_events(events: &[NostrEvent]) {
     let mut existing_by_date: HashMap<String, HashSet<String>> = HashMap::new();
     for event in events {
         if let Ok(cal_event) = parse_calendar_event(event) {
+            let is_newer = cache
+                .peek(&cal_event.coordinate)
+                .is_none_or(|existing| cal_event.created_at > existing.created_at);
+            if !is_newer {
+                continue;
+            }
             for tag in &cal_event.hashtags {
                 hashtags.insert(tag.clone());
             }
@@ -149,6 +162,9 @@ pub fn cache_calendar_events(events: &[NostrEvent]) {
                 if old_date_key != new_date_key {
                     if let Some(old_vec) = by_date.get_mut(&old_date_key) {
                         old_vec.retain(|c| c != &cal_event.coordinate);
+                    }
+                    if let Some(old_set) = existing_by_date.get_mut(&old_date_key) {
+                        old_set.remove(&cal_event.coordinate);
                     }
                 }
             }
@@ -166,12 +182,7 @@ pub fn cache_calendar_events(events: &[NostrEvent]) {
                     .or_default()
                     .push(cal_event.coordinate.clone());
             }
-            let should_insert = cache
-                .peek(&cal_event.coordinate)
-                .is_none_or(|existing| cal_event.created_at > existing.created_at);
-            if should_insert {
-                cache.put(cal_event.coordinate.clone(), cal_event);
-            }
+            cache.put(cal_event.coordinate.clone(), cal_event);
         }
     }
 }
@@ -540,5 +551,185 @@ pub fn get_calendar_stats() -> CalendarStats {
         live_activities: live_cache.len(),
         upcoming_events: upcoming,
         unique_hashtags: hashtags.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_runtime(f: impl FnOnce()) {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, f);
+    }
+
+    fn make_date_event(
+        keys: &Keys,
+        d_tag: &str,
+        title: &str,
+        date: &str,
+        created_at: u64,
+    ) -> NostrEvent {
+        EventBuilder::new(Kind::Custom(KIND_DATE_CALENDAR_EVENT), "")
+            .tags([
+                Tag::identifier(d_tag),
+                Tag::custom("title", [title]),
+                Tag::custom("start", [date]),
+            ])
+            .custom_created_at(Timestamp::from(created_at))
+            .finalize(keys)
+            .unwrap()
+    }
+
+    fn date_bucket_contains(date: &str, coord: &str) -> bool {
+        EVENTS_BY_DATE
+            .read()
+            .get(date)
+            .is_some_and(|coords| coords.iter().any(|c| c == coord))
+    }
+
+    /// C2: a newer version on date B is not overwritten or re-bucketed by an
+    /// older version on date A (tested on both `cache_event` and `cache_calendar_events`).
+    #[test]
+    fn c2_older_version_does_not_overwrite_newer_or_move_date_bucket() {
+        with_runtime(|| {
+            // cache_event path
+            let keys1 = Keys::generate();
+            let newer1 = parse_calendar_event(&make_date_event(
+                &keys1,
+                "c2-single",
+                "Newer",
+                "2099-05-02",
+                200,
+            ))
+            .unwrap();
+            let older1 = parse_calendar_event(&make_date_event(
+                &keys1,
+                "c2-single",
+                "Older",
+                "2099-05-01",
+                100,
+            ))
+            .unwrap();
+            let coord1 = newer1.coordinate.clone();
+
+            cache_event(newer1.clone());
+            cache_event(older1);
+
+            let stored1 = CALENDAR_EVENTS_CACHE.read().peek(&coord1).cloned().unwrap();
+            assert_eq!(stored1.title, "Newer");
+            assert_eq!(stored1.created_at, 200);
+            assert!(date_bucket_contains("2099-05-02", &coord1));
+            assert!(!date_bucket_contains("2099-05-01", &coord1));
+
+            // cache_calendar_events path
+            let keys2 = Keys::generate();
+            let newer2 = make_date_event(&keys2, "c2-batch", "Newer", "2099-06-02", 200);
+            let older2 = make_date_event(&keys2, "c2-batch", "Older", "2099-06-01", 100);
+            let coord2 = parse_calendar_event(&newer2).unwrap().coordinate;
+
+            cache_calendar_events(&[newer2, older2]);
+
+            let stored2 = CALENDAR_EVENTS_CACHE.read().peek(&coord2).cloned().unwrap();
+            assert_eq!(stored2.title, "Newer");
+            assert_eq!(stored2.created_at, 200);
+            assert!(date_bucket_contains("2099-06-02", &coord2));
+            assert!(!date_bucket_contains("2099-06-01", &coord2));
+        });
+    }
+
+    /// C3: equal `created_at` does not overwrite the cached version.
+    #[test]
+    fn c3_equal_created_at_is_not_overwritten() {
+        with_runtime(|| {
+            let keys1 = Keys::generate();
+            let first1 = parse_calendar_event(&make_date_event(
+                &keys1,
+                "c3-single",
+                "First",
+                "2099-07-01",
+                150,
+            ))
+            .unwrap();
+            let second1 = parse_calendar_event(&make_date_event(
+                &keys1,
+                "c3-single",
+                "Second",
+                "2099-07-02",
+                150,
+            ))
+            .unwrap();
+            let coord1 = first1.coordinate.clone();
+
+            cache_event(first1);
+            cache_event(second1);
+
+            let stored1 = CALENDAR_EVENTS_CACHE.read().peek(&coord1).cloned().unwrap();
+            assert_eq!(stored1.title, "First");
+            assert!(date_bucket_contains("2099-07-01", &coord1));
+            assert!(!date_bucket_contains("2099-07-02", &coord1));
+
+            let keys2 = Keys::generate();
+            let first2 = make_date_event(&keys2, "c3-batch", "First", "2099-08-01", 150);
+            let second2 = make_date_event(&keys2, "c3-batch", "Second", "2099-08-02", 150);
+            let coord2 = parse_calendar_event(&first2).unwrap().coordinate;
+
+            cache_calendar_events(&[first2, second2]);
+
+            let stored2 = CALENDAR_EVENTS_CACHE.read().peek(&coord2).cloned().unwrap();
+            assert_eq!(stored2.title, "First");
+            assert!(date_bucket_contains("2099-08-01", &coord2));
+            assert!(!date_bucket_contains("2099-08-02", &coord2));
+        });
+    }
+
+    /// C4: a newer version moving from date A to date B removes A's bucket entry;
+    /// in `cache_calendar_events`, a third even newer version moving back to A in
+    /// the same batch is re-indexed in A.
+    #[test]
+    fn c4_newer_version_moves_date_bucket_and_can_move_back_in_same_batch() {
+        with_runtime(|| {
+            let keys1 = Keys::generate();
+            let old1 = parse_calendar_event(&make_date_event(
+                &keys1,
+                "c4-single",
+                "V1",
+                "2099-09-01",
+                100,
+            ))
+            .unwrap();
+            let new1 = parse_calendar_event(&make_date_event(
+                &keys1,
+                "c4-single",
+                "V2",
+                "2099-09-02",
+                200,
+            ))
+            .unwrap();
+            let coord1 = old1.coordinate.clone();
+
+            cache_event(old1);
+            cache_event(new1);
+
+            let stored1 = CALENDAR_EVENTS_CACHE.read().peek(&coord1).cloned().unwrap();
+            assert_eq!(stored1.title, "V2");
+            assert!(!date_bucket_contains("2099-09-01", &coord1));
+            assert!(date_bucket_contains("2099-09-02", &coord1));
+
+            let keys2 = Keys::generate();
+            let v1 = make_date_event(&keys2, "c4-batch", "V1", "2099-10-01", 100);
+            let v2 = make_date_event(&keys2, "c4-batch", "V2", "2099-10-02", 200);
+            let v3 = make_date_event(&keys2, "c4-batch", "V3", "2099-10-01", 300);
+            let coord2 = parse_calendar_event(&v1).unwrap().coordinate;
+
+            cache_calendar_events(&[v1, v2, v3]);
+
+            let stored2 = CALENDAR_EVENTS_CACHE.read().peek(&coord2).cloned().unwrap();
+            assert_eq!(stored2.title, "V3");
+            assert!(date_bucket_contains("2099-10-01", &coord2));
+            assert!(!date_bucket_contains("2099-10-02", &coord2));
+        });
     }
 }

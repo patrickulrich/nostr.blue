@@ -410,16 +410,12 @@ async fn publish_library(items: &[MusicLibraryItem]) -> Result<(), String> {
         }
     }
     let builder = EventBuilder::new(Kind::from(LIST_KIND), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("music-library".to_string()),
-        None,
-        std::collections::HashMap::new(),
     )
-    .await;
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     Ok(())
 }
 

@@ -110,64 +110,6 @@ fn relay_error_is_duplicate_event(error: &str) -> bool {
     .iter()
     .any(|pattern| error.starts_with(pattern))
 }
-/// Extracted tag categories from a mute list event (kind 10000)
-/// Used to reduce code duplication in mute/unmute/block/unblock operations
-#[derive(Default)]
-pub(crate) struct MuteListTags {
-    pub event_ids: Vec<nostr::event::EventId>,
-    pub pubkeys: Vec<nostr::key::PublicKey>,
-    pub hashtags: Vec<String>,
-    pub words: Vec<String>,
-    pub other_tags: Vec<nostr::event::Tag>,
-}
-/// Extract categorized tags from a kind 10000 mute list event
-pub(crate) fn extract_mute_list_tags(event: &nostr::event::Event) -> MuteListTags {
-    let mut tags = MuteListTags::default();
-    for tag in event.tags.iter() {
-        if tag.kind() == "e" {
-            if let Some(id) = tag.content() {
-                if let Ok(eid) = nostr::event::EventId::parse(id) {
-                    tags.event_ids.push(eid);
-                }
-            }
-        } else if tag.kind() == "p" {
-            if let Some(pk) = tag.content() {
-                if let Ok(pubkey) = nostr::key::PublicKey::parse(pk) {
-                    tags.pubkeys.push(pubkey);
-                }
-            }
-        } else if tag.kind() == "t" {
-            if let Some(hashtag) = tag.content() {
-                tags.hashtags.push(hashtag.to_string());
-            }
-        } else if tag.kind() == "word" {
-            if let Some(word) = tag.content() {
-                tags.words.push(word.to_string());
-            }
-        } else {
-            tags.other_tags.push(tag.clone());
-        }
-    }
-    tags
-}
-/// Rebuild tags vec from categorized structure
-pub(crate) fn rebuild_mute_list_tags(tags: &MuteListTags) -> Vec<nostr::event::Tag> {
-    let mut all_tags = Vec::new();
-    for event_id in &tags.event_ids {
-        all_tags.push(nostr::event::Tag::event(*event_id));
-    }
-    for pubkey in &tags.pubkeys {
-        all_tags.push(nostr::event::Tag::public_key(*pubkey));
-    }
-    for hashtag in &tags.hashtags {
-        all_tags.push(nostr::event::Tag::hashtag(hashtag.clone()));
-    }
-    for word in &tags.words {
-        all_tags.push(nostr::event::Tag::custom("word", vec![word.clone()]));
-    }
-    all_tags.extend(tags.other_tags.clone());
-    all_tags
-}
 /// Convert raw string tags to nostr::event::Tag with NIP-10 marker support
 /// Follows nostr-sdk pattern: handles flexible field detection for backward compat
 pub fn convert_raw_tags(tags: Vec<Vec<String>>) -> Vec<nostr::event::Tag> {
@@ -191,11 +133,16 @@ pub fn convert_raw_tags(tags: Vec<Vec<String>>) -> Vec<nostr::event::Tag> {
                         } else {
                             None
                         };
+                        // NIP-10: the fifth element is the event's author.
+                        let public_key = tag_vec
+                            .get(4)
+                            .filter(|pk| !pk.is_empty())
+                            .and_then(|pk| nostr::key::PublicKey::from_hex(pk).ok());
                         Some(nostr::event::Tag::from(Nip10Tag::Event {
                             id: event_id,
                             relay_hint: relay_url,
                             marker: Some(m),
-                            public_key: None,
+                            public_key,
                         }))
                     } else {
                         Some(nostr::event::Tag::custom("e", tag_vec[1..].to_vec()))
@@ -255,8 +202,7 @@ pub fn detect_mime_type(url: &str) -> Option<String> {
     }
 }
 /// Detect video MIME type from URL file extension
-#[allow(dead_code)]
-pub(crate) fn detect_video_mime_type(url: &str) -> Option<String> {
+pub fn detect_video_mime_type(url: &str) -> Option<String> {
     let url_lower = url.to_lowercase();
     let path = url_lower.split('?').next()?.split('#').next()?;
     let extension = path.split('.').next_back()?;

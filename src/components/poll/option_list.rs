@@ -74,6 +74,7 @@ pub fn PollOptionList(
                                 onclick: move |_| remove_option(option_index),
                                 title: if can_remove { "Remove option" } else { "At least 2 options required" },
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-5 h-5",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     fill: "none",
@@ -97,6 +98,7 @@ pub fn PollOptionList(
                 onclick: add_option,
                 div { class: "flex items-center justify-center gap-2",
                     svg {
+                        "aria-hidden": "true",
                         class: "w-5 h-5",
                         xmlns: "http://www.w3.org/2000/svg",
                         fill: "none",

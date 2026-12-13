@@ -2,20 +2,24 @@ use crate::components::ppq_import_form::PpqImportForm;
 use crate::services::ppq::{
     self, PpqApiKey, PpqApiKeyInput, PpqBalance, PpqNwcAutoTopup, PpqTopupInvoice,
 };
-use crate::stores::ai_provider_store::{
-    self, AiProviderState, PpqAccountState, PROVIDER_STATE_SAVE_EVENT,
-};
+use crate::stores::ai_provider_store::PpqAccountState;
 use crate::stores::nwc_store;
 use dioxus::prelude::*;
-use qrcode::{render::svg, QrCode};
+use crate::hooks::use_provider_state_sync::ProviderStateSync;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_stale_guard::StaleGuard;
+use crate::components::LightningInvoicePanel;
 
 #[component]
-pub fn PpqSettingsPanel(
-    state: Signal<AiProviderState>,
-    is_saving: Signal<bool>,
-    save_error: Signal<Option<String>>,
-    provider_state_ready: bool,
-) -> Element {
+pub fn PpqSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> Element {
+    let ProviderStateSync {
+        state,
+        is_saving,
+        save_error,
+        save,
+    } = sync;
+    let mut is_saving = is_saving;
+    let mut save_error = save_error;
     let mut account_action_loading = use_signal(|| false);
     let mut balance = use_signal(|| None::<PpqBalance>);
     let balance_loading = use_signal(|| false);
@@ -42,10 +46,8 @@ pub fn PpqSettingsPanel(
     let mut key_form_loading = use_signal(|| false);
     let mut key_form_error = use_signal(|| None::<String>);
     let mut last_loaded_credit_id = use_signal(|| None::<String>);
-    let mut request_generation = use_signal(|| 0u32);
+    let request_generation = use_stale_guard();
     let mut show_import_form = use_signal(|| false);
-    let mut pending_save_snapshot = use_signal(|| None::<AiProviderState>);
-    let mut pending_save_min_event_id = use_signal(|| 0u64);
 
     use_effect(move || {
         if !provider_state_ready {
@@ -67,8 +69,7 @@ pub fn PpqSettingsPanel(
         nwc.set(None);
         topup_invoice.set(None);
         topup_error.set(None);
-        let generation = request_generation.peek().wrapping_add(1);
-        request_generation.set(generation);
+        let generation = request_generation.bump();
 
         let Some(credit_id) = current_credit_id else {
             return;
@@ -95,29 +96,6 @@ pub fn PpqSettingsPanel(
             credit_id,
             Some((request_generation, generation)),
         );
-    });
-
-    use_effect(move || {
-        let pending_snapshot = pending_save_snapshot.read().clone();
-        let Some(pending_snapshot) = pending_snapshot else {
-            return;
-        };
-        let Some(event) = PROVIDER_STATE_SAVE_EVENT.read().clone() else {
-            return;
-        };
-        if event.event_id <= *pending_save_min_event_id.read() || event.snapshot != pending_snapshot
-        {
-            return;
-        }
-
-        pending_save_snapshot.set(None);
-        pending_save_min_event_id.set(event.event_id);
-        is_saving.set(false);
-
-        match event.result {
-            Ok(()) => save_error.set(None),
-            Err(err) => save_error.set(Some(err)),
-        }
     });
 
     let ppq_account = state.read().ppq_account.clone();
@@ -252,14 +230,7 @@ pub fn PpqSettingsPanel(
                             show_import_form.set(false);
                             let mut next_state = state.read().clone();
                             next_state.ppq_account = Some(account);
-                            persist_state(
-                                next_state,
-                                state,
-                                is_saving,
-                                save_error,
-                                pending_save_snapshot,
-                                pending_save_min_event_id,
-                            );
+                            save.call((next_state, None));
                         },
                     }
                 }
@@ -287,29 +258,7 @@ pub fn PpqSettingsPanel(
                                                 managed_api_key: None,
                                                 active_api_key_id: None,
                                             });
-                                            state.set(next_state.clone());
-                                            if let Err(err) =
-                                                ai_provider_store::cache_provider_state(&next_state)
-                                            {
-                                                save_error.set(Some(err));
-                                            } else {
-                                                is_saving.set(true);
-                                                pending_save_snapshot.set(Some(next_state.clone()));
-                                                pending_save_min_event_id.set(
-                                                    PROVIDER_STATE_SAVE_EVENT
-                                                        .read()
-                                                        .as_ref()
-                                                        .map(|event| event.event_id)
-                                                        .unwrap_or(0),
-                                                );
-                                                if let Some(snapshot) =
-                                                    ai_provider_store::queue_provider_state_save(next_state)
-                                                {
-                                                    ai_provider_store::process_queued_provider_state_saves(
-                                                        snapshot,
-                                                    );
-                                                }
-                                            }
+                                            save.call((next_state, None));
                                         }
                                         Err(err) => save_error.set(Some(err)),
                                     }
@@ -324,14 +273,7 @@ pub fn PpqSettingsPanel(
                         on_imported: move |account: PpqAccountState| {
                             let mut next_state = state.read().clone();
                             next_state.ppq_account = Some(account);
-                            persist_state(
-                                next_state,
-                                state,
-                                is_saving,
-                                save_error,
-                                pending_save_snapshot,
-                                pending_save_min_event_id,
-                            );
+                            save.call((next_state, None));
                         },
                     }
                 }
@@ -707,15 +649,7 @@ pub fn PpqSettingsPanel(
                                                 None,
                                             );
                                             if created_or_updated.api_key.is_some() {
-                                                set_active_ppq_key(
-                                                    state,
-                                                    is_saving,
-                                                    save_error,
-                                                    pending_save_snapshot,
-                                                    pending_save_min_event_id,
-                                                    created_or_updated.id.clone(),
-                                                    created_or_updated.api_key.clone().unwrap_or_default(),
-                                                );
+                                                set_active_ppq_key(sync, created_or_updated.id.clone(), created_or_updated.api_key.clone().unwrap_or_default());
                                             }
                                         }
                                         Err(err) => key_form_error.set(Some(err)),
@@ -813,15 +747,7 @@ pub fn PpqSettingsPanel(
                                                                 match ppq::get_api_key(&credit_id, &key_id, true).await {
                                                                     Ok(full_key) => {
                                                                         if let Some(api_key) = full_key.api_key.as_ref() {
-                                                                            set_active_ppq_key(
-                                                                                state,
-                                                                                is_saving,
-                                                                                save_error,
-                                                                                pending_save_snapshot,
-                                                                                pending_save_min_event_id,
-                                                                                full_key.id.clone(),
-                                                                                api_key.clone(),
-                                                                            );
+                                                                            set_active_ppq_key(sync, full_key.id.clone(), api_key.clone());
                                                                         } else {
                                                                             is_saving.set(false);
                                                                             keys_error.set(Some("PPQ did not return the full API key for this key id".to_string()));
@@ -860,13 +786,7 @@ pub fn PpqSettingsPanel(
                                                                 match ppq::delete_api_key(&credit_id, &key_id).await {
                                                                     Ok(()) => {
                                                                         if active_key_id_for_revoke.as_deref() == Some(key_id.as_str()) {
-                                                                            clear_active_ppq_key(
-                                                                                state,
-                                                                                is_saving,
-                                                                                save_error,
-                                                                                pending_save_snapshot,
-                                                                                pending_save_min_event_id,
-                                                                            );
+                                                                            clear_active_ppq_key(sync);
                                                                         }
                                                                         load_api_keys(
                                                                             api_keys,
@@ -907,6 +827,8 @@ fn InfoCard(title: String, value: String, subtle: String) -> Element {
     }
 }
 
+/// The account's outstanding top-up invoice: what it is for, and — as every
+/// Lightning invoice is shown — the QR code and the ways to pay it.
 #[component]
 fn InvoiceCard(invoice: PpqTopupInvoice) -> Element {
     let payment_request = invoice
@@ -914,11 +836,8 @@ fn InvoiceCard(invoice: PpqTopupInvoice) -> Element {
         .as_deref()
         .map(str::trim)
         .filter(|payment_request| !payment_request.is_empty())
-        .map(str::to_string);
-    let qr_svg = payment_request.as_deref().map(generate_invoice_qr_svg);
-    let mut action_status = use_signal(|| None::<String>);
+        .map(str::to_uppercase);
     let mut action_error = use_signal(|| None::<String>);
-    let mut action_loading = use_signal(|| false);
 
     rsx! {
         div { class: "rounded-lg bg-muted/60 p-3 text-sm space-y-2",
@@ -926,15 +845,6 @@ fn InvoiceCard(invoice: PpqTopupInvoice) -> Element {
             p { class: "break-all", "Invoice ID: {invoice.invoice_id}" }
             if let Some(status) = invoice.status.as_ref() {
                 p { "Status: {status}" }
-            }
-            if let Some(payment_request) = payment_request.as_ref() {
-                if let Some(svg) = qr_svg.as_ref() {
-                    div {
-                        class: "flex justify-center rounded-lg bg-white p-4",
-                        dangerous_inner_html: "{svg}",
-                    }
-                }
-                p { class: "break-all", "Payment request: {payment_request}" }
             }
             if let Some(address) = invoice.address.as_ref() {
                 p { class: "break-all", "Address: {address}" }
@@ -946,54 +856,10 @@ fn InvoiceCard(invoice: PpqTopupInvoice) -> Element {
                 p { "Currency: {currency}" }
             }
             if let Some(payment_request) = payment_request.as_ref() {
-                div { class: "flex w-full items-center gap-2 text-xs font-medium",
-                    button {
-                        class: "inline-flex flex-1 items-center justify-center rounded-md border border-border bg-background px-2.5 py-1.5 text-foreground transition hover:bg-accent disabled:opacity-60",
-                        disabled: *action_loading.read(),
-                        onclick: {
-                            let payment_request = payment_request.clone();
-                            move |_| {
-                                action_loading.set(true);
-                                action_status.set(None);
-                                action_error.set(None);
-                                let payment_request = payment_request.clone();
-                                spawn(async move {
-                                    match crate::platform::clipboard::copy_to_clipboard(&payment_request).await {
-                                        Ok(()) => action_status.set(Some("Invoice copied".to_string())),
-                                        Err(error) => action_error.set(Some(error)),
-                                    }
-                                    action_loading.set(false);
-                                });
-                            }
-                        },
-                        "Copy"
-                    }
-                    span { class: "text-muted-foreground", "|" }
-                    button {
-                        class: "inline-flex flex-1 items-center justify-center rounded-md border border-border bg-background px-2.5 py-1.5 text-foreground transition hover:bg-accent disabled:opacity-60",
-                        disabled: *action_loading.read(),
-                        onclick: {
-                            let payment_request = payment_request.clone();
-                            move |_| {
-                                action_loading.set(true);
-                                action_status.set(None);
-                                action_error.set(None);
-                                let payment_request = payment_request.clone();
-                                spawn(async move {
-                                    match crate::platform::open_lightning_invoice(&payment_request).await {
-                                        Ok(()) => action_status.set(Some("Opening Lightning wallet...".to_string())),
-                                        Err(error) => action_error.set(Some(error)),
-                                    }
-                                    action_loading.set(false);
-                                });
-                            }
-                        },
-                        "Open"
-                    }
+                LightningInvoicePanel {
+                    invoice: payment_request.clone(),
+                    on_failed: move |error| action_error.set(Some(error)),
                 }
-            }
-            if let Some(status) = action_status.read().as_ref() {
-                p { class: "text-xs text-muted-foreground", "{status}" }
             }
             if let Some(error) = action_error.read().as_ref() {
                 p { class: "text-xs text-red-600 dark:text-red-400 break-all", "{error}" }
@@ -1006,24 +872,12 @@ fn InvoiceCard(invoice: PpqTopupInvoice) -> Element {
     }
 }
 
-fn generate_invoice_qr_svg(invoice: &str) -> String {
-    match QrCode::new(invoice.trim().to_uppercase()) {
-        Ok(code) => code
-            .render::<svg::Color>()
-            .min_dimensions(220, 220)
-            .dark_color(svg::Color("#000000"))
-            .light_color(svg::Color("#ffffff"))
-            .build(),
-        Err(_) => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"220\" height=\"220\" viewBox=\"0 0 220 220\"><rect width=\"220\" height=\"220\" fill=\"#ffffff\"/><text x=\"110\" y=\"110\" text-anchor=\"middle\" fill=\"#666666\" font-size=\"14\">QR Error</text></svg>".to_string(),
-    }
-}
-
 fn load_balance(
     mut balance: Signal<Option<PpqBalance>>,
     mut balance_loading: Signal<bool>,
     mut balance_error: Signal<Option<String>>,
     credit_id: String,
-    request_generation: Option<(Signal<u32>, u32)>,
+    request_generation: Option<(StaleGuard, u64)>,
 ) {
     balance_loading.set(true);
     balance_error.set(None);
@@ -1031,7 +885,7 @@ fn load_balance(
         let current = || {
             request_generation
                 .as_ref()
-                .is_none_or(|(signal, generation)| *signal.peek() == *generation)
+                .is_none_or(|(signal, generation)| signal.current() == *generation)
         };
         match ppq::get_balance(&credit_id).await {
             Ok(next_balance) => {
@@ -1056,7 +910,7 @@ fn load_api_keys(
     mut keys_loading: Signal<bool>,
     mut keys_error: Signal<Option<String>>,
     credit_id: String,
-    request_generation: Option<(Signal<u32>, u32)>,
+    request_generation: Option<(StaleGuard, u64)>,
 ) {
     keys_loading.set(true);
     keys_error.set(None);
@@ -1064,7 +918,7 @@ fn load_api_keys(
         let current = || {
             request_generation
                 .as_ref()
-                .is_none_or(|(signal, generation)| *signal.peek() == *generation)
+                .is_none_or(|(signal, generation)| signal.current() == *generation)
         };
         match ppq::list_api_keys(&credit_id).await {
             Ok(keys) => {
@@ -1089,7 +943,7 @@ fn load_nwc(
     mut nwc_loading: Signal<bool>,
     mut nwc_error: Signal<Option<String>>,
     credit_id: String,
-    request_generation: Option<(Signal<u32>, u32)>,
+    request_generation: Option<(StaleGuard, u64)>,
 ) {
     nwc_loading.set(true);
     nwc_error.set(None);
@@ -1097,7 +951,7 @@ fn load_nwc(
         let current = || {
             request_generation
                 .as_ref()
-                .is_none_or(|(signal, generation)| *signal.peek() == *generation)
+                .is_none_or(|(signal, generation)| signal.current() == *generation)
         };
         match ppq::get_nwc_auto_topup(&credit_id).await {
             Ok(next_nwc) => {
@@ -1117,82 +971,29 @@ fn load_nwc(
     });
 }
 
-fn set_active_ppq_key(
-    state: Signal<AiProviderState>,
-    is_saving: Signal<bool>,
-    mut save_error: Signal<Option<String>>,
-    pending_save_snapshot: Signal<Option<AiProviderState>>,
-    pending_save_min_event_id: Signal<u64>,
-    key_id: String,
-    api_key: String,
-) {
-    let mut next_state = state.read().clone();
+
+/// Make `api_key` the one the account uses, and save.
+fn set_active_ppq_key(sync: ProviderStateSync, key_id: String, api_key: String) {
+    let mut next_state = sync.state.read().clone();
     let Some(account) = next_state.ppq_account.as_mut() else {
+        let mut save_error = sync.save_error;
         save_error.set(Some("PPQ account is not configured".to_string()));
         return;
     };
     account.active_api_key_id = Some(key_id);
     account.managed_api_key = Some(api_key);
-    persist_state(
-        next_state,
-        state,
-        is_saving,
-        save_error,
-        pending_save_snapshot,
-        pending_save_min_event_id,
-    );
+    sync.save.call((next_state, None));
 }
 
-fn clear_active_ppq_key(
-    state: Signal<AiProviderState>,
-    is_saving: Signal<bool>,
-    save_error: Signal<Option<String>>,
-    pending_save_snapshot: Signal<Option<AiProviderState>>,
-    pending_save_min_event_id: Signal<u64>,
-) {
-    let mut next_state = state.read().clone();
+/// Go back to the account's own key, and save.
+fn clear_active_ppq_key(sync: ProviderStateSync) {
+    let mut next_state = sync.state.read().clone();
     let Some(account) = next_state.ppq_account.as_mut() else {
         return;
     };
     account.active_api_key_id = None;
     account.managed_api_key = None;
-    persist_state(
-        next_state,
-        state,
-        is_saving,
-        save_error,
-        pending_save_snapshot,
-        pending_save_min_event_id,
-    );
-}
-
-fn persist_state(
-    next_state: AiProviderState,
-    mut state: Signal<AiProviderState>,
-    mut is_saving: Signal<bool>,
-    mut save_error: Signal<Option<String>>,
-    mut pending_save_snapshot: Signal<Option<AiProviderState>>,
-    mut pending_save_min_event_id: Signal<u64>,
-) {
-    is_saving.set(true);
-    save_error.set(None);
-    if let Err(err) = ai_provider_store::cache_provider_state(&next_state) {
-        save_error.set(Some(err));
-        is_saving.set(false);
-        return;
-    }
-    state.set(next_state.clone());
-    pending_save_snapshot.set(Some(next_state.clone()));
-    pending_save_min_event_id.set(
-        PROVIDER_STATE_SAVE_EVENT
-            .read()
-            .as_ref()
-            .map(|event| event.event_id)
-            .unwrap_or(0),
-    );
-    if let Some(snapshot) = ai_provider_store::queue_provider_state_save(next_state) {
-        ai_provider_store::process_queued_provider_state_saves(snapshot);
-    }
+    sync.save.call((next_state, None));
 }
 
 fn parse_optional_f64(input: &str) -> Result<Option<f64>, String> {

@@ -19,18 +19,6 @@ pub use payments::mempool;
 pub mod ppq;
 pub mod routstr;
 
-#[cfg(all(feature = "web", feature = "desktop"))]
-compile_error!("Cannot enable both 'web' and 'desktop' features");
-
-#[cfg(all(feature = "web", feature = "mobile_platform"))]
-compile_error!("Cannot enable both 'web' and 'mobile' features");
-
-#[cfg(all(feature = "desktop", feature = "mobile_platform"))]
-compile_error!("Cannot enable both 'desktop' and 'mobile' features");
-
-#[cfg(not(any(feature = "web", feature = "desktop", feature = "mobile_platform")))]
-compile_error!("Must enable exactly one of 'web', 'desktop', or 'mobile' feature");
-
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 pub mod cloud_backup;
 pub mod nests_audio;
@@ -39,12 +27,8 @@ pub mod aggregation;
 pub mod ai_chat;
 pub mod ai_tools;
 pub mod bible_api;
-pub mod bible_offline;
-#[cfg(feature = "native")]
-pub mod bible_offline_sqlite;
-#[cfg(feature = "web")]
-pub mod bible_offline_indexeddb;
 pub mod geocoding;
+pub mod http_json;
 pub mod git_hosting;
 #[cfg(any(feature = "desktop", feature = "mobile_platform"))]
 #[allow(dead_code)]
@@ -58,14 +42,10 @@ pub mod nip05;
 pub mod profile_stats;
 pub mod social_graph;
 pub mod scheduler;
+pub mod scripture_offline;
 pub mod sync;
 pub mod wavlake;
 pub mod quran_api;
-pub mod quran_offline;
-#[cfg(feature = "native")]
-pub mod quran_offline_sqlite;
-#[cfg(feature = "web")]
-pub mod quran_offline_indexeddb;
 pub mod weather;
 pub mod places;
 pub mod deflock;

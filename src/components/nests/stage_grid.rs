@@ -1,7 +1,7 @@
 use crate::hooks::{use_long_press, DEFAULT_LONG_PRESS_MS};
 use crate::routes::Route;
 use crate::stores::profiles;
-use crate::utils::nip19_urls::profile_route_id;
+use crate::utils::nips::nip19_urls::profile_route_id;
 use crate::utils::nips::nip53::RoomPresence;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;

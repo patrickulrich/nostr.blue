@@ -8,8 +8,13 @@ use dioxus::prelude::ReadableExt;
 
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 pub async fn add_queued_event(event: &QueuedEvent) -> Result<(), String> {
-    let localstore = crate::stores::cashu::signals::SHARED_LOCALSTORE.read();
-    if let Some(ref db) = *localstore {
+    // Clone the store handle out and drop the signal read guard before the
+    // first await: a logout clears the signal with a write, and a read
+    // guard held across an await would collide with it ("already borrowed").
+    let db = crate::stores::cashu::signals::SHARED_LOCALSTORE
+        .read()
+        .clone();
+    if let Some(ref db) = db {
         db.add_queued_event(event).await.map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -17,8 +22,13 @@ pub async fn add_queued_event(event: &QueuedEvent) -> Result<(), String> {
 
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 pub async fn get_all_queued_events() -> Result<Vec<QueuedEvent>, String> {
-    let localstore = crate::stores::cashu::signals::SHARED_LOCALSTORE.read();
-    if let Some(ref db) = *localstore {
+    // Clone the store handle out and drop the signal read guard before the
+    // first await: a logout clears the signal with a write, and a read
+    // guard held across an await would collide with it ("already borrowed").
+    let db = crate::stores::cashu::signals::SHARED_LOCALSTORE
+        .read()
+        .clone();
+    if let Some(ref db) = db {
         Ok(db.get_all_queued_events().await.map_err(|e| e.to_string())?)
     } else {
         Ok(vec![])
@@ -27,8 +37,13 @@ pub async fn get_all_queued_events() -> Result<Vec<QueuedEvent>, String> {
 
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 pub async fn remove_queued_event(event_id: &str) -> Result<(), String> {
-    let localstore = crate::stores::cashu::signals::SHARED_LOCALSTORE.read();
-    if let Some(ref db) = *localstore {
+    // Clone the store handle out and drop the signal read guard before the
+    // first await: a logout clears the signal with a write, and a read
+    // guard held across an await would collide with it ("already borrowed").
+    let db = crate::stores::cashu::signals::SHARED_LOCALSTORE
+        .read()
+        .clone();
+    if let Some(ref db) = db {
         db.remove_queued_event(event_id).await.map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -36,8 +51,13 @@ pub async fn remove_queued_event(event_id: &str) -> Result<(), String> {
 
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 pub async fn update_queued_event(event: &QueuedEvent) -> Result<(), String> {
-    let localstore = crate::stores::cashu::signals::SHARED_LOCALSTORE.read();
-    if let Some(ref db) = *localstore {
+    // Clone the store handle out and drop the signal read guard before the
+    // first await: a logout clears the signal with a write, and a read
+    // guard held across an await would collide with it ("already borrowed").
+    let db = crate::stores::cashu::signals::SHARED_LOCALSTORE
+        .read()
+        .clone();
+    if let Some(ref db) = db {
         db.update_queued_event(event).await.map_err(|e| e.to_string())?;
     }
     Ok(())

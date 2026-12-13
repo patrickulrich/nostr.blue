@@ -1,5 +1,5 @@
 use crate::components::{PlaylistCard, PlaylistCardSkeleton};
-use crate::hooks::use_infinite_scroll;
+use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
 use crate::routes::Route;
 use crate::services::music_explore;
 use crate::stores::nostr_music::NostrPlaylist;
@@ -19,10 +19,12 @@ pub fn MusicPlaylists() -> Element {
     let mut has_more = use_signal(|| true);
     let mut oldest_ts = use_signal(|| None::<u64>);
     let mut req_id = use_signal(|| 0u32);
+    let list_generation = use_stale_guard();
 
     // Page-1 load.
     use_effect(move || {
         playlists.set(Vec::new());
+        list_generation.bump();
         oldest_ts.set(None);
         has_more.set(true);
         loading.set(true);
@@ -40,6 +42,7 @@ pub fn MusicPlaylists() -> Element {
             oldest_ts.set(safe_cursor_from_timestamps(&ts));
             has_more.set(result.len() >= PAGE_SIZE);
             playlists.set(result);
+            list_generation.bump();
             loading.set(false);
         });
     });
@@ -85,22 +88,15 @@ pub fn MusicPlaylists() -> Element {
         });
     };
 
-    let sentinel_id = use_infinite_scroll(load_more, has_more, loading);
+    let sentinel_id =
+        use_infinite_scroll_with_generation(load_more, has_more, loading, list_generation);
 
     rsx! {
         div { class: "max-w-5xl mx-auto p-4 space-y-6",
             Link {
                 to: Route::MusicHome {},
                 class: "inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground transition",
-                svg {
-                    xmlns: "http://www.w3.org/2000/svg",
-                    class: "w-4 h-4",
-                    fill: "none",
-                    view_box: "0 0 24 24",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    path { d: "M15 19l-7-7 7-7" }
-                }
+                crate::components::icons::ChevronLeftAlt4Icon { class: "w-4 h-4".to_string() }
                 "Back to Music"
             }
             h1 { class: "text-2xl font-bold", "All Playlists" }

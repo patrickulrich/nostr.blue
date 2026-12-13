@@ -1,8 +1,9 @@
 use dioxus::prelude::*;
-#[cfg(feature = "native")]
-use dioxus_core::spawn_forever;
 #[cfg(feature = "web")]
 use wasm_bindgen::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
+#[cfg(feature = "native")]
+use crate::hooks::use_stale_guard::StaleGuard;
 
 #[cfg(feature = "native")]
 fn build_native_setup_script(
@@ -99,7 +100,7 @@ fn parse_native_setup_result(val: serde_json::Value) -> String {
 #[cfg(feature = "native")]
 #[derive(Clone, Copy)]
 struct NativeSetupState {
-    init_gen: Signal<u32>,
+    init_gen: StaleGuard,
     mounted: Signal<bool>,
     error: Signal<Option<String>>,
     loading: Signal<bool>,
@@ -173,18 +174,18 @@ async fn run_native_setup(
     video_id: &str,
     stream_url: &str,
     autoplay: bool,
-    gen: u32,
+    gen: u64,
     init_token: &str,
     mut state: NativeSetupState,
 ) {
-    if !*state.mounted.peek() || *state.init_gen.peek() != gen {
+    if !*state.mounted.peek() || state.init_gen.current() != gen {
         return;
     }
 
     if stream_requires_hls(stream_url) {
         if let Err(e) = ensure_hls_manager().await {
             log::error!("[Live] {}", e);
-            if *state.init_gen.peek() == gen && *state.mounted.peek() {
+            if state.init_gen.current() == gen && *state.mounted.peek() {
                 detach_native_stream(video_id).await;
                 state
                     .error
@@ -195,14 +196,14 @@ async fn run_native_setup(
         }
     }
 
-    if !*state.mounted.peek() || *state.init_gen.peek() != gen {
+    if !*state.mounted.peek() || state.init_gen.current() != gen {
         return;
     }
 
     let setup_script = build_native_setup_script(video_id, stream_url, autoplay, init_token);
     match document::eval(&setup_script).await {
         Ok(val) => {
-            if !*state.mounted.peek() || *state.init_gen.peek() != gen {
+            if !*state.mounted.peek() || state.init_gen.current() != gen {
                 detach_native_stream_if_current(video_id, init_token).await;
                 return;
             }
@@ -225,7 +226,7 @@ async fn run_native_setup(
             state.loading.set(false);
         }
         Err(e) => {
-            if !*state.mounted.peek() || *state.init_gen.peek() != gen {
+            if !*state.mounted.peek() || state.init_gen.current() != gen {
                 detach_native_stream_if_current(video_id, init_token).await;
                 return;
             }
@@ -489,7 +490,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
     let mut playback_blocked = use_signal(|| false);
     #[allow(unused_mut, unused_variables)]
     let mut cleanup_guard = use_signal(|| None::<CleanupGuard>);
-    let mut init_gen = use_signal(|| 0u32);
+    let init_gen = use_stale_guard();
     let video_id_str = video_id.clone();
     let stream_url_for_effect = stream_url.clone();
     let video_id_for_rsx = video_id.clone();
@@ -499,10 +500,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
             let video_id = video_id_str.clone();
             let _stream_url = stream_url_prop.clone();
             let url_valid = validate_stream_url(&_stream_url);
-            let gen = init_gen.with_mut(|g| {
-                *g = g.wrapping_add(1);
-                *g
-            });
+            let gen = init_gen.bump();
             error.set(None);
             loading.set(url_valid);
             playback_blocked.set(false);
@@ -518,7 +516,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                         if !*mounted.peek() {
                             return;
                         }
-                        if *init_gen.peek() != gen {
+                        if init_gen.current() != gen {
                             return;
                         }
                         match init_video_js_player(
@@ -530,7 +528,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                         .await
                         {
                             Ok(_) => {
-                                if *init_gen.peek() == gen {
+                                if init_gen.current() == gen {
                                     loading.set(false);
                                     error.set(None);
                                     cleanup_guard.set(Some(CleanupGuard {
@@ -541,7 +539,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                                 }
                             }
                             Err(e) => {
-                                if *init_gen.peek() == gen {
+                                if init_gen.current() == gen {
                                     let error_msg = format!("Failed to load stream: {:?}", e);
                                     log::error!("{}", error_msg);
                                     error.set(Some(error_msg));
@@ -582,7 +580,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                     let video_id_clone = video_id.clone();
                     let task_gen = gen;
                     spawn(async move {
-                        if *init_gen.peek() != task_gen {
+                        if init_gen.current() != task_gen {
                             return;
                         }
                         detach_native_stream(&video_id_clone).await;
@@ -600,7 +598,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
     {
         let video_id_for_cleanup = video_id.clone();
         use_drop(move || {
-            spawn_forever(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("live_player_cleanup", async move {
                 detach_native_stream(&video_id_for_cleanup).await;
             });
         });
@@ -609,10 +607,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
         if *loading.peek() {
             return;
         } // Guard: already loading
-        let gen = init_gen.with_mut(|g| {
-            *g = g.wrapping_add(1);
-            *g
-        });
+        let gen = init_gen.bump();
         error.set(None);
         playback_blocked.set(false);
         loading.set(true);
@@ -626,12 +621,12 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
             spawn(async move {
                 crate::platform::timer::sleep_ms(100).await;
                 let init_token = format!("{}-{}", video_id, gen);
-                if *init_gen.peek() != gen {
+                if init_gen.current() != gen {
                     return;
                 }
                 match init_video_js_player(&video_id, &stream_url, autoplay, &init_token).await {
                     Ok(_) => {
-                        if *init_gen.peek() == gen {
+                        if init_gen.current() == gen {
                             loading.set(false);
                             error.set(None);
                             cleanup_guard.set(Some(CleanupGuard {
@@ -642,7 +637,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
                         }
                     }
                     Err(e) => {
-                        if *init_gen.peek() == gen {
+                        if init_gen.current() == gen {
                             let error_msg = format!("Failed to load stream: {:?}", e);
                             log::error!("{}", error_msg);
                             error.set(Some(error_msg));
@@ -712,19 +707,7 @@ pub fn LiveStreamPlayer(props: LiveStreamPlayerProps) -> Element {
             if let Some(error_msg) = error.read().as_ref() {
                 div { class: "absolute inset-0 flex items-center justify-center bg-black/80 backdrop-blur-sm z-10",
                     div { class: "flex flex-col items-center gap-4 p-6 max-w-md text-center",
-                        svg {
-                            class: "w-16 h-16 text-red-500",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z",
-                            }
-                        }
+                        crate::components::icons::WarningTriangleAltIcon { class: "w-16 h-16 text-red-500".to_string() }
                         h3 { class: "text-xl font-bold text-white", "Stream Unavailable" }
                         p { class: "text-gray-300 text-sm", "{error_msg}" }
                         button {

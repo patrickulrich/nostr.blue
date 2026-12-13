@@ -56,42 +56,37 @@ pub fn PackNew() -> Element {
             return;
         }
 
-        #[cfg(feature = "web")]
         {
-            if let Some(window) = web_sys::window() {
-                if let Ok(Some(storage)) = window.local_storage() {
-                    if let Ok(Some(naddr)) = storage.get_item("pack_edit_naddr") {
-                        // Clear it immediately
-                        let _ = storage.remove_item("pack_edit_naddr");
-                        if !naddr.is_empty() {
-                            is_edit.set(true);
-                            loading_edit.set(true);
-                            spawn(async move {
-                                match packs_store::fetch_pack_by_naddr(&naddr).await {
-                                    Ok(Some(pack)) => {
-                                        name.set(pack.name.clone());
-                                        description
-                                            .set(pack.description.clone().unwrap_or_default());
-                                        image_url.set(pack.image_url.clone().unwrap_or_default());
-                                        members.set(pack.members.clone());
-                                        edit_d_tag.set(Some(pack.d_tag.clone()));
+            if let Some(naddr) = crate::platform::storage::get_string("pack_edit_naddr") {
+                // Clear it immediately
+                let _ = crate::platform::storage::delete("pack_edit_naddr");
+                if !naddr.is_empty() {
+                    is_edit.set(true);
+                    loading_edit.set(true);
+                    spawn(async move {
+                        match packs_store::fetch_pack_by_naddr(&naddr).await {
+                            Ok(Some(pack)) => {
+                                name.set(pack.name.clone());
+                                description
+                                    .set(pack.description.clone().unwrap_or_default());
+                                image_url.set(pack.image_url.clone().unwrap_or_default());
+                                members.set(pack.members.clone());
+                                edit_d_tag.set(Some(pack.d_tag.clone()));
 
-                                        // Prefetch member profiles
-                                        let pubkeys: Vec<String> =
-                                            pack.members.iter().map(|m| m.pubkey.clone()).collect();
-                                        profiles::prefetch_profiles(pubkeys).await;
-                                    }
-                                    Ok(None) => {
-                                        error.set(Some("Pack not found for editing".to_string()));
-                                    }
-                                    Err(e) => {
-                                        error.set(Some(format!("Failed to load pack: {}", e)));
-                                    }
-                                }
-                                loading_edit.set(false);
-                            });
+                                // Prefetch member profiles
+                                let pubkeys: Vec<String> =
+                                    pack.members.iter().map(|m| m.pubkey.clone()).collect();
+                                profiles::prefetch_profiles(pubkeys).await;
+                            }
+                            Ok(None) => {
+                                error.set(Some("Pack not found for editing".to_string()));
+                            }
+                            Err(e) => {
+                                error.set(Some(format!("Failed to load pack: {}", e)));
+                            }
                         }
-                    }
+                        loading_edit.set(false);
+                    });
                 }
             }
         }
@@ -141,18 +136,7 @@ pub fn PackNew() -> Element {
                             class: "p-2 hover:bg-accent rounded-lg transition",
                             aria_label: "Go back",
                             onclick: move |_| navigator.go_back(),
-                            svg {
-                                class: "w-5 h-5",
-                                fill: "none",
-                                stroke: "currentColor",
-                                view_box: "0 0 24 24",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M15 19l-7-7 7-7",
-                                }
-                            }
+                            crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
                         }
                         h1 { class: "text-xl font-bold",
                             if *is_edit.read() { "Edit Starter Pack" } else { "Create Starter Pack" }
@@ -508,18 +492,7 @@ fn SelectedMemberRow(
                 class: "p-2 hover:bg-accent rounded-lg transition text-destructive shrink-0",
                 aria_label: "Remove member",
                 onclick: on_remove,
-                svg {
-                    class: "w-4 h-4",
-                    fill: "none",
-                    stroke: "currentColor",
-                    view_box: "0 0 24 24",
-                    path {
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        stroke_width: "2",
-                        d: "M6 18L18 6M6 6l12 12",
-                    }
-                }
+                crate::components::icons::XMarkAltIcon { class: "w-4 h-4".to_string() }
             }
         }
     }

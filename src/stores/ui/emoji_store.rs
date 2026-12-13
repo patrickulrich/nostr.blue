@@ -73,26 +73,15 @@ pub static EMOJI_FETCH_TIME: GlobalSignal<Option<Timestamp>> = Signal::global(||
 pub static DISCOVERABLE_EMOJI_PACKS_FETCH_TIME: GlobalSignal<Option<Timestamp>> =
     Signal::global(|| None);
 pub static DISCOVERABLE_EMOJI_PACKS_LOADING: GlobalSignal<bool> = Signal::global(|| false);
-#[cfg(feature = "web")]
 const RECENT_EMOJIS_KEY: &str = "nostr_blue_recent_emojis";
 const MAX_RECENT: usize = 14;
 const DEFAULT_RECENT: &[&str] = &["❤️", "👍", "😂", "🔥", "😮", "😢", "🎉"];
 pub static RECENT_EMOJIS: GlobalSignal<Vec<String>> = Signal::global(|| {
     load_recent_emojis().unwrap_or_else(|| DEFAULT_RECENT.iter().map(|s| s.to_string()).collect())
 });
-/// Load recent emojis from localStorage
+/// Load recent emojis from local storage.
 pub fn load_recent_emojis() -> Option<Vec<String>> {
-    #[cfg(feature = "web")]
-    {
-        use web_sys::window;
-        let storage = window()?.local_storage().ok()??;
-        let value = storage.get_item(RECENT_EMOJIS_KEY).ok()??;
-        serde_json::from_str(&value).ok()
-    }
-    #[cfg(not(feature = "web"))]
-    {
-        None
-    }
+    crate::platform::storage::get::<Vec<String>>(RECENT_EMOJIS_KEY).ok()
 }
 /// Save an emoji to recents (moves to front if already exists)
 pub fn save_recent_emoji(emoji: String) {
@@ -100,16 +89,7 @@ pub fn save_recent_emoji(emoji: String) {
     recent.retain(|e| e != &emoji);
     recent.insert(0, emoji);
     recent.truncate(MAX_RECENT);
-    #[cfg(feature = "web")]
-    {
-        use web_sys::window;
-        if let Some(storage) = window().and_then(|w| w.local_storage().ok()).flatten() {
-            let _ = storage.set_item(
-                RECENT_EMOJIS_KEY,
-                &serde_json::to_string(&*recent).unwrap_or_default(),
-            );
-        }
-    }
+    let _ = crate::platform::storage::set(RECENT_EMOJIS_KEY, &*recent);
 }
 
 fn parse_discoverable_pack(event: &nostr::event::Event) -> Option<DiscoverableEmojiPack> {
@@ -367,6 +347,16 @@ pub fn init_emoji_fetch() {
         });
     }
 }
+
+/// Forget the account's emoji list. Called at logout: a change to the list
+/// is published from what is in memory here, so the next account's first
+/// toggle must not carry this account's emojis and pack references.
+pub fn reset_custom_emojis() {
+    CUSTOM_EMOJIS.peek().data().write().clear();
+    EMOJI_SETS.peek().data().write().clear();
+    EMOJI_PACK_REFS.peek().data().write().clear();
+    *EMOJI_FETCH_TIME.write() = None;
+}
 /// Check if we should refresh emojis (older than 5 minutes)
 #[allow(dead_code)]
 pub fn should_refresh_emojis() -> bool {
@@ -417,15 +407,12 @@ pub async fn publish_emoji_collection(
         .collect();
 
     let builder = Emojis { emojis, coordinate }.into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("emoji".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
 
     Ok(())
 }

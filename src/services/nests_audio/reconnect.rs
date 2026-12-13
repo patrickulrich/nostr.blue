@@ -68,7 +68,7 @@ where
 }
 
 /// Record the connection config and desired state after a successful join.
-/// Called by `use_nest_audio::join_room`.
+/// Called by `room::join_room`.
 pub fn track_join(publisher_id: &str, cfg: NestConfig, publish: bool) {
     with_state(publisher_id, |s| {
         s.cfg = Some(cfg);
@@ -81,7 +81,7 @@ pub fn track_join(publisher_id: &str, cfg: NestConfig, publish: bool) {
 }
 
 /// Record a subscription so it can be re-issued after a reconnect.
-/// Called by `use_nest_audio::subscribe_to_participant`.
+/// Called by `room::subscribe_to_participant`.
 pub fn track_subscribe(publisher_id: &str, participant_pubkey: &str) {
     with_state(publisher_id, |s| {
         s.subs.insert(participant_pubkey.to_string());
@@ -89,7 +89,7 @@ pub fn track_subscribe(publisher_id: &str, participant_pubkey: &str) {
 }
 
 /// Remove a subscription from tracking.
-/// Called by `use_nest_audio::unsubscribe_from_participant`.
+/// Called by `room::unsubscribe_from_participant`.
 pub fn track_unsubscribe(publisher_id: &str, participant_pubkey: &str) {
     with_state(publisher_id, |s| {
         s.subs.remove(participant_pubkey);
@@ -112,7 +112,7 @@ pub fn is_speaker(publisher_id: &str) -> bool {
     with_state(publisher_id, |s| s.desired == DesiredState::Speaker)
 }
 
-/// Remove all state for a publisher. Called by `use_nest_audio::leave_room`.
+/// Remove all state for a publisher. Called by `room::leave_room`.
 pub fn clear(publisher_id: &str) {
     let mut map = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     map.remove(publisher_id);

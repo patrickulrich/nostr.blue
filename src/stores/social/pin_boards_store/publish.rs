@@ -43,16 +43,13 @@ pub async fn publish_pinboard(
         ));
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_PINBOARD), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign pinboard: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::PinBoard,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign pinboard: {}", e))?;
+    let event_id = event.id.to_hex();
     log::info!("Pinboard published: {}", event_id);
     let pubkey = crate::stores::nostr_client::get_cached_pubkey()
         .map_err(|e| format!("Failed to get pubkey: {}", e))?;
@@ -214,16 +211,13 @@ pub async fn publish_pin(input: PinInput) -> std::result::Result<String, String>
         tags.push(Tag::hashtag(tag));
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_PIN), input.content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign pin: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::PinBoard,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign pin: {}", e))?;
+    let event_id = event.id.to_hex();
     log::info!("Pin published: {}", event_id);
     Ok(event_id)
 }
@@ -236,15 +230,12 @@ pub async fn delete_pin(pin_event_id: &str) -> std::result::Result<(), String> {
         EventId::from_hex(pin_event_id).map_err(|e| format!("Invalid event ID: {}", e))?;
     let deletion_request = EventDeletionRequest::new().id(event_id);
     let builder = deletion_request.into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign pin deletion: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::PinBoard,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign pin deletion: {}", e))?;
     remove_pin_from_cache(pin_event_id);
     log::info!("Pin deleted: {}", pin_event_id);
     Ok(())
@@ -262,16 +253,13 @@ pub async fn delete_pinboard(board: &Pinboard) -> std::result::Result<String, St
         Coordinate::new(Kind::Custom(KIND_PINBOARD), board.event.pubkey).identifier(&board.d_tag);
     let deletion_request = EventDeletionRequest::new().coordinate(coord);
     let builder = deletion_request.into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign pinboard deletion: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::PinBoard,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign pinboard deletion: {}", e))?;
+    let event_id = event.id.to_hex();
     remove_pinboard_from_cache(&board.a_tag);
     log::info!("Pinboard deleted: {}", event_id);
     Ok(event_id)
@@ -313,15 +301,12 @@ pub async fn toggle_pinboard_reaction(
             .map_err(|e| format!("Invalid event ID: {}", e))?;
         let deletion_request = EventDeletionRequest::new().id(event_id);
         let builder = deletion_request.into_event_builder();
-        let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-            .await
-            .map_err(|e| format!("Failed to sign reaction deletion: {}", e))?;
-        crate::stores::publish_queue::enqueue(
-            event,
+        crate::stores::publish_queue::enqueue_builder(
+            builder,
             crate::stores::publish_queue::types::QueueEventType::PinBoard,
-            None,
-            std::collections::HashMap::new(),
-        ).await;
+        )
+        .await
+        .map_err(|e| format!("Failed to sign reaction deletion: {}", e))?;
         Ok(false)
     } else {
         let author_pubkey = PublicKey::from_hex(&board.pubkey)
@@ -335,15 +320,12 @@ pub async fn toggle_pinboard_reaction(
             Tag::public_key(author_pubkey),
         ];
         let builder = EventBuilder::new(Kind::Reaction, content).tags(tags);
-        let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-            .await
-            .map_err(|e| format!("Failed to sign reaction: {}", e))?;
-        crate::stores::publish_queue::enqueue(
-            event,
+        crate::stores::publish_queue::enqueue_builder(
+            builder,
             crate::stores::publish_queue::types::QueueEventType::PinBoard,
-            None,
-            std::collections::HashMap::new(),
-        ).await;
+        )
+        .await
+        .map_err(|e| format!("Failed to sign reaction: {}", e))?;
         Ok(true)
     }
 }

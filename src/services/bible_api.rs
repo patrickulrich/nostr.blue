@@ -1,7 +1,7 @@
 //! Bible API client for fetching translations, books, and chapters.
 //!
 //! Uses reqwest for cross-platform HTTP (works on web, desktop, and mobile).
-use crate::platform::http::http_client;
+use crate::platform::http::get_with_timeout;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -329,46 +329,9 @@ pub struct CrossRefReference {
     pub score: Option<i32>,
 }
 
-/// Helper to perform HTTP GET request with timeout
-/// Reduces code duplication across fetch_translations, fetch_books, fetch_chapter
-async fn fetch_with_timeout(url: &str, error_context: &str) -> Result<reqwest::Response, String> {
-    #[cfg(feature = "web")]
-    let response = {
-        use futures::FutureExt;
-        let request = http_client()
-            .map_err(|e| format!("HTTP client init failed: {}", e))?
-            .get(url)
-            .send()
-            .fuse();
-        let timeout = gloo_timers::future::TimeoutFuture::new(15_000).fuse();
-        futures::pin_mut!(request, timeout);
-        futures::select! {
-            resp = request => resp,
-            _ = timeout => return Err("Request timeout".to_string()),
-        }
-    };
-    #[cfg(not(feature = "web"))]
-    let response = http_client()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?
-        .get(url)
-        .send()
-        .await;
-    let response = response.map_err(|e| {
-        if e.is_timeout() {
-            "Request timeout".to_string()
-        } else {
-            format!("Failed to {}: {}", error_context, e)
-        }
-    })?;
-    if !response.status().is_success() {
-        return Err(format!("API error: {}", response.status()));
-    }
-    Ok(response)
-}
-/// Fetch all available Bible translations
 pub async fn fetch_translations() -> Result<Vec<Translation>, String> {
     let url = format!("{}/available_translations.json", BIBLE_API_BASE);
-    let response = fetch_with_timeout(&url, "fetch translations").await?;
+    let response = get_with_timeout(&url, "fetch translations").await?;
     let data: AvailableTranslationsResponse = response
         .json()
         .await
@@ -382,7 +345,7 @@ pub async fn fetch_books(translation: &str) -> Result<Vec<Book>, String> {
         BIBLE_API_BASE,
         urlencoding::encode(translation),
     );
-    let response = fetch_with_timeout(&url, "fetch books").await?;
+    let response = get_with_timeout(&url, "fetch books").await?;
     let data: TranslationBooksResponse = response
         .json()
         .await
@@ -402,7 +365,7 @@ pub async fn fetch_chapter(
         urlencoding::encode(book),
         chapter,
     );
-    let response = fetch_with_timeout(&url, "fetch chapter").await?;
+    let response = get_with_timeout(&url, "fetch chapter").await?;
     let data: ChapterResponse = response
         .json()
         .await
@@ -417,7 +380,7 @@ pub async fn fetch_complete_translation(
         BIBLE_API_BASE,
         urlencoding::encode(translation),
     );
-    let response = fetch_with_timeout(&url, "fetch complete translation").await?;
+    let response = get_with_timeout(&url, "fetch complete translation").await?;
     let data: TranslationComplete = response
         .json()
         .await
@@ -427,7 +390,7 @@ pub async fn fetch_complete_translation(
 #[allow(dead_code)]
 pub async fn fetch_commentaries() -> Result<Vec<Commentary>, String> {
     let url = format!("{}/available_commentaries.json", BIBLE_API_BASE);
-    let response = fetch_with_timeout(&url, "fetch commentaries").await?;
+    let response = get_with_timeout(&url, "fetch commentaries").await?;
     let data: AvailableCommentariesResponse = response
         .json()
         .await
@@ -446,7 +409,7 @@ pub async fn fetch_commentary_chapter(
         urlencoding::encode(book),
         chapter,
     );
-    let response = fetch_with_timeout(&url, "fetch commentary chapter").await?;
+    let response = get_with_timeout(&url, "fetch commentary chapter").await?;
     let data: CommentaryChapterResponse = response
         .json()
         .await
@@ -463,7 +426,7 @@ pub async fn fetch_cross_references(
         urlencoding::encode(book),
         chapter,
     );
-    let response = fetch_with_timeout(&url, "fetch cross references").await?;
+    let response = get_with_timeout(&url, "fetch cross references").await?;
     let data: CrossRefChapterResponse = response
         .json()
         .await

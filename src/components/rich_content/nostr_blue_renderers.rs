@@ -10,7 +10,7 @@ use crate::components::publication::card::PublicationCardCompact;
 use crate::components::recipe::card::RecipeCard;
 use crate::components::wiki::card::WikiCardCompact;
 use crate::components::{EventCardCompact, PhotoCard, VideoCard, VoiceMessageCard};
-use crate::hooks::{use_fetch_event_by_coordinate_with_message, use_fetch_event_by_id};
+use crate::hooks::use_fetch_event_by_id;
 use crate::components::viewers::music_track_viewer::fetch_track;
 use crate::routes::Route;
 use crate::services::{podcast_index, wavlake};
@@ -60,7 +60,7 @@ pub(super) fn nostr_blue_error(message: &str) -> Element {
 /// Renders a nostr.blue livestream link as a LiveStreamCard
 #[component]
 pub(super) fn NostrBlueLiveStreamRenderer(id: String) -> Element {
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Livestream not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Livestream not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -129,7 +129,7 @@ pub(super) fn NostrBlueVoiceRenderer(id: String) -> Element {
 #[component]
 pub(super) fn NostrBluePodcastShowRenderer(id: String) -> Element {
     let id_for_link = id.clone();
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Podcast not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Podcast not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -170,7 +170,7 @@ fn render_podcast_show_card(event: &Event, naddr: &str) -> Element {
 #[component]
 pub(super) fn NostrBluePodcastEpisodeRenderer(id: String) -> Element {
     let id_for_link = id.clone();
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Episode not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Episode not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -434,7 +434,7 @@ pub(super) fn NostrBlueRssPodcastShowRenderer(podcast_id: String) -> Element {
 #[component]
 pub(super) fn NostrBlueMusicPlaylistRenderer(id: String) -> Element {
     let id_for_link = id.clone();
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Playlist not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Playlist not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -463,7 +463,7 @@ pub(super) fn NostrBlueMusicPlaylistRenderer(id: String) -> Element {
 #[component]
 pub(super) fn NostrBlueRadioStationRenderer(id: String) -> Element {
     let id_for_link = id.clone();
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Radio station not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Radio station not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -502,7 +502,7 @@ fn render_radio_station_card(event: &Event, naddr: &str) -> Element {
 /// Renders a nostr.blue article link
 #[component]
 pub(super) fn NostrBlueArticleRenderer(id: String) -> Element {
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Article not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Article not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -520,7 +520,7 @@ pub(super) fn NostrBlueArticleRenderer(id: String) -> Element {
 #[component]
 pub(super) fn NostrBlueRecipeRenderer(id: String) -> Element {
     let id_for_link = id.clone();
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Recipe not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Recipe not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -592,7 +592,7 @@ fn render_note_minicard(event: &Event, note_id: &str) -> Element {
     rsx! {
         Link {
             to: Route::AddressViewer {
-                address: crate::utils::nip19_urls::note_route_id_with_kind(note_id, Some(&author_pk), Some(event.kind)),
+                address: crate::utils::nips::nip19_urls::note_route_id_with_kind(note_id, Some(&author_pk), Some(event.kind)),
             },
             class: "block p-3 bg-card border border-border rounded-lg hover:bg-accent/50 transition",
             div { class: "text-sm text-foreground line-clamp-3 whitespace-pre-wrap",
@@ -651,7 +651,7 @@ fn render_profile_minicard(
         rsx! {
             Link {
                 to: Route::AddressViewer {
-                    address: crate::utils::nip19_urls::profile_route_id(pubkey),
+                    address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
                 },
                 class: "flex items-center gap-3 p-3 bg-card border border-border rounded-lg hover:bg-accent/50 transition",
                 if let Some(ref pic) = picture.as_ref().filter(|u| is_valid_http_url(u)) {
@@ -700,7 +700,7 @@ fn render_profile_minicard(
 #[component]
 pub(super) fn NostrBlueCalendarEventRenderer(id: String) -> Element {
     let id_for_link = id.clone();
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Event not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Event not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -756,7 +756,7 @@ fn NostrBlueWikiTopicRenderer(id: String) -> Element {
 #[component]
 fn NostrBlueWikiNaddrRenderer(id: String) -> Element {
     let id_for_link = id.clone();
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Wiki page not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Wiki page not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -808,7 +808,7 @@ fn render_wiki_card(event: &Event, identifier: &str) -> Element {
 #[component]
 pub(super) fn NostrBluePublicationRenderer(id: String) -> Element {
     let id_for_link = id.clone();
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Publication not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Publication not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -836,7 +836,7 @@ pub(super) fn NostrBluePublicationRenderer(id: String) -> Element {
 #[component]
 pub(super) fn NostrBluePinboardRenderer(id: String) -> Element {
     let id_for_link = id.clone();
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Pinboard not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Pinboard not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -864,7 +864,7 @@ pub(super) fn NostrBluePinboardRenderer(id: String) -> Element {
 #[component]
 pub(super) fn NostrBlueBadgeRenderer(id: String) -> Element {
     let id_for_link = id.clone();
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Badge not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Badge not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -930,7 +930,7 @@ fn render_badge_card(event: &Event, naddr: &str) -> Element {
 #[component]
 pub(super) fn NostrBlueProductRenderer(id: String) -> Element {
     let id_for_link = id.clone();
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Product not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Product not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {
@@ -990,7 +990,7 @@ fn render_product_card(event: &Event, naddr: &str) -> Element {
 #[component]
 pub(super) fn NostrBlueCodeRepoRenderer(id: String) -> Element {
     let id_for_link = id.clone();
-    let fetch = use_fetch_event_by_coordinate_with_message(id, "Repository not found");
+    let fetch = use_fetch_event_by_id(id, &[], "Repository not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {

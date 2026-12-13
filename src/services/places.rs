@@ -1,3 +1,4 @@
+use crate::utils::event::{build_naddr, tag_value};
 use chrono::Datelike;
 use crate::stores::nostr_client;
 use nostr_sdk::prelude::{Event, Filter, Kind, SingleLetterTag, Tag, Timestamp};
@@ -71,15 +72,8 @@ pub fn format_distance_km(km: f64) -> String {
 }
 
 pub fn place_naddr(pubkey: &str, d_tag: &str) -> String {
-    use nostr::nips::nip01::Coordinate;
-    use nostr::nips::nip19::ToBech32;
-    if let Ok(pk) = nostr::key::PublicKey::from_hex(pubkey) {
-        let coord = Coordinate::new(nostr::event::Kind::Custom(PLACES_KIND), pk).identifier(d_tag);
-        if let Ok(bech32) = coord.to_bech32() {
-            return bech32;
-        }
-    }
-    format!("{}:{}:{}", PLACES_KIND, pubkey, d_tag)
+    build_naddr(PLACES_KIND, pubkey, d_tag)
+        .unwrap_or_else(|| format!("{}:{}:{}", PLACES_KIND, pubkey, d_tag))
 }
 
 pub fn is_place_open(hours: &str) -> Option<bool> {
@@ -437,40 +431,40 @@ pub fn parse_place(event: &Event) -> Option<Place> {
 
     let d_tag = event.tags.identifier().unwrap_or_default();
 
-    let mut name = get_tag_value(event, "name").unwrap_or_default();
-    let mut amenity = get_tag_value(event, "amenity");
+    let mut name = non_empty_tag_value(event, "name").unwrap_or_default();
+    let mut amenity = non_empty_tag_value(event, "amenity");
     if amenity.is_none() {
-        amenity = get_tag_value(event, "shop");
+        amenity = non_empty_tag_value(event, "shop");
     }
     if amenity.is_none() {
-        amenity = get_tag_value(event, "tourism");
+        amenity = non_empty_tag_value(event, "tourism");
     }
     if amenity.is_none() {
-        amenity = get_tag_value(event, "leisure");
+        amenity = non_empty_tag_value(event, "leisure");
     }
     if amenity.is_none() {
-        amenity = get_tag_value(event, "office");
+        amenity = non_empty_tag_value(event, "office");
     }
-    let mut phone = get_tag_value(event, "phone");
-    let mut website = get_tag_value(event, "website");
-    let mut opening_hours = get_tag_value(event, "opening_hours");
-    let mut logo_url = get_tag_value(event, "logo_url");
-    let wheelchair = get_tag_value(event, "wheelchair");
+    let mut phone = non_empty_tag_value(event, "phone");
+    let mut website = non_empty_tag_value(event, "website");
+    let mut opening_hours = non_empty_tag_value(event, "opening_hours");
+    let mut logo_url = non_empty_tag_value(event, "logo_url");
+    let wheelchair = non_empty_tag_value(event, "wheelchair");
     let mut osm_ref = get_tag_value_with_third(event, "i", "osm_ref");
     if osm_ref.is_none() {
         osm_ref = get_tag_value_with_third(event, "r", "osm_ref");
     }
 
-    let mut street = get_tag_value(event, "addr:street");
-    let mut city = get_tag_value(event, "addr:city");
-    let state = get_tag_value(event, "addr:state");
-    let postcode = get_tag_value(event, "addr:postcode");
-    let mut country = get_tag_value(event, "addr:country");
+    let mut street = non_empty_tag_value(event, "addr:street");
+    let mut city = non_empty_tag_value(event, "addr:city");
+    let state = non_empty_tag_value(event, "addr:state");
+    let postcode = non_empty_tag_value(event, "addr:postcode");
+    let mut country = non_empty_tag_value(event, "addr:country");
     if country.is_none() {
-        country = get_tag_value(event, "country");
+        country = non_empty_tag_value(event, "country");
     }
 
-    let description = get_tag_value(event, "alt");
+    let description = non_empty_tag_value(event, "alt");
 
     let g_tag = SingleLetterTag::from_char('g').unwrap();
     let geohashes: Vec<String> = event
@@ -544,19 +538,9 @@ pub fn parse_place(event: &Event) -> Option<Place> {
     })
 }
 
-fn get_tag_value(event: &Event, key: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(key))
-        .and_then(|t| {
-            let slice = t.as_slice();
-            if slice.len() > 1 && !slice[1].is_empty() {
-                Some(slice[1].clone())
-            } else {
-                None
-            }
-        })
+/// The value of the first `key` tag; an empty one is no value.
+fn non_empty_tag_value(event: &Event, key: &str) -> Option<String> {
+    tag_value(event, key).filter(|value| !value.is_empty())
 }
 
 fn get_tag_value_with_third(event: &Event, key: &str, _third: &str) -> Option<String> {

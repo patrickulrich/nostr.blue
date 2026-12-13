@@ -97,8 +97,9 @@ pub use pool::{
     reset_pool_to_defaults, DEFAULT_RELAYS,
 };
 pub use room_relays::{
-    cleanup_room_relays, effective_room_relays, ensure_room_relays, user_nip65_relays,
-    RoomRelayMembership,
+    active_room_relay_urls, cleanup_room_relays, diff_pool_membership, effective_room_relays,
+    ensure_room_relays, is_ephemeral_subscription_relay, is_gossip_only, normalize_relay_url_set,
+    user_nip65_relays, PoolMembershipDiff, RoomRelayMembership,
 };
 pub use signals::{
     RelayInfo, RelaySource, RelayPoolStore, RelayPoolStoreStoreExt, RelayStatus, RELAY_CONNECTED,

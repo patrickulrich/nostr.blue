@@ -15,6 +15,7 @@ use crate::stores::nostr_client;
 use crate::utils::is_safe_path;
 use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Maximum number of lines to display in the blame view before truncating.
 const MAX_BLAME_DISPLAY_LINES: usize = 5000;
@@ -31,7 +32,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
     let mut github_info = use_signal(|| None::<(String, String)>);
     let path_parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let filename = path.rsplit('/').next().unwrap_or(&path).to_string();
-    let mut gen = use_signal(|| 0u32);
+    let gen = use_stale_guard();
     use_effect(use_reactive(
         (&naddr, &git_ref, &path),
         move |(naddr, git_ref, path)| {
@@ -39,8 +40,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
             if !client_initialized {
                 return;
             }
-            let current_gen = gen.peek().wrapping_add(1);
-            gen.set(current_gen);
+            let current_gen = gen.bump();
             loading.set(true);
             error.set(None);
             commits.set(Vec::new());
@@ -54,7 +54,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
                 let repo = match fetch_repository(&naddr).await {
                     Ok(r) => r,
                     Err(e) => {
-                        if *gen.read() != current_gen {
+                        if gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Repository not found: {}", e)));
@@ -62,7 +62,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
                         return;
                     }
                 };
-                if *gen.read() != current_gen {
+                if gen.current() != current_gen {
                     return;
                 }
                 repo_signal.set(Some(repo.clone()));
@@ -87,7 +87,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
                         fetch_file_commits(&owner, &repo_name, &path, &git_ref, 30);
                     futures::join!(file_future, commits_future)
                 };
-                if *gen.read() != current_gen {
+                if gen.current() != current_gen {
                     return;
                 }
                 match file_result {
@@ -143,6 +143,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-5 h-5",
                             xmlns: "http://www.w3.org/2000/svg",
                             width: "24",
@@ -188,21 +189,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
                 } else if let Some(err) = error() {
                     div { class: "bg-card border border-border rounded-lg p-8 text-center",
                         div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                            svg {
-                                class: "w-8 h-8 text-destructive",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "10" }
-                                line { x1: "12", y1: "8", x2: "12", y2: "12" }
-                                line { x1: "12", y1: "16", x2: "12.01", y2: "16" }
-                            }
+                            crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
                         }
                         h3 { class: "text-lg font-semibold mb-2", "Unable to Load Blame" }
                         p { class: "text-muted-foreground text-sm mb-4", "{err}" }
@@ -272,27 +259,17 @@ fn BlameCommitHeader(commits: Vec<GitHubCommit>, filename: String) -> Element {
                 div { class: "flex items-start justify-between gap-4",
                     div { class: "flex-1 min-w-0",
                         div { class: "flex items-center gap-2 mb-1",
-                            svg {
-                                class: "w-4 h-4 text-muted-foreground flex-shrink-0",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "3" }
-                                line { x1: "3", y1: "12", x2: "9", y2: "12" }
-                                line { x1: "15", y1: "12", x2: "21", y2: "12" }
-                            }
-                            a {
-                                href: "{latest.html_url}",
-                                target: "_blank",
-                                rel: "noopener noreferrer",
-                                class: "font-medium text-sm hover:text-primary truncate",
-                                "{title}"
+                            crate::components::icons::GitCommitHorizontalIcon { class: "w-4 h-4 text-muted-foreground flex-shrink-0".to_string() }
+                            if let Some(href) = crate::utils::validation::safe_external_href(&latest.html_url) {
+                                a {
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "font-medium text-sm hover:text-primary truncate",
+                                    "{title}"
+                                }
+                            } else {
+                                span { class: "font-medium text-sm truncate", "{title}" }
                             }
                         }
                         div { class: "flex items-center gap-3 text-xs text-muted-foreground ml-6",
@@ -311,31 +288,25 @@ fn BlameCommitHeader(commits: Vec<GitHubCommit>, filename: String) -> Element {
                             span { "{formatted_date}" }
                         }
                     }
-                    a {
-                        href: "{latest.html_url}",
-                        target: "_blank",
-                        rel: "noopener noreferrer",
-                        class: "flex items-center gap-1.5 px-2 py-1 bg-muted rounded text-xs font-mono hover:bg-accent transition flex-shrink-0",
-                        "{short_sha}"
+                    if let Some(href) = crate::utils::validation::safe_external_href(&latest.html_url) {
+                        a {
+                            href: "{href}",
+                            target: "_blank",
+                            rel: "noopener noreferrer",
+                            class: "flex items-center gap-1.5 px-2 py-1 bg-muted rounded text-xs font-mono hover:bg-accent transition flex-shrink-0",
+                            "{short_sha}"
+                        }
+                    } else {
+                        span {
+                            class: "flex items-center gap-1.5 px-2 py-1 bg-muted rounded text-xs font-mono flex-shrink-0",
+                            "{short_sha}"
+                        }
                     }
                 }
             }
             // Commit count summary
             div { class: "px-4 py-2 bg-muted/50 text-xs text-muted-foreground flex items-center gap-2",
-                svg {
-                    class: "w-3.5 h-3.5",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    polyline { points: "12 6 12 12 16 14" }
-                }
+                crate::components::icons::ClockIcon { class: "w-3.5 h-3.5".to_string() }
                 if commits.len() == 1 {
                     "{commits.len()} commit touching {filename}"
                 } else if commits.len() >= 30 {

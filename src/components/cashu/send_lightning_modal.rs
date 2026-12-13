@@ -1,3 +1,4 @@
+use crate::hooks::use_selected_mint;
 use crate::stores::cashu::{
     calculate_mpp_split, create_melt_quote, create_mpp_melt_quotes, execute_mpp_melt,
     get_balances_per_mint, get_mints, melt_tokens, mint_supports_mpp, preview_melt_fees,
@@ -9,6 +10,9 @@ use crate::utils::validation::{classify_bolt12_amount, parse_payment_request, Bo
 use dioxus::prelude::*;
 use dioxus_core::use_drop;
 use futures::future::join_all;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Payment mode for Lightning send
 #[derive(Clone, Debug, PartialEq)]
 enum PaymentMode {
@@ -19,9 +23,10 @@ enum PaymentMode {
 }
 #[component]
 pub fn CashuSendLightningModal(on_close: EventHandler<()>) -> Element {
+    let open = use_signal(|| true);
     let mut invoice = use_signal(String::new);
     let mints = get_mints();
-    let mut selected_mint = use_signal(|| mints.first().cloned().unwrap_or_default());
+    let mut selected_mint = use_selected_mint();
     let mut is_creating_quote = use_signal(|| false);
     let mut is_paying = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
@@ -82,21 +87,6 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>) -> Element {
                 mpp_mint_balances.set(mpp_balances);
             }
         });
-    });
-    use_effect(move || {
-        let current_mints = get_mints();
-        let current_selection = selected_mint.read().clone();
-        if current_selection.is_empty() {
-            if let Some(first_mint) = current_mints.first() {
-                selected_mint.set(first_mint.clone());
-            }
-        } else if !current_mints.contains(&current_selection) {
-            if let Some(first_mint) = current_mints.first() {
-                selected_mint.set(first_mint.clone());
-            } else {
-                selected_mint.set(String::new());
-            }
-        }
     });
     let selected_mint_balance = use_memo(move || {
         let mint = selected_mint.read().clone();
@@ -368,379 +358,379 @@ pub fn CashuSendLightningModal(on_close: EventHandler<()>) -> Element {
         });
     };
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-card border border-border rounded-lg max-w-md w-full shadow-xl max-h-[90vh] overflow-y-auto",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                    h3 { class: "text-xl font-bold flex items-center gap-2",
-                        span { "lightning" }
-                        "Send Lightning"
-                    }
-                    button {
-                        class: "text-2xl text-muted-foreground hover:text-foreground transition",
-                        onclick: move |_| on_close.call(()),
-                        "x"
+        Modal {
+            open: open,
+            size: ModalSize::Md,
+            class: "max-h-[90vh] overflow-y-auto".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
+                DialogTitle { class: "text-xl font-bold flex items-center gap-2",
+                    span { "lightning" }
+                    "Send Lightning"
+                }
+                button {
+                    class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                    onclick: move |_| on_close.call(()),
+                    "x"
+                }
+            }
+            div { class: "p-6 space-y-4",
+                if let Some((paid, preimage, fee)) = payment_result.read().as_ref() {
+                    if *paid {
+                        div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4 space-y-2",
+                            div { class: "flex items-start gap-3",
+                                div { class: "text-2xl", "+" }
+                                div {
+                                    p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
+                                        if *payment_mode.read() == PaymentMode::Mpp {
+                                            "MPP Payment successful!"
+                                        } else {
+                                            "Payment successful!"
+                                        }
+                                    }
+                                    if let Some(pre) = preimage {
+                                        p { class: "text-xs text-green-700 dark:text-green-300 mt-1 font-mono break-all",
+                                            "Preimage: {pre}"
+                                        }
+                                    }
+                                    p { class: "text-xs text-green-700 dark:text-green-300 mt-1",
+                                        "Fee paid: {fee} sats"
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        div { class: "bg-yellow-50 dark:bg-yellow-950/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-4 space-y-2",
+                            div { class: "flex items-start gap-3",
+                                div { class: "text-2xl", "..." }
+                                div {
+                                    p { class: "text-sm font-semibold text-yellow-800 dark:text-yellow-200",
+                                        "Payment pending or unpaid"
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                div { class: "p-6 space-y-4",
-                    if let Some((paid, preimage, fee)) = payment_result.read().as_ref() {
-                        if *paid {
-                            div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4 space-y-2",
-                                div { class: "flex items-start gap-3",
-                                    div { class: "text-2xl", "+" }
-                                    div {
-                                        p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
-                                            if *payment_mode.read() == PaymentMode::Mpp {
-                                                "MPP Payment successful!"
-                                            } else {
-                                                "Payment successful!"
-                                            }
-                                        }
-                                        if let Some(pre) = preimage {
-                                            p { class: "text-xs text-green-700 dark:text-green-300 mt-1 font-mono break-all",
-                                                "Preimage: {pre}"
-                                            }
-                                        }
-                                        p { class: "text-xs text-green-700 dark:text-green-300 mt-1",
-                                            "Fee paid: {fee} sats"
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            div { class: "bg-yellow-50 dark:bg-yellow-950/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-4 space-y-2",
-                                div { class: "flex items-start gap-3",
-                                    div { class: "text-2xl", "..." }
-                                    div {
-                                        p { class: "text-sm font-semibold text-yellow-800 dark:text-yellow-200",
-                                            "Payment pending or unpaid"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(msg) = error_message.read().as_ref() {
-                        div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
-                            div { class: "flex items-start gap-3",
-                                div { class: "text-2xl", "!" }
-                                div {
-                                    p { class: "text-sm text-red-800 dark:text-red-200",
-                                        "{msg}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(q) = quote_info.read().as_ref() {
-                        div { class: "bg-accent/50 rounded-lg p-4 space-y-2",
-                            h4 { class: "text-sm font-semibold mb-2", "Payment Details" }
-                            div { class: "space-y-2 text-sm",
-                                div { class: "flex justify-between",
-                                    span { class: "text-muted-foreground", "Amount:" }
-                                    span { class: "font-mono font-semibold", "{q.amount} sats" }
-                                }
-                                if let Some(fp) = fee_preview.read().as_ref() {
-                                    if fp.swap_fee > 0 {
-                                        div { class: "flex justify-between",
-                                            span { class: "text-muted-foreground", "Swap fee:" }
-                                            span { class: "font-mono", "{fp.swap_fee} sats" }
-                                        }
-                                    }
-                                    if fp.input_fee > 0 {
-                                        div { class: "flex justify-between",
-                                            span { class: "text-muted-foreground", "Input fee:" }
-                                            span { class: "font-mono", "{fp.input_fee} sats" }
-                                        }
-                                    }
-                                    div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "Total fee:" }
-                                        span { class: "font-mono",
-                                            if fp.total_fee > 0 {
-                                                "{fp.total_fee} sats"
-                                            } else {
-                                                "0 sats (free)"
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    div { class: "flex justify-between",
-                                        span { class: "text-muted-foreground", "Fee reserve:" }
-                                        span { class: "font-mono", "{q.fee_reserve} sats" }
-                                    }
-                                }
-                                div { class: "flex justify-between border-t border-border pt-2",
-                                    span { class: "font-semibold", "Max total:" }
-                                    span { class: "font-mono font-semibold",
-                                        if let Some(fp) = fee_preview.read().as_ref() {
-                                            "{fp.total_deducted} sats"
-                                        } else {
-                                            "{q.amount + q.fee_reserve} sats"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(q) = mpp_quote.read().as_ref() {
-                        div { class: "bg-accent/50 rounded-lg p-4 space-y-2",
-                            h4 { class: "text-sm font-semibold mb-2", "MPP Payment Details (NUT-15)" }
-                            div { class: "space-y-2 text-sm",
-                                for contrib in &q.contributions {
-                                    div { class: "flex justify-between text-xs",
-                                        span { class: "text-muted-foreground truncate max-w-[150px]",
-                                            "{shorten_url(&contrib.mint_url, 30)}"
-                                        }
-                                        span { class: "font-mono",
-                                            "{contrib.amount} + {contrib.fee_reserve} sats"
-                                        }
-                                    }
-                                }
-                                div { class: "flex justify-between border-t border-border pt-2",
-                                    span { class: "text-muted-foreground", "Total amount:" }
-                                    span { class: "font-mono font-semibold", "{q.total_amount} sats" }
-                                }
-                                div { class: "flex justify-between",
-                                    span { class: "text-muted-foreground", "Total fees:" }
-                                    span { class: "font-mono", "{q.total_fee_reserve} sats" }
-                                }
-                                div { class: "flex justify-between border-t border-border pt-2",
-                                    span { class: "font-semibold", "Grand Total:" }
-                                    span { class: "font-mono font-semibold",
-                                        "{q.total_amount + q.total_fee_reserve} sats"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if *is_creating_quote.read() {
-                        div { class: "bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800 rounded-lg p-4",
-                            div { class: "flex items-center justify-center text-sm text-blue-700 dark:text-blue-300",
-                                if *payment_mode.read() == PaymentMode::Mpp {
-                                    "Creating MPP quotes..."
-                                } else {
-                                    "Creating quote..."
-                                }
-                            }
-                        }
-                    }
-                    if *is_paying.read() {
-                        div { class: "bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800 rounded-lg p-4",
-                            h4 { class: "text-sm font-semibold mb-3 text-blue-800 dark:text-blue-200",
-                                "Payment Progress"
-                            }
-                            div { class: "space-y-2",
-                                ProgressStep {
-                                    label: "Preparing payment",
-                                    is_active: matches!(*melt_progress, Some(MeltProgress::PreparingPayment)),
-                                    is_complete: matches!(
-                                        *melt_progress,
-                                        Some(MeltProgress::PayingInvoice)
-                                        | Some(MeltProgress::WaitingForConfirmation)
-                                        | Some(MeltProgress::Completed { .. })
-                                    ),
-                                }
-                                ProgressStep {
-                                    label: "Sending to Lightning Network",
-                                    is_active: matches!(*melt_progress, Some(MeltProgress::PayingInvoice)),
-                                    is_complete: matches!(
-                                        *melt_progress,
-                                        Some(MeltProgress::WaitingForConfirmation) | Some(MeltProgress::Completed { .. })
-                                    ),
-                                }
-                                ProgressStep {
-                                    label: "Waiting for confirmation",
-                                    is_active: matches!(*melt_progress, Some(MeltProgress::WaitingForConfirmation)),
-                                    is_complete: matches!(*melt_progress, Some(MeltProgress::Completed { .. })),
-                                }
-                            }
-                            div { class: "flex items-center justify-center text-sm text-blue-700 dark:text-blue-300 mt-4",
-                                if let Some(status) = melt_status.read().as_ref() {
-                                    span { class: "animate-pulse", "{status}" }
-                                } else {
-                                    span { "Processing..." }
-                                }
-                            }
-                        }
-                    }
-                    if quote_info.read().is_none() && mpp_quote.read().is_none()
-                        && payment_result.read().is_none()
-                    {
-                        div {
-                            label { class: "block text-sm font-semibold mb-2", "Lightning Invoice or Offer" }
-                            textarea {
-                                class: "w-full px-4 py-3 bg-background border border-border rounded-lg font-mono text-sm min-h-[100px]",
-                                placeholder: "lnbc… / lno1… / bitcoin:…?lightning=…",
-                                value: invoice.read().clone(),
-                                oninput: move |evt| invoice.set(evt.value()),
-                            }
-                            // BOLT12 offers (NUT-25): fixed-amount offers show
-                            // their amount (no input — cdk pays the offer's
-                            // own amount); amountless offers require one.
-                            if let Some((msat, fixed)) = *bolt12_amount.read() {
-                                if fixed {
-                                    div { class: "mt-2 text-xs text-muted-foreground",
-                                        if msat % 1000 == 0 {
-                                            "Fixed offer amount: {msat / 1000} sats"
-                                        } else {
-                                            "Fixed offer amount: {msat} msat"
-                                        }
-                                    }
-                                } else {
-                                    div { class: "mt-2",
-                                        label { class: "block text-xs font-semibold mb-1 text-muted-foreground",
-                                            "Amount (sats) — required for amountless offers"
-                                        }
-                                        input {
-                                            class: "w-full px-4 py-2 bg-background border border-border rounded-lg text-sm",
-                                            r#type: "number",
-                                            min: "1",
-                                            placeholder: "e.g. 1000",
-                                            value: bolt12_amount_sats.read().clone(),
-                                            oninput: move |evt| bolt12_amount_sats.set(evt.value()),
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if mints.len() > 1 {
-                            div { class: "flex items-center gap-3 p-3 bg-accent/30 rounded-lg",
-                                input {
-                                    r#type: "checkbox",
-                                    id: "mpp-mode",
-                                    class: "w-4 h-4 rounded border-border",
-                                    checked: *payment_mode.read() == PaymentMode::Mpp,
-                                    onchange: move |evt| {
-                                        let is_mpp = evt.checked();
-                                        payment_mode.set(if is_mpp { PaymentMode::Mpp } else { PaymentMode::Single });
-                                        if is_mpp {
-                                            mpp_allocations.set(Vec::new());
-                                        }
-                                    },
-                                }
-                                div { class: "flex-1",
-                                    label {
-                                        r#for: "mpp-mode",
-                                        class: "text-sm font-medium cursor-pointer",
-                                        "Multi-path payment (NUT-15)"
-                                    }
-                                    p { class: "text-xs text-muted-foreground mt-1",
-                                        "Split payment across multiple mints"
-                                    }
-                                }
-                            }
-                        }
-                        if *payment_mode.read() == PaymentMode::Single && !mints.is_empty() {
+                if let Some(msg) = error_message.read().as_ref() {
+                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
+                        div { class: "flex items-start gap-3",
+                            div { class: "text-2xl", "!" }
                             div {
-                                label { class: "block text-sm font-semibold mb-2", "Pay from Mint" }
-                                select {
-                                    class: "w-full px-4 py-3 bg-background border border-border rounded-lg",
-                                    value: selected_mint.read().clone(),
-                                    onchange: move |evt| selected_mint.set(evt.value()),
-                                    {
-                                        let mint_balances_snapshot = mint_balances.read();
-                                        rsx! {
-                                            for mint_url in mints.iter() {
-                                                option { value: mint_url.clone(),
-                                                    "{shorten_url(mint_url, 30)} ({get_mint_balance(&mint_balances_snapshot, mint_url)} sats)"
-                                                }
-                                            }
+                                p { class: "text-sm text-red-800 dark:text-red-200",
+                                    "{msg}"
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(q) = quote_info.read().as_ref() {
+                    div { class: "bg-accent/50 rounded-lg p-4 space-y-2",
+                        h4 { class: "text-sm font-semibold mb-2", "Payment Details" }
+                        div { class: "space-y-2 text-sm",
+                            div { class: "flex justify-between",
+                                span { class: "text-muted-foreground", "Amount:" }
+                                span { class: "font-mono font-semibold", "{q.amount} sats" }
+                            }
+                            if let Some(fp) = fee_preview.read().as_ref() {
+                                if fp.swap_fee > 0 {
+                                    div { class: "flex justify-between",
+                                        span { class: "text-muted-foreground", "Swap fee:" }
+                                        span { class: "font-mono", "{fp.swap_fee} sats" }
+                                    }
+                                }
+                                if fp.input_fee > 0 {
+                                    div { class: "flex justify-between",
+                                        span { class: "text-muted-foreground", "Input fee:" }
+                                        span { class: "font-mono", "{fp.input_fee} sats" }
+                                    }
+                                }
+                                div { class: "flex justify-between",
+                                    span { class: "text-muted-foreground", "Total fee:" }
+                                    span { class: "font-mono",
+                                        if fp.total_fee > 0 {
+                                            "{fp.total_fee} sats"
+                                        } else {
+                                            "0 sats (free)"
                                         }
                                     }
+                                }
+                            } else {
+                                div { class: "flex justify-between",
+                                    span { class: "text-muted-foreground", "Fee reserve:" }
+                                    span { class: "font-mono", "{q.fee_reserve} sats" }
+                                }
+                            }
+                            div { class: "flex justify-between border-t border-border pt-2",
+                                span { class: "font-semibold", "Max total:" }
+                                span { class: "font-mono font-semibold",
+                                    if let Some(fp) = fee_preview.read().as_ref() {
+                                        "{fp.total_deducted} sats"
+                                    } else {
+                                        "{q.amount + q.fee_reserve} sats"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(q) = mpp_quote.read().as_ref() {
+                    div { class: "bg-accent/50 rounded-lg p-4 space-y-2",
+                        h4 { class: "text-sm font-semibold mb-2", "MPP Payment Details (NUT-15)" }
+                        div { class: "space-y-2 text-sm",
+                            for contrib in &q.contributions {
+                                div { class: "flex justify-between text-xs",
+                                    span { class: "text-muted-foreground truncate max-w-[150px]",
+                                        "{shorten_url(&contrib.mint_url, 30)}"
+                                    }
+                                    span { class: "font-mono",
+                                        "{contrib.amount} + {contrib.fee_reserve} sats"
+                                    }
+                                }
+                            }
+                            div { class: "flex justify-between border-t border-border pt-2",
+                                span { class: "text-muted-foreground", "Total amount:" }
+                                span { class: "font-mono font-semibold", "{q.total_amount} sats" }
+                            }
+                            div { class: "flex justify-between",
+                                span { class: "text-muted-foreground", "Total fees:" }
+                                span { class: "font-mono", "{q.total_fee_reserve} sats" }
+                            }
+                            div { class: "flex justify-between border-t border-border pt-2",
+                                span { class: "font-semibold", "Grand Total:" }
+                                span { class: "font-mono font-semibold",
+                                    "{q.total_amount + q.total_fee_reserve} sats"
+                                }
+                            }
+                        }
+                    }
+                }
+                if *is_creating_quote.read() {
+                    div { class: "bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800 rounded-lg p-4",
+                        div { class: "flex items-center justify-center text-sm text-blue-700 dark:text-blue-300",
+                            if *payment_mode.read() == PaymentMode::Mpp {
+                                "Creating MPP quotes..."
+                            } else {
+                                "Creating quote..."
+                            }
+                        }
+                    }
+                }
+                if *is_paying.read() {
+                    div { class: "bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800 rounded-lg p-4",
+                        h4 { class: "text-sm font-semibold mb-3 text-blue-800 dark:text-blue-200",
+                            "Payment Progress"
+                        }
+                        div { class: "space-y-2",
+                            ProgressStep {
+                                label: "Preparing payment",
+                                is_active: matches!(*melt_progress, Some(MeltProgress::PreparingPayment)),
+                                is_complete: matches!(
+                                    *melt_progress,
+                                    Some(MeltProgress::PayingInvoice)
+                                    | Some(MeltProgress::WaitingForConfirmation)
+                                    | Some(MeltProgress::Completed { .. })
+                                ),
+                            }
+                            ProgressStep {
+                                label: "Sending to Lightning Network",
+                                is_active: matches!(*melt_progress, Some(MeltProgress::PayingInvoice)),
+                                is_complete: matches!(
+                                    *melt_progress,
+                                    Some(MeltProgress::WaitingForConfirmation) | Some(MeltProgress::Completed { .. })
+                                ),
+                            }
+                            ProgressStep {
+                                label: "Waiting for confirmation",
+                                is_active: matches!(*melt_progress, Some(MeltProgress::WaitingForConfirmation)),
+                                is_complete: matches!(*melt_progress, Some(MeltProgress::Completed { .. })),
+                            }
+                        }
+                        div { class: "flex items-center justify-center text-sm text-blue-700 dark:text-blue-300 mt-4",
+                            if let Some(status) = melt_status.read().as_ref() {
+                                span { class: "animate-pulse", "{status}" }
+                            } else {
+                                span { "Processing..." }
+                            }
+                        }
+                    }
+                }
+                if quote_info.read().is_none() && mpp_quote.read().is_none()
+                    && payment_result.read().is_none()
+                {
+                    div {
+                        label { class: "block text-sm font-semibold mb-2", "Lightning Invoice or Offer" }
+                        textarea {
+                            class: "w-full px-4 py-3 bg-background border border-border rounded-lg font-mono text-sm min-h-[100px]",
+                            placeholder: "lnbc… / lno1… / bitcoin:…?lightning=…",
+                            value: invoice.read().clone(),
+                            oninput: move |evt| invoice.set(evt.value()),
+                        }
+                        // BOLT12 offers (NUT-25): fixed-amount offers show
+                        // their amount (no input — cdk pays the offer's
+                        // own amount); amountless offers require one.
+                        if let Some((msat, fixed)) = *bolt12_amount.read() {
+                            if fixed {
+                                div { class: "mt-2 text-xs text-muted-foreground",
+                                    if msat % 1000 == 0 {
+                                        "Fixed offer amount: {msat / 1000} sats"
+                                    } else {
+                                        "Fixed offer amount: {msat} msat"
+                                    }
+                                }
+                            } else {
+                                div { class: "mt-2",
+                                    label { class: "block text-xs font-semibold mb-1 text-muted-foreground",
+                                        "Amount (sats) — required for amountless offers"
+                                    }
+                                    input {
+                                        class: "w-full px-4 py-2 bg-background border border-border rounded-lg text-sm",
+                                        r#type: "number",
+                                        min: "1",
+                                        placeholder: "e.g. 1000",
+                                        value: bolt12_amount_sats.read().clone(),
+                                        oninput: move |evt| bolt12_amount_sats.set(evt.value()),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if mints.len() > 1 {
+                        div { class: "flex items-center gap-3 p-3 bg-accent/30 rounded-lg",
+                            input {
+                                r#type: "checkbox",
+                                id: "mpp-mode",
+                                class: "w-4 h-4 rounded border-border",
+                                checked: *payment_mode.read() == PaymentMode::Mpp,
+                                onchange: move |evt| {
+                                    let is_mpp = evt.checked();
+                                    payment_mode.set(if is_mpp { PaymentMode::Mpp } else { PaymentMode::Single });
+                                    if is_mpp {
+                                        mpp_allocations.set(Vec::new());
+                                    }
+                                },
+                            }
+                            div { class: "flex-1",
+                                label {
+                                    r#for: "mpp-mode",
+                                    class: "text-sm font-medium cursor-pointer",
+                                    "Multi-path payment (NUT-15)"
                                 }
                                 p { class: "text-xs text-muted-foreground mt-1",
-                                    "Selected mint balance: {selected_mint_balance()} sats"
+                                    "Split payment across multiple mints"
                                 }
                             }
                         }
-                        if *payment_mode.read() == PaymentMode::Mpp {
-                            div { class: "space-y-2",
-                                label { class: "block text-sm font-semibold", "MPP-Supported Mints" }
-                                if mpp_mint_balances.read().is_empty() {
-                                    div { class: "bg-yellow-50 dark:bg-yellow-950/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-3",
-                                        p { class: "text-sm text-yellow-800 dark:text-yellow-200",
-                                            "No mints support MPP (NUT-15). Add a mint that supports multi-path payments to use this feature."
+                    }
+                    if *payment_mode.read() == PaymentMode::Single && !mints.is_empty() {
+                        div {
+                            label { class: "block text-sm font-semibold mb-2", "Pay from Mint" }
+                            select {
+                                class: "w-full px-4 py-3 bg-background border border-border rounded-lg",
+                                value: selected_mint.read().clone(),
+                                onchange: move |evt| selected_mint.set(evt.value()),
+                                {
+                                    let mint_balances_snapshot = mint_balances.read();
+                                    rsx! {
+                                        for mint_url in mints.iter() {
+                                            option { value: mint_url.clone(),
+                                                "{shorten_url(mint_url, 30)} ({get_mint_balance(&mint_balances_snapshot, mint_url)} sats)"
+                                            }
                                         }
                                     }
-                                } else {
-                                    {
-                                        // Read mpp_mint_balances once to avoid double read
-                                        let mpp_balances = mpp_mint_balances.read();
-                                        let total_mpp: u64 = mpp_balances.iter().map(|(_, b)| *b).sum();
+                                }
+                            }
+                            p { class: "text-xs text-muted-foreground mt-1",
+                                "Selected mint balance: {selected_mint_balance()} sats"
+                            }
+                        }
+                    }
+                    if *payment_mode.read() == PaymentMode::Mpp {
+                        div { class: "space-y-2",
+                            label { class: "block text-sm font-semibold", "MPP-Supported Mints" }
+                            if mpp_mint_balances.read().is_empty() {
+                                div { class: "bg-yellow-50 dark:bg-yellow-950/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-3",
+                                    p { class: "text-sm text-yellow-800 dark:text-yellow-200",
+                                        "No mints support MPP (NUT-15). Add a mint that supports multi-path payments to use this feature."
+                                    }
+                                }
+                            } else {
+                                {
+                                    // Read mpp_mint_balances once to avoid double read
+                                    let mpp_balances = mpp_mint_balances.read();
+                                    let total_mpp: u64 = mpp_balances.iter().map(|(_, b)| *b).sum();
 
-                                        rsx! {
-                                            div { class: "bg-background border border-border rounded-lg p-3 space-y-2",
-                                                for (mint_url , balance) in mpp_balances.iter() {
-                                                    div {
-                                                        key: "{mint_url}",
-                                                        class: "flex justify-between text-sm",
-                                                        span { class: "text-muted-foreground truncate max-w-[200px]",
-                                                            "{shorten_url(mint_url, 30)}"
-                                                        }
-                                                        span { class: "font-mono", "{balance} sats" }
+                                    rsx! {
+                                        div { class: "bg-background border border-border rounded-lg p-3 space-y-2",
+                                            for (mint_url , balance) in mpp_balances.iter() {
+                                                div {
+                                                    key: "{mint_url}",
+                                                    class: "flex justify-between text-sm",
+                                                    span { class: "text-muted-foreground truncate max-w-[200px]",
+                                                        "{shorten_url(mint_url, 30)}"
                                                     }
+                                                    span { class: "font-mono", "{balance} sats" }
                                                 }
-                                                div { class: "border-t border-border pt-2 flex justify-between text-sm font-semibold",
-                                                    span { "MPP Balance:" }
-                                                    span { class: "font-mono", "{total_mpp} sats" }
-                                                }
+                                            }
+                                            div { class: "border-t border-border pt-2 flex justify-between text-sm font-semibold",
+                                                span { "MPP Balance:" }
+                                                span { class: "font-mono", "{total_mpp} sats" }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                        div { class: "text-sm text-muted-foreground",
-                            "Total available: "
-                            span { class: "font-mono font-semibold",
-                                "{WALLET_BALANCES.read().available} sats"
-                            }
+                    }
+                    div { class: "text-sm text-muted-foreground",
+                        "Total available: "
+                        span { class: "font-mono font-semibold",
+                            "{WALLET_BALANCES.read().available} sats"
                         }
                     }
                 }
-                div { class: "px-6 py-4 border-t border-border flex gap-3",
-                    button {
-                        class: "flex-1 px-4 py-3 bg-accent hover:bg-accent/80 rounded-lg transition",
-                        onclick: move |_| {
-                            quote_info.set(None);
-                            mpp_quote.set(None);
-                            payment_result.set(None);
-                            error_message.set(None);
-                            on_close.call(());
-                        },
-                        if payment_result.read().is_some() {
-                            "Close"
-                        } else {
-                            "Cancel"
-                        }
+            }
+            div { class: "px-6 py-4 border-t border-border flex gap-3",
+                button {
+                    class: "flex-1 px-4 py-3 bg-accent hover:bg-accent/80 rounded-lg transition",
+                    onclick: move |_| {
+                        quote_info.set(None);
+                        mpp_quote.set(None);
+                        payment_result.set(None);
+                        error_message.set(None);
+                        on_close.call(());
+                    },
+                    if payment_result.read().is_some() {
+                        "Close"
+                    } else {
+                        "Cancel"
                     }
-                    if payment_result.read().is_none() {
-                        if quote_info.read().is_some() || mpp_quote.read().is_some() {
-                            button {
-                                class: if *is_paying.read() { "flex-1 px-4 py-3 bg-orange-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-orange-500 hover:bg-orange-600 text-white font-semibold rounded-lg transition" },
-                                disabled: *is_paying.read(),
-                                onclick: on_pay,
-                                if *is_paying.read() {
-                                    "Paying..."
-                                } else if *payment_mode.read() == PaymentMode::Mpp {
-                                    "Pay with MPP"
-                                } else {
-                                    "Pay Invoice"
-                                }
+                }
+                if payment_result.read().is_none() {
+                    if quote_info.read().is_some() || mpp_quote.read().is_some() {
+                        button {
+                            class: if *is_paying.read() { "flex-1 px-4 py-3 bg-orange-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-orange-500 hover:bg-orange-600 text-white font-semibold rounded-lg transition" },
+                            disabled: *is_paying.read(),
+                            onclick: on_pay,
+                            if *is_paying.read() {
+                                "Paying..."
+                            } else if *payment_mode.read() == PaymentMode::Mpp {
+                                "Pay with MPP"
+                            } else {
+                                "Pay Invoice"
                             }
-                        } else {
-                            button {
-                                class: if *is_creating_quote.read() || invoice.read().is_empty() { "flex-1 px-4 py-3 bg-blue-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition" },
-                                disabled: *is_creating_quote.read() || invoice.read().is_empty(),
-                                onclick: on_create_quote,
-                                if *is_creating_quote.read() {
-                                    "Creating Quote..."
-                                } else {
-                                    "Continue"
-                                }
+                        }
+                    } else {
+                        button {
+                            class: if *is_creating_quote.read() || invoice.read().is_empty() { "flex-1 px-4 py-3 bg-blue-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition" },
+                            disabled: *is_creating_quote.read() || invoice.read().is_empty(),
+                            onclick: on_create_quote,
+                            if *is_creating_quote.read() {
+                                "Creating Quote..."
+                            } else {
+                                "Continue"
                             }
                         }
                     }

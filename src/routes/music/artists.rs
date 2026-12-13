@@ -1,4 +1,4 @@
-use crate::components::{ExploreArtistCard, ExploreArtistCardSkeleton};
+use crate::components::{artist_key, ArtistCard, ArtistCardSkeleton, CardLayout};
 use crate::routes::Route;
 use crate::services::music_explore::{self, ExploreArtist};
 use dioxus::prelude::*;
@@ -21,22 +21,14 @@ pub fn MusicArtists() -> Element {
             Link {
                 to: Route::MusicHome {},
                 class: "inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground transition",
-                svg {
-                    xmlns: "http://www.w3.org/2000/svg",
-                    class: "w-4 h-4",
-                    fill: "none",
-                    view_box: "0 0 24 24",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    path { d: "M15 19l-7-7 7-7" }
-                }
+                crate::components::icons::ChevronLeftAlt4Icon { class: "w-4 h-4".to_string() }
                 "Back to Music"
             }
             h1 { class: "text-2xl font-bold", "All Artists" }
             if *loading.read() {
                 div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4",
                     for i in 0..12 {
-                        ExploreArtistCardSkeleton { key: "{i}" }
+                        ArtistCardSkeleton { key: "{i}", layout: CardLayout::Cover }
                     }
                 }
             } else if artists.read().is_empty() {
@@ -46,21 +38,14 @@ pub fn MusicArtists() -> Element {
             } else {
                 div { class: "grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4",
                     for artist in artists.read().iter() {
-                        ExploreArtistCard {
-                            key: "{key_of(artist)}",
+                        ArtistCard {
+                            key: "{artist_key(artist)}",
                             artist: artist.clone(),
+                            layout: CardLayout::Cover,
                         }
                     }
                 }
             }
         }
-    }
-}
-
-fn key_of(artist: &ExploreArtist) -> String {
-    match artist {
-        ExploreArtist::Wavlake { id, .. } => format!("wl-{id}"),
-        ExploreArtist::Nostr { pubkey } => format!("nostr-{pubkey}"),
-        ExploreArtist::Rss { name } => format!("rss-{name}"),
     }
 }

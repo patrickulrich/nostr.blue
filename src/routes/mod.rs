@@ -1,7 +1,9 @@
 use dioxus::prelude::*;
 mod nav_link;
+mod redirects;
 mod sidebar_icons;
 use nav_link::NavLink;
+use redirects::*;
 use sidebar_icons::render_sidebar_icon;
 pub mod about;
 pub mod about_donate;
@@ -35,13 +37,13 @@ pub mod music;
 pub mod nests;
 pub mod games;
 pub mod nips;
-pub mod note;
 pub mod note_new;
 pub mod notifications;
 pub mod mostro;
 pub mod packs;
 pub mod photo_new;
 pub mod photos;
+pub mod story_new;
 pub mod pin;
 pub mod podcast;
 pub mod polls;
@@ -73,11 +75,8 @@ use about::About;
 use about_donate::AboutDonate;
 use address_viewer::AddressViewer;
 use ai_chat::AIChat;
-use articles::{
-    ArticleDetail, ArticleNew, Articles, PublicationDetail, PublicationNew, PublicationSearch,
-    PublicationsHome,
-};
-use badges::{BadgeDetail, BadgeNew, BadgesHome};
+use articles::{ArticleNew, Articles, PublicationNew, PublicationSearch, PublicationsHome};
+use badges::{BadgeNew, BadgesHome};
 use bible::{BibleChapter, BibleHome, BibleSearch};
 use quran::{QuranHome, QuranSearch, QuranSurah};
 use blossom::BlossomPage;
@@ -85,18 +84,11 @@ use bookmarks::Bookmarks;
     #[cfg(feature = "cashu")]
     use cashu_wallet::CashuWallet;
 use chats::{ChatDetail, ChatNew, Chats};
-use citations::{CitationDetail, CitationsHome};
+use citations::{CitationsHome};
 use code::{
-    CodeBounties, CodeDiscussionDetail, CodeDiscussionNew, CodeExplore, CodeGlobalIssues,
-    CodeGlobalPulls, CodeHome, CodeImport, CodeIssueDetail, CodeIssueNew, CodeNew,
-    CodeNotifications, CodePages, CodePullDetail, CodePullNew, CodeRepo, CodeRepoArchitecture,
-    CodeRepoBlame, CodeRepoBlob, CodeRepoCommit, CodeRepoCommits, CodeRepoCompare,
-    CodeRepoDiscussions, CodeRepoEditFile, CodeRepoInsights, CodeRepoIssues, CodeRepoNewFile,
-    CodeRepoPages, CodeRepoProjects, CodeRepoPulls, CodeRepoReleases, CodeRepoSettings,
-    CodeRepoTree, CodeRepoUpload, CodeRepositories, CodeSearch, CodeSettings, CodeSnippetDetail,
-    CodeSnippetNew, CodeSnippets, CodeStars, CodeUserProfile,
+    CodeBounties, CodeDiscussionNew, CodeExplore, CodeGlobalIssues, CodeGlobalPulls, CodeHome, CodeImport, CodeIssueNew, CodeNew, CodeNotifications, CodePages, CodePullNew, CodeRepoArchitecture, CodeRepoBlame, CodeRepoBlob, CodeRepoCommit, CodeRepoCommits, CodeRepoCompare, CodeRepoDiscussions, CodeRepoEditFile, CodeRepoInsights, CodeRepoIssues, CodeRepoNewFile, CodeRepoPages, CodeRepoProjects, CodeRepoPulls, CodeRepoReleases, CodeRepoSettings, CodeRepoTree, CodeRepoUpload, CodeRepositories, CodeSearch, CodeSettings, CodeSnippetNew, CodeSnippets, CodeStars,
 };
-use community::{Communities, CommunityNew, CommunityPage};
+use community::{Communities, CommunityNew};
 use games::{ChessGameDetail, ChessGameNew, ChessHome, ChessPgnViewer, GamesHub};
 use groups::{GroupDetail, Groups};
 use cookies::Cookies;
@@ -111,57 +103,45 @@ use home::Home;
 use list_detail::ListDetail;
 use lists::Lists;
 use music::{
-    MusicAlbum, MusicAlbums, MusicArtist, MusicArtists, MusicHome, MusicLeaderboard,
-    MusicPlaylistDetail, MusicPlaylistNew, MusicPlaylists, MusicRadio, MusicRssAlbum,
-    MusicRssArtist, MusicSearch, MusicTrackDetail, MusicTrackNew, MusicTracks,
+    MusicAlbum, MusicAlbums, MusicArtist, MusicArtists, MusicHome, MusicLeaderboard, MusicPlaylistNew, MusicPlaylists, MusicRadio, MusicRssAlbum, MusicRssArtist, MusicSearch, MusicTrackDetail, MusicTrackNew, MusicTracks,
 };
-use nests::{NestCreate, NestDetail, NestServers, NestsHome};
-use nips::{Nip19Handler, NipDetail, NipNew, NipsHome};
-use note::Note;
+use nests::{NestCreate, NestServers, NestsHome};
+use nips::{NipDetail, NipNew, NipsHome};
 use note_new::NoteNew;
 use notifications::Notifications;
 use mostro::{
     MostroAdminDisputeDetail, MostroAdminDisputes, MostroAdminSolvers, MostroCreateOrder,
     MostroHome, MostroMyTrades, MostroNotifications, MostroOrderDetail, MostroTradeDetail,
 };
-use packs::{PackDetail, PackNew, PacksHome};
+use packs::{PackNew, PacksHome};
 use photo_new::PhotoNew;
-use photos::{PhotoDetail, Photos};
-use pin::{PinBoardDetail, PinBoardEdit, PinBoardNew, PinBoardsHome, PinNew, UserPins};
-use podcast::{
-    PodcastHome, PodcastNostrDetail, PodcastNostrEpisodeDetail, PodcastRssEpisodeDetail,
-    PodcastRssFeedDetail, PodcastTrending,
-};
-use polls::{PollNew, PollView, Polls};
+use photos::{Photos};
+use story_new::StoryNew;
+use pin::{PinBoardEdit, PinBoardNew, PinBoardsHome, PinNew, UserPins};
+use podcast::{PodcastHome, PodcastRssEpisodeDetail, PodcastRssFeedDetail, PodcastTrending};
+use polls::{PollNew, Polls};
 use publish_queue::PublishQueue;
 use workouts::{WorkoutDetail, WorkoutNew, WorkoutsHome as Workouts};
 use privacy::Privacy;
-use profile::Profile;
-use radio::{RadioHome, RadioStation, RadioStationNew};
-use recipes::{
-    RecipeChef, RecipeDetail, RecipeFork, RecipeNew, RecipesAll, RecipesByTag, RecipesHome,
-};
+use radio::{RadioHome, RadioStationNew};
+use recipes::{RecipeChef, RecipeFork, RecipeNew, RecipesAll, RecipesByTag, RecipesHome};
 use relay_detail::RelayDetail;
 use relay_explorer::RelayExplorer;
 use search::Search;
 use settings::{Settings, SettingsAi, SettingsBlocklist, SettingsDownloads, SettingsMuted, SettingsMostro, SettingsRelays};
 use shop::{
-    ShopCart, ShopCheckout, ShopCollection, ShopCollectionNew, ShopHome, ShopMerchant,
-    ShopMerchantOrders, ShopOrders, ShopProductDetail, ShopProductEdit, ShopProductNew, ShopSearch,
-    ShopShippingNew,
+    ShopCart, ShopCheckout, ShopCollectionNew, ShopHome, ShopMerchant, ShopMerchantOrders, ShopOrders, ShopProductEdit, ShopProductNew, ShopSearch, ShopShippingNew,
 };
 use terms::Terms;
 use topics::{TopicCreate, TopicDiscover, TopicFeed, TopicNewPost, TopicPostDetail, TopicSearch, TopicsBrowse, TopicsHome, TopicsPopular};
 use trending::Trending;
-use video::{
-    LiveStreamDetail, LiveStreamNew, VideoDetail, Videos, VideosLive, VideosLiveTag, VideosVerts,
-};
+use video::{LiveStreamNew, Videos, VideosLive, VideosLiveTag, VideosVerts};
 use video_new_landscape::VideoNewLandscape;
 use video_new_portrait::VideoNewPortrait;
-use voice::{VoiceMessageDetail, VoiceMessageNew, VoiceMessages};
+use voice::{VoiceMessageNew, VoiceMessages};
 use weather::{WeatherDetail, WeatherHome, WeatherSearch};
 use webbookmarks::WebBookmarks;
-use wiki::{WikiAuthor, WikiDetail, WikiHome, WikiNew, WikiSlug};
+use wiki::{WikiDetail, WikiHome, WikiNew, WikiSlug};
 use zapgoals::{ZapGoalsHome, ZapGoalsNew};
 use places::{PlacesHome, PlacesMap};
 use deflock::DeflockHome;
@@ -541,6 +521,8 @@ pub enum Route {
     ArticleNew {},
     #[route("/photos/new")]
     PhotoNew {},
+    #[route("/story/new")]
+    StoryNew {},
     #[route("/videos/new/landscape")]
     VideoNewLandscape {},
     #[route("/videos/new/portrait")]
@@ -650,13 +632,13 @@ fn note_back_target(current_route: &Route) -> Option<Route> {
 
     let note_context = crate::stores::back_navigation::ACTIVE_NOTE_BACK_CONTEXT.read();
     let note_matches = note_context.note_id.as_deref().is_some_and(|ctx_id| {
-        crate::stores::nostr_client::parse_event_id(ctx_id).map(|p| p.event_id)
-            == crate::stores::nostr_client::parse_event_id(note_id).map(|p| p.event_id)
+        crate::utils::nips::nip19::parse_event_id(ctx_id).map(|p| p.event_id)
+            == crate::utils::nips::nip19::parse_event_id(note_id).map(|p| p.event_id)
     });
     if note_matches {
         if let Some(parent_note_id) = note_context.parent_note_ids.last() {
             return Some(Route::AddressViewer {
-                address: crate::utils::nip19_urls::note_route_id(parent_note_id, None),
+                address: crate::utils::nips::nip19_urls::note_route_id(parent_note_id, None),
             });
         }
 
@@ -675,242 +657,310 @@ fn note_back_target(current_route: &Route) -> Option<Route> {
 }
 
 /// Returns true if `address` is a NIP-19 naddr encoding a kind 30312
-/// (NIP-53 Meeting Space / Nests room). Used by `fallback_route_for` to
-/// highlight the Nests sidebar section when a room is viewed via the
-/// universal `/:address` dispatcher.
+/// (NIP-53 Meeting Space / Nests room). [`Route::fallback_route`] uses it
+/// to send Back to Nests when a room is viewed through `/:address`.
 fn is_nest_naddr(address: &str) -> bool {
-    crate::utils::nip19::parse_naddr(address)
+    crate::utils::nips::nip19::parse_naddr(address)
         .ok()
         .map(|p| p.kind == 30312)
         .unwrap_or(false)
 }
 
-#[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
-fn fallback_route_for(current_route: &Route) -> Option<Route> {
-    match current_route {
-        Route::Home { .. }
-        | Route::Explore {}
-        | Route::Trending { .. }
-        | Route::Articles {}
-        | Route::Videos {}
-        | Route::VideosLive {}
-        | Route::MusicHome {}
-        | Route::MusicRadio {}
-        | Route::MusicLeaderboard {}
-        | Route::PodcastHome {}
-        | Route::RadioHome {}
-        | Route::NestsHome {}
-        | Route::NipsHome {}
-        | Route::BadgesHome {}
-        | Route::PacksHome {}
-        | Route::CitationsHome {}
-        | Route::CodeHome {}
-        | Route::MostroHome {}
-        | Route::MostroAdminDisputes {}
-        | Route::MostroAdminSolvers {}
-        | Route::Chats {}
-        | Route::Communities {}
-        | Route::Groups {}
-        | Route::TopicsHome {}
-        | Route::TopicCreate {}
-        | Route::TopicSearch {}
-        | Route::TopicDiscover {}
-        | Route::RecipesHome {}
-        | Route::PinBoardsHome {}
-        | Route::WikiHome {}
-        | Route::PublicationsHome {}
-        | Route::Events {}
-        | Route::Calendar {}
-        | Route::ShopHome {}
-        | Route::Notifications {}
-        | Route::PublishQueue {}
-        | Route::Bookmarks {}
-        | Route::DMs {}
-        | Route::Photos {}
-        | Route::VoiceMessages {}
-        | Route::Polls {}
-        | Route::Workouts {}
-        | Route::Lists {}
-        | Route::DVM {}
-        | Route::BlossomPage {}
-        | Route::BibleHome {}
-        | Route::QuranHome {}
-        | Route::Highlights {}
-        | Route::AIChat {}
-        | Route::Settings {}
-        | Route::WebBookmarks {}
-        | Route::WeatherHome {}
-        | Route::GamesHub {} => None,
+/// The part of the app a route belongs to: the unit the layout, the sidebar
+/// and the system back button treat as one place. Every route is in exactly
+/// one — [`Route::section`] matches every variant and has no rest arm, so a
+/// route cannot be added without being placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    /// The home feed, and the pages that open over it: search, a profile, a
+    /// note, the legal pages.
+    Home,
+    /// Explore, with the two map pages.
+    Explore,
+    Trending,
+    Articles,
+    Videos,
+    /// Live streams.
+    VideosLive,
+    Music,
+    Podcast,
+    Radio,
+    Nests,
+    Nips,
+    Badges,
+    Packs,
+    Citations,
+    Code,
+    /// The peer-to-peer exchange.
+    Mostro,
+    Chats,
+    Communities,
+    Groups,
+    Topics,
+    Recipes,
+    PinBoards,
+    Wiki,
+    Publications,
+    Events,
+    Calendar,
+    Shop,
+    /// Pages with nothing under them.
+    Standalone,
+    DMs,
+    Photos,
+    VoiceMessages,
+    Polls,
+    Workouts,
+    /// The Cashu wallet. Without the wallet feature no route is in it.
+    #[cfg_attr(not(feature = "cashu"), allow(dead_code))]
+    Wallet,
+    Lists,
+    Blossom,
+    Bible,
+    Quran,
+    Settings,
+    /// The relay pages under settings.
+    Relays,
+    /// The donate page and the zap goals.
+    ZapGoals,
+    Weather,
+    Games,
+    /// The chess rooms, under games.
+    Chess,
+}
+
+impl Section {
+    /// Whether a page in this section takes the full width of the layout,
+    /// with no discovery column beside it.
+    pub fn is_wide(self) -> bool {
+        matches!(
+            self,
+            Self::DMs
+                | Self::Videos
+                | Self::VideosLive
+                | Self::Wallet
+                | Self::Music
+                | Self::Podcast
+                | Self::Radio
+                | Self::Nips
+                | Self::Badges
+                | Self::Packs
+                | Self::Code
+                | Self::Mostro
+                | Self::Chats
+                | Self::Communities
+                | Self::Groups
+                | Self::Events
+                | Self::Calendar
+                | Self::Recipes
+                | Self::PinBoards
+                | Self::Wiki
+                | Self::Publications
+                | Self::Shop
+                | Self::Blossom
+                | Self::Bible
+                | Self::Quran
+                | Self::Weather
+                | Self::Topics
+                | Self::ZapGoals
+        )
+    }
+}
+
+impl Route {
+    /// The section a route belongs to.
+    pub fn section(&self) -> Section {
+        match self {
+        Route::Home { .. } | Route::Search { .. } | Route::NoteNew { .. } | Route::Profile { .. }
+            | Route::Note { .. } | Route::Hashtag { .. } | Route::Nip19Handler { .. }
+            | Route::Terms { .. } | Route::Privacy { .. } | Route::Cookies { .. } | Route::Csae { .. }
+            | Route::About { .. } | Route::AddressViewer { .. } => Section::Home,
+        Route::Explore { .. } | Route::PlacesHome { .. } | Route::PlacesMap { .. }
+            | Route::DeflockHome { .. } => Section::Explore,
+        Route::Trending { .. } => Section::Trending,
+        Route::Articles { .. } | Route::ArticleDetail { .. } | Route::ArticleNew { .. } => Section::Articles,
+        Route::Videos { .. } | Route::VideosVerts { .. } | Route::VideoDetail { .. }
+            | Route::VideoNewLandscape { .. } | Route::VideoNewPortrait { .. } => Section::Videos,
+        Route::VideosLive { .. } | Route::VideosLiveTag { .. } | Route::LiveStreamNew { .. }
+            | Route::LiveStreamDetail { .. } => Section::VideosLive,
+        Route::MusicHome { .. } | Route::MusicTracks { .. } | Route::MusicAlbums { .. }
+            | Route::MusicArtists { .. } | Route::MusicPlaylists { .. } | Route::MusicRadio { .. }
+            | Route::MusicLeaderboard { .. } | Route::MusicArtist { .. } | Route::MusicAlbum { .. }
+            | Route::MusicSearch { .. } | Route::MusicTrackNew { .. }
+            | Route::MusicPlaylistNew { .. } | Route::MusicPlaylistDetail { .. }
+            | Route::MusicRssAlbum { .. } | Route::MusicRssArtist { .. }
+            | Route::MusicTrackDetail { .. } => Section::Music,
+        Route::PodcastHome { .. } | Route::PodcastTrending { .. } | Route::PodcastNostrDetail { .. }
+            | Route::PodcastRssFeedDetail { .. } | Route::PodcastNostrEpisodeDetail { .. }
+            | Route::PodcastRssEpisodeDetail { .. } => Section::Podcast,
+        Route::RadioHome { .. } | Route::RadioStationNew { .. } | Route::RadioStation { .. } => Section::Radio,
+        Route::NestsHome { .. } | Route::NestCreate { .. } | Route::NestServers { .. }
+            | Route::NestDetail { .. } => Section::Nests,
+        Route::NipsHome { .. } | Route::NipNew { .. } | Route::NipDetail { .. } => Section::Nips,
+        Route::BadgesHome { .. } | Route::BadgeNew { .. } | Route::BadgeDetail { .. } => Section::Badges,
+        Route::PacksHome { .. } | Route::PackNew { .. } | Route::PackDetail { .. } => Section::Packs,
+        Route::CitationsHome { .. } | Route::CitationDetail { .. } => Section::Citations,
+        Route::CodeHome { .. } | Route::CodeNew { .. } | Route::CodeStars { .. }
+            | Route::CodeBounties { .. } | Route::CodeSettings { .. }
+            | Route::CodeGlobalIssues { .. } | Route::CodeGlobalPulls { .. }
+            | Route::CodeNotifications { .. } | Route::CodeExplore { .. }
+            | Route::CodeRepositories { .. } | Route::CodeSnippets { .. }
+            | Route::CodeSnippetNew { .. } | Route::CodeSnippetDetail { .. }
+            | Route::CodeImport { .. } | Route::CodeSearch { .. } | Route::CodeRepo { .. }
+            | Route::CodeRepoCommits { .. } | Route::CodeRepoCommit { .. }
+            | Route::CodeRepoIssues { .. } | Route::CodeIssueNew { .. } | Route::CodeRepoPulls { .. }
+            | Route::CodePullNew { .. } | Route::CodeRepoSettings { .. }
+            | Route::CodeRepoInsights { .. } | Route::CodeRepoProjects { .. }
+            | Route::CodeRepoBlame { .. } | Route::CodeRepoCompare { .. }
+            | Route::CodeRepoUpload { .. } | Route::CodeRepoNewFile { .. }
+            | Route::CodeRepoEditFile { .. } | Route::CodeRepoArchitecture { .. }
+            | Route::CodeRepoReleases { .. } | Route::CodeRepoDiscussions { .. }
+            | Route::CodeDiscussionNew { .. } | Route::CodeRepoTree { .. }
+            | Route::CodeRepoBlob { .. } | Route::CodeIssueDetail { .. }
+            | Route::CodePullDetail { .. } | Route::CodeDiscussionDetail { .. }
+            | Route::CodeUserProfile { .. } | Route::CodePages { .. } | Route::CodeRepoPages { .. } => Section::Code,
+        Route::MostroHome { .. } | Route::MostroOrderDetail { .. } | Route::MostroTradeDetail { .. }
+            | Route::MostroCreateOrder { .. } | Route::MostroMyTrades { .. }
+            | Route::MostroNotifications { .. } | Route::MostroAdminDisputes { .. }
+            | Route::MostroAdminSolvers { .. } | Route::MostroAdminDisputeDetail { .. } => Section::Mostro,
+        Route::Chats { .. } | Route::ChatNew { .. } | Route::ChatDetail { .. } => Section::Chats,
+        Route::Communities { .. } | Route::CommunityNew { .. } | Route::CommunityPage { .. } => Section::Communities,
+        Route::Groups { .. } | Route::GroupDetail { .. } => Section::Groups,
+        Route::TopicsHome { .. } | Route::TopicsPopular { .. } | Route::TopicsBrowse { .. }
+            | Route::TopicNewPost { .. } | Route::TopicCreate { .. } | Route::TopicSearch { .. }
+            | Route::TopicDiscover { .. } | Route::TopicFeed { .. } | Route::TopicPostDetail { .. } => Section::Topics,
+        Route::RecipesHome { .. } | Route::RecipesAll { .. } | Route::RecipeNew { .. }
+            | Route::RecipeFork { .. } | Route::RecipesByTag { .. } | Route::RecipeChef { .. }
+            | Route::RecipeDetail { .. } => Section::Recipes,
+        Route::PinBoardsHome { .. } | Route::PinBoardNew { .. } | Route::PinNew { .. }
+            | Route::UserPins { .. } | Route::PinBoardDetail { .. } | Route::PinBoardEdit { .. } => Section::PinBoards,
+        Route::WikiHome { .. } | Route::WikiNew { .. } | Route::WikiDetail { .. }
+            | Route::WikiSlug { .. } | Route::WikiAuthor { .. } => Section::Wiki,
+        Route::PublicationsHome { .. } | Route::PublicationNew { .. }
+            | Route::PublicationSearch { .. } | Route::PublicationDetail { .. } => Section::Publications,
+        Route::Events { .. } => Section::Events,
+        Route::CalendarEventDetail { .. } | Route::Calendar { .. } | Route::CalendarEventNew { .. } => Section::Calendar,
+        Route::ShopHome { .. } | Route::ShopProductDetail { .. } | Route::ShopProductNew { .. }
+            | Route::ShopProductEdit { .. } | Route::ShopCart { .. } | Route::ShopCheckout { .. }
+            | Route::ShopOrders { .. } | Route::ShopMerchant { .. }
+            | Route::ShopMerchantOrders { .. } | Route::ShopCollection { .. }
+            | Route::ShopCollectionNew { .. } | Route::ShopShippingNew { .. }
+            | Route::ShopSearch { .. } => Section::Shop,
+        Route::Notifications { .. } | Route::PublishQueue { .. } | Route::Bookmarks { .. }
+            | Route::WebBookmarks { .. } | Route::DVM { .. } | Route::Highlights { .. }
+            | Route::AIChat { .. } => Section::Standalone,
+        Route::DMs { .. } => Section::DMs,
+        Route::Photos { .. } | Route::PhotoDetail { .. } | Route::PhotoNew { .. }
+            | Route::StoryNew { .. } => Section::Photos,
+        Route::VoiceMessages { .. } | Route::VoiceMessageNew { .. }
+            | Route::VoiceMessageDetail { .. } => Section::VoiceMessages,
+        Route::Polls { .. } | Route::PollNew { .. } | Route::PollView { .. } => Section::Polls,
+        Route::Workouts { .. } | Route::WorkoutNew { .. } | Route::WorkoutDetail { .. } => Section::Workouts,
         #[cfg(feature = "cashu")]
-        Route::CashuWallet {} => None,
-        Route::Search { .. }
-        | Route::Hashtag { .. }
-        | Route::Profile { .. }
-        | Route::Terms {}
-        | Route::Privacy {}
-        | Route::Cookies {}
-        | Route::Csae {}
-        | Route::About {}
-        | Route::Nip19Handler { .. } => Some(Route::Home {
-            list: String::new(),
-        }),
-        Route::AboutDonate {} => Some(Route::About {}),
-        Route::ZapGoalsHome {} => Some(Route::About {}),
-        Route::ZapGoalsNew {} => Some(Route::ZapGoalsHome {}),
-        Route::WeatherDetail { .. } => Some(Route::WeatherHome {}),
-        Route::WeatherSearch {} => Some(Route::WeatherHome {}),
-        Route::ChessGameDetail { .. }
-        | Route::ChessGameNew {}
-        | Route::ChessPgnViewer { .. } => Some(Route::ChessHome {}),
-        Route::ChessHome {} => Some(Route::GamesHub {}),
-        Route::ArticleDetail { .. } | Route::ArticleNew {} => Some(Route::Articles {}),
-        Route::VideosVerts {}
-        | Route::VideoDetail { .. }
-        | Route::VideoNewLandscape {}
-        | Route::VideoNewPortrait {} => Some(Route::Videos {}),
-        Route::VideosLiveTag { .. } | Route::LiveStreamDetail { .. } | Route::LiveStreamNew {} => {
-            Some(Route::VideosLive {})
+        Route::CashuWallet { .. } => Section::Wallet,
+        Route::Lists { .. } | Route::ListDetail { .. } => Section::Lists,
+        Route::BlossomPage { .. } => Section::Blossom,
+        Route::BibleHome { .. } | Route::BibleChapter { .. } | Route::BibleSearch { .. } => Section::Bible,
+        Route::QuranHome { .. } | Route::QuranSearch { .. } | Route::QuranSurah { .. } => Section::Quran,
+        Route::Settings { .. } | Route::SettingsAi { .. } | Route::SettingsBlocklist { .. }
+            | Route::SettingsDownloads { .. } | Route::SettingsMuted { .. }
+            | Route::SettingsMostro { .. } | Route::SettingsRelays { .. } => Section::Settings,
+        Route::RelayExplorer { .. } | Route::RelayDetail { .. } => Section::Relays,
+        Route::AboutDonate { .. } | Route::ZapGoalsHome { .. } | Route::ZapGoalsNew { .. } => Section::ZapGoals,
+        Route::WeatherHome { .. } | Route::WeatherSearch { .. } | Route::WeatherDetail { .. } => Section::Weather,
+        Route::GamesHub { .. } => Section::Games,
+        Route::ChessHome { .. } | Route::ChessGameNew { .. } | Route::ChessGameDetail { .. }
+            | Route::ChessPgnViewer { .. } => Section::Chess,
         }
-        Route::MusicSearch { .. }
-        | Route::MusicArtist { .. }
-        | Route::MusicAlbum { .. }
-        | Route::MusicTrackNew {}
-        | Route::MusicTrackDetail { .. }
-        | Route::MusicPlaylistNew {}
-        | Route::MusicPlaylistDetail { .. }
-        | Route::MusicRssAlbum { .. }
-        | Route::MusicRssArtist { .. }
-        | Route::MusicTracks {}
-        | Route::MusicAlbums {}
-        | Route::MusicArtists {}
-        | Route::MusicPlaylists {} => Some(Route::MusicHome {}),
-        Route::PodcastTrending {}
-        | Route::PodcastNostrDetail { .. }
-        | Route::PodcastRssFeedDetail { .. }
-        | Route::PodcastNostrEpisodeDetail { .. }
-        | Route::PodcastRssEpisodeDetail { .. } => Some(Route::PodcastHome {}),
-        Route::RadioStationNew { .. } | Route::RadioStation { .. } => Some(Route::RadioHome {}),
-        Route::NestCreate { .. } | Route::NestDetail { .. } | Route::NestServers {} => Some(Route::NestsHome {}),
-        Route::NipNew {} | Route::NipDetail { .. } => Some(Route::NipsHome {}),
-        Route::BadgeNew {} | Route::BadgeDetail { .. } => Some(Route::BadgesHome {}),
-        Route::PackNew {} | Route::PackDetail { .. } => Some(Route::PacksHome {}),
-        Route::CitationDetail { .. } => Some(Route::CitationsHome {}),
-        Route::CodeNew {}
-        | Route::CodeStars {}
-        | Route::CodeBounties {}
-        | Route::CodeSettings {}
-        | Route::CodeGlobalIssues {}
-        | Route::CodeGlobalPulls {}
-        | Route::CodeNotifications {}
-        | Route::CodeExplore {}
-        | Route::CodeRepositories {}
-        | Route::CodeSnippets {}
-        | Route::CodeSnippetDetail { .. }
-        | Route::CodeSnippetNew {}
-        | Route::CodeImport {}
-        | Route::CodeSearch { .. }
-        | Route::CodeRepo { .. }
-        | Route::CodeRepoCommits { .. }
-        | Route::CodeRepoCommit { .. }
-        | Route::CodeRepoIssues { .. }
-        | Route::CodeIssueNew { .. }
-        | Route::CodeRepoPulls { .. }
-        | Route::CodePullNew { .. }
-        | Route::CodeRepoSettings { .. }
-        | Route::CodeRepoInsights { .. }
-        | Route::CodeRepoProjects { .. }
-        | Route::CodeRepoBlame { .. }
-        | Route::CodeRepoCompare { .. }
-        | Route::CodeRepoUpload { .. }
-        | Route::CodeRepoNewFile { .. }
-        | Route::CodeRepoEditFile { .. }
-        | Route::CodeRepoArchitecture { .. }
-        | Route::CodeRepoReleases { .. }
-        | Route::CodeRepoDiscussions { .. }
-        | Route::CodeDiscussionNew { .. }
-        | Route::CodeRepoTree { .. }
-        | Route::CodeRepoBlob { .. }
-        | Route::CodeIssueDetail { .. }
-        | Route::CodePullDetail { .. }
-        | Route::CodeDiscussionDetail { .. }
-        | Route::CodeUserProfile { .. }
-        | Route::CodePages {}
-        | Route::CodeRepoPages { .. } => Some(Route::CodeHome {}),
-        Route::MostroOrderDetail { .. }
-        | Route::MostroTradeDetail { .. }
-        | Route::MostroCreateOrder {}
-        | Route::MostroMyTrades {}
-        | Route::MostroNotifications {}
-        | Route::MostroAdminDisputeDetail { .. } => Some(Route::MostroHome {}),
-        Route::ChatNew {} | Route::ChatDetail { .. } => Some(Route::Chats {}),
-        Route::CommunityNew {} | Route::CommunityPage { .. } => Some(Route::Communities {}),
-        Route::GroupDetail { .. } => Some(Route::Groups {}),
-        Route::TopicsPopular {}
-        | Route::TopicsBrowse {}
-        | Route::TopicNewPost {}
-        | Route::TopicFeed { .. }
-        | Route::TopicPostDetail { .. } => Some(Route::TopicsHome {}),
-        Route::RecipesAll {}
-        | Route::RecipeNew {}
-        | Route::RecipeFork { .. }
-        | Route::RecipesByTag { .. }
-        | Route::RecipeChef { .. }
-        | Route::RecipeDetail { .. } => Some(Route::RecipesHome {}),
-        Route::PinBoardNew {}
-        | Route::PinNew {}
-        | Route::UserPins {}
-        | Route::PinBoardDetail { .. }
-        | Route::PinBoardEdit { .. } => Some(Route::PinBoardsHome {}),
-        Route::WikiNew {} | Route::WikiDetail { .. } | Route::WikiAuthor { .. } | Route::WikiSlug { .. } => {
-            Some(Route::WikiHome {})
+    }
+
+    /// Whether the page takes the full width of the layout. Every wide
+    /// section does, and so does a composer, whatever section it is opened
+    /// from.
+    pub fn is_wide_layout(&self) -> bool {
+        matches!(
+            self,
+            Route::NoteNew { .. }
+                | Route::ArticleNew {}
+                | Route::PhotoNew {}
+                | Route::StoryNew {}
+                | Route::VideoNewLandscape {}
+                | Route::VideoNewPortrait {}
+                | Route::LiveStreamNew {}
+        ) || self.section().is_wide()
+    }
+
+    /// Where the system back button goes from a page that has no history:
+    /// the root of the page's section, or `None` when there is nothing
+    /// behind it and the app is left.
+    pub fn fallback_route(&self) -> Option<Route> {
+        // Pages whose back target is not their section's root.
+        match self {
+            Route::Home { .. } => return None,
+            Route::Note { .. } => return note_back_target(self),
+            // A 30312 naddr viewed through `/:address` is a nest: back goes
+            // to Nests. Decode is cheap (a sync bech32 parse). Other kinds
+            // are pages over the home feed.
+            Route::AddressViewer { address } if is_nest_naddr(address) => {
+                return Some(Route::NestsHome {});
+            }
+            Route::PlacesMap { .. } => return Some(Route::PlacesHome {}),
+            // Tabs that stand level with the root of their section.
+            Route::MusicRadio {} | Route::MusicLeaderboard {} => return None,
+            Route::AboutDonate {} | Route::ZapGoalsHome {} => return Some(Route::About {}),
+            Route::ChessHome {} => return Some(Route::GamesHub {}),
+            _ => {}
         }
-        Route::PublicationNew {}
-        | Route::PublicationSearch { .. }
-        | Route::PublicationDetail { .. } => Some(Route::PublicationsHome {}),
-        Route::CalendarEventDetail { .. } | Route::CalendarEventNew { .. } => Some(Route::Calendar {}),
-        Route::ShopProductDetail { .. }
-        | Route::ShopProductNew {}
-        | Route::ShopProductEdit { .. }
-        | Route::ShopCart {}
-        | Route::ShopCheckout {}
-        | Route::ShopOrders {}
-        | Route::ShopMerchant {}
-        | Route::ShopMerchantOrders {}
-        | Route::ShopCollection { .. }
-        | Route::ShopCollectionNew {}
-        | Route::ShopShippingNew {}
-        | Route::ShopSearch { .. } => Some(Route::ShopHome {}),
-        Route::PhotoDetail { .. } | Route::PhotoNew {} => Some(Route::Photos {}),
-        Route::VoiceMessageNew {} | Route::VoiceMessageDetail { .. } => {
-            Some(Route::VoiceMessages {})
-        }
-        Route::PollNew {} | Route::PollView { .. } => Some(Route::Polls {}),
-        Route::WorkoutNew {} | Route::WorkoutDetail { .. } => Some(Route::Workouts {}),
-        Route::NoteNew { .. } => Some(Route::Home {
-            list: String::new(),
-        }),
-        Route::Note { .. } => note_back_target(current_route),
-        Route::ListDetail { .. } => Some(Route::Lists {}),
-        Route::BibleChapter { .. } | Route::BibleSearch {} => Some(Route::BibleHome {}),
-        Route::QuranSurah { .. } | Route::QuranSearch {} => Some(Route::QuranHome {}),
-        Route::SettingsAi {}
-        | Route::SettingsBlocklist {}
-        | Route::SettingsDownloads {}
-        | Route::SettingsMuted {}
-        | Route::SettingsMostro {}
-        | Route::SettingsRelays {} => Some(Route::Settings {}),
-        Route::RelayExplorer {} => Some(Route::SettingsRelays {}),
-        Route::RelayDetail { .. } => Some(Route::SettingsRelays {}),
-        // 30312 naddrs viewed via the universal /:address dispatcher highlight
-        // the Nests section. Other kinds fall through to Home. Decode is cheap
-        // (sync bech32 parse) and only runs when rendering the sidebar.
-        Route::AddressViewer { address } if is_nest_naddr(address) => Some(Route::NestsHome {}),
-        Route::AddressViewer { .. } => Some(Route::Home {
-            list: String::new(),
-        }),
-        Route::PlacesHome {} => Some(Route::Explore {}),
-        Route::PlacesMap {} => Some(Route::PlacesHome {}),
-        Route::DeflockHome {} => Some(Route::Explore {}),
+        let root = match self.section() {
+            Section::Home => Route::Home {
+                list: String::new(),
+            },
+            Section::Explore => Route::Explore {},
+            Section::Articles => Route::Articles {},
+            Section::Videos => Route::Videos {},
+            Section::VideosLive => Route::VideosLive {},
+            Section::Music => Route::MusicHome {},
+            Section::Podcast => Route::PodcastHome {},
+            Section::Radio => Route::RadioHome {},
+            Section::Nests => Route::NestsHome {},
+            Section::Nips => Route::NipsHome {},
+            Section::Badges => Route::BadgesHome {},
+            Section::Packs => Route::PacksHome {},
+            Section::Citations => Route::CitationsHome {},
+            Section::Code => Route::CodeHome {},
+            Section::Mostro => Route::MostroHome {},
+            Section::Chats => Route::Chats {},
+            Section::Communities => Route::Communities {},
+            Section::Groups => Route::Groups {},
+            Section::Topics => Route::TopicsHome {},
+            Section::Recipes => Route::RecipesHome {},
+            Section::PinBoards => Route::PinBoardsHome {},
+            Section::Wiki => Route::WikiHome {},
+            Section::Publications => Route::PublicationsHome {},
+            Section::Calendar => Route::Calendar {},
+            Section::Shop => Route::ShopHome {},
+            Section::Photos => Route::Photos {},
+            Section::VoiceMessages => Route::VoiceMessages {},
+            Section::Polls => Route::Polls {},
+            Section::Workouts => Route::Workouts {},
+            Section::Lists => Route::Lists {},
+            Section::Bible => Route::BibleHome {},
+            Section::Quran => Route::QuranHome {},
+            Section::Settings => Route::Settings {},
+            Section::Relays => Route::SettingsRelays {},
+            Section::ZapGoals => Route::ZapGoalsHome {},
+            Section::Weather => Route::WeatherHome {},
+            Section::Chess => Route::ChessHome {},
+            // Pages that are their whole section: nothing is behind them.
+            Section::Trending
+            | Section::Events
+            | Section::Standalone
+            | Section::DMs
+            | Section::Wallet
+            | Section::Blossom
+            | Section::Games => return None,
+        };
+        (root != *self).then_some(root)
     }
 }
 
@@ -925,7 +975,7 @@ fn handle_android_back(navigator: dioxus::router::Navigator, current_route: &Rou
         return;
     }
 
-    if let Some(target) = fallback_route_for(current_route) {
+    if let Some(target) = current_route.fallback_route() {
         let _ = navigator.replace(target);
     } else {
         #[cfg(feature = "mobile_platform")]
@@ -949,10 +999,9 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_handleAndroidBackPresse
 #[component]
 fn Layout() -> Element {
     use crate::stores::{
-        auth_store, back_navigation, music_player::{MusicPlayerStateStoreExt, MUSIC_PLAYER, PlayerViewMode}, notifications as notif_store,
+        auth_store, back_navigation, music_player::{MusicPlayerStateStoreExt, MUSIC_PLAYER, PlayerViewMode},
     };
     let auth = auth_store::AUTH_STATE.read();
-    let notif_count = use_memo(notif_store::get_unread_count);
     let mut sidebar_open = back_navigation::MOBILE_SIDEBAR_OPEN.signal();
     let mut sidebar_page = back_navigation::MOBILE_SIDEBAR_PAGE.signal();
     let sidebar_items_guard = crate::stores::sidebar_store::SIDEBAR_ITEMS.read();
@@ -966,23 +1015,33 @@ fn Layout() -> Element {
         sidebar_visible.len(),
         sidebar_slot_count,
     );
-    use_effect(move || {
-        let max_page = sidebar_total_pages.saturating_sub(1);
-        if *sidebar_page.read() > max_page {
-            *sidebar_page.write() = max_page;
-        }
-    });
+    // `sidebar_total_pages` is a render-time value: the component re-renders
+    // when the item list, slot count or auth state change (all read tracked
+    // above), but an effect only re-runs when a signal it READS changes —
+    // so a plain capture would leave the clamp keyed on `sidebar_page`
+    // alone. `use_reactive` turns the page count into a tracked dependency,
+    // and the clamp now also fires when the page count shrinks.
+    use_effect(use_reactive(
+        &sidebar_total_pages,
+        move |total_pages: usize| {
+            let max_page = total_pages.saturating_sub(1);
+            if *sidebar_page.read() > max_page {
+                *sidebar_page.write() = max_page;
+            }
+        },
+    ));
 
     // Drain PROFILE_REQUEST_QUEUE whenever a NoteCard enqueues a missing
-    // pubkey. The `PROFILE_CACHE_VERSION` read both subscribes this effect to
-    // cache mutations and re-runs the closure on every bump (the `queue_*`
-    // helpers bump the version). The closure fires one batched REQ after a
-    // 200ms debounce so a burst of NoteCards collapses to a single fetch.
-    // The version is read into a local first so the `ReadRef` is dropped
-    // before any effect polling that would call `bump_cache_version` (this
-    // guards against future refactors that switch `use_effect` to
-    // `use_memo`, which polls synchronously).
-    let drain_version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
+    // pubkey. The effect is keyed on `PROFILE_QUEUE_VERSION` (it moves only
+    // when the queue's length changes — an enqueue or the drain taking the
+    // batch), not on the cache-content version: the drain re-arms when work
+    // is enqueued and stays idle while profiles land in the cache. The
+    // closure fires one batched REQ after a 200ms debounce so a burst of
+    // NoteCards collapses to a single fetch. The version is read into a
+    // local first so the `ReadRef` is dropped before any effect polling
+    // that would bump a version (this guards against future refactors that
+    // switch `use_effect` to `use_memo`, which polls synchronously).
+    let drain_version = *crate::stores::profiles::PROFILE_QUEUE_VERSION.read();
     use_effect(use_reactive(
         &drain_version,
         move |_v: u64| {
@@ -1002,11 +1061,25 @@ fn Layout() -> Element {
     let current_route = use_route::<Route>();
     let navigator = navigator();
     let mut previous_route_key: Signal<Option<String>> = use_signal(|| None);
-    {
-        let route = current_route.clone();
-        use_effect(move || {
-            let route = route.clone();
-            let prev_key = previous_route_key.read().clone();
+    // One route-keyed effect does both halves of scroll restoration, in
+    // order, on every navigation:
+    //   1. save the scroll position of the route being left (`prev_key`),
+    //   2. apply the saved position of the route being entered (0 on a
+    //      forward navigation),
+    //   3. record the entered route as the new "previous" key.
+    // The key is derived from `use_route` at render time (that read is what
+    // re-renders `Layout` on navigation) and fed through `use_reactive` so
+    // the effect re-runs whenever the route changes. `previous_route_key` is
+    // read UNTRACKED (`peek`): a tracked read would subscribe the effect to
+    // the signal it writes in step 3 and spin. Previously this was two
+    // effects — the writer had no tracked dependency at all, so after the
+    // first mount neither half ran on navigation.
+    let current_route_key = format!("{:?}", current_route);
+    use_effect(use_reactive(
+        &current_route_key,
+        move |route_key: String| {
+            let prev_key = (*previous_route_key.peek()).clone();
+            previous_route_key.set(Some(route_key.clone()));
             spawn(async move {
                 if let Some(pk) = prev_key {
                     let y = crate::stores::ui::scroll_restore::get_tracked_scroll_y().await;
@@ -1015,7 +1088,6 @@ fn Layout() -> Element {
                     }
                 }
                 if crate::stores::ui::scroll_restore::was_popstate_nav().await {
-                    let route_key = format!("{:?}", route);
                     let target =
                         crate::stores::ui::scroll_restore::get_scroll(&route_key).unwrap_or(0.0);
                     *crate::stores::ui::scroll_restore::PENDING_SCROLL_TARGET.write() = Some(target);
@@ -1027,15 +1099,8 @@ fn Layout() -> Element {
                 crate::platform::timer::sleep_ms(100).await;
                 crate::stores::ui::scroll_restore::clear_popstate_flag().await;
             });
-        });
-    }
-    {
-        let route = current_route.clone();
-        use_effect(move || {
-            let key = format!("{:?}", route);
-            *previous_route_key.write() = Some(key);
-        });
-    }
+        },
+    ));
     #[cfg(feature = "mobile_platform")]
     let _android_back_poller = use_future(move || async move {
         let mut last_seen = 0;
@@ -1062,17 +1127,29 @@ fn Layout() -> Element {
     // Mostro restore (which can complete pre-login via the local Mostro key)
     // doesn't enqueue a main-signer publish that would fail with
     // "No signer available" (see sidecar::wait_for_signer_before_publish).
+    // ALSO gated on the p2p blob load having completed (`Loaded`): a bump
+    // that lands before/during the load used to snapshot the EMPTY pre-load
+    // signals and overwrite the user's remote ledger with nothing.
     {
         let ledger_version =
             *crate::stores::mostro::creation_ledger::CREATION_LEDGER_VERSION.read();
         use_effect(use_reactive(
             &ledger_version,
-            move |_| {
+            move |version| {
                 spawn(async move {
-                    if crate::stores::auth_store::is_authenticated() {
-                        let _ =
-                            crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
+                    let state = crate::stores::user_prefs::MOSTRO_PREFS_LOAD_STATE
+                        .read()
+                        .clone();
+                    if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
+                        version,
+                        crate::stores::auth_store::is_authenticated(),
+                        &state,
+                        "creation ledger → p2p blob",
+                    ) {
+                        return;
                     }
+                    let _ =
+                        crate::stores::user_prefs::sidecar::enqueue_mostro_from_signals().await;
                 });
             },
         ));
@@ -1082,17 +1159,26 @@ fn Layout() -> Element {
     // settings import, or restore-from-blob. Lives in the app shell (not
     // stores/mostro/) to avoid a circular mostro↔user_prefs dependency.
     // Gated on authenticated so the boot-time `init()` bump (pre-login, no
-    // signer) doesn't fire a pointless publish.
+    // signer) doesn't fire a pointless publish, and on the main blob being
+    // `Loaded` for the same pre-load-overwrite reason as the ledger effect.
     {
         let keys_version = *crate::stores::mostro::keys::MOSTRO_KEYS_VERSION.read();
         use_effect(use_reactive(
             &keys_version,
-            move |_| {
+            move |version| {
                 spawn(async move {
-                    if crate::stores::auth_store::is_authenticated() {
-                        let _ =
-                            crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+                    let state =
+                        crate::stores::user_prefs::USER_PREFS_STATE.read().clone();
+                    if !crate::stores::user_prefs::sidecar::version_watcher_allowed(
+                        version,
+                        crate::stores::auth_store::is_authenticated(),
+                        &state,
+                        "Mostro keys → main blob",
+                    ) {
+                        return;
                     }
+                    let _ =
+                        crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
                 });
             },
         ));
@@ -1191,270 +1277,13 @@ fn Layout() -> Element {
         last_handled_android_back_nonce.set(nonce);
         handle_android_back(navigator, &route_for_android_back);
     }));
-    let is_dms_page = matches!(current_route, Route::DMs {});
-    let is_videos_page = matches!(
-        current_route,
-        Route::Videos {}
-            | Route::VideosVerts {}
-            | Route::VideoDetail { .. }
-            | Route::VideosLive {}
-            | Route::VideosLiveTag { .. }
-            | Route::LiveStreamDetail { .. }
-    );
-    #[cfg(feature = "cashu")]
-    let is_wallet_page = matches!(current_route, Route::CashuWallet {});
-    #[cfg(not(feature = "cashu"))]
-    let is_wallet_page = false;
-    let is_music_page = matches!(
-        current_route,
-        Route::MusicHome {}
-            | Route::MusicRadio {}
-            | Route::MusicLeaderboard {}
-            | Route::MusicSearch { .. }
-            | Route::MusicArtist { .. }
-            | Route::MusicAlbum { .. }
-            | Route::MusicRssAlbum { .. }
-            | Route::MusicRssArtist { .. }
-            | Route::MusicTrackNew {}
-            | Route::MusicTrackDetail { .. }
-            | Route::MusicPlaylistNew {}
-            | Route::MusicPlaylistDetail { .. }
-            | Route::MusicTracks {}
-            | Route::MusicAlbums {}
-            | Route::MusicArtists {}
-            | Route::MusicPlaylists {}
-    );
-    let is_podcast_page = matches!(
-        current_route,
-        Route::PodcastHome {}
-            | Route::PodcastTrending {}
-            | Route::PodcastNostrDetail { .. }
-            | Route::PodcastRssFeedDetail { .. }
-            | Route::PodcastNostrEpisodeDetail { .. }
-            | Route::PodcastRssEpisodeDetail { .. }
-    );
-    let is_radio_page = matches!(
-        current_route,
-        Route::RadioHome {} | Route::RadioStation { .. } | Route::RadioStationNew { .. }
-    );
-    let is_nips_page = matches!(
-        current_route,
-        Route::NipsHome {} | Route::NipDetail { .. } | Route::NipNew {}
-    );
-    let is_badges_page = matches!(
-        current_route,
-        Route::BadgesHome {} | Route::BadgeDetail { .. } | Route::BadgeNew {}
-    );
-    let is_packs_page = matches!(
-        current_route,
-        Route::PacksHome {} | Route::PackDetail { .. } | Route::PackNew {}
-    );
-    let is_code_page = matches!(
-        current_route,
-        Route::CodeHome {}
-            | Route::CodeNew {}
-            | Route::CodeStars {}
-            | Route::CodeBounties {}
-            | Route::CodeSettings {}
-            | Route::CodeGlobalIssues {}
-            | Route::CodeGlobalPulls {}
-            | Route::CodeExplore {}
-            | Route::CodeRepositories {}
-            | Route::CodeSnippets {}
-            | Route::CodeSnippetDetail { .. }
-            | Route::CodeSnippetNew {}
-            | Route::CodeImport {}
-            | Route::CodeSearch { .. }
-            | Route::CodeRepo { .. }
-            | Route::CodeRepoCommit { .. }
-            | Route::CodeRepoCommits { .. }
-            | Route::CodeRepoIssues { .. }
-            | Route::CodeRepoPulls { .. }
-            | Route::CodeIssueNew { .. }
-            | Route::CodePullNew { .. }
-            | Route::CodeRepoSettings { .. }
-            | Route::CodeRepoInsights { .. }
-            | Route::CodeRepoProjects { .. }
-            | Route::CodeRepoBlame { .. }
-            | Route::CodeRepoCompare { .. }
-            | Route::CodeRepoUpload { .. }
-            | Route::CodeRepoNewFile { .. }
-            | Route::CodeRepoEditFile { .. }
-            | Route::CodeRepoArchitecture { .. }
-            | Route::CodeRepoReleases { .. }
-            | Route::CodeRepoDiscussions { .. }
-            | Route::CodeDiscussionNew { .. }
-            | Route::CodeDiscussionDetail { .. }
-            | Route::CodeIssueDetail { .. }
-            | Route::CodePullDetail { .. }
-            | Route::CodeRepoTree { .. }
-            | Route::CodeRepoBlob { .. }
-            | Route::CodeUserProfile { .. }
-            | Route::CodeNotifications {}
-            | Route::CodePages {}
-            | Route::CodeRepoPages { .. }
-    );
-    let is_p2p_page = matches!(
-        current_route,
-        Route::MostroHome {}
-            | Route::MostroOrderDetail { .. }
-            | Route::MostroTradeDetail { .. }
-            | Route::MostroCreateOrder {}
-            | Route::MostroMyTrades {}
-            | Route::MostroNotifications {}
-            | Route::MostroAdminDisputes {}
-            | Route::MostroAdminSolvers {}
-            | Route::MostroAdminDisputeDetail { .. }
-    );
-    let is_chats_page = matches!(
-        current_route,
-        Route::Chats {} | Route::ChatNew {} | Route::ChatDetail { .. }
-    );
-    let is_community_page = matches!(
-        current_route,
-        Route::Communities {} | Route::CommunityPage { .. }
-    );
-    let is_groups_page = matches!(
-        current_route,
-        Route::Groups {} | Route::GroupDetail { .. }
-    );
-    let is_topics_page = matches!(
-        current_route,
-        Route::TopicsHome {}
-            | Route::TopicsPopular {}
-            | Route::TopicsBrowse {}
-            | Route::TopicNewPost {}
-            | Route::TopicCreate {}
-            | Route::TopicSearch {}
-            | Route::TopicDiscover {}
-            | Route::TopicFeed { .. }
-            | Route::TopicPostDetail { .. }
-    );
-    let is_events_page = matches!(
-        current_route,
-        Route::Events {} | Route::CalendarEventDetail { .. } | Route::Calendar {}
-    );
-    let is_recipes_page = matches!(
-        current_route,
-        Route::RecipesHome {}
-            | Route::RecipesAll {}
-            | Route::RecipeDetail { .. }
-            | Route::RecipeNew {}
-            | Route::RecipeFork { .. }
-            | Route::RecipesByTag { .. }
-            | Route::RecipeChef { .. }
-    );
-    let is_pin_boards_page = matches!(
-        current_route,
-        Route::PinBoardsHome {}
-            | Route::PinBoardDetail { .. }
-            | Route::PinBoardNew {}
-            | Route::PinBoardEdit { .. }
-            | Route::PinNew {}
-            | Route::UserPins {}
-    );
-    let is_wiki_page = matches!(
-        current_route,
-        Route::WikiHome {}
-            | Route::WikiDetail { .. }
-            | Route::WikiSlug { .. }
-            | Route::WikiNew {}
-            | Route::WikiAuthor { .. }
-    );
-    let is_publications_page = matches!(
-        current_route,
-        Route::PublicationsHome {}
-            | Route::PublicationDetail { .. }
-            | Route::PublicationNew {}
-            | Route::PublicationSearch { .. }
-    );
-    let is_shop_page = matches!(
-        current_route,
-        Route::ShopHome {}
-            | Route::ShopProductDetail { .. }
-            | Route::ShopProductNew {}
-            | Route::ShopProductEdit { .. }
-            | Route::ShopCart {}
-            | Route::ShopCheckout {}
-            | Route::ShopOrders {}
-            | Route::ShopMerchant {}
-            | Route::ShopMerchantOrders {}
-            | Route::ShopCollection { .. }
-            | Route::ShopCollectionNew {}
-            | Route::ShopShippingNew {}
-            | Route::ShopSearch { .. }
-    );
-    let is_blossom_page = matches!(current_route, Route::BlossomPage {});
-    let is_bible_page = matches!(
-        current_route,
-        Route::BibleHome {} | Route::BibleChapter { .. } | Route::BibleSearch {}
-    );
-    let is_quran_page = matches!(
-        current_route,
-        Route::QuranHome {} | Route::QuranSurah { .. } | Route::QuranSearch {}
-    );
-    let is_weather_page = matches!(
-        current_route,
-        Route::WeatherHome {}
-            | Route::WeatherSearch {}
-            | Route::WeatherDetail { .. }
-    );
-    let is_settings_page = matches!(
-        current_route,
-        Route::Settings {}
-            | Route::SettingsAi {}
-            | Route::SettingsBlocklist {}
-            | Route::SettingsDownloads {}
-            | Route::SettingsMuted {}
-            | Route::SettingsMostro {}
-            | Route::SettingsRelays {}
-            | Route::RelayExplorer {}
-            | Route::RelayDetail { .. }
-    );
-    let is_creation_page = matches!(
-        current_route,
-        Route::NoteNew { .. }
-            | Route::ArticleNew {}
-            | Route::PhotoNew {}
-            | Route::VideoNewLandscape {}
-            | Route::VideoNewPortrait {}
-            | Route::LiveStreamNew {}
-    );
-    let is_home_page = matches!(current_route, Route::Home { .. });
-    let home_font_weight = if is_home_page { "font-bold" } else { "" };
+    let section = current_route.section();
+    let is_settings_page = matches!(section, Section::Settings | Section::Relays);
+    let is_topics_page = section == Section::Topics;
+    // A note opened from a wide page — a repository, a video — stays wide.
     let is_address_wide_page = matches!(current_route, Route::AddressViewer { .. })
         && *crate::stores::ui::back_navigation::ADDRESS_WIDE_MODE.read();
-    let is_wide_page = is_dms_page
-        || is_videos_page
-        || is_wallet_page
-        || is_music_page
-        || is_podcast_page
-        || is_radio_page
-        || is_nips_page
-        || is_badges_page
-        || is_packs_page
-        || is_code_page
-        || is_p2p_page
-        || is_chats_page
-        || is_community_page
-        || is_groups_page
-        || is_events_page
-        || is_recipes_page
-        || is_pin_boards_page
-        || is_wiki_page
-        || is_publications_page
-        || is_shop_page
-        || is_blossom_page
-        || is_bible_page
-        || is_quran_page
-        || is_weather_page
-        || is_creation_page
-        || is_topics_page
-        || is_address_wide_page
-        || matches!(
-            current_route,
-            Route::AboutDonate {} | Route::ZapGoalsHome {} | Route::ZapGoalsNew {}
-        );
+    let is_wide_page = current_route.is_wide_layout() || is_address_wide_page;
     let player_offset = {
         let store = MUSIC_PLAYER.resolve();
         let is_visible = *store.is_visible().read();
@@ -1485,175 +1314,7 @@ fn Layout() -> Element {
                 aside {
                     class: "w-[275px] shrink-0 border-r border-border sticky top-0 h-screen hidden lg:block bg-background",
                     div { class: "h-full flex flex-col p-4 overflow-y-auto scrollbar-hide",
-                        {
-                            let current_page = (*sidebar_page.read()).min(sidebar_total_pages.saturating_sub(1));
-                            let is_last_page = current_page >= sidebar_total_pages.saturating_sub(1);
-                            let has_more = sidebar_total_pages > 1 && !is_last_page;
-                            let page_items = crate::stores::sidebar_store::compute_page_items(&sidebar_visible, sidebar_slot_count, current_page);
-                            rsx! {
-                                if current_page == 0 {
-                                    // Page 0: Logo
-                                    div {
-                                        class: "flex items-center gap-2 hover:opacity-80 transition mb-6 cursor-pointer",
-                                        onclick: move |_| {
-                                            if is_home_page {
-                                                spawn(async move {
-                                                    crate::stores::ui::scroll_restore::set_scroll_y(0.0).await;
-                                                });
-                                            } else {
-                                                navigator.push(Route::Home { list: String::new() });
-                                            }
-                                        },
-                                        div { class: "w-12 h-12 bg-blue-500 hover:bg-blue-600 rounded-full flex items-center justify-center text-white font-bold text-xl transition",
-                                            "N"
-                                        }
-                                    }
-                                } else {
-                                    // Pages 1+: Back button
-                                    button {
-                                        class: "flex items-center gap-2 mb-4 p-2 rounded-lg hover:bg-accent transition cursor-pointer",
-                                        onclick: move |e| {
-                                            e.stop_propagation();
-                                            let prev = sidebar_page.read().saturating_sub(1);
-                                            *sidebar_page.write() = prev;
-                                        },
-                                        "← Back"
-                                    }
-                                }
-                                nav { class: "flex flex-col gap-1",
-                                    for item in page_items {
-                                        {
-                                            use crate::stores::sidebar_store::SidebarItem;
-                                            match item {
-                                                SidebarItem::Home => rsx! {
-                                                    div {
-                                                        key: "{item:?}",
-                                                        class: "flex items-center justify-start gap-4 px-4 py-2 rounded-full hover:bg-accent transition text-xl w-full cursor-pointer {home_font_weight}",
-                                                        onclick: move |_| {
-                                                            *sidebar_page.write() = 0;
-                                                            if is_home_page {
-                                                                spawn(async move {
-                                                                    crate::stores::ui::scroll_restore::set_scroll_y(0.0).await;
-                                                                });
-                                                            } else {
-                                                                navigator.push(Route::Home { list: String::new() });
-                                                            }
-                                                        },
-                                                        {render_sidebar_icon(&SidebarItem::Home, "w-7 h-7")}
-                                                        span { "Home" }
-                                                    }
-                                                },
-                                                SidebarItem::Profile => {
-                                                    if let Some(pubkey) = &auth.pubkey {
-                                                        rsx! {
-                                                            div {
-                                                                key: "{item:?}",
-                                                                onclick: move |_| *sidebar_page.write() = 0,
-                                                                NavLink {
-                                                                    to: Route::AddressViewer {
-                                                                        address: crate::utils::nip19_urls::profile_route_id(pubkey),
-                                                                    },
-                                                                    icon: render_sidebar_icon(&SidebarItem::Profile, "w-7 h-7"),
-                                                                    label: "Profile",
-                                                                }
-                                                            }
-                                                        }
-                                                    } else {
-                                                        rsx! {}
-                                                    }
-                                                }
-                                                SidebarItem::Notifications => rsx! {
-                                                    div {
-                                                        key: "{item:?}",
-                                                        onclick: move |_| *sidebar_page.write() = 0,
-                                                        NavLink {
-                                                            to: Route::Notifications {},
-                                                            icon: render_sidebar_icon(&SidebarItem::Notifications, "w-7 h-7"),
-                                                            label: "Notifications",
-                                                            badge: Some(*notif_count.read()),
-                                                        }
-                                                    }
-                                                },
-                                                // Bug #8 fix: wire TRADE_UNREAD badge to the Mostro
-                                                // sidebar entry. Cleared on navigation to /mostro.
-                                                // B2: also include unread Mostro notifications
-                                                // (persisted notification history) in the badge.
-                                                // D5: also include unread chat messages.
-                                                SidebarItem::Mostro => {
-                                                    let trade_unread = *crate::stores::mostro::TRADE_UNREAD.read();
-                                                    let notif_unread = crate::stores::mostro::notification_store::unread_count();
-                                                    let chat_unread = crate::stores::mostro::chat_read_state::total_unread_count();
-                                                    let unread = trade_unread
-                                                        .saturating_add(notif_unread)
-                                                        .saturating_add(chat_unread);
-                                                    if let Some(route) = item.as_route(auth.pubkey.as_deref()) {
-                                                        rsx! {
-                                                            div {
-                                                                key: "{item:?}",
-                                                                onclick: move |_| {
-                                                                    *sidebar_page.write() = 0;
-                                                                    *crate::stores::mostro::TRADE_UNREAD.write() = 0;
-                                                                },
-                                                                NavLink {
-                                                                    to: route,
-                                                                    icon: render_sidebar_icon(&SidebarItem::Mostro, "w-7 h-7"),
-                                                                    label: item.label(),
-                                                                    badge: if unread > 0 { Some(unread) } else { None },
-                                                                }
-                                                            }
-                                                        }
-                                                    } else {
-                                                        rsx! {}
-                                                    }
-                                                }
-                                                _ => {
-                                                    if let Some(route) = item.as_route(auth.pubkey.as_deref()) {
-                                                        rsx! {
-                                                            div {
-                                                                key: "{item:?}",
-                                                                onclick: move |_| *sidebar_page.write() = 0,
-                                                                NavLink {
-                                                                    to: route,
-                                                                    icon: render_sidebar_icon(&item, "w-7 h-7"),
-                                                                    label: item.label(),
-                                                                }
-                                                            }
-                                                        }
-                                                    } else {
-                                                        rsx! {}
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if has_more {
-                                        button {
-                                            class: "flex items-center justify-start gap-4 px-4 py-2 rounded-full hover:bg-accent transition text-xl w-full",
-                                            onclick: move |e| {
-                                                e.stop_propagation();
-                                                let next = *sidebar_page.read() + 1;
-                                                *sidebar_page.write() = next;
-                                            },
-                                            crate::components::icons::MoreHorizontalIcon { class: "w-7 h-7" }
-                                            span { "More" }
-                                        }
-                                    }
-                                    if is_last_page && current_page > 0 {
-                                        div { class: "border-t border-border my-2" }
-                                        button {
-                                            class: "flex items-center gap-4 px-4 py-2 rounded-full hover:bg-accent transition text-xl w-full text-left",
-                                            onclick: move |e| {
-                                                e.stop_propagation();
-                                                *sidebar_page.write() = 0;
-                                                *sidebar_customizer_open.write() = true;
-                                            },
-                                            crate::components::icons::SettingsIcon { class: "w-7 h-7" }
-                                            span { "Edit Sidebar" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        SidebarNav { mobile: false }
                         if auth.is_authenticated {
                             div { class: "relative w-full mt-4",
                                 button {
@@ -1712,197 +1373,7 @@ fn Layout() -> Element {
                             class: "w-64 bg-background h-full overflow-y-auto pt-safe-top",
                             onclick: move |e| e.stop_propagation(),
                             div { class: "p-4 space-y-6",
-                                {
-                                    let current_page = (*sidebar_page.read()).min(sidebar_total_pages.saturating_sub(1));
-                                    let is_last_page = current_page >= sidebar_total_pages.saturating_sub(1);
-                                    let has_more = sidebar_total_pages > 1 && !is_last_page;
-                                    let page_items = crate::stores::sidebar_store::compute_page_items(&sidebar_visible, sidebar_slot_count, current_page);
-                                    rsx! {
-                                        if current_page == 0 {
-                                            button {
-                                                class: "mb-4 p-2 rounded-lg hover:bg-accent",
-                                                onclick: move |_| {
-                                                    *sidebar_open.write() = false;
-                                                    *sidebar_page.write() = 0;
-                                                },
-                                                "✕ Close"
-                                            }
-                                            div {
-                                                class: "flex items-center gap-2 hover:opacity-80 transition mb-8 cursor-pointer",
-                                                onclick: move |_| {
-                                                    *sidebar_open.write() = false;
-                                                    *sidebar_page.write() = 0;
-                                                    if is_home_page {
-                                                        spawn(async move {
-                                                            crate::stores::ui::scroll_restore::set_scroll_y(0.0).await;
-                                                        });
-                                                    } else {
-                                                        navigator.push(Route::Home { list: String::new() });
-                                                    }
-                                                },
-                                                div { class: "w-10 h-10 bg-blue-500 rounded-full flex items-center justify-center text-white font-bold text-xl",
-                                                    "N"
-                                                }
-                                                span { class: "text-2xl font-bold text-foreground",
-                                                    "nostr.blue"
-                                                }
-                                            }
-                                        } else {
-                                            button {
-                                                class: "mb-4 p-2 rounded-lg hover:bg-accent flex items-center gap-2",
-                                                onclick: move |e| {
-                                                    e.stop_propagation();
-                                                    let prev = sidebar_page.read().saturating_sub(1);
-                                                    *sidebar_page.write() = prev;
-                                                },
-                                                "← Back"
-                                            }
-                                        }
-                                        nav { class: "flex flex-col gap-2",
-                                            for item in page_items {
-                                                {
-                                                    use crate::stores::sidebar_store::SidebarItem;
-                                                    match item {
-                                                        SidebarItem::Home => rsx! {
-                                                            div {
-                                                                key: "{item:?}-mobile",
-                                                                class: "flex items-center justify-start gap-4 px-4 py-2 rounded-full hover:bg-accent transition text-xl w-full cursor-pointer {home_font_weight}",
-                                                                onclick: move |_| {
-                                                                    *sidebar_open.write() = false;
-                                                                    *sidebar_page.write() = 0;
-                                                                    if is_home_page {
-                                                                        spawn(async move {
-                                                                            crate::stores::ui::scroll_restore::set_scroll_y(0.0).await;
-                                                                        });
-                                                                    } else {
-                                                                        navigator.push(Route::Home { list: String::new() });
-                                                                    }
-                                                                },
-                                                                {render_sidebar_icon(&SidebarItem::Home, "w-7 h-7")}
-                                                                span { "Home" }
-                                                            }
-                                                        },
-                                                        SidebarItem::Profile => {
-                                                            if let Some(pubkey) = &auth.pubkey {
-                                                                rsx! {
-                                                                    div {
-                                                                        key: "{item:?}-mobile",
-                                                                        onclick: move |_| {
-                                                                            *sidebar_open.write() = false;
-                                                                            *sidebar_page.write() = 0;
-                                                                        },
-                                                                        NavLink {
-                                                                            to: Route::AddressViewer {
-                                                                                address: crate::utils::nip19_urls::profile_route_id(pubkey),
-                                                                            },
-                                                                            icon: render_sidebar_icon(&SidebarItem::Profile, "w-7 h-7"),
-                                                                            label: "Profile",
-                                                                        }
-                                                                    }
-                                                                }
-                                                            } else {
-                                                                rsx! {}
-                                                            }
-                                                        }
-                                                        SidebarItem::Notifications => rsx! {
-                                                            div {
-                                                                key: "{item:?}-mobile",
-                                                                onclick: move |_| {
-                                                                    *sidebar_open.write() = false;
-                                                                    *sidebar_page.write() = 0;
-                                                                },
-                                                                NavLink {
-                                                                    to: Route::Notifications {},
-                                                                    icon: render_sidebar_icon(&SidebarItem::Notifications, "w-7 h-7"),
-                                                                    label: "Notifications",
-                                                                    badge: Some(*notif_count.read()),
-                                                                }
-                                                            }
-                                                        },
-                                                        // Bug #8 fix: wire TRADE_UNREAD badge to the Mostro
-                                                        // sidebar entry (mobile). Cleared on navigation.
-                                                        SidebarItem::Mostro => {
-                                                            let trade_unread = *crate::stores::mostro::TRADE_UNREAD.read();
-                                                            let notif_unread = crate::stores::mostro::notification_store::unread_count();
-                                                            let chat_unread = crate::stores::mostro::chat_read_state::total_unread_count();
-                                                            let unread = trade_unread
-                                                                .saturating_add(notif_unread)
-                                                                .saturating_add(chat_unread);
-                                                            if let Some(route) = item.as_route(auth.pubkey.as_deref()) {
-                                                                rsx! {
-                                                                    div {
-                                                                        key: "{item:?}-mobile",
-                                                                        onclick: move |_| {
-                                                                            *sidebar_open.write() = false;
-                                                                            *sidebar_page.write() = 0;
-                                                                            *crate::stores::mostro::TRADE_UNREAD.write() = 0;
-                                                                        },
-                                                                        NavLink {
-                                                                            to: route,
-                                                                            icon: render_sidebar_icon(&SidebarItem::Mostro, "w-7 h-7"),
-                                                                            label: item.label(),
-                                                                            badge: if unread > 0 { Some(unread) } else { None },
-                                                                        }
-                                                                    }
-                                                                }
-                                                            } else {
-                                                                rsx! {}
-                                                            }
-                                                        }
-                                                        _ => {
-                                                            if let Some(route) = item.as_route(auth.pubkey.as_deref()) {
-                                                                rsx! {
-                                                                    div {
-                                                                        key: "{item:?}-mobile",
-                                                                        onclick: move |_| {
-                                                                            *sidebar_open.write() = false;
-                                                                            *sidebar_page.write() = 0;
-                                                                        },
-                                                                        NavLink {
-                                                                            to: route,
-                                                                            icon: render_sidebar_icon(&item, "w-7 h-7"),
-                                                                            label: item.label(),
-                                                                        }
-                                                                    }
-                                                                }
-                                                            } else {
-                                                                rsx! {}
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            if has_more {
-                                                button {
-                                                    class: "flex items-center gap-4 px-4 py-3 rounded-full hover:bg-accent transition text-xl w-full",
-                                                    onclick: move |e| {
-                                                        e.stop_propagation();
-                                                        let next = *sidebar_page.read() + 1;
-                                                        *sidebar_page.write() = next;
-                                                    },
-                                                    crate::components::icons::MoreHorizontalIcon { class: "w-7 h-7".to_string() }
-                                                    span { "More" }
-                                                    span { class: "ml-auto text-muted-foreground",
-                                                        "→"
-                                                    }
-                                                }
-                                            }
-                                            if is_last_page && current_page > 0 {
-                                                div { class: "border-t border-border my-2" }
-                                                button {
-                                                    class: "flex items-center gap-4 px-4 py-3 rounded-full hover:bg-accent transition text-xl w-full text-left",
-                                                    onclick: move |_| {
-                                                        *sidebar_page.write() = 0;
-                                                        *sidebar_open.write() = false;
-                                                        *sidebar_customizer_open.write() = true;
-                                                    },
-                                                    crate::components::icons::SettingsIcon { class: "w-7 h-7" }
-                                                    span { "Edit Sidebar" }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                                SidebarNav { mobile: true }
                             }
                         }
                     }
@@ -2010,64 +1481,393 @@ fn Layout() -> Element {
     }
 }
 
+/// The sidebar's list of items, a page at a time: the logo or the back
+/// button, the page's items, then "More" and "Edit Sidebar". The desktop
+/// sidebar and the mobile drawer show the same list; `mobile` is what
+/// differs between them — choosing a place closes the drawer, and its first
+/// page carries a close button and the app's name.
+#[component]
+fn SidebarNav(mobile: bool) -> Element {
+    use crate::stores::{
+        auth_store, back_navigation, notifications as notif_store,
+        sidebar_store::{self, SidebarItem},
+    };
+
+    let auth = auth_store::AUTH_STATE.read();
+    let notif_count = use_memo(notif_store::get_unread_count);
+    let navigator = navigator();
+    let current_route = use_route::<Route>();
+    let sidebar_open = back_navigation::MOBILE_SIDEBAR_OPEN.signal();
+    let sidebar_page = back_navigation::MOBILE_SIDEBAR_PAGE.signal();
+    let sidebar_customizer_open = back_navigation::SIDEBAR_CUSTOMIZER_OPEN.signal();
+    let sidebar_items = sidebar_store::SIDEBAR_ITEMS.read();
+    let sidebar_slot_count = *sidebar_store::SIDEBAR_SLOT_COUNT.read();
+    let _sidebar_state = sidebar_store::SIDEBAR_STATE.read();
+    let sidebar_visible =
+        sidebar_store::compute_visible_items(&sidebar_items, auth.is_authenticated);
+    let sidebar_total_pages =
+        sidebar_store::compute_total_pages(sidebar_visible.len(), sidebar_slot_count);
+    let current_page = (*sidebar_page.read()).min(sidebar_total_pages.saturating_sub(1));
+    let is_last_page = current_page >= sidebar_total_pages.saturating_sub(1);
+    let has_more = sidebar_total_pages > 1 && !is_last_page;
+    let page_items =
+        sidebar_store::compute_page_items(&sidebar_visible, sidebar_slot_count, current_page);
+
+    // Each handler writes the page through its own copy of the signal, so
+    // they are plain `Fn` closures and can all share `choose`.
+    // Choosing a place: the list returns to its first page, and on a phone
+    // the drawer closes.
+    let choose = move || {
+        let mut page = sidebar_page;
+        if mobile {
+            let mut open = sidebar_open;
+            open.set(false);
+        }
+        page.set(0);
+    };
+    // The logo, and Home: back to the top of the feed, or to the feed.
+    let is_home_page = matches!(current_route, Route::Home { .. });
+    let home_font_weight = if is_home_page { "font-bold" } else { "" };
+    let open_home = move |_| {
+        choose();
+        if is_home_page {
+            spawn(async move {
+                crate::stores::ui::scroll_restore::set_scroll_y(0.0).await;
+            });
+        } else {
+            navigator.push(Route::Home { list: String::new() });
+        }
+    };
+    let edit_sidebar = move |e: MouseEvent| {
+        e.stop_propagation();
+        choose();
+        let mut customizer = sidebar_customizer_open;
+        customizer.set(true);
+    };
+    let go_back = move |e: MouseEvent| {
+        e.stop_propagation();
+        let mut page = sidebar_page;
+        let prev = page.read().saturating_sub(1);
+        page.set(prev);
+    };
+    let more = move |e: MouseEvent| {
+        e.stop_propagation();
+        let mut page = sidebar_page;
+        let next = *page.read() + 1;
+        page.set(next);
+    };
+    // What differs in the look: the drawer's logo is smaller and named, its
+    // list has more air.
+    let (logo_space, logo_size, list_gap) = if mobile {
+        ("mb-8", "w-10 h-10", "gap-2")
+    } else {
+        ("mb-6", "w-12 h-12", "gap-1")
+    };
+
+    rsx! {
+        if current_page == 0 {
+            if mobile {
+                button {
+                    class: "mb-4 p-2 rounded-lg hover:bg-accent",
+                    onclick: move |_| choose(),
+                    "✕ Close"
+                }
+            }
+            div {
+                class: "flex items-center gap-2 hover:opacity-80 transition {logo_space} cursor-pointer",
+                onclick: open_home,
+                div {
+                    class: "{logo_size} bg-blue-500 hover:bg-blue-600 rounded-full flex items-center justify-center text-white font-bold text-xl transition",
+                    "N"
+                }
+                if mobile {
+                    span { class: "text-2xl font-bold text-foreground", "nostr.blue" }
+                }
+            }
+        } else {
+            button {
+                class: "flex items-center gap-2 mb-4 p-2 rounded-lg hover:bg-accent transition cursor-pointer",
+                onclick: go_back,
+                "← Back"
+            }
+        }
+        nav { class: "flex flex-col {list_gap}",
+            for item in page_items {
+                {
+                    // Bug #8 fix: wire TRADE_UNREAD badge to the Mostro
+                    // sidebar entry. Cleared on navigation to /mostro.
+                    // B2: also include unread Mostro notifications
+                    // (persisted notification history) in the badge.
+                    // D5: also include unread chat messages.
+                    match item {
+                        SidebarItem::Home => rsx! {
+                            div {
+                                key: "{item:?}",
+                                class: "flex items-center justify-start gap-4 px-4 py-2 rounded-full hover:bg-accent transition text-xl w-full cursor-pointer {home_font_weight}",
+                                onclick: open_home,
+                                {render_sidebar_icon(&SidebarItem::Home, "w-7 h-7")}
+                                span { "Home" }
+                            }
+                        },
+                        SidebarItem::Profile => {
+                            if let Some(pubkey) = &auth.pubkey {
+                                rsx! {
+                                    div {
+                                        key: "{item:?}",
+                                        onclick: move |_| choose(),
+                                        NavLink {
+                                            to: Route::AddressViewer {
+                                                address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
+                                            },
+                                            icon: render_sidebar_icon(&SidebarItem::Profile, "w-7 h-7"),
+                                            label: "Profile",
+                                        }
+                                    }
+                                }
+                            } else {
+                                rsx! {}
+                            }
+                        }
+                        SidebarItem::Notifications => rsx! {
+                            div {
+                                key: "{item:?}",
+                                onclick: move |_| choose(),
+                                NavLink {
+                                    to: Route::Notifications {},
+                                    icon: render_sidebar_icon(&SidebarItem::Notifications, "w-7 h-7"),
+                                    label: "Notifications",
+                                    badge: Some(*notif_count.read()),
+                                }
+                            }
+                        },
+                        SidebarItem::Mostro => {
+                            let trade_unread = *crate::stores::mostro::TRADE_UNREAD.read();
+                            let notif_unread = crate::stores::mostro::notification_store::unread_count();
+                            let chat_unread = crate::stores::mostro::chat_read_state::total_unread_count();
+                            let unread = trade_unread
+                                .saturating_add(notif_unread)
+                                .saturating_add(chat_unread);
+                            if let Some(route) = item.as_route(auth.pubkey.as_deref()) {
+                                rsx! {
+                                    div {
+                                        key: "{item:?}",
+                                        onclick: move |_| {
+                                            choose();
+                                            // Cleared here, where the user
+                                            // has come to look.
+                                            *crate::stores::mostro::TRADE_UNREAD.write() = 0;
+                                        },
+                                        NavLink {
+                                            to: route,
+                                            icon: render_sidebar_icon(&SidebarItem::Mostro, "w-7 h-7"),
+                                            label: item.label(),
+                                            badge: if unread > 0 { Some(unread) } else { None },
+                                        }
+                                    }
+                                }
+                            } else {
+                                rsx! {}
+                            }
+                        }
+                        _ => {
+                            if let Some(route) = item.as_route(auth.pubkey.as_deref()) {
+                                rsx! {
+                                    div {
+                                        key: "{item:?}",
+                                        onclick: move |_| choose(),
+                                        NavLink {
+                                            to: route,
+                                            icon: render_sidebar_icon(&item, "w-7 h-7"),
+                                            label: item.label(),
+                                        }
+                                    }
+                                }
+                            } else {
+                                rsx! {}
+                            }
+                        }
+                    }
+                }
+            }
+            if has_more {
+                button {
+                    class: if mobile {
+                        "flex items-center gap-4 px-4 py-3 rounded-full hover:bg-accent transition text-xl w-full"
+                    } else {
+                        "flex items-center justify-start gap-4 px-4 py-2 rounded-full hover:bg-accent transition text-xl w-full"
+                    },
+                    onclick: more,
+                    crate::components::icons::MoreHorizontalIcon { class: "w-7 h-7".to_string() }
+                    span { "More" }
+                    if mobile {
+                        span { class: "ml-auto text-muted-foreground", "→" }
+                    }
+                }
+            }
+            if is_last_page && current_page > 0 {
+                div { class: "border-t border-border my-2" }
+                button {
+                    class: "flex items-center gap-4 px-4 py-3 rounded-full hover:bg-accent transition text-xl w-full text-left",
+                    onclick: edit_sidebar,
+                    crate::components::icons::SettingsIcon { class: "w-7 h-7" }
+                    span { "Edit Sidebar" }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{fallback_route_for, Route};
+    use super::{Route, Section};
 
     #[test]
     fn top_level_routes_do_not_fallback() {
         assert_eq!(
-            fallback_route_for(&Route::Home {
-                list: String::new()
-            }),
+            (Route::Home { list: String::new() }).fallback_route(),
             None
         );
-        assert_eq!(fallback_route_for(&Route::CodeHome {}), None);
+        assert_eq!((Route::CodeHome {}).fallback_route(), None);
     }
 
     #[test]
     fn detail_routes_fallback_to_section_roots() {
         assert_eq!(
-            fallback_route_for(&Route::ArticleDetail {
-                naddr: "article".to_string(),
-            }),
+            (Route::ArticleDetail { naddr: "article".to_string(), }).fallback_route(),
             Some(Route::Articles {})
         );
         assert_eq!(
-            fallback_route_for(&Route::SettingsAi {}),
+            (Route::SettingsAi {}).fallback_route(),
             Some(Route::Settings {})
         );
         assert_eq!(
-            fallback_route_for(&Route::SettingsRelays {}),
+            (Route::SettingsRelays {}).fallback_route(),
             Some(Route::Settings {})
         );
         assert_eq!(
-            fallback_route_for(&Route::RelayDetail {
-                relay_id: "wss%3A%2F%2Frelay.example.com".to_string(),
-            }),
+            (Route::RelayDetail { relay_id: "wss%3A%2F%2Frelay.example.com".to_string(), }).fallback_route(),
             Some(Route::SettingsRelays {})
         );
         assert_eq!(
-            fallback_route_for(&Route::RelayExplorer {}),
+            (Route::RelayExplorer {}).fallback_route(),
             Some(Route::SettingsRelays {})
         );
         assert_eq!(
-            fallback_route_for(&Route::ShopProductDetail {
-                naddr: "product".to_string(),
-            }),
+            (Route::ShopProductDetail { naddr: "product".to_string(), }).fallback_route(),
             Some(Route::ShopHome {})
         );
         assert_eq!(
-            fallback_route_for(&Route::AboutDonate {}),
+            (Route::AboutDonate {}).fallback_route(),
             Some(Route::About {})
         );
         assert_eq!(
-            fallback_route_for(&Route::ZapGoalsHome {}),
+            (Route::ZapGoalsHome {}).fallback_route(),
             Some(Route::About {})
         );
         assert_eq!(
-            fallback_route_for(&Route::ZapGoalsNew {}),
+            (Route::ZapGoalsNew {}).fallback_route(),
             Some(Route::ZapGoalsHome {})
         );
+    }
+
+    /// Where the two classification tables had drifted apart: a section's
+    /// creation page took the narrow layout, and its sub-pages sent Back out
+    /// of the app instead of to the section's root.
+    #[test]
+    fn every_page_of_a_section_shares_its_layout_and_its_back_target() {
+        assert!(Route::CommunityNew {}.is_wide_layout());
+        assert!(Route::CalendarEventNew { edit_naddr: None }.is_wide_layout());
+        for page in [Route::MostroAdminDisputes {}, Route::MostroAdminSolvers {}] {
+            assert_eq!(page.fallback_route(), Some(Route::MostroHome {}));
+        }
+        for page in [
+            Route::TopicCreate {},
+            Route::TopicSearch {},
+            Route::TopicDiscover {},
+        ] {
+            assert_eq!(page.fallback_route(), Some(Route::TopicsHome {}));
+        }
+    }
+
+    /// A wide section is wide on every page, a composer is wide wherever it
+    /// is opened from, and the pages over the home feed are narrow.
+    #[test]
+    fn the_layout_follows_the_section_and_the_composers() {
+        assert!(Route::DMs {}.is_wide_layout());
+        assert!(
+            Route::CalendarEventDetail {
+                naddr: String::new(),
+                from: None,
+            }
+            .is_wide_layout()
+        );
+        assert!(!Route::Articles {}.is_wide_layout());
+        assert!(Route::ArticleNew {}.is_wide_layout(), "a composer in a narrow section");
+        assert!(Route::NoteNew { quote: None }.is_wide_layout());
+        for page in [
+            Route::Home { list: String::new() },
+            Route::Search { q: String::new() },
+            Route::SettingsAi {},
+            Route::Notifications {},
+        ] {
+            assert!(!page.is_wide_layout());
+        }
+    }
+
+    /// A family is one section: its root, its pages, and the pages of a
+    /// family nested in it.
+    #[test]
+    fn a_family_is_one_section() {
+        for page in [
+            Route::Settings {},
+            Route::SettingsAi {},
+            Route::SettingsMostro {},
+        ] {
+            assert_eq!(page.section(), Section::Settings);
+        }
+        for page in [
+            Route::RelayExplorer {},
+            Route::RelayDetail { relay_id: String::new() },
+        ] {
+            assert_eq!(page.section(), Section::Relays);
+        }
+        assert_eq!(Route::CommunityNew {}.section(), Section::Communities);
+        assert_eq!(Route::CalendarEventNew { edit_naddr: None }.section(), Section::Calendar);
+        assert_eq!(Route::Events {}.section(), Section::Events);
+    }
+
+    /// Back from a page in a section goes to the root of that section, and
+    /// from a root nowhere — up one level where a section sits under another
+    /// (chess under games).
+    #[test]
+    fn back_goes_to_the_section_root() {
+        for (page, root) in [
+            (
+                Route::MusicArtist {
+                    artist_id: String::new(),
+                },
+                Route::MusicHome {},
+            ),
+            (Route::CalendarEventNew { edit_naddr: None }, Route::Calendar {}),
+            (Route::RelayDetail { relay_id: String::new() }, Route::SettingsRelays {}),
+            (Route::RelayExplorer {}, Route::SettingsRelays {}),
+            (Route::ChessGameNew {}, Route::ChessHome {}),
+            (Route::ChessHome {}, Route::GamesHub {}),
+            (Route::PlacesMap {}, Route::PlacesHome {}),
+            (Route::PlacesHome {}, Route::Explore {}),
+            (Route::Search { q: String::new() }, Route::Home { list: String::new() }),
+        ] {
+            assert_eq!(page.fallback_route(), Some(root), "{page:?}");
+        }
+        for root in [
+            Route::MusicHome {},
+            Route::MusicRadio {},
+            Route::Calendar {},
+            Route::Settings {},
+            Route::Explore {},
+            Route::GamesHub {},
+        ] {
+            assert!(root.fallback_route().is_none(), "{root:?}");
+        }
     }
 }

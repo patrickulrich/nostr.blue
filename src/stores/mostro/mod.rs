@@ -45,6 +45,7 @@ pub fn drain_background_toasts() -> Vec<(String, String)> {
 
 pub mod admin_keys;
 pub mod chat;
+pub mod chat_log;
 pub mod chat_read_state;
 pub mod client;
 pub mod cleanup;
@@ -165,31 +166,63 @@ pub use trade_store::{
     upsert as upsert_trade, Trade, TradeRole, TradeStatus, TRADES, TRADES_D_TAG, TRADES_VERSION,
 };
 
-pub fn reset_all() {
-    keys::reset();
-    node_config::reset();
-    trade_store::clear_all();
-    nip78::reset();
-    notification_store::reset();
-    chat_read_state::reset_all();
-    restore::reset();
+/// The in-memory half of the Mostro reset: signal writes and nothing else.
+///
+/// `stores::account_reset` calls it from its pure-memory registry, which is
+/// the half the logout contract test runs — so a Mostro store that is not
+/// cleared here fails that test (the creation ledger used to).
+pub fn reset_mostro_memory() {
+    creation_ledger::reset();
     *PENDING_CREATE_SUB.write() = None;
     *TRADE_UNREAD.write() = 0;
+    *MOSTRO_BACKGROUND_TOASTS.write() = Vec::new();
+    dispute_store::clear_all();
+    ratings::clear_ratings();
     crate::stores::social::p2p_store::clear_caches();
 }
 
-pub async fn reset_all_with_publish() -> Result<(), String> {
-    node_config::clear_config().await?;
+/// The storage half of the Mostro reset: the identity, the local node-config
+/// cache, and the stores that delete their persisted copies. `reset_node_config`
+/// is false only when a deletion request was published in its place.
+///
+/// Synchronous, no async — `stores::account_reset` calls it on logout, in
+/// the span after `clear_auth` and before the next `await`. The step that
+/// must be ordered *before* it (dropping the monitor subscriptions, so a
+/// still-queued monitor callback cannot repopulate the cleared stores) stays
+/// with the caller; see [`reset_mostro`].
+pub fn reset_mostro_state() {
+    reset_mostro_storage(true);
+}
+
+/// Reset the Mostro stores for the "Reset Mostro data" settings action.
+///
+/// The trade/dispute monitors hold dispatcher subscriptions bound to the node
+/// and session being reset, so they are dropped first. With
+/// `publish_node_config` a deletion request for the daemon configuration is
+/// published (and is the node-config reset); without it the local node-config
+/// cache is reset instead. Logout does not come through here — it needs the
+/// synchronous [`reset_mostro_state`] — but performs the same two steps in
+/// the same order: `client::unregister_monitors`, then the reset.
+pub async fn reset_mostro(publish_node_config: bool) -> Result<(), String> {
+    client::unregister_monitors().await;
+    if publish_node_config {
+        node_config::clear_config().await?;
+    }
+    reset_mostro_storage(!publish_node_config);
+    reset_mostro_memory();
+    Ok(())
+}
+
+fn reset_mostro_storage(reset_node_config: bool) {
     keys::reset();
+    if reset_node_config {
+        node_config::reset();
+    }
     trade_store::clear_all();
     nip78::reset();
     notification_store::reset();
     chat_read_state::reset_all();
     restore::reset();
-    *PENDING_CREATE_SUB.write() = None;
-    *TRADE_UNREAD.write() = 0;
-    crate::stores::social::p2p_store::clear_caches();
-    Ok(())
 }
 
 #[allow(dead_code)]

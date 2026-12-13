@@ -7,6 +7,9 @@ use crate::stores::shop_store::{
 };
 use crate::utils::nip99::{Product, ProductCollection};
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Merchant dashboard tabs
 #[derive(Clone, Copy, PartialEq)]
 enum MerchantTab {
@@ -17,6 +20,8 @@ enum MerchantTab {
 /// Merchant dashboard page
 #[component]
 pub fn ShopMerchant() -> Element {
+    let modal_shown = use_signal(|| true);
+    let open = use_signal(|| true);
     let mut active_tab = use_signal(|| MerchantTab::Products);
     let mut products = use_signal(Vec::<Product>::new);
     let mut collections = use_signal(Vec::<ProductCollection>::new);
@@ -425,55 +430,55 @@ pub fn ShopMerchant() -> Element {
                 }
             }
             if let Some(product_to_delete) = confirm_delete.read().as_ref() {
-                div {
-                    class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-                    onclick: move |_| confirm_delete.set(None),
-                    div {
-                        class: "bg-background rounded-lg max-w-sm w-full p-6",
-                        onclick: move |e| e.stop_propagation(),
-                        div { class: "text-center",
-                            div { class: "w-16 h-16 mx-auto mb-4 bg-destructive/10 rounded-full flex items-center justify-center",
-                                crate::components::icons::TrashIcon { class: "w-8 h-8 text-destructive" }
+                Modal {
+                    open: open,
+                    size: ModalSize::Sm,
+                    class: "bg-background p-6".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
+                        confirm_delete.set(None);
+                    })),
+                    div { class: "text-center",
+                        div { class: "w-16 h-16 mx-auto mb-4 bg-destructive/10 rounded-full flex items-center justify-center",
+                            crate::components::icons::TrashIcon { class: "w-8 h-8 text-destructive" }
+                        }
+                        DialogTitle { class: "text-xl font-semibold mb-2", "Delete Product?" }
+                        p { class: "text-muted-foreground mb-6",
+                            "Are you sure you want to delete \"{product_to_delete.title}\"? This action cannot be undone."
+                        }
+                        div { class: "flex gap-3",
+                            button {
+                                class: "flex-1 py-2 border border-border rounded-lg hover:bg-accent transition",
+                                onclick: move |_| confirm_delete.set(None),
+                                "Cancel"
                             }
-                            h2 { class: "text-xl font-semibold mb-2", "Delete Product?" }
-                            p { class: "text-muted-foreground mb-6",
-                                "Are you sure you want to delete \"{product_to_delete.title}\"? This action cannot be undone."
-                            }
-                            div { class: "flex gap-3",
-                                button {
-                                    class: "flex-1 py-2 border border-border rounded-lg hover:bg-accent transition",
-                                    onclick: move |_| confirm_delete.set(None),
-                                    "Cancel"
-                                }
-                                {
-                                    let naddr = product_to_delete.naddr.clone();
-                                    let d_tag = product_to_delete.d_tag.clone();
-                                    rsx! {
-                                        button {
-                                            class: "flex-1 py-2 bg-destructive hover:bg-destructive/90 text-destructive-foreground rounded-lg transition disabled:opacity-50",
-                                            disabled: deleting.read().is_some(),
-                                            onclick: move |_| {
-                                                let naddr_clone = naddr.clone();
-                                                let d_tag_clone = d_tag.clone();
-                                                deleting.set(Some(naddr_clone.clone()));
-                                                spawn(async move {
-                                                    match delete_product(&naddr_clone, &d_tag_clone).await {
-                                                        Ok(_) => {
-                                                            if let Ok(p) = fetch_my_products().await {
-                                                                products.set(p);
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            log::error!("Failed to delete product: {}", e);
-                                                            delete_error.set(Some(format!("Failed to delete: {}", e)));
+                            {
+                                let naddr = product_to_delete.naddr.clone();
+                                let d_tag = product_to_delete.d_tag.clone();
+                                rsx! {
+                                    button {
+                                        class: "flex-1 py-2 bg-destructive hover:bg-destructive/90 text-destructive-foreground rounded-lg transition disabled:opacity-50",
+                                        disabled: deleting.read().is_some(),
+                                        onclick: move |_| {
+                                            let naddr_clone = naddr.clone();
+                                            let d_tag_clone = d_tag.clone();
+                                            deleting.set(Some(naddr_clone.clone()));
+                                            spawn(async move {
+                                                match delete_product(&naddr_clone, &d_tag_clone).await {
+                                                    Ok(_) => {
+                                                        if let Ok(p) = fetch_my_products().await {
+                                                            products.set(p);
                                                         }
                                                     }
-                                                    deleting.set(None);
-                                                    confirm_delete.set(None);
-                                                });
-                                            },
-                                            "Delete"
-                                        }
+                                                    Err(e) => {
+                                                        log::error!("Failed to delete product: {}", e);
+                                                        delete_error.set(Some(format!("Failed to delete: {}", e)));
+                                                    }
+                                                }
+                                                deleting.set(None);
+                                                confirm_delete.set(None);
+                                            });
+                                        },
+                                        "Delete"
                                     }
                                 }
                             }
@@ -482,53 +487,53 @@ pub fn ShopMerchant() -> Element {
                 }
             }
             if let Some(collection_to_delete) = confirm_delete_collection.read().as_ref() {
-                div {
-                    class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-                    onclick: move |_| confirm_delete_collection.set(None),
-                    div {
-                        class: "bg-background rounded-lg max-w-sm w-full p-6",
-                        onclick: move |e| e.stop_propagation(),
-                        div { class: "text-center",
-                            div { class: "w-16 h-16 mx-auto mb-4 bg-destructive/10 rounded-full flex items-center justify-center",
-                                crate::components::icons::TrashIcon { class: "w-8 h-8 text-destructive" }
+                Modal {
+                    open: modal_shown,
+                    size: ModalSize::Sm,
+                    class: "bg-background p-6".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
+                        confirm_delete_collection.set(None);
+                    })),
+                    div { class: "text-center",
+                        div { class: "w-16 h-16 mx-auto mb-4 bg-destructive/10 rounded-full flex items-center justify-center",
+                            crate::components::icons::TrashIcon { class: "w-8 h-8 text-destructive" }
+                        }
+                        DialogTitle { class: "text-xl font-semibold mb-2", "Delete Collection?" }
+                        p { class: "text-muted-foreground mb-6",
+                            "Are you sure you want to delete \"{collection_to_delete.title}\"? This will not delete the products in the collection."
+                        }
+                        div { class: "flex gap-3",
+                            button {
+                                class: "flex-1 py-2 border border-border rounded-lg hover:bg-accent transition",
+                                onclick: move |_| confirm_delete_collection.set(None),
+                                "Cancel"
                             }
-                            h2 { class: "text-xl font-semibold mb-2", "Delete Collection?" }
-                            p { class: "text-muted-foreground mb-6",
-                                "Are you sure you want to delete \"{collection_to_delete.title}\"? This will not delete the products in the collection."
-                            }
-                            div { class: "flex gap-3",
-                                button {
-                                    class: "flex-1 py-2 border border-border rounded-lg hover:bg-accent transition",
-                                    onclick: move |_| confirm_delete_collection.set(None),
-                                    "Cancel"
-                                }
-                                {
-                                    let d_tag = collection_to_delete.d_tag.clone();
-                                    rsx! {
-                                        button {
-                                            class: "flex-1 py-2 bg-destructive hover:bg-destructive/90 text-destructive-foreground rounded-lg transition disabled:opacity-50",
-                                            disabled: deleting.read().is_some(),
-                                            onclick: move |_| {
-                                                let d_tag_clone = d_tag.clone();
-                                                deleting.set(Some(d_tag_clone.clone()));
-                                                spawn(async move {
-                                                    match delete_collection(&d_tag_clone).await {
-                                                        Ok(_) => {
-                                                            if let Ok(c) = fetch_my_collections().await {
-                                                                collections.set(c);
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            log::error!("Failed to delete collection: {}", e);
-                                                            delete_error.set(Some(format!("Failed to delete: {}", e)));
+                            {
+                                let d_tag = collection_to_delete.d_tag.clone();
+                                rsx! {
+                                    button {
+                                        class: "flex-1 py-2 bg-destructive hover:bg-destructive/90 text-destructive-foreground rounded-lg transition disabled:opacity-50",
+                                        disabled: deleting.read().is_some(),
+                                        onclick: move |_| {
+                                            let d_tag_clone = d_tag.clone();
+                                            deleting.set(Some(d_tag_clone.clone()));
+                                            spawn(async move {
+                                                match delete_collection(&d_tag_clone).await {
+                                                    Ok(_) => {
+                                                        if let Ok(c) = fetch_my_collections().await {
+                                                            collections.set(c);
                                                         }
                                                     }
-                                                    deleting.set(None);
-                                                    confirm_delete_collection.set(None);
-                                                });
-                                            },
-                                            "Delete"
-                                        }
+                                                    Err(e) => {
+                                                        log::error!("Failed to delete collection: {}", e);
+                                                        delete_error.set(Some(format!("Failed to delete: {}", e)));
+                                                    }
+                                                }
+                                                deleting.set(None);
+                                                confirm_delete_collection.set(None);
+                                            });
+                                        },
+                                        "Delete"
                                     }
                                 }
                             }

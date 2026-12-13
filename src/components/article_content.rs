@@ -1,5 +1,5 @@
+use crate::components::SensitiveGuard;
 use crate::components::rich_content::NostrUriRenderer;
-use crate::components::SensitiveContent;
 use crate::routes::nips::registry::SpecType;
 use crate::routes::nips::spec_links::rewrite_spec_link_html;
 use crate::utils::markdown::{extract_nostr_uris, render_markdown};
@@ -93,9 +93,8 @@ pub fn ArticleContent(
     };
 
     rsx! {
-        if let Some(reason) = content_warning {
-            SensitiveContent { reason, {rendered} }
-        } else {
+        SensitiveGuard {
+            reason: content_warning,
             {rendered}
         }
     }

@@ -1,16 +1,14 @@
-use crate::components::{
-    icons::MessageCircleIcon, ClientInitializing, ReplyComposer, ShareModal, ThreadedComment,
-};
+use crate::utils::video_kinds::{video_event_meta, VideoEventMeta};
+use crate::components::{icons::MessageCircleIcon, ClientInitializing, ReplyComposer, ThreadedComment};
 use crate::error::NostrBlueError;
 use crate::hooks::{use_mute_block_cache, use_relay_subscription};
-use crate::routes::home::types::login_method_requires_signer;
 use crate::stores::feed_cache::{self, FeedCacheKey};
 use crate::stores::signer::SIGNER_INFO;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::build_thread_tree;
 use crate::utils::format::{format_relative_time_or, truncate_pubkey};
 use crate::utils::format_sats_compact;
-use crate::utils::pagination::{is_likely_future, safe_cursor_from_timestamps};
+use crate::utils::pagination::{is_likely_future, is_likely_future_secs, safe_cursor_from_timestamps};
 use crate::utils::video_kinds::{all_video_kinds, is_vertical_video, vertical_kinds};
 use crate::utils::FeedItem;
 use dioxus::prelude::*;
@@ -18,17 +16,38 @@ use nostr_sdk::prelude::*;
 use nostr_sdk::prelude::{Event, EventId, PublicKey};
 
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::Modal;
+use crate::components::modal::DialogTitle;
+use crate::components::modal::ModalSize;
+use crate::components::{ShareModal, ShareTarget};
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum FeedType {
     Following,
     Global,
 }
 
+/// One window of the verts feed: the kept events and the raw page's
+/// timestamps (before story exclusion), from which the gap-aware cursor
+/// and the "more may exist" verdict are taken.
+struct VertsWindow {
+    events: Vec<Event>,
+    raw_timestamps: Vec<u64>,
+}
+
 enum VertsLoadResult {
-    Ready(Vec<Event>),
+    Ready(VertsWindow),
     Empty(String),
     Error(String),
 }
+
+/// Events requested per window; a full raw window may have more behind it.
+const VERTS_WINDOW_LIMIT: usize = 50;
+/// A full raw window keeping fewer verts than this (stories excluded) is
+/// followed by the next window at once.
+const VERTS_SPARSE_KEEP_MIN: usize = 10;
+/// Follow-up windows per load.
+const VERTS_FOLLOW_UP_ROUNDS: usize = 3;
 #[component]
 pub fn VideoViewer(video_id: String) -> Element {
     let (clean_video_id, feed_type) = parse_video_id_and_feed(&video_id);
@@ -117,19 +136,19 @@ fn use_video_error_detection(video_id: &str) -> Signal<bool> {
     // timeout) from a previous video poisoning the current one: players are
     // reused across navigation (same render fn, new props), so the signal
     // survives — only the generation check makes the verdict trustworthy.
-    let mut generation = use_signal(|| 0u64);
+    let generation = use_stale_guard();
     let id = video_id.to_string();
     use_effect(use_reactive(&id, move |id| {
         // A new id means a new element and a fresh verdict.
         failed.set(false);
-        generation += 1;
-        let task_generation = *generation.peek();
+        generation.bump();
+        let task_generation = generation.current();
         let mut failed_sig = failed;
         spawn(async move {
             let script = format!(
                 r#"
                 return await new Promise((resolve) => {{
-                    const v = document.getElementById("{id}");
+                    const v = document.getElementById({id});
                     if (!v) {{ dioxus.send("ok"); resolve(); return; }}
                     let settled = false;
                     const settle = (val) => {{
@@ -149,10 +168,11 @@ fn use_video_error_detection(video_id: &str) -> Signal<bool> {
                     setTimeout(() => settle("ok"), 20000);
                 }});
                 "#,
+                id = crate::platform::editor_dom::js_string_literal(&id)
             );
             let mut eval = dioxus::document::eval(&script);
             if let Ok(outcome) = eval.recv::<String>().await {
-                if outcome == "error" && *generation.peek() == task_generation {
+                if outcome == "error" && generation.current() == task_generation {
                     log::warn!("Video element {id} failed to load its source");
                     failed_sig.set(true);
                 }
@@ -225,7 +245,7 @@ fn LandscapePlayer(event: Event) -> Element {
         });
     }
 
-    let video_meta = parse_video_meta(&event);
+    let video_meta = video_event_meta(&event);
     // Divine hosts serve the original mp4 directly from the imeta URL (with
     // permissive CORS), so the raw URL is always a playable native source.
     // No hls.js attach cascade.
@@ -420,7 +440,7 @@ pub(crate) fn VertsPlayer(
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut touch_start_y = use_signal(|| None::<f64>);
     let mut wheel_accumulator = use_signal(|| 0.0f64);
-    let mut request_generation = use_signal(|| 0u64);
+    let request_generation = use_stale_guard();
     let initial_event_id = initial_event.as_ref().map(|event| event.id);
 
     use_effect(use_reactive(
@@ -436,13 +456,14 @@ pub(crate) fn VertsPlayer(
                 return;
             }
 
-            let requires_signer = login_method_requires_signer(login_method.as_ref());
+            let requires_signer = login_method
+                .as_ref()
+                .is_some_and(auth_store::LoginMethod::requires_signer);
             let cache_only = requires_signer && !has_signer;
 
             let initial_evt = initial_event.clone();
             let has_initial = initial_evt.is_some();
-            let current_request = *request_generation.peek() + 1;
-            request_generation.set(current_request);
+            let current_request = request_generation.bump();
             current_video_index.set(0);
             has_more.set(true);
             oldest_timestamp.set(None);
@@ -466,11 +487,11 @@ pub(crate) fn VertsPlayer(
                     let cached_events: Vec<Event> = cached
                         .iter()
                         .map(|i| i.event().clone())
-                        .filter(|e| is_vertical_video(e.kind.as_u16()))
+                        .filter(|e| is_vertical_video(e.kind.as_u16()) && !crate::utils::stories::is_story_event(e))
                         .collect();
                         if !cached_events.is_empty() {
                         log::info!("Loaded {} verts from cache", cached_events.len());
-                        if *request_generation.peek() != current_request {
+                        if request_generation.current() != current_request {
                             return;
                         }
                         {
@@ -494,12 +515,12 @@ pub(crate) fn VertsPlayer(
                 let mut evts_signal = events;
                 let mut loading_signal = loading;
 
-                let result = stream_verts_feed(
+                let result = stream_verts_feed_deep(
                     current_feed_type,
                     None,
                     fallback_to_global_on_empty,
-                    move |batch: Vec<Event>| {
-                        if *request_gen.peek() != current_request {
+                    &mut move |batch: Vec<Event>| {
+                        if request_gen.current() != current_request {
                             return;
                         }
                         let mut current = evts_signal.cloned();
@@ -517,7 +538,7 @@ pub(crate) fn VertsPlayer(
                 )
                 .await;
 
-                if *request_generation.peek() != current_request {
+                if request_generation.current() != current_request {
                     log::debug!(
                         "Discarding stale verts feed load {} after feed switch",
                         current_request
@@ -526,7 +547,10 @@ pub(crate) fn VertsPlayer(
                 }
 
                 match result {
-                    VertsLoadResult::Ready(mut video_events) => {
+                    VertsLoadResult::Ready(VertsWindow {
+                        events: mut video_events,
+                        raw_timestamps,
+                    }) => {
                         video_events.retain(|e| !is_likely_future(e.created_at));
                         if let Some(evt) = initial_evt {
                             video_events.retain(|e| e.id != evt.id);
@@ -536,11 +560,15 @@ pub(crate) fn VertsPlayer(
                                 video_events.len()
                             );
                         }
-                        {
-                            let ts: Vec<u64> = video_events.iter().map(|e| e.created_at.as_secs()).collect();
-                            oldest_timestamp.set(safe_cursor_from_timestamps(&ts));
-                        }
-                        has_more.set(video_events.len() >= 50);
+                        // Cursor and "more" from the raw window, not from how
+                        // many verts survived story exclusion.
+                        let ts: Vec<u64> = raw_timestamps
+                            .iter()
+                            .copied()
+                            .filter(|t| !is_likely_future_secs(*t))
+                            .collect();
+                        oldest_timestamp.set(safe_cursor_from_timestamps(&ts));
+                        has_more.set(raw_timestamps.len() >= VERTS_WINDOW_LIMIT);
                         let initial_index = if has_initial {
                             0
                         } else {
@@ -587,14 +615,13 @@ pub(crate) fn VertsPlayer(
             current_video_index.set(current + 1);
         } else if *has_more.read() && !*loading.read() {
             let until = *oldest_timestamp.read();
-            let current_request = *request_generation.peek() + 1;
-            request_generation.set(current_request);
+            let current_request = request_generation.bump();
             loading.set(true);
             load_error.set(None);
             empty_message.set(None);
             spawn(async move {
-                let result = stream_verts_feed(feed_type, until, fallback_to_global_on_empty, |_| {}).await;
-                if *request_generation.peek() != current_request {
+                let result = stream_verts_feed_deep(feed_type, until, fallback_to_global_on_empty, &mut |_| {}).await;
+                if request_generation.current() != current_request {
                     log::debug!(
                         "Discarding stale verts pagination request {} after feed switch",
                         current_request
@@ -602,7 +629,10 @@ pub(crate) fn VertsPlayer(
                     return;
                 }
                 match result {
-                    VertsLoadResult::Ready(new_events) => {
+                    VertsLoadResult::Ready(VertsWindow {
+                        events: new_events,
+                        raw_timestamps,
+                    }) => {
                         let existing_ids: std::collections::HashSet<_> = {
                             let current = events.read();
                             current.iter().map(|e| e.id).collect()
@@ -612,16 +642,25 @@ pub(crate) fn VertsPlayer(
                             .filter(|e| !is_likely_future(e.created_at))
                             .filter(|e| !existing_ids.contains(&e.id))
                             .collect();
+                        // Cursor and "more" from the raw window: a page whose
+                        // events were all stories still advanced the feed.
+                        let ts: Vec<u64> = raw_timestamps
+                            .iter()
+                            .copied()
+                            .filter(|t| !is_likely_future_secs(*t))
+                            .collect();
+                        let cursor = safe_cursor_from_timestamps(&ts);
+                        let more = raw_timestamps.len() >= VERTS_WINDOW_LIMIT && cursor.is_some();
+                        if let Some(cursor) = cursor {
+                            oldest_timestamp.set(Some(cursor));
+                        }
+                        has_more.set(more);
                         if unique_events.is_empty() {
-                            has_more.set(false);
-                            loading.set(false);
-                            log::info!("No new unique verts found, stopping pagination");
-                        } else {
-                            {
-                                let ts: Vec<u64> = unique_events.iter().map(|e| e.created_at.as_secs()).collect();
-                                oldest_timestamp.set(safe_cursor_from_timestamps(&ts));
+                            if !more {
+                                log::info!("No new unique verts found, stopping pagination");
                             }
-                            has_more.set(unique_events.len() >= 50);
+                            loading.set(false);
+                        } else {
                             let current_idx = *current_video_index.read();
                             let mut current = events.read().clone();
                             current.extend(unique_events);
@@ -782,7 +821,7 @@ fn VerticalVideoPlayer(
     let video_id = format!("video-{}", &event.id.to_hex()[..8]);
     let video_id_for_effect = video_id.clone();
     let video_failed = use_video_error_detection(&video_id);
-    let video_meta = parse_video_meta(&event);
+    let video_meta = video_event_meta(&event);
     // Divine hosts serve the original mp4 directly from the imeta URL (with
     // permissive CORS), so the raw URL is always a playable native source —
     // identical to the hover-preview cards. No hls.js attach cascade.
@@ -797,7 +836,8 @@ fn VerticalVideoPlayer(
         let id = video_id_for_effect.clone();
         spawn(async move {
             let js = format!(
-                r#"(function() {{ var v = document.getElementById("{id}"); if (v) {{ v.muted = {muted}; }} }})()"#
+                r#"(function() {{ var v = document.getElementById({id}); if (v) {{ v.muted = {muted}; }} }})()"#,
+                id = crate::platform::editor_dom::js_string_literal(&id)
             );
             let _ = document::eval(&js).await;
         });
@@ -835,17 +875,17 @@ fn VerticalVideoPlayer(
 #[component]
 fn VideoInfo(
     event: Event,
-    video_meta: VideoMeta,
+    video_meta: VideoEventMeta,
     is_muted: bool,
     on_mute_toggle: EventHandler<()>,
 ) -> Element {
+    let open = use_signal(|| true);
     let author_pubkey = event.pubkey.to_string();
-    let author_pubkey_for_fetch = author_pubkey.clone();
     let event_id = event.id.to_string();
     let event_id_counts = event_id.clone();
     let event_id_for_comments = event_id.clone();
     let event_id_parsed = event.id;
-    let mut author_metadata = use_signal(|| None::<nostr::nips::nip01::Metadata>);
+    let author_metadata = crate::hooks::use_author_metadata(author_pubkey);
     let mut reply_count = use_signal(|| 0usize);
     let mut like_count = use_signal(|| 0usize);
     let mut zap_amount_sats = use_signal(|| 0u64);
@@ -948,25 +988,6 @@ fn VideoInfo(
             }
         });
     }));
-    // Author metadata: derived from PROFILE_CACHE, re-evaluated on either a
-    // cache version bump or a pubkey change. If the profile is missing,
-    // enqueue it for the app-shell batch drain (single REQ for the whole
-    // batch instead of N per-card REQs). The version is read into a local
-    // *before* `use_memo` so the `ReadRef` is dropped at the end of the
-    // `let` line — otherwise it would still be alive when the memo polls
-    // the closure synchronously, and the inner `queue_profile_request` ->
-    // `bump_cache_version` -> `with_mut` would panic with `AlreadyBorrowed`.
-    let author_version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
-    let _ = use_memo(use_reactive(
-        (&author_version, &author_pubkey_for_fetch),
-        move |(_v, pk): (u64, String)| {
-            if let Some(p) = crate::stores::profiles::get_profile(&pk) {
-                author_metadata.set(Some(p));
-            } else {
-                crate::stores::profiles::queue_profile_request(pk);
-            }
-        },
-    ));
     use_effect(use_reactive(&event_id_for_comments, move |event_id_str| {
         let event_id_clone = event_id_str.to_string();
         spawn(async move {
@@ -1022,14 +1043,15 @@ fn VideoInfo(
     let profile_image = author_metadata
         .read()
         .as_ref()
-        .and_then(|m| m.picture.clone());
+        .and_then(|m| m.picture.clone())
+        .filter(|u| crate::utils::validation::is_valid_http_url(u));
     rsx! {
         div { class: "absolute bottom-0 left-0 right-0 p-6 pb-20 bg-gradient-to-t from-black/80 to-transparent",
             div { class: "flex items-end justify-between",
                 div { class: "flex-1 mr-4",
                     Link {
                         to: crate::routes::Route::Profile {
-                            pubkey: crate::utils::nip19_urls::profile_route_id(&event.pubkey.to_string()),
+                            pubkey: crate::utils::nips::nip19_urls::profile_route_id(&event.pubkey.to_string()),
                         },
                         class: "flex items-center mb-3",
                         div { class: "w-10 h-10 rounded-full bg-gray-700 flex items-center justify-center text-white font-bold mr-3 ring-2 ring-white overflow-hidden",
@@ -1152,62 +1174,62 @@ fn VideoInfo(
                 }
             }
             if *show_comments_modal.read() {
-                div {
-                    class: "fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4",
-                    onclick: move |_| show_comments_modal.set(false),
-                    div {
-                        class: "bg-card border border-border rounded-lg shadow-xl max-w-2xl w-full max-h-[80vh] overflow-y-auto",
-                        onclick: move |e| e.stop_propagation(),
-                        div { class: "sticky top-0 bg-card border-b border-border px-6 py-4 flex items-center justify-between z-10",
-                            h3 { class: "text-lg font-semibold text-white", "Comments" }
-                            button {
-                                class: "text-muted-foreground hover:text-foreground transition text-white",
-                                onclick: move |_| show_comments_modal.set(false),
-                                "✕"
-                            }
+                Modal {
+                    open: open,
+                    size: ModalSize::Xl,
+                    class: "max-h-[80vh] overflow-y-auto".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
+                        show_comments_modal.set(false);
+                    })),
+                    div { class: "sticky top-0 bg-card border-b border-border px-6 py-4 flex items-center justify-between z-10",
+                        DialogTitle { class: "text-lg font-semibold text-white", "Comments" }
+                        button {
+                            class: "text-muted-foreground hover:text-foreground transition text-white",
+                            onclick: move |_| show_comments_modal.set(false),
+                            "✕"
                         }
-                        div { class: "p-6",
-                            if *loading_comments.read() {
-                                div { class: "flex items-center justify-center py-10",
-                                    div { class: "text-center",
-                                        div { class: "animate-spin text-4xl mb-2", "⚡" }
-                                        p { class: "text-muted-foreground", "Loading comments..." }
+                    }
+                    div { class: "p-6",
+                        if *loading_comments.read() {
+                            div { class: "flex items-center justify-center py-10",
+                                div { class: "text-center",
+                                    div { class: "animate-spin text-4xl mb-2", "⚡" }
+                                    p { class: "text-muted-foreground", "Loading comments..." }
+                                }
+                            }
+                        } else {{
+                            let comment_vec = comments.read().clone();
+                            let thread_tree = build_thread_tree(comment_vec, &event_id_parsed);
+                            if thread_tree.is_empty() {
+                                rsx! {
+                                    div { class: "flex flex-col items-center justify-center py-10 px-4 text-center text-muted-foreground",
+                                        p { "No comments yet" }
+                                        p { class: "text-sm", "Be the first to comment!" }
                                     }
                                 }
-                            } else {{
-                                let comment_vec = comments.read().clone();
-                                let thread_tree = build_thread_tree(comment_vec, &event_id_parsed);
-                                if thread_tree.is_empty() {
-                                    rsx! {
-                                        div { class: "flex flex-col items-center justify-center py-10 px-4 text-center text-muted-foreground",
-                                            p { "No comments yet" }
-                                            p { class: "text-sm", "Be the first to comment!" }
+                            } else {
+                                rsx! {
+                                    div { class: "divide-y divide-border",
+                                        for node in thread_tree {
+                                            ThreadedComment { key: "{node.event.id}", node: node.clone(), depth: 0, cached_muted_posts: cached_muted_posts.read().clone(), cached_blocked_users: cached_blocked_users.read().clone(), cached_muted_words: cached_muted_words.read().clone() }
                                         }
                                     }
-                                } else {
-                                    rsx! {
-                                        div { class: "divide-y divide-border",
-                                            for node in thread_tree {
-                                                ThreadedComment { key: "{node.event.id}", node: node.clone(), depth: 0, cached_muted_posts: cached_muted_posts.read().clone(), cached_blocked_users: cached_blocked_users.read().clone(), cached_muted_words: cached_muted_words.read().clone() }
-                                            }
-                                        }
-                                    }
                                 }
-                            }}
-                        }
-                        div { class: "sticky bottom-0 bg-card border-t border-border px-6 py-4 flex items-center justify-end gap-3 z-10",
-                            button {
-                                class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition flex items-center gap-2",
-                                onclick: move |_| {
-                                    show_comments_modal.set(false);
-                                    show_comment_composer.set(true);
-                                },
-                                MessageCircleIcon {
-                                    class: "w-4 h-4".to_string(),
-                                    filled: false,
-                                }
-                                span { "Add Comment" }
                             }
+                        }}
+                    }
+                    div { class: "sticky bottom-0 bg-card border-t border-border px-6 py-4 flex items-center justify-end gap-3 z-10",
+                        button {
+                            class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition flex items-center gap-2",
+                            onclick: move |_| {
+                                show_comments_modal.set(false);
+                                show_comment_composer.set(true);
+                            },
+                            MessageCircleIcon {
+                                class: "w-4 h-4".to_string(),
+                                filled: false,
+                            }
+                            span { "Add Comment" }
                         }
                     }
                 }
@@ -1265,7 +1287,7 @@ fn VideoInfo(
             }
             if *show_share_modal.read() {
                 ShareModal {
-                    event: event.clone(),
+                    target: ShareTarget::event(&event.clone(), None),
                     on_close: move |_| show_share_modal.set(false),
                 }
             }
@@ -1446,27 +1468,7 @@ fn VideoInteractions(event: Event, is_muted: bool, on_mute_toggle: EventHandler<
 }
 #[component]
 fn AuthorInfo(pubkey: String) -> Element {
-    let mut author_metadata = use_signal(|| None::<nostr::nips::nip01::Metadata>);
-    // Author metadata: derived from PROFILE_CACHE, re-evaluated on either a
-    // cache version bump or a pubkey change. If the profile is missing,
-    // enqueue it for the app-shell batch drain (single REQ for the whole
-    // batch instead of N per-comment REQs). The version is read into a
-    // local *before* `use_memo` so the `ReadRef` is dropped at the end of
-    // the `let` line — otherwise it would still be alive when the memo
-    // polls the closure synchronously, and the inner
-    // `queue_profile_request` -> `bump_cache_version` -> `with_mut` would
-    // panic with `AlreadyBorrowed`.
-    let author_version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
-    let _ = use_memo(use_reactive(
-        (&author_version, &pubkey),
-        move |(_v, pk): (u64, String)| {
-            if let Some(p) = crate::stores::profiles::get_profile(&pk) {
-                author_metadata.set(Some(p));
-            } else {
-                crate::stores::profiles::queue_profile_request(pk);
-            }
-        },
-    ));
+    let author_metadata = crate::hooks::use_author_metadata(pubkey.clone());
     let display_name = author_metadata
         .read()
         .as_ref()
@@ -1475,11 +1477,12 @@ fn AuthorInfo(pubkey: String) -> Element {
     let profile_image = author_metadata
         .read()
         .as_ref()
-        .and_then(|m| m.picture.clone());
+        .and_then(|m| m.picture.clone())
+        .filter(|u| crate::utils::validation::is_valid_http_url(u));
     rsx! {
         Link {
             to: crate::routes::Route::Profile {
-                pubkey: crate::utils::nip19_urls::profile_route_id(&pubkey),
+                pubkey: crate::utils::nips::nip19_urls::profile_route_id(&pubkey),
             },
             class: "flex items-center gap-3 mb-4 hover:opacity-80 transition",
             div { class: "w-12 h-12 rounded-full bg-gray-700 flex items-center justify-center text-white font-bold overflow-hidden",
@@ -1498,47 +1501,6 @@ fn AuthorInfo(pubkey: String) -> Element {
             }
         }
     }
-}
-#[derive(Clone, Debug, PartialEq)]
-struct VideoMeta {
-    url: Option<String>,
-    thumbnail: Option<String>,
-    title: Option<String>,
-    duration: Option<String>,
-    dimensions: Option<String>,
-}
-fn parse_video_meta(event: &Event) -> VideoMeta {
-    let mut meta = VideoMeta {
-        url: None,
-        thumbnail: None,
-        title: None,
-        duration: None,
-        dimensions: None,
-    };
-    for tag in event.tags.iter() {
-        let tag_vec = (*tag).clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("title") && tag_vec.len() > 1 {
-            meta.title = Some(tag_vec[1].clone());
-            break;
-        }
-    }
-    for tag in event.tags.iter() {
-        let tag_vec = (*tag).clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("imeta") {
-            for field in tag_vec.iter().skip(1) {
-                if let Some((key, value)) = field.split_once(' ') {
-                    match key {
-                        "url" => meta.url = Some(value.to_string()),
-                        "image" => meta.thumbnail = Some(value.to_string()),
-                        "duration" => meta.duration = Some(value.to_string()),
-                        "dim" => meta.dimensions = Some(value.to_string()),
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    meta
 }
 fn format_count(count: usize) -> String {
     if count >= 1_000_000 {
@@ -1618,7 +1580,7 @@ async fn stream_verts_feed<F: FnMut(Vec<Event>)>(
     feed_type: FeedType,
     until: Option<u64>,
     fallback_to_global_on_empty: bool,
-    on_batch: F,
+    on_batch: &mut F,
 ) -> VertsLoadResult {
     match feed_type {
         FeedType::Following => {
@@ -1628,14 +1590,68 @@ async fn stream_verts_feed<F: FnMut(Vec<Event>)>(
     }
 }
 
+/// One load of the verts feed: the first window plus follow-ups. Stories
+/// are excluded from every window; a full raw window that keeps fewer than
+/// [`VERTS_SPARSE_KEEP_MIN`] verts is followed by the next window at once,
+/// at most [`VERTS_FOLLOW_UP_ROUNDS`] times, so a story-heavy author never
+/// makes the feed look exhausted. The merged result carries the last
+/// window's raw timestamps (the deepest cursor).
+async fn stream_verts_feed_deep<F: FnMut(Vec<Event>)>(
+    feed_type: FeedType,
+    until: Option<u64>,
+    fallback_to_global_on_empty: bool,
+    on_batch: &mut F,
+) -> VertsLoadResult {
+    let mut kept_all: Vec<Event> = Vec::new();
+    let mut last_raw_timestamps: Vec<u64> = Vec::new();
+    let mut until = until;
+    for round in 0..=VERTS_FOLLOW_UP_ROUNDS {
+        let result = stream_verts_feed(feed_type, until, fallback_to_global_on_empty, on_batch).await;
+        // Nothing kept at all: the verdict is the stream's own.
+        if kept_all.is_empty() && !matches!(result, VertsLoadResult::Ready(_)) {
+            return result;
+        }
+        match result {
+            VertsLoadResult::Ready(window) => {
+                let VertsWindow {
+                    events,
+                    raw_timestamps,
+                } = window;
+                let raw_len = raw_timestamps.len();
+                let kept_this = events.len();
+                let cursor = safe_cursor_from_timestamps(&raw_timestamps);
+                kept_all.extend(events);
+                last_raw_timestamps = raw_timestamps;
+                let more_may_exist = raw_len >= VERTS_WINDOW_LIMIT && cursor.is_some();
+                if more_may_exist && kept_this < VERTS_SPARSE_KEEP_MIN && round < VERTS_FOLLOW_UP_ROUNDS
+                {
+                    log::info!(
+                        "Verts: a full window kept only {kept_this} non-stories; fetching the next window"
+                    );
+                    until = cursor;
+                    continue;
+                }
+            }
+            // A follow-up window failed after earlier ones kept verts: hand
+            // back what we have; the next load_more retries from the cursor.
+            VertsLoadResult::Empty(_) | VertsLoadResult::Error(_) => {}
+        }
+        break;
+    }
+    VertsLoadResult::Ready(VertsWindow {
+        events: kept_all,
+        raw_timestamps: last_raw_timestamps,
+    })
+}
+
 async fn stream_verts_following<F: FnMut(Vec<Event>)>(
     until: Option<u64>,
     fallback_to_global_on_empty: bool,
-    mut on_batch: F,
+    on_batch: &mut F,
 ) -> VertsLoadResult {
     let Some(pubkey_str) = auth_store::get_pubkey() else {
         return if fallback_to_global_on_empty {
-            stream_verts_global(until, |_| {}).await
+            stream_verts_global(until, &mut |_| {}).await
         } else {
             VertsLoadResult::Empty(
                 "Sign in to browse vertical videos from people you follow.".to_string(),
@@ -1647,7 +1663,7 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
         Err(e) => {
             log::warn!("Failed to fetch contacts for following verts: {}", e);
             return if fallback_to_global_on_empty {
-                stream_verts_global(until, |_| {}).await
+                stream_verts_global(until, &mut |_| {}).await
             } else {
                 VertsLoadResult::Error(
                     "Failed to load people you follow for vertical videos.".to_string(),
@@ -1657,7 +1673,7 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
     };
     if contacts.is_empty() {
         return if fallback_to_global_on_empty {
-            stream_verts_global(until, |_| {}).await
+            stream_verts_global(until, &mut |_| {}).await
         } else {
             VertsLoadResult::Empty(
                 "Follow some accounts to see their vertical videos here.".to_string(),
@@ -1672,7 +1688,7 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
     }
     if authors.is_empty() {
         return if fallback_to_global_on_empty {
-            stream_verts_global(until, |_| {}).await
+            stream_verts_global(until, &mut |_| {}).await
         } else {
             VertsLoadResult::Empty(
                 "Your follow list does not include any valid authors yet.".to_string(),
@@ -1687,11 +1703,17 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
         filter = filter.until(Timestamp::from(until_ts));
     }
     let mut all_events = Vec::new();
+    // The raw page's timestamps, taken before stories are excluded: the
+    // cursor and the "more may exist" verdict come from them.
+    let mut raw_timestamps: Vec<u64> = Vec::new();
     let count = match nostr_client::stream_video_events_from_connected_relays_batched(
         filter,
         Duration::from_secs(10),
         10,
         |batch| {
+            raw_timestamps.extend(batch.iter().map(|e| e.created_at.as_secs()));
+            let mut batch = batch;
+            crate::utils::stories::without_stories(&mut batch);
             all_events.extend(batch.clone());
             on_batch(batch);
         },
@@ -1702,7 +1724,7 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
         Err(e) => {
             log::error!("Failed to stream following verts: {}", e);
             return if fallback_to_global_on_empty {
-                stream_verts_global(until, |_| {}).await
+                stream_verts_global(until, &mut |_| {}).await
             } else {
                 VertsLoadResult::Error(
                     "Failed to load vertical videos from people you follow.".to_string(),
@@ -1712,7 +1734,7 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
     };
     if all_events.is_empty() {
         return if fallback_to_global_on_empty {
-            stream_verts_global(until, |_| {}).await
+            stream_verts_global(until, &mut |_| {}).await
         } else {
             VertsLoadResult::Empty(
                 "No vertical videos from people you follow right now.".to_string(),
@@ -1725,23 +1747,30 @@ async fn stream_verts_following<F: FnMut(Vec<Event>)>(
         all_events.len(),
         count
     );
-    VertsLoadResult::Ready(all_events)
+    VertsLoadResult::Ready(VertsWindow {
+        events: all_events,
+        raw_timestamps,
+    })
 }
 
 async fn stream_verts_global<F: FnMut(Vec<Event>)>(
     until: Option<u64>,
-    mut on_batch: F,
+    on_batch: &mut F,
 ) -> VertsLoadResult {
     let mut filter = Filter::new().kinds(vertical_kinds()).limit(50);
     if let Some(until_ts) = until {
         filter = filter.until(Timestamp::from(until_ts));
     }
     let mut all_events = Vec::new();
+    let mut raw_timestamps: Vec<u64> = Vec::new();
     let count = match nostr_client::stream_video_events_from_connected_relays_batched(
         filter,
         Duration::from_secs(10),
         10,
         |batch| {
+            raw_timestamps.extend(batch.iter().map(|e| e.created_at.as_secs()));
+            let mut batch = batch;
+            crate::utils::stories::without_stories(&mut batch);
             all_events.extend(batch.clone());
             on_batch(batch);
         },
@@ -1763,5 +1792,8 @@ async fn stream_verts_global<F: FnMut(Vec<Event>)>(
         all_events.len(),
         count
     );
-    VertsLoadResult::Ready(all_events)
+    VertsLoadResult::Ready(VertsWindow {
+        events: all_events,
+        raw_timestamps,
+    })
 }

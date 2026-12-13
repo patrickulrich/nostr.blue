@@ -149,11 +149,16 @@ pub fn RepoPagesPanel(repo: Repository, naddr: String, is_owner: bool) -> Elemen
                             "Live URL"
                         }
                         div { class: "flex items-center gap-2",
-                            a {
-                                href: "{site_url}",
-                                target: "_blank",
-                                class: "text-sm text-primary hover:underline truncate flex-1",
-                                "{site_url}"
+                            if let Some(href) = crate::utils::validation::safe_external_href(&site_url) {
+                                a {
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "text-sm text-primary hover:underline truncate flex-1",
+                                    "{site_url}"
+                                }
+                            } else {
+                                span { class: "text-sm text-muted-foreground truncate flex-1", "{site_url}" }
                             }
                             button {
                                 class: "p-1 hover:bg-accent rounded transition text-muted-foreground",

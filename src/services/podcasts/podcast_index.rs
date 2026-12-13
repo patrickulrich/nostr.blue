@@ -31,7 +31,7 @@ const API_BASE: &str = "https://podnostrblue.ulrich-patrickr.workers.dev";
 /// On a parse failure the error carries an excerpt of the response body, so
 /// schema drift is diagnosable from the client log alone.
 async fn authenticated_get<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T, String> {
-    let auth_result = nip98_utils::create_auth_header(url, nip98::HttpMethod::GET).await?;
+    let auth_result = nip98_utils::create_auth_header(url, nip98::HttpMethod::GET, None).await?;
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
         .get(&auth_result.signed_url)
@@ -589,7 +589,7 @@ async fn fetch_via_proxy<T: for<'de> Deserialize<'de>>(
     }
     let proxy_url = format!("{}/proxy/fetch?url={}", API_BASE, urlencoding::encode(url));
     log::debug!("[podcast_index] fetching {} via proxy", resource_type);
-    let auth_result = nip98_utils::create_auth_header(&proxy_url, nip98::HttpMethod::GET).await?;
+    let auth_result = nip98_utils::create_auth_header(&proxy_url, nip98::HttpMethod::GET, None).await?;
     let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
     #[cfg(feature = "web")]
     let response = {
@@ -599,7 +599,8 @@ async fn fetch_via_proxy<T: for<'de> Deserialize<'de>>(
             .header("Authorization", &auth_result.header)
             .send()
             .fuse();
-        let timeout = gloo_timers::future::TimeoutFuture::new(15_000).fuse();
+        let timeout = crate::platform::timer::sleep(std::time::Duration::from_secs(15))
+            .fuse();
         futures::pin_mut!(req_fut, timeout);
         futures::select! {
             resp = req_fut => resp,
@@ -635,7 +636,7 @@ async fn fetch_text_via_proxy(url: &str, resource_type: &str) -> Result<String, 
     }
     let proxy_url = format!("{}/proxy/fetch?url={}", API_BASE, urlencoding::encode(url));
     log::debug!("[podcast_index] fetching {} via proxy", resource_type);
-    let auth_result = nip98_utils::create_auth_header(&proxy_url, nip98::HttpMethod::GET).await?;
+    let auth_result = nip98_utils::create_auth_header(&proxy_url, nip98::HttpMethod::GET, None).await?;
     let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
     #[cfg(feature = "web")]
     let response = {
@@ -645,7 +646,8 @@ async fn fetch_text_via_proxy(url: &str, resource_type: &str) -> Result<String, 
             .header("Authorization", &auth_result.header)
             .send()
             .fuse();
-        let timeout = gloo_timers::future::TimeoutFuture::new(15_000).fuse();
+        let timeout = crate::platform::timer::sleep(std::time::Duration::from_secs(15))
+            .fuse();
         futures::pin_mut!(req_fut, timeout);
         futures::select! {
             resp = req_fut => resp,

@@ -279,18 +279,7 @@ pub fn RecipeForm(
                                             image_urls.set(current);
                                         },
                                         title: "Remove image",
-                                        svg {
-                                            class: "w-4 h-4",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            view_box: "0 0 24 24",
-                                            path {
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                stroke_width: "2",
-                                                d: "M6 18L18 6M6 6l12 12",
-                                            }
-                                        }
+                                        crate::components::icons::XMarkAltIcon { class: "w-4 h-4".to_string() }
                                     }
                                     if idx < image_urls.read().len() - 1 {
                                         button {
@@ -321,7 +310,7 @@ pub fn RecipeForm(
                 if *show_image_uploader.read() {
                     div { class: "space-y-2",
                         MediaUploader {
-                            accept: "image/*".to_string(),
+                            accept: "image/*",
                             on_upload: move |url: String| {
                                 let mut current = image_urls.read().clone();
                                 current.push(url);
@@ -341,18 +330,7 @@ pub fn RecipeForm(
                         r#type: "button",
                         class: if image_urls.read().is_empty() { "w-full aspect-video rounded-lg border-2 border-dashed border-border hover:border-primary hover:bg-primary/5 transition flex flex-col items-center justify-center gap-2 text-muted-foreground hover:text-primary" } else { "w-full py-3 rounded-lg border-2 border-dashed border-border hover:border-primary hover:bg-primary/5 transition flex items-center justify-center gap-2 text-muted-foreground hover:text-primary" },
                         onclick: move |_| show_image_uploader.set(true),
-                        svg {
-                            class: "w-6 h-6",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M12 4v16m8-8H4",
-                            }
-                        }
+                        crate::components::icons::PlusSignAlt2Icon { class: "w-6 h-6".to_string() }
                         span {
                             if image_urls.read().is_empty() {
                                 "Add cover image"
@@ -440,6 +418,7 @@ pub fn RecipeForm(
                     disabled: is_submitting,
                     if is_submitting {
                         svg {
+                            "aria-hidden": "true",
                             class: "w-5 h-5 animate-spin",
                             fill: "none",
                             stroke: "currentColor",

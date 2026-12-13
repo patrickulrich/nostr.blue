@@ -8,6 +8,10 @@ use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr::event::Event as NostrEvent;
 use std::time::Duration;
+use crate::components::Modal;
+use crate::components::modal::DialogTitle;
+use crate::components::modal::ModalAnchor;
+use crate::components::modal::ModalSize;
 
 const MAX_LENGTH: usize = 5000;
 
@@ -19,6 +23,7 @@ pub fn EditPostView(
     #[props(default)] prefill_content: Option<String>,
     #[props(default)] is_proposal: bool,
 ) -> Element {
+    let open = use_signal(|| true);
     let initial_content = prefill_content
         .clone()
         .unwrap_or_else(|| original_event.content.clone());
@@ -152,10 +157,12 @@ pub fn EditPostView(
                 Ok(result) => {
                     if result.publish.is_success() {
                         log::info!("Edit published: {}", result.publish.event_id);
+                        // The stored original supplies the author the edit
+                        // must be checked against.
                         edit_cache::process_edit_event(
                             &original_event_clone.id,
                             &result.event,
-                            None,
+                            original_event_clone.pubkey,
                         );
                         editor.clear();
                         uploaded_media.set(Vec::new());
@@ -191,130 +198,131 @@ pub fn EditPostView(
     };
 
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-start justify-center pt-16 px-4",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-white dark:bg-gray-800 rounded-lg shadow-xl max-w-2xl w-full max-h-[80vh] overflow-y-auto",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex items-center justify-between p-4 border-b border-border",
-                    h3 { class: "text-lg font-bold", "{title}" }
-                    button {
-                        class: "p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full transition",
-                        onclick: handle_cancel,
-                        "✕"
+        Modal {
+            open: open,
+            anchor: ModalAnchor::Top,
+            size: ModalSize::Xl,
+            class: "bg-white dark:bg-gray-800".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            div { class: "flex items-center justify-between p-4 border-b border-border",
+                DialogTitle { class: "text-lg font-bold", "{title}" }
+                button {
+                    class: "p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full transition",
+                    onclick: handle_cancel,
+                    "✕"
+                }
+            }
+            div { class: "p-4 bg-gray-50 dark:bg-gray-900 border-b border-border",
+                div { class: "text-sm text-gray-600 dark:text-gray-400 mb-2",
+                    "{subtitle}"
+                }
+                div { class: "text-sm text-gray-700 dark:text-gray-300 line-clamp-3 overflow-hidden",
+                    RichContent {
+                        content: reply_content.clone(),
+                        tags: reply_tags.clone(),
                     }
                 }
-                div { class: "p-4 bg-gray-50 dark:bg-gray-900 border-b border-border",
-                    div { class: "text-sm text-gray-600 dark:text-gray-400 mb-2",
-                        "{subtitle}"
-                    }
-                    div { class: "text-sm text-gray-700 dark:text-gray-300 line-clamp-3 overflow-hidden",
-                        RichContent {
-                            content: reply_content.clone(),
-                            tags: reply_tags.clone(),
-                        }
-                    }
+            }
+            if !has_signer {
+                div { class: "text-center py-8 text-muted-foreground p-4",
+                    p { "Sign in to edit" }
                 }
-                if !has_signer {
-                    div { class: "text-center py-8 text-muted-foreground p-4",
-                        p { "Sign in to edit" }
+            } else {
+                div { class: "p-4",
+                    MentionAutocomplete {
+                        content,
+                        on_input: move |new_value: String| {
+                            editor.handle_text_input(new_value);
+                        },
+                        placeholder,
+                        rows: 6,
+                        disabled: *is_publishing.read(),
+                        thread_participants: thread_participants.clone(),
+                        cursor_position: Some(editor.cursor_position),
+                        textarea_id: Some(editor.textarea_id),
+                        mention_ranges: Some(editor.mentions),
                     }
-                } else {
-                    div { class: "p-4",
-                        MentionAutocomplete {
-                            content,
-                            on_input: move |new_value: String| {
-                                editor.handle_text_input(new_value);
-                            },
-                            placeholder,
-                            rows: 6,
-                            disabled: *is_publishing.read(),
-                            thread_participants: thread_participants.clone(),
-                            cursor_position: Some(editor.cursor_position),
-                            textarea_id: Some(editor.textarea_id),
-                            mention_ranges: Some(editor.mentions),
+                    div { class: "text-sm {counter_color}",
+                        if is_over_limit {
+                            span { "Over limit by {char_count - MAX_LENGTH}" }
+                        } else {
+                            span { "{char_count} / {MAX_LENGTH}" }
                         }
-                        div { class: "text-sm {counter_color}",
-                            if is_over_limit {
-                                span { "Over limit by {char_count - MAX_LENGTH}" }
-                            } else {
-                                span { "{char_count} / {MAX_LENGTH}" }
+                    }
+                    if *show_media_uploader.read() {
+                        div { class: "mt-3",
+                            MediaUploader {
+                                on_upload: handle_media_uploaded,
+                                button_label: "Upload Media",
                             }
                         }
-                        if *show_media_uploader.read() {
-                            div { class: "mt-3",
-                                MediaUploader {
-                                    on_upload: handle_media_uploaded,
-                                    button_label: "Upload Media",
-                                }
-                            }
-                        }
-                        if !uploaded_media.read().is_empty() {
-                            div { class: "mt-3 space-y-2",
-                                p { class: "text-sm font-medium", "Uploaded Media:" }
-                                for (index , url) in uploaded_media.read().iter().enumerate() {
-                                    div {
-                                        key: "{index}",
-                                        class: "flex items-center gap-2 p-2 bg-accent rounded-lg",
-                                        if url.ends_with(".mp4") || url.ends_with(".webm") || url.contains("video") {
-                                            span { class: "text-sm", "Video" }
-                                        } else {
-                                            span { class: "text-sm", "Image" }
-                                        }
-                                        a {
-                                            class: "text-sm text-primary hover:underline truncate flex-1",
-                                            href: "{url}",
-                                            target: "_blank",
-                                            "{url}"
-                                        }
-                                        button {
-                                            class: "px-2 py-1 text-xs text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300",
-                                            onclick: move |_| handle_remove_media(index),
-                                            "Remove"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        div { class: "mt-3 flex items-center justify-between",
-                            div { class: "flex gap-2",
-                                button {
-                                    class: if *show_media_uploader.read() { "p-2 rounded-full bg-primary text-primary-foreground transition" } else { "p-2 rounded-full hover:bg-accent transition" },
-                                    title: "Add media",
-                                    onclick: move |_| {
-                                        let current = *show_media_uploader.read();
-                                        show_media_uploader.set(!current);
-                                    },
-                                    disabled: *is_publishing.read(),
-                                    CameraIcon { class: "w-5 h-5".to_string() }
-                                }
-                                EmojiPicker {
-                                    on_emoji_selected: handle_emoji_selected,
-                                    icon_only: true,
-                                }
-                                GifPicker {
-                                    on_gif_selected: handle_gif_selected,
-                                    icon_only: true,
-                                }
-                            }
-                            div { class: "flex gap-2",
-                                button {
-                                    class: "px-4 py-2 text-sm font-medium hover:bg-accent rounded-full transition",
-                                    onclick: handle_cancel,
-                                    disabled: *is_publishing.read(),
-                                    "Cancel"
-                                }
-                                button {
-                                    class: "px-6 py-2 text-sm font-bold text-white bg-blue-500 hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-full transition flex items-center gap-2",
-                                    disabled: !can_publish,
-                                    onclick: handle_publish,
-                                    if *is_publishing.read() {
-                                        span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
-                                        "Saving..."
+                    }
+                    if !uploaded_media.read().is_empty() {
+                        div { class: "mt-3 space-y-2",
+                            p { class: "text-sm font-medium", "Uploaded Media:" }
+                            for (index , url) in uploaded_media.read().iter().enumerate() {
+                                div {
+                                    key: "{index}",
+                                    class: "flex items-center gap-2 p-2 bg-accent rounded-lg",
+                                    if url.ends_with(".mp4") || url.ends_with(".webm") || url.contains("video") {
+                                        span { class: "text-sm", "Video" }
                                     } else {
-                                        "{save_label}"
+                                        span { class: "text-sm", "Image" }
                                     }
+                                    a {
+                                        class: "text-sm text-primary hover:underline truncate flex-1",
+                                        href: "{url}",
+                                        target: "_blank",
+                                        "{url}"
+                                    }
+                                    button {
+                                        class: "px-2 py-1 text-xs text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300",
+                                        onclick: move |_| handle_remove_media(index),
+                                        "Remove"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    div { class: "mt-3 flex items-center justify-between",
+                        div { class: "flex gap-2",
+                            button {
+                                class: if *show_media_uploader.read() { "p-2 rounded-full bg-primary text-primary-foreground transition" } else { "p-2 rounded-full hover:bg-accent transition" },
+                                title: "Add media",
+                                onclick: move |_| {
+                                    let current = *show_media_uploader.read();
+                                    show_media_uploader.set(!current);
+                                },
+                                disabled: *is_publishing.read(),
+                                CameraIcon { class: "w-5 h-5".to_string() }
+                            }
+                            EmojiPicker {
+                                on_emoji_selected: handle_emoji_selected,
+                                icon_only: true,
+                            }
+                            GifPicker {
+                                on_gif_selected: handle_gif_selected,
+                                icon_only: true,
+                            }
+                        }
+                        div { class: "flex gap-2",
+                            button {
+                                class: "px-4 py-2 text-sm font-medium hover:bg-accent rounded-full transition",
+                                onclick: handle_cancel,
+                                disabled: *is_publishing.read(),
+                                "Cancel"
+                            }
+                            button {
+                                class: "px-6 py-2 text-sm font-bold text-white bg-blue-500 hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-full transition flex items-center gap-2",
+                                disabled: !can_publish,
+                                onclick: handle_publish,
+                                if *is_publishing.read() {
+                                    span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
+                                    "Saving..."
+                                } else {
+                                    "{save_label}"
                                 }
                             }
                         }

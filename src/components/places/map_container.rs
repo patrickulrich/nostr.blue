@@ -13,6 +13,9 @@ use nostr_sdk::prelude::*;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use crate::components::Modal;
+use crate::components::modal::DialogTitle;
+use crate::components::modal::ModalSize;
 
 static PLACES_MAP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -175,7 +178,7 @@ pub fn PlacesMapContainer() -> Element {
 
     use_drop(move || {
         if let Some(sub) = places_sub_state.write().take() {
-            spawn(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("map_sub_cleanup", async move {
                 sub.shutdown().await;
                 log::info!("Places: subscription cleaned up");
             });
@@ -867,19 +870,7 @@ pub fn PlacesMapContainer() -> Element {
             Link {
                 to: crate::routes::Route::PlacesHome {},
                 class: "fixed top-4 left-4 z-[60] flex items-center justify-center w-10 h-10 rounded-full bg-black/60 backdrop-blur-md text-white hover:bg-black/80 transition",
-                svg {
-                    class: "w-5 h-5",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    fill: "none",
-                    view_box: "0 0 24 24",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    path {
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        d: "M15 19l-7-7 7-7",
-                    }
-                }
+                crate::components::icons::ChevronLeftAlt2Icon { class: "w-5 h-5".to_string() }
             }
 
             div { class: "fixed top-4 left-1/2 -translate-x-1/2 z-[60]",
@@ -936,24 +927,7 @@ pub fn PlacesMapContainer() -> Element {
                             }
                         });
                     },
-                    svg {
-                        class: "w-5 h-5",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            d: "M15 10.5a3 3 0 11-6 0 3 3 0 016 0z",
-                        }
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            d: "M19.5 10.5c0 7.142-7.5 11.25-7.5 11.25S4.5 17.642 4.5 10.5a7.5 7.5 0 1115 0z",
-                        }
-                    }
+                    crate::components::icons::MapPinOutlineAlt2Icon { class: "w-5 h-5".to_string() }
                 }
 
                 button {
@@ -975,19 +949,7 @@ pub fn PlacesMapContainer() -> Element {
                         };
                         let _ = dioxus::document::eval(js);
                     },
-                    svg {
-                        class: "w-5 h-5",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            d: "M12 4.5v15m7.5-7.5h-15",
-                        }
-                    }
+                    crate::components::icons::PlusSignAltIcon { class: "w-5 h-5".to_string() }
                 }
             }
 
@@ -1070,19 +1032,7 @@ pub fn PlacesMapContainer() -> Element {
                                             let _ = dioxus::document::eval("window.__placesClearRoute()").await;
                                         });
                                     },
-                                    svg {
-                                        class: "w-4 h-4 text-white",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M6 18L18 6M6 6l12 12",
-                }
-            }
+                                    crate::components::icons::XMarkAlt2Icon { class: "w-4 h-4 text-white".to_string() }
         }
     }
 }
@@ -1141,6 +1091,7 @@ fn PlaceCreateModal(
     on_close: EventHandler,
     on_created: EventHandler,
 ) -> Element {
+    let open = use_signal(|| true);
     let mut name = use_signal(String::new);
     let mut description = use_signal(String::new);
     let mut amenity = use_signal(String::new);
@@ -1237,163 +1188,130 @@ fn PlaceCreateModal(
     };
 
     rsx! {
-        div {
-            class: "fixed inset-0 z-[80] bg-black/50 backdrop-blur-sm flex items-end lg:items-center justify-center",
-            onclick: move |_| {
+        Modal {
+            open: open,
+            size: ModalSize::Lg,
+            class: "rounded-xl max-h-[85vh] overflow-y-auto".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
                 on_close.call(());
-            },
+            })),
+            div { class: "flex items-center justify-between p-4 border-b border-border",
+                DialogTitle { class: "text-lg font-semibold", "New Place" }
+                button {
+                    class: "p-1 rounded-lg hover:bg-accent transition",
+                    onclick: move |_| {
+                        on_close.call(());
+                    },
+                    crate::components::icons::XMarkAlt2Icon { class: "w-5 h-5 text-muted-foreground".to_string() }
+                }
+            }
 
-            div {
-                class: "w-full max-w-lg bg-background border border-border rounded-t-2xl lg:rounded-xl shadow-xl max-h-[85vh] overflow-y-auto",
-                onclick: move |e| e.stop_propagation(),
+            div { class: "p-4 space-y-4",
+                if let Some(err) = error_msg.read().as_ref() {
+                    div { class: "p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-600 text-sm",
+                        "{err}"
+                    }
+                }
 
-                div { class: "flex items-center justify-between p-4 border-b border-border",
-                    h2 { class: "text-lg font-semibold", "New Place" }
-                    button {
-                        class: "p-1 rounded-lg hover:bg-accent transition",
-                        onclick: move |_| {
-                            on_close.call(());
-                        },
-                        svg {
-                            class: "w-5 h-5 text-muted-foreground",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M6 18L18 6M6 6l12 12",
-                            }
+                div { class: "flex items-center gap-2 text-sm text-muted-foreground bg-muted rounded-lg px-3 py-2",
+                    crate::components::icons::MapPinOutlineAlt2Icon { class: "w-4 h-4 shrink-0".to_string() }
+                    span { "{lat:.4}, {lng:.4}" }
+                }
+
+                div { class: "space-y-1",
+                    label { class: "text-sm font-medium", "Name" }
+                    input {
+                        r#type: "text",
+                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                        placeholder: "e.g. Satoshi's Coffee Shop",
+                        value: "{name}",
+                        oninput: move |e| name.set(e.value()),
+                    }
+                }
+
+                div { class: "space-y-1",
+                    label { class: "text-sm font-medium", "Type" }
+                    select {
+                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                        value: "{amenity}",
+                        onchange: move |e| amenity.set(e.value()),
+                        for (val, label) in AMENITY_OPTIONS {
+                            option { value: "{val}", "{label}" }
                         }
                     }
                 }
 
-                div { class: "p-4 space-y-4",
-                    if let Some(err) = error_msg.read().as_ref() {
-                        div { class: "p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-600 text-sm",
-                            "{err}"
-                        }
+                div { class: "space-y-1",
+                    label { class: "text-sm font-medium", "Description" }
+                    textarea {
+                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
+                        rows: "2",
+                        placeholder: "What makes this place special?",
+                        value: "{description}",
+                        oninput: move |e| description.set(e.value()),
                     }
+                }
 
-                    div { class: "flex items-center gap-2 text-sm text-muted-foreground bg-muted rounded-lg px-3 py-2",
-                        svg {
-                            class: "w-4 h-4 shrink-0",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M15 10.5a3 3 0 11-6 0 3 3 0 016 0z",
-                            }
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M19.5 10.5c0 7.142-7.5 11.25-7.5 11.25S4.5 17.642 4.5 10.5a7.5 7.5 0 1115 0z",
-                            }
-                        }
-                        span { "{lat:.4}, {lng:.4}" }
-                    }
-
+                div { class: "grid grid-cols-2 gap-3",
                     div { class: "space-y-1",
-                        label { class: "text-sm font-medium", "Name" }
+                        label { class: "text-sm font-medium", "Phone" }
+                        input {
+                            r#type: "tel",
+                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            placeholder: "+1-555-1234",
+                            value: "{phone}",
+                            oninput: move |e| phone.set(e.value()),
+                        }
+                    }
+                    div { class: "space-y-1",
+                        label { class: "text-sm font-medium", "Website" }
+                        input {
+                            r#type: "url",
+                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            placeholder: "https://...",
+                            value: "{website}",
+                            oninput: move |e| website.set(e.value()),
+                        }
+                    }
+                }
+
+                div { class: "grid grid-cols-2 gap-3",
+                    div { class: "space-y-1",
+                        label { class: "text-sm font-medium", "Street" }
                         input {
                             r#type: "text",
                             class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            placeholder: "e.g. Satoshi's Coffee Shop",
-                            value: "{name}",
-                            oninput: move |e| name.set(e.value()),
+                            placeholder: "123 Main St",
+                            value: "{street}",
+                            oninput: move |e| street.set(e.value()),
                         }
                     }
-
                     div { class: "space-y-1",
-                        label { class: "text-sm font-medium", "Type" }
-                        select {
+                        label { class: "text-sm font-medium", "City" }
+                        input {
+                            r#type: "text",
                             class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            value: "{amenity}",
-                            onchange: move |e| amenity.set(e.value()),
-                            for (val, label) in AMENITY_OPTIONS {
-                                option { value: "{val}", "{label}" }
-                            }
-                        }
-                    }
-
-                    div { class: "space-y-1",
-                        label { class: "text-sm font-medium", "Description" }
-                        textarea {
-                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
-                            rows: "2",
-                            placeholder: "What makes this place special?",
-                            value: "{description}",
-                            oninput: move |e| description.set(e.value()),
-                        }
-                    }
-
-                    div { class: "grid grid-cols-2 gap-3",
-                        div { class: "space-y-1",
-                            label { class: "text-sm font-medium", "Phone" }
-                            input {
-                                r#type: "tel",
-                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                placeholder: "+1-555-1234",
-                                value: "{phone}",
-                                oninput: move |e| phone.set(e.value()),
-                            }
-                        }
-                        div { class: "space-y-1",
-                            label { class: "text-sm font-medium", "Website" }
-                            input {
-                                r#type: "url",
-                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                placeholder: "https://...",
-                                value: "{website}",
-                                oninput: move |e| website.set(e.value()),
-                            }
-                        }
-                    }
-
-                    div { class: "grid grid-cols-2 gap-3",
-                        div { class: "space-y-1",
-                            label { class: "text-sm font-medium", "Street" }
-                            input {
-                                r#type: "text",
-                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                placeholder: "123 Main St",
-                                value: "{street}",
-                                oninput: move |e| street.set(e.value()),
-                            }
-                        }
-                        div { class: "space-y-1",
-                            label { class: "text-sm font-medium", "City" }
-                            input {
-                                r#type: "text",
-                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                placeholder: "City",
-                                value: "{city}",
-                                oninput: move |e| city.set(e.value()),
-                            }
+                            placeholder: "City",
+                            value: "{city}",
+                            oninput: move |e| city.set(e.value()),
                         }
                     }
                 }
+            }
 
-                div { class: "flex items-center justify-end gap-3 p-4 border-t border-border",
-                    button {
-                        class: "px-4 py-2 rounded-lg border border-border hover:bg-accent transition",
-                        onclick: move |_| {
-                            on_close.call(());
-                        },
-                        "Cancel"
-                    }
-                    button {
-                        class: "px-6 py-2 bg-purple-600 text-white rounded-lg hover:bg-purple-700 disabled:opacity-50 transition",
-                        disabled: !*can_publish.read(),
-                        onclick: handle_submit,
-                        if *loading.read() { "Publishing..." } else { "Publish" }
-                    }
+            div { class: "flex items-center justify-end gap-3 p-4 border-t border-border",
+                button {
+                    class: "px-4 py-2 rounded-lg border border-border hover:bg-accent transition",
+                    onclick: move |_| {
+                        on_close.call(());
+                    },
+                    "Cancel"
+                }
+                button {
+                    class: "px-6 py-2 bg-purple-600 text-white rounded-lg hover:bg-purple-700 disabled:opacity-50 transition",
+                    disabled: !*can_publish.read(),
+                    onclick: handle_submit,
+                    if *loading.read() { "Publishing..." } else { "Publish" }
                 }
             }
         }

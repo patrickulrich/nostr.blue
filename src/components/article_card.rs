@@ -1,3 +1,5 @@
+use crate::components::SensitiveGuard;
+use crate::components::AuthorHeader;
 use crate::hooks::use_author_metadata;
 use crate::routes::Route;
 use crate::utils::article_meta::{
@@ -9,7 +11,6 @@ use crate::utils::{format_relative_time_or, is_valid_http_url, truncate_pubkey};
 use dioxus::prelude::*;
 use nostr::prelude::{Coordinate, Nip19Coordinate, ToBech32};
 use nostr::event::Event as NostrEvent;
-use crate::components::SensitiveContent;
 #[component]
 pub fn ArticleCard(event: NostrEvent) -> Element {
     let title = get_title(&event);
@@ -49,13 +50,6 @@ pub fn ArticleCard(event: NostrEvent) -> Element {
         .as_ref()
         .and_then(|m| m.picture.clone())
         .filter(|url| !url.trim().is_empty() && is_valid_http_url(url));
-    let avatar_letter = display_name
-        .trim_start()
-        .chars()
-        .next()
-        .unwrap_or('?')
-        .to_uppercase()
-        .to_string();
     let naddr_opt = identifier
         .clone()
         .filter(|id| !id.trim().is_empty())
@@ -91,23 +85,10 @@ pub fn ArticleCard(event: NostrEvent) -> Element {
                     },
                     class: "block",
                     {
-                        if let Some(reason) = content_warning.clone() {
-                            rsx! {
-                                SensitiveContent { reason,
-                                    if let Some(img_url) = image_url {
-                                        div { class: "aspect-video w-full bg-muted overflow-hidden",
-                                            img {
-                                                src: "{img_url}",
-                                                alt: "{title}",
-                                                class: "w-full h-full object-cover group-hover:scale-105 transition-transform duration-200",
-                                                loading: "lazy",
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            rsx! {
+                        rsx! {
+                            SensitiveGuard {
+                                reason: content_warning.clone(),
+
                                 if let Some(img_url) = image_url {
                                     div { class: "aspect-video w-full bg-muted overflow-hidden",
                                         img {
@@ -118,6 +99,7 @@ pub fn ArticleCard(event: NostrEvent) -> Element {
                                         }
                                     }
                                 }
+
                             }
                         }
                     }
@@ -134,70 +116,36 @@ pub fn ArticleCard(event: NostrEvent) -> Element {
                             }
                         }
                         {
-                            if let Some(reason) = content_warning.clone() {
-                                rsx! {
-                                    SensitiveContent { reason,
-                                        div {
-                                            h3 { class: "text-xl font-bold line-clamp-2 group-hover:text-primary transition-colors",
-                                                "{title}"
-                                            }
-                                            p { class: "text-sm text-muted-foreground line-clamp-3", "{preview_text}" }
-                                        }
-                                    }
-                                }
-                            } else {
-                                rsx! {
+                            rsx! {
+                                SensitiveGuard {
+                                    reason: content_warning.clone(),
+
                                     div {
                                         h3 { class: "text-xl font-bold line-clamp-2 group-hover:text-primary transition-colors",
                                             "{title}"
                                         }
                                         p { class: "text-sm text-muted-foreground line-clamp-3", "{preview_text}" }
                                     }
+
                                 }
                             }
                         }
-                        div { class: "flex items-center justify-between pt-2",
-                            div { class: "flex items-center gap-2",
-                                Link {
-                                    to: Route::AddressViewer {
-                                        address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
-                                    },
-                                    onclick: move |e: Event<MouseData>| {
-                                        e.stop_propagation();
-                                    },
-                                    class: "shrink-0",
-                                    div { class: "w-8 h-8 rounded-full overflow-hidden bg-muted flex items-center justify-center",
-                                        if let Some(pic_url) = profile_picture {
-                                            img {
-                                                src: "{pic_url}",
-                                                alt: "{display_name}",
-                                                class: "w-full h-full object-cover",
-                                                loading: "lazy",
-                                            }
-                                        } else {
-                                            span { class: "text-xs font-semibold text-muted-foreground",
-                                                "{avatar_letter}"
-                                            }
-                                        }
-                                    }
-                                }
-                                div { class: "flex flex-col min-w-0",
-                                    Link {
-                                        to: Route::AddressViewer {
-                                            address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
-                                        },
-                                        onclick: move |e: Event<MouseData>| {
-                                            e.stop_propagation();
-                                        },
-                                        class: "text-sm font-medium hover:underline truncate",
-                                        "{display_name}"
-                                    }
+                        div { class: "pt-2",
+                            AuthorHeader {
+                                pubkey: author_pubkey.clone(),
+                                name: display_name.clone(),
+                                picture: profile_picture.clone(),
+                                avatar_class: "w-8 h-8 rounded-full overflow-hidden".to_string(),
+                                disc_class: "bg-muted text-xs font-semibold text-muted-foreground".to_string(),
+                                alt: display_name.clone(),
+                                name_class: "text-sm font-medium hover:underline truncate".to_string(),
+                                subtitle: rsx! {
                                     span { class: "text-xs text-muted-foreground", "{timestamp}" }
+                                },
+                                div { class: "flex items-center gap-1 text-xs text-muted-foreground shrink-0",
+                                    span { "📄" }
+                                    span { "{read_time} min read" }
                                 }
-                            }
-                            div { class: "flex items-center gap-1 text-xs text-muted-foreground shrink-0",
-                                span { "📄" }
-                                span { "{read_time} min read" }
                             }
                         }
                     }

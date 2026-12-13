@@ -7,6 +7,10 @@ use crate::stores::citation_store::{load_citations_by_author, CachedCitation, US
 use crate::utils::nkbip03::CitationStyle;
 use dioxus::prelude::*;
 use dioxus_core::Task;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Citation selection result
 #[derive(Clone, Debug)]
 pub struct CitationSelection {
@@ -33,6 +37,7 @@ pub struct CitationPickerModalProps {
 }
 #[component]
 pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
+    let open = use_signal(|| true);
     let mut active_tab = use_signal(|| PickerTab::MyCitations);
     let mut search_query = use_signal(String::new);
     let mut search_results = use_signal(Vec::<CachedCitation>::new);
@@ -41,24 +46,21 @@ pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
     let mut selected_citation = use_signal(|| None::<CachedCitation>);
     let mut selected_style = use_signal(|| CitationStyle::End);
     let mut loading = use_signal(|| false);
-    let mut load_version = use_signal(|| 0u64);
+    let load_version = use_stale_guard();
     let mut citations = use_signal(Vec::<CachedCitation>::new);
     let user_pubkey = auth_store::get_pubkey();
     use_effect(use_reactive(
         (&*props.show.read(), &user_pubkey),
         move |(is_shown, pubkey)| {
             if is_shown {
-                let version = load_version.with_mut(|v| {
-                    *v = v.wrapping_add(1);
-                    *v
-                });
+                let version = load_version.bump();
                 if let Some(pk) = pubkey {
                     loading.set(true);
                     let pk_clone = pk.clone();
                     spawn(async move {
                         match load_citations_by_author(&pk_clone, 100).await {
                             Ok(group) => {
-                                if *load_version.peek() == version && *props.show.peek() {
+                                if load_version.current() == version && *props.show.peek() {
                                     let all = group.all();
                                     citations.set(all);
                                     *USER_CITATIONS.write() = group;
@@ -67,7 +69,7 @@ pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
                             }
                             Err(e) => {
                                 crate::utils::log_fetch_error("citations", e);
-                                if *load_version.peek() == version && *props.show.peek() {
+                                if load_version.current() == version && *props.show.peek() {
                                     loading.set(false);
                                 }
                             }
@@ -86,7 +88,7 @@ pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
                 search_query.set(String::new());
                 search_results.set(Vec::new());
             } else {
-                load_version.with_mut(|v| *v = v.wrapping_add(1));
+                load_version.bump();
                 // Cleanup on hide - reset all modal state
                 if let Some(task) = search_task.take() {
                     task.cancel();
@@ -192,136 +194,140 @@ pub fn CitationPickerModal(mut props: CitationPickerModalProps) -> Element {
         return rsx! {};
     }
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4",
-            onclick: close_modal,
-            div {
-                class: "bg-background border border-border rounded-xl shadow-xl w-full max-w-2xl max-h-[85vh] overflow-hidden flex flex-col",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex items-center justify-between px-6 py-4 border-b border-border",
-                    h2 { class: "text-lg font-semibold", "Insert Citation" }
+        Modal {
+            open: open,
+            size: ModalSize::Xl,
+            class: "bg-background rounded-xl max-h-[85vh] overflow-hidden flex flex-col".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                if let Some(task) = search_task.take() {
+                task.cancel();
+                }
+                is_searching.set(false);
+                props.show.set(false);
+            })),
+            div { class: "flex items-center justify-between px-6 py-4 border-b border-border",
+                DialogTitle { class: "text-lg font-semibold", "Insert Citation" }
+                button {
+                    class: "p-2 text-muted-foreground hover:text-foreground rounded-lg hover:bg-accent transition-colors",
+                    onclick: close_modal,
+                    XIcon { class: "w-5 h-5".to_string() }
+                }
+            }
+            div { class: "px-6 py-3 border-b border-border space-y-3",
+                div { class: "flex gap-2",
                     button {
-                        class: "p-2 text-muted-foreground hover:text-foreground rounded-lg hover:bg-accent transition-colors",
-                        onclick: close_modal,
-                        XIcon { class: "w-5 h-5".to_string() }
+                        class: if *active_tab.read() == PickerTab::MyCitations { "px-3 py-1.5 text-sm font-medium rounded-lg bg-primary text-primary-foreground" } else { "px-3 py-1.5 text-sm font-medium rounded-lg text-muted-foreground hover:bg-accent transition-colors" },
+                        onclick: move |_| {
+                            active_tab.set(PickerTab::MyCitations);
+                            search_query.set(String::new());
+                        },
+                        "My Citations"
+                    }
+                    button {
+                        class: if *active_tab.read() == PickerTab::Search { "px-3 py-1.5 text-sm font-medium rounded-lg bg-primary text-primary-foreground" } else { "px-3 py-1.5 text-sm font-medium rounded-lg text-muted-foreground hover:bg-accent transition-colors" },
+                        onclick: move |_| active_tab.set(PickerTab::Search),
+                        "Search"
                     }
                 }
-                div { class: "px-6 py-3 border-b border-border space-y-3",
-                    div { class: "flex gap-2",
-                        button {
-                            class: if *active_tab.read() == PickerTab::MyCitations { "px-3 py-1.5 text-sm font-medium rounded-lg bg-primary text-primary-foreground" } else { "px-3 py-1.5 text-sm font-medium rounded-lg text-muted-foreground hover:bg-accent transition-colors" },
-                            onclick: move |_| {
-                                active_tab.set(PickerTab::MyCitations);
-                                search_query.set(String::new());
-                            },
-                            "My Citations"
+                if *active_tab.read() == PickerTab::Search {
+                    div { class: "relative",
+                        div { class: "absolute inset-y-0 left-3 flex items-center pointer-events-none",
+                            SearchIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                         }
-                        button {
-                            class: if *active_tab.read() == PickerTab::Search { "px-3 py-1.5 text-sm font-medium rounded-lg bg-primary text-primary-foreground" } else { "px-3 py-1.5 text-sm font-medium rounded-lg text-muted-foreground hover:bg-accent transition-colors" },
-                            onclick: move |_| active_tab.set(PickerTab::Search),
-                            "Search"
-                        }
-                    }
-                    if *active_tab.read() == PickerTab::Search {
-                        div { class: "relative",
-                            div { class: "absolute inset-y-0 left-3 flex items-center pointer-events-none",
-                                SearchIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
-                            }
-                            input {
-                                r#type: "text",
-                                class: "w-full pl-10 pr-4 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                placeholder: "Search by title, author...",
-                                value: "{search_query}",
-                                oninput: move |e| handle_search(e.value()),
-                            }
+                        input {
+                            r#type: "text",
+                            class: "w-full pl-10 pr-4 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                            placeholder: "Search by title, author...",
+                            value: "{search_query}",
+                            oninput: move |e| handle_search(e.value()),
                         }
                     }
                 }
-                div { class: "flex-1 overflow-hidden flex flex-col md:flex-row",
-                    div { class: "flex-1 overflow-y-auto p-4 border-b md:border-b-0 md:border-r border-border",
-                        if *loading.read() || *is_searching.read() {
-                            div { class: "flex items-center justify-center py-8",
-                                div { class: "animate-spin rounded-full h-8 w-8 border-b-2 border-primary" }
-                            }
-                        } else if citations_to_display.read().is_empty() {
-                            div { class: "text-center py-8 text-muted-foreground",
-                                p { "No citations found" }
-                            }
-                        } else {
-                            div { class: "space-y-2",
-                                for citation in citations_to_display.read().iter() {
-                                    {
-                                        let citation_clone = citation.clone();
-                                        let is_selected = selected_citation
-                                            .read()
-                                            .as_ref()
-                                            .map(|s| s.event.id == citation.event.id)
-                                            .unwrap_or(false);
-                                        let selected_class = if is_selected { "ring-2 ring-primary" } else { "" };
-                                        rsx! {
-                                            div { key: "{citation.event.id.to_hex()}", class: "rounded-lg {selected_class}",
-                                                CitationCardCompact { citation: citation_clone.clone(), on_click: handle_citation_click }
-                                            }
+            }
+            div { class: "flex-1 overflow-hidden flex flex-col md:flex-row",
+                div { class: "flex-1 overflow-y-auto p-4 border-b md:border-b-0 md:border-r border-border",
+                    if *loading.read() || *is_searching.read() {
+                        div { class: "flex items-center justify-center py-8",
+                            div { class: "animate-spin rounded-full h-8 w-8 border-b-2 border-primary" }
+                        }
+                    } else if citations_to_display.read().is_empty() {
+                        div { class: "text-center py-8 text-muted-foreground",
+                            p { "No citations found" }
+                        }
+                    } else {
+                        div { class: "space-y-2",
+                            for citation in citations_to_display.read().iter() {
+                                {
+                                    let citation_clone = citation.clone();
+                                    let is_selected = selected_citation
+                                        .read()
+                                        .as_ref()
+                                        .map(|s| s.event.id == citation.event.id)
+                                        .unwrap_or(false);
+                                    let selected_class = if is_selected { "ring-2 ring-primary" } else { "" };
+                                    rsx! {
+                                        div { key: "{citation.event.id.to_hex()}", class: "rounded-lg {selected_class}",
+                                            CitationCardCompact { citation: citation_clone.clone(), on_click: handle_citation_click }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    div { class: "w-full md:w-72 p-4 bg-muted/30 flex flex-col",
-                        if selected_citation.read().is_some() {
-                            div { class: "space-y-3 mb-4",
-                                h3 { class: "text-sm font-medium", "Citation Style" }
-                                div { class: "space-y-1",
-                                    {
-                                        render_style_option(
-                                            CitationStyle::End,
-                                            "Endnote",
-                                            "Listed at end of document",
-                                            selected_style,
-                                        )
-                                    }
-                                    {
-                                        render_style_option(
-                                            CitationStyle::Foot,
-                                            "Footnote",
-                                            "At bottom of section",
-                                            selected_style,
-                                        )
-                                    }
-                                    {
-                                        render_style_option(
-                                            CitationStyle::Inline,
-                                            "Inline",
-                                            "(Author, Year) format",
-                                            selected_style,
-                                        )
-                                    }
-                                    {
-                                        render_style_option(
-                                            CitationStyle::Quote,
-                                            "Block Quote",
-                                            "Quoted with citation",
-                                            selected_style,
-                                        )
-                                    }
+                }
+                div { class: "w-full md:w-72 p-4 bg-muted/30 flex flex-col",
+                    if selected_citation.read().is_some() {
+                        div { class: "space-y-3 mb-4",
+                            h3 { class: "text-sm font-medium", "Citation Style" }
+                            div { class: "space-y-1",
+                                {
+                                    render_style_option(
+                                        CitationStyle::End,
+                                        "Endnote",
+                                        "Listed at end of document",
+                                        selected_style,
+                                    )
+                                }
+                                {
+                                    render_style_option(
+                                        CitationStyle::Foot,
+                                        "Footnote",
+                                        "At bottom of section",
+                                        selected_style,
+                                    )
+                                }
+                                {
+                                    render_style_option(
+                                        CitationStyle::Inline,
+                                        "Inline",
+                                        "(Author, Year) format",
+                                        selected_style,
+                                    )
+                                }
+                                {
+                                    render_style_option(
+                                        CitationStyle::Quote,
+                                        "Block Quote",
+                                        "Quoted with citation",
+                                        selected_style,
+                                    )
                                 }
                             }
-                            div { class: "space-y-2 mb-4",
-                                h3 { class: "text-sm font-medium", "Markup Preview" }
-                                div { class: "p-2 bg-muted rounded text-xs font-mono break-all",
-                                    "{markup_preview}"
-                                }
+                        }
+                        div { class: "space-y-2 mb-4",
+                            h3 { class: "text-sm font-medium", "Markup Preview" }
+                            div { class: "p-2 bg-muted rounded text-xs font-mono break-all",
+                                "{markup_preview}"
                             }
-                            button {
-                                class: "w-full px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors font-medium",
-                                onclick: handle_insert,
-                                "Insert Citation"
-                            }
-                        } else {
-                            div { class: "flex-1 flex items-center justify-center text-center text-muted-foreground",
-                                p { "Select a citation from the list" }
-                            }
+                        }
+                        button {
+                            class: "w-full px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors font-medium",
+                            onclick: handle_insert,
+                            "Insert Citation"
+                        }
+                    } else {
+                        div { class: "flex-1 flex items-center justify-center text-center text-muted-foreground",
+                            p { "Select a citation from the list" }
                         }
                     }
                 }

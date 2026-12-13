@@ -6,12 +6,17 @@ use crate::utils::thread_tree::invalidate_thread_tree_cache;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event as NostrEvent, EventId};
+use crate::components::Modal;
+use crate::components::modal::DialogTitle;
+use crate::components::modal::ModalAnchor;
+use crate::components::modal::ModalSize;
 #[component]
 pub fn VoiceReplyComposer(
     reply_to: NostrEvent,
     on_close: EventHandler<()>,
     on_success: EventHandler<()>,
 ) -> Element {
+    let open = use_signal(|| true);
     let mut audio_data = use_signal(|| None::<(Vec<u8>, f64, Vec<u8>, String)>);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
@@ -104,105 +109,107 @@ pub fn VoiceReplyComposer(
         on_close.call(());
     };
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-start justify-center pt-16 px-4",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-white dark:bg-gray-800 rounded-lg shadow-xl max-w-2xl w-full max-h-[80vh] overflow-y-auto",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex items-center justify-between p-4 border-b border-border",
-                    h3 { class: "text-lg font-bold", "Voice Reply" }
-                    button {
-                        class: "p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full transition",
-                        onclick: handle_cancel,
-                        "✕"
-                    }
+        Modal {
+            open: open,
+            anchor: ModalAnchor::Top,
+            size: ModalSize::Xl,
+            class: "bg-white dark:bg-gray-800".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            div { class: "flex items-center justify-between p-4 border-b border-border",
+                DialogTitle { class: "text-lg font-bold", "Voice Reply" }
+                button {
+                    class: "p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full transition",
+                    onclick: handle_cancel,
+                    "✕"
                 }
-                div { class: "p-4 bg-gray-50 dark:bg-gray-900 border-b border-border",
-                    div { class: "text-sm text-gray-600 dark:text-gray-400 mb-2",
-                        "Replying to @{short_author}"
-                    }
-                    div { class: "text-sm text-gray-700 dark:text-gray-300 line-clamp-3 overflow-hidden",
-                        if reply_content.starts_with("http")
-                            && (reply_content.contains(".mp4") || reply_content.contains(".webm")
-                                || reply_content.contains(".ogg"))
-                        {
-                            div { class: "flex items-center gap-2",
-                                svg {
-                                    class: "w-5 h-5 text-primary",
-                                    view_box: "0 0 24 24",
-                                    fill: "currentColor",
-                                    path { d: "M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z" }
-                                    path { d: "M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z" }
-                                }
-                                span { "Voice message" }
+            }
+            div { class: "p-4 bg-gray-50 dark:bg-gray-900 border-b border-border",
+                div { class: "text-sm text-gray-600 dark:text-gray-400 mb-2",
+                    "Replying to @{short_author}"
+                }
+                div { class: "text-sm text-gray-700 dark:text-gray-300 line-clamp-3 overflow-hidden",
+                    if reply_content.starts_with("http")
+                        && (reply_content.contains(".mp4") || reply_content.contains(".webm")
+                            || reply_content.contains(".ogg"))
+                    {
+                        div { class: "flex items-center gap-2",
+                            svg {
+                                "aria-hidden": "true",
+                                class: "w-5 h-5 text-primary",
+                                view_box: "0 0 24 24",
+                                fill: "currentColor",
+                                path { d: "M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z" }
+                                path { d: "M17 11c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-3.08c3.39-.49 6-3.39 6-6.92h-2z" }
                             }
-                        } else {
-                            RichContent {
-                                content: reply_content.clone(),
-                                tags: reply_tags.clone(),
-                            }
+                            span { "Voice message" }
+                        }
+                    } else {
+                        RichContent {
+                            content: reply_content.clone(),
+                            tags: reply_tags.clone(),
                         }
                     }
                 }
-                if !has_signer {
-                    div { class: "text-center py-8 text-muted-foreground p-4",
-                        p { "Sign in to reply with voice" }
-                    }
-                } else {
-                    div { class: "p-4",
-                        div { class: "mb-4",
-                            label { class: "block text-sm font-medium mb-2",
-                                "Record your voice reply (up to 60 seconds)"
-                            }
-                            VoiceRecorder { on_recording_complete: handle_recording_complete }
-                            if audio_data.read().is_some() {
-                                div { class: "mt-2 text-sm text-green-600",
-                                    "✓ Recording ready to publish"
-                                }
+            }
+            if !has_signer {
+                div { class: "text-center py-8 text-muted-foreground p-4",
+                    p { "Sign in to reply with voice" }
+                }
+            } else {
+                div { class: "p-4",
+                    div { class: "mb-4",
+                        label { class: "block text-sm font-medium mb-2",
+                            "Record your voice reply (up to 60 seconds)"
+                        }
+                        VoiceRecorder { on_recording_complete: handle_recording_complete }
+                        if audio_data.read().is_some() {
+                            div { class: "mt-2 text-sm text-green-600",
+                                "✓ Recording ready to publish"
                             }
                         }
-                        div { class: "mb-4",
-                            label { class: "block text-sm font-medium mb-2", "Upload to" }
-                            select {
-                                class: "w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-blue-500 text-sm",
-                                disabled: *is_publishing.read(),
-                                onchange: move |evt| {
-                                    selected_server.set(evt.value());
-                                },
-                                {
-                                    let servers = blossom_store::get_servers();
-                                    let current_server = selected_server.read().clone();
-                                    rsx! {
-                                        for server in servers.iter() {
-                                            option { value: "{server}", selected: *server == current_server, "{display_server_url(server)}" }
-                                        }
+                    }
+                    div { class: "mb-4",
+                        label { class: "block text-sm font-medium mb-2", "Upload to" }
+                        select {
+                            class: "w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 focus:outline-hidden focus:ring-2 focus:ring-blue-500 text-sm",
+                            disabled: *is_publishing.read(),
+                            onchange: move |evt| {
+                                selected_server.set(evt.value());
+                            },
+                            {
+                                let servers = blossom_store::get_servers();
+                                let current_server = selected_server.read().clone();
+                                rsx! {
+                                    for server in servers.iter() {
+                                        option { value: "{server}", selected: *server == current_server, "{display_server_url(server)}" }
                                     }
                                 }
                             }
                         }
-                        if let Some(err) = error_message.read().as_ref() {
-                            div { class: "mb-4 p-4 bg-red-100 dark:bg-red-900/20 border border-red-300 dark:border-red-800 rounded-lg text-red-800 dark:text-red-200",
-                                "{err}"
-                            }
+                    }
+                    if let Some(err) = error_message.read().as_ref() {
+                        div { class: "mb-4 p-4 bg-red-100 dark:bg-red-900/20 border border-red-300 dark:border-red-800 rounded-lg text-red-800 dark:text-red-200",
+                            "{err}"
                         }
-                        div { class: "flex items-center justify-end gap-2 mt-4",
-                            button {
-                                class: "px-4 py-2 text-sm font-medium hover:bg-accent rounded-full transition",
-                                onclick: handle_cancel,
-                                disabled: *is_publishing.read(),
-                                "Cancel"
-                            }
-                            button {
-                                class: "px-6 py-2 text-sm font-bold text-white bg-blue-500 hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-full transition flex items-center gap-2",
-                                disabled: !can_publish,
-                                onclick: handle_publish,
-                                if *is_publishing.read() {
-                                    span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
-                                    "Publishing..."
-                                } else {
-                                    "Publish Voice Reply"
-                                }
+                    }
+                    div { class: "flex items-center justify-end gap-2 mt-4",
+                        button {
+                            class: "px-4 py-2 text-sm font-medium hover:bg-accent rounded-full transition",
+                            onclick: handle_cancel,
+                            disabled: *is_publishing.read(),
+                            "Cancel"
+                        }
+                        button {
+                            class: "px-6 py-2 text-sm font-bold text-white bg-blue-500 hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed rounded-full transition flex items-center gap-2",
+                            disabled: !can_publish,
+                            onclick: handle_publish,
+                            if *is_publishing.read() {
+                                span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
+                                "Publishing..."
+                            } else {
+                                "Publish Voice Reply"
                             }
                         }
                     }

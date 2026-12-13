@@ -48,6 +48,7 @@ pub fn Nip05Badge(props: Nip05BadgeProps) -> Element {
                 class: "inline-flex items-center gap-1 text-green-500",
                 title: "NIP-05 verified",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     xmlns: "http://www.w3.org/2000/svg",
                     view_box: "0 0 24 24",
@@ -66,6 +67,7 @@ pub fn Nip05Badge(props: Nip05BadgeProps) -> Element {
                 class: "inline-flex items-center gap-1 text-red-500",
                 title: "NIP-05 verification failed: pubkey mismatch",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     xmlns: "http://www.w3.org/2000/svg",
                     view_box: "0 0 24 24",
@@ -91,6 +93,7 @@ pub fn Nip05Badge(props: Nip05BadgeProps) -> Element {
                         nip05::retry_nip05(&pk, &nip);
                     },
                     svg {
+                        "aria-hidden": "true",
                         class: "w-4 h-4",
                         xmlns: "http://www.w3.org/2000/svg",
                         view_box: "0 0 24 24",

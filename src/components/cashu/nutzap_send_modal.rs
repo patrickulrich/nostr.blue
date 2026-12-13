@@ -5,6 +5,10 @@ use crate::stores::cashu;
 use crate::utils::{format::truncate_pubkey, shorten_url};
 use dioxus::hooks::use_reactive;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 #[component]
 pub fn NutzapSendModal(
     /// Recipient's Nostr pubkey (npub or hex)
@@ -18,6 +22,7 @@ pub fn NutzapSendModal(
     /// Success handler (receives event_id of published nutzap)
     on_success: Option<EventHandler<String>>,
 ) -> Element {
+    let open = use_signal(|| true);
     let mut amount = use_signal(String::new);
     let mut comment = use_signal(String::new);
     let mut is_sending = use_signal(|| false);
@@ -27,7 +32,7 @@ pub fn NutzapSendModal(
     let mut compatible_mint = use_signal(|| Option::<cashu::NutzapMint>::None);
     let mut is_loading_info = use_signal(|| true);
     let mut load_error = use_signal(|| Option::<String>::None);
-    let mut request_version: Signal<u64> = use_signal(|| 0);
+    let request_version = use_stale_guard();
     let recipient_pubkey_for_effect = recipient_pubkey.clone();
     let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
     #[allow(unused_variables)]
@@ -37,8 +42,7 @@ pub fn NutzapSendModal(
     )| {
         let recipient = recipient_pubkey_for_effect.clone();
         // Use peek() to read without creating dependency, then increment
-        let version = request_version.peek().wrapping_add(1);
-        request_version.set(version);
+        let version = request_version.bump();
 
         // Reset synchronously - UI updates immediately
         is_loading_info.set(true);
@@ -56,7 +60,7 @@ pub fn NutzapSendModal(
             match cashu::fetch_nutzap_info(&recipient).await {
                 Ok(info) => {
                     // Stale check: use peek() to avoid subscription in async
-                    if *request_version.peek() != version {
+                    if request_version.current() != version {
                         log::debug!("Stale nutzap fetch discarded (v{} != current)", version);
                         return;
                     }
@@ -69,14 +73,14 @@ pub fn NutzapSendModal(
                     recipient_info.set(Some(info));
                 }
                 Err(e) => {
-                    if *request_version.peek() != version {
+                    if request_version.current() != version {
                         return;
                     }
                     load_error.set(Some(e));
                 }
             }
 
-            if *request_version.peek() == version {
+            if request_version.current() == version {
                 is_loading_info.set(false);
             }
         });
@@ -150,133 +154,132 @@ pub fn NutzapSendModal(
         }
     };
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-card border border-border rounded-lg max-w-md w-full shadow-xl",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                    h3 { class: "text-xl font-bold", "Send Nutzap" }
-                    button {
-                        class: "text-2xl text-muted-foreground hover:text-foreground transition",
-                        onclick: move |_| on_close.call(()),
-                        "x"
+        Modal {
+            open: open,
+            size: ModalSize::Md,
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
+                DialogTitle { class: "text-xl font-bold", "Send Nutzap" }
+                button {
+                    class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                    onclick: move |_| on_close.call(()),
+                    "x"
+                }
+            }
+            div { class: "p-6 space-y-4",
+                if *is_loading_info.read() {
+                    div { class: "flex items-center justify-center py-8",
+                        div { class: "animate-spin rounded-full h-8 w-8 border-b-2 border-blue-500" }
                     }
                 }
-                div { class: "p-6 space-y-4",
-                    if *is_loading_info.read() {
-                        div { class: "flex items-center justify-center py-8",
-                            div { class: "animate-spin rounded-full h-8 w-8 border-b-2 border-blue-500" }
+                if let Some(error) = load_error.read().as_ref() {
+                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
+                        p { class: "text-sm text-red-800 dark:text-red-200",
+                            "Could not load nutzap information: {error}"
                         }
                     }
-                    if let Some(error) = load_error.read().as_ref() {
-                        div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
-                            p { class: "text-sm text-red-800 dark:text-red-200",
-                                "Could not load nutzap information: {error}"
+                }
+                if let Some(info) = recipient_info.read().as_ref() {
+                    div { class: "bg-accent/50 rounded-lg p-4",
+                        h4 { class: "text-sm font-semibold mb-2", "Recipient" }
+                        div { class: "space-y-2 text-sm",
+                            div { class: "flex justify-between",
+                                span { class: "text-muted-foreground", "Pubkey:" }
+                                span { class: "font-mono text-xs",
+                                    {truncate_pubkey(&recipient_pubkey)}
+                                }
                             }
-                        }
-                    }
-                    if let Some(info) = recipient_info.read().as_ref() {
-                        div { class: "bg-accent/50 rounded-lg p-4",
-                            h4 { class: "text-sm font-semibold mb-2", "Recipient" }
-                            div { class: "space-y-2 text-sm",
-                                div { class: "flex justify-between",
-                                    span { class: "text-muted-foreground", "Pubkey:" }
-                                    span { class: "font-mono text-xs",
-                                        {truncate_pubkey(&recipient_pubkey)}
+                            div { class: "flex justify-between",
+                                span { class: "text-muted-foreground", "Accepted mints:" }
+                                span { "{info.mints.len()}" }
+                            }
+                            if let Some(mint) = compatible_mint.read().as_ref() {
+                                div { class: "flex justify-between items-center",
+                                    span { class: "text-muted-foreground", "Using mint:" }
+                                    span { class: "font-mono text-xs text-green-600 dark:text-green-400",
+                                        {shorten_url(&mint.url, 25)}
                                     }
                                 }
-                                div { class: "flex justify-between",
-                                    span { class: "text-muted-foreground", "Accepted mints:" }
-                                    span { "{info.mints.len()}" }
-                                }
-                                if let Some(mint) = compatible_mint.read().as_ref() {
-                                    div { class: "flex justify-between items-center",
-                                        span { class: "text-muted-foreground", "Using mint:" }
-                                        span { class: "font-mono text-xs text-green-600 dark:text-green-400",
-                                            {shorten_url(&mint.url, 25)}
-                                        }
-                                    }
-                                } else {
-                                    div { class: "flex justify-between items-center",
-                                        span { class: "text-muted-foreground", "Compatible mint:" }
-                                        span { class: "text-amber-600 dark:text-amber-400",
-                                            "None found"
-                                        }
+                            } else {
+                                div { class: "flex justify-between items-center",
+                                    span { class: "text-muted-foreground", "Compatible mint:" }
+                                    span { class: "text-amber-600 dark:text-amber-400",
+                                        "None found"
                                     }
                                 }
                             }
                         }
-                        div {
-                            label { class: "block text-sm font-semibold mb-2", "Amount (sats)" }
-                            input {
-                                class: "w-full px-4 py-3 bg-background border border-border rounded-lg text-lg",
-                                r#type: "number",
-                                placeholder: "0",
-                                min: "1",
-                                value: "{amount}",
-                                oninput: move |evt| amount.set(evt.value()),
-                                disabled: compatible_mint.read().is_none(),
-                            }
-                        }
-                        div {
-                            label { class: "block text-sm font-semibold mb-2", "Comment (optional)" }
-                            input {
-                                class: "w-full px-4 py-2 bg-background border border-border rounded-lg text-sm",
-                                r#type: "text",
-                                placeholder: "Thanks for the great content!",
-                                maxlength: "256",
-                                value: "{comment}",
-                                oninput: move |evt| comment.set(evt.value()),
-                                disabled: compatible_mint.read().is_none(),
-                            }
-                        }
-                        if target_event_id.is_some() {
-                            div { class: "text-xs text-muted-foreground bg-accent/30 rounded px-3 py-2",
-                                "Nutzapping event: {target_event_id.as_ref().map(|id| truncate_pubkey(id)).unwrap_or_default()}"
-                                if let Some(kind) = target_kind {
-                                    span { class: "ml-2", "(kind: {kind})" }
-                                }
-                            }
+                    }
+                    div {
+                        label { class: "block text-sm font-semibold mb-2", "Amount (sats)" }
+                        input {
+                            class: "w-full px-4 py-3 bg-background border border-border rounded-lg text-lg",
+                            r#type: "number",
+                            placeholder: "0",
+                            min: "1",
+                            value: "{amount}",
+                            oninput: move |evt| amount.set(evt.value()),
+                            disabled: compatible_mint.read().is_none(),
                         }
                     }
-                    if let Some(msg) = error_message.read().as_ref() {
-                        div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
-                            p { class: "text-sm text-red-800 dark:text-red-200", "{msg}" }
+                    div {
+                        label { class: "block text-sm font-semibold mb-2", "Comment (optional)" }
+                        input {
+                            class: "w-full px-4 py-2 bg-background border border-border rounded-lg text-sm",
+                            r#type: "text",
+                            placeholder: "Thanks for the great content!",
+                            maxlength: "256",
+                            value: "{comment}",
+                            oninput: move |evt| comment.set(evt.value()),
+                            disabled: compatible_mint.read().is_none(),
                         }
                     }
-                    if let Some(msg) = success_message.read().as_ref() {
-                        div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
-                            div { class: "flex items-center gap-2",
-                                span { class: "text-xl", "Nutzap sent!" }
-                                p { class: "text-sm text-green-800 dark:text-green-200",
-                                    "{msg}"
-                                }
+                    if target_event_id.is_some() {
+                        div { class: "text-xs text-muted-foreground bg-accent/30 rounded px-3 py-2",
+                            "Nutzapping event: {target_event_id.as_ref().map(|id| truncate_pubkey(id)).unwrap_or_default()}"
+                            if let Some(kind) = target_kind {
+                                span { class: "ml-2", "(kind: {kind})" }
                             }
                         }
                     }
                 }
-                div { class: "px-6 py-4 border-t border-border flex gap-3",
-                    button {
-                        class: "flex-1 px-4 py-3 bg-accent hover:bg-accent/80 rounded-lg transition",
-                        onclick: move |_| on_close.call(()),
-                        "Cancel"
+                if let Some(msg) = error_message.read().as_ref() {
+                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
+                        p { class: "text-sm text-red-800 dark:text-red-200", "{msg}" }
                     }
-                    {
-                        let is_disabled = *is_sending.read() || *is_loading_info.read()
-                            || load_error.read().is_some() || compatible_mint.read().is_none()
-                            || amount.read().parse::<u64>().map_or(true, |a| a == 0);
-                        rsx! {
-                            button {
-                                class: if is_disabled { "flex-1 px-4 py-3 bg-orange-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-orange-500 hover:bg-orange-600 text-white font-semibold rounded-lg transition" },
-                                disabled: is_disabled,
-                                onclick: on_send,
-                                if *is_sending.read() {
-                                    "Sending..."
-                                } else {
-                                    "Send Nutzap"
-                                }
+                }
+                if let Some(msg) = success_message.read().as_ref() {
+                    div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
+                        div { class: "flex items-center gap-2",
+                            span { class: "text-xl", "Nutzap sent!" }
+                            p { class: "text-sm text-green-800 dark:text-green-200",
+                                "{msg}"
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "px-6 py-4 border-t border-border flex gap-3",
+                button {
+                    class: "flex-1 px-4 py-3 bg-accent hover:bg-accent/80 rounded-lg transition",
+                    onclick: move |_| on_close.call(()),
+                    "Cancel"
+                }
+                {
+                    let is_disabled = *is_sending.read() || *is_loading_info.read()
+                        || load_error.read().is_some() || compatible_mint.read().is_none()
+                        || amount.read().parse::<u64>().map_or(true, |a| a == 0);
+                    rsx! {
+                        button {
+                            class: if is_disabled { "flex-1 px-4 py-3 bg-orange-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-orange-500 hover:bg-orange-600 text-white font-semibold rounded-lg transition" },
+                            disabled: is_disabled,
+                            onclick: on_send,
+                            if *is_sending.read() {
+                                "Sending..."
+                            } else {
+                                "Send Nutzap"
                             }
                         }
                     }

@@ -11,13 +11,14 @@ use crate::utils::truncate_pubkey;
 use crate::utils::validation::is_valid_http_url;
 use dioxus::prelude::*;
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[component]
 pub fn ChatDetail(channel_id: String) -> Element {
     let mut channel_info: Signal<Option<Channel>> = use_signal(|| None);
     let mut loading = use_signal(|| true);
     let client_ready = use_memo(move || *CLIENT_INITIALIZED.read());
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
 
     let channel_id_for_effect = channel_id.clone();
     let channel_id_for_chat = channel_id.clone();
@@ -28,10 +29,9 @@ pub fn ChatDetail(channel_id: String) -> Element {
             if !ready {
                 return;
             }
-            let current_id = request_id.peek().wrapping_add(1);
-            request_id.set(current_id);
+            let current_id = request_id.bump();
             spawn(async move {
-                let is_stale = || *request_id.peek() != current_id;
+                let is_stale = || request_id.current() != current_id;
                 loading.set(true);
                 channel_info.set(None);
 

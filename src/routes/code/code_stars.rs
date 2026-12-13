@@ -10,6 +10,8 @@ use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::ApiAuthRequiredState;
 
 /// Starred repositories page component
 #[component]
@@ -20,7 +22,7 @@ pub fn CodeStars() -> Element {
     let mut search_query = use_signal(String::new);
     let mut star_load_error = use_signal(|| None::<String>);
     let mut refresh_counter = use_signal(|| 0u32);
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
 
     use_effect(move || {
         let _counter = *refresh_counter.read();
@@ -33,22 +35,21 @@ pub fn CodeStars() -> Element {
             loading.set(false);
             return;
         }
-        let current_id = request_id.peek().wrapping_add(1);
-        request_id.set(current_id);
+        let current_id = request_id.bump();
         spawn(async move {
             loading.set(true);
             star_load_error.set(None);
             // Load stars from relays into STARRED_REPOS
             if let Err(e) = load_user_stars().await {
                 log::warn!("Failed to load user stars: {}", e);
-                if *request_id.peek() != current_id {
+                if request_id.current() != current_id {
                     return;
                 }
                 star_load_error.set(Some(format!("Failed to load stars: {}", e)));
                 loading.set(false);
                 return;
             }
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 return;
             }
             // Hydrate CODE_REPOS_CACHE for starred repos
@@ -71,14 +72,14 @@ pub fn CodeStars() -> Element {
                         .authors(authors);
                     match fetch_events_aggregated(filter, Duration::from_secs(15)).await {
                         Ok(events) => {
-                            if *request_id.peek() != current_id {
+                            if request_id.current() != current_id {
                                 return;
                             }
                             code_store::cache_repo_events(&events);
                         }
                         Err(e) => {
                             log::error!("Failed to fetch starred repo events: {}", e);
-                            if *request_id.peek() != current_id {
+                            if request_id.current() != current_id {
                                 return;
                             }
                             star_load_error
@@ -89,7 +90,7 @@ pub fn CodeStars() -> Element {
                     }
                 }
             }
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 return;
             }
             // Get Repository objects from cache
@@ -119,7 +120,11 @@ pub fn CodeStars() -> Element {
     let auth = auth_store::AUTH_STATE.read();
     if !auth.is_authenticated {
         return rsx! {
-            NotAuthenticatedState {}
+ApiAuthRequiredState {
+                description: Some("Connect with your Nostr identity to view your starred repositories.".to_string()),
+                back_to: Some(Route::CodeHome {}),
+                back_label: "← Back to Code".to_string(),
+            }
         };
     }
 
@@ -134,19 +139,7 @@ pub fn CodeStars() -> Element {
                             dangerous_inner_html: icons::ARROW_LEFT,
                         }
                         h1 { class: "text-xl font-bold flex items-center gap-2",
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                polygon { points: "12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" }
-                            }
+                            crate::components::icons::StarIcon { class: "w-5 h-5".to_string() }
                             "Starred Repositories"
                         }
                     }
@@ -188,58 +181,11 @@ pub fn CodeStars() -> Element {
 }
 
 #[component]
-fn NotAuthenticatedState() -> Element {
-    rsx! {
-        div { class: "min-h-screen flex items-center justify-center p-4",
-            div { class: "text-center max-w-md",
-                div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                    svg {
-                        class: "w-10 h-10 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                        circle { cx: "12", cy: "7", r: "4" }
-                    }
-                }
-                h2 { class: "font-semibold text-xl mb-2", "Sign In Required" }
-                p { class: "text-muted-foreground mb-6",
-                    "Connect with your Nostr identity to view your starred repositories."
-                }
-                Link {
-                    to: Route::CodeHome {},
-                    class: "text-primary hover:underline",
-                    "← Back to Code"
-                }
-            }
-        }
-    }
-}
-
-#[component]
 fn EmptyState(has_search: bool) -> Element {
     rsx! {
         div { class: "text-center py-16",
             div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                svg {
-                    class: "w-10 h-10 text-muted-foreground",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    polygon { points: "12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" }
-                }
+                crate::components::icons::StarIcon { class: "w-10 h-10 text-muted-foreground".to_string() }
             }
             h3 { class: "font-semibold text-xl mb-2",
                 if has_search {
@@ -259,20 +205,7 @@ fn EmptyState(has_search: bool) -> Element {
                 Link {
                     to: Route::CodeExplore {},
                     class: "inline-flex items-center gap-2 px-6 py-3 bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition font-medium",
-                    svg {
-                        class: "w-5 h-5",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "12", cy: "12", r: "10" }
-                        polygon { points: "16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" }
-                    }
+                    crate::components::icons::CompassIcon { class: "w-5 h-5".to_string() }
                     "Explore Repositories"
                 }
             }

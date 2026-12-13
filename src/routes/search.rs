@@ -77,7 +77,7 @@ pub fn Search(q: String) -> Element {
     let mut sort_order = use_signal(|| SortOrder::FollowingFirst);
     let mut show_sort_dropdown = use_signal(|| false);
     let mut search_task: Signal<Option<dioxus_core::Task>> = use_signal(|| None);
-    let mut stale_guard = use_stale_guard();
+    let stale_guard = use_stale_guard();
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
 
     let detected_type = use_memo(move || query_parser::detect_search_type(&query.read()));
@@ -111,13 +111,13 @@ pub fn Search(q: String) -> Element {
                 query_parser::SearchType::ProfileLookup { pubkey, .. } => {
                     last_redirected.set(q.clone());
                     navigator.push(crate::routes::Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&pubkey.to_hex()),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey.to_hex()),
                     });
                 }
                 query_parser::SearchType::NoteLookup { event_id, author, .. } => {
                     last_redirected.set(q.clone());
                     navigator.push(crate::routes::Route::Note {
-                        note_id: crate::utils::nip19_urls::note_route_id(
+                        note_id: crate::utils::nips::nip19_urls::note_route_id(
                             &event_id.to_hex(),
                             author.map(|pk| pk.to_hex()).as_deref(),
                         ),
@@ -385,6 +385,7 @@ pub fn Search(q: String) -> Element {
                                     show_sort_dropdown.set(!current);
                                 },
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-4 h-4 text-muted-foreground",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     view_box: "0 0 24 24",
@@ -400,6 +401,7 @@ pub fn Search(q: String) -> Element {
                                 }
                                 span { "{sort_order.read().label()}" }
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-4 h-4 text-muted-foreground",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     view_box: "0 0 24 24",
@@ -431,6 +433,7 @@ pub fn Search(q: String) -> Element {
                                                     div { class: "flex items-center gap-2",
                                                         if is_selected {
                                                             svg {
+                                                                "aria-hidden": "true",
                                                                 class: "w-4 h-4 text-primary",
                                                                 xmlns: "http://www.w3.org/2000/svg",
                                                                 view_box: "0 0 24 24",
@@ -612,7 +615,7 @@ fn render_people_results(profiles: &[ProfileSearchResult]) -> Element {
                                     profile_clone.get_display_name(),
                                 );
                                 navigator.push(crate::routes::Route::AddressViewer {
-                                    address: crate::utils::nip19_urls::profile_route_id(&pubkey_hex),
+                                    address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey_hex),
                                 });
                             },
                             div { class: "shrink-0",

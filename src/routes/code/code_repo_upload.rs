@@ -4,11 +4,9 @@
 //! Supports drag-and-drop, multiple files, and any file type.
 use crate::components::icons;
 use crate::routes::Route;
-use crate::services::git_hosting::fetch_repository;
-use crate::stores::{auth_store, blossom_store, nostr_client};
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::stores::{auth_store, blossom_store};
+use crate::platform::clipboard::copy_to_clipboard;
 use crate::utils::format::display_server_url;
-use crate::utils::nip34::Repository;
 use dioxus::html::HasFileData;
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
@@ -19,6 +17,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 #[cfg(feature = "web")]
 use web_sys::{HtmlElement, HtmlInputElement};
+use crate::hooks::use_code_repo;
+use crate::components::ApiAuthRequiredState;
 
 /// Maximum file size: 50 MB
 const MAX_FILE_SIZE: usize = 50_000_000;
@@ -54,36 +54,22 @@ pub fn CodeRepoUpload(naddr: String) -> Element {
     let mut is_dragging = use_signal(|| false);
     let mut selected_server = use_signal(blossom_store::get_primary_server);
     let upload_progress = blossom_store::UPLOAD_PROGRESS.read();
-    let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
+    let repo = use_code_repo(&naddr, false);
     let mut copied_index = use_signal(|| None::<usize>);
     let mut next_file_id = use_signal(|| 0u64);
 
     let input_id = "code-repo-upload-file-input";
 
-    // Fetch repository data
-    let mut request_gen = use_signal(|| 0u64);
-    use_effect(use_reactive(&naddr, move |naddr| {
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            return;
-        }
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
-        repo_result.set(None);
-        let n = naddr.clone();
-        spawn(async move {
-            let result = fetch_repository(&n).await;
-            if *request_gen.peek() != gen {
-                return;
-            }
-            repo_result.set(Some(result));
-        });
-    }));
+    let repo_result = repo.loaded;
 
     // Auth gate
     if !auth.is_authenticated {
         return rsx! {
-            NotAuthenticatedState { naddr: naddr.clone() }
+ApiAuthRequiredState {
+                description: Some("Connect with your Nostr identity to upload files.".to_string()),
+                back_to: Some(Route::AddressViewer { address: naddr.clone() }),
+                back_label: "Back to Repository".to_string(),
+            }
         };
     }
 
@@ -226,21 +212,7 @@ pub fn CodeRepoUpload(naddr: String) -> Element {
                         dangerous_inner_html: icons::ARROW_LEFT,
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }
-                            polyline { points: "17 8 12 3 7 8" }
-                            line { x1: "12", y1: "3", x2: "12", y2: "15" }
-                        }
+                        crate::components::icons::UploadIcon { class: "w-5 h-5".to_string() }
                         "Upload Files"
                     }
                 }
@@ -354,21 +326,7 @@ pub fn CodeRepoUpload(naddr: String) -> Element {
                             }
                         },
                         div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                            svg {
-                                class: "w-8 h-8 text-muted-foreground",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }
-                                polyline { points: "17 8 12 3 7 8" }
-                                line { x1: "12", y1: "3", x2: "12", y2: "15" }
-                            }
+                            crate::components::icons::UploadIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
                         }
                         if *is_dragging.read() {
                             h3 { class: "text-lg font-semibold mb-2 text-primary", "Drop files here" }
@@ -435,20 +393,7 @@ pub fn CodeRepoUpload(naddr: String) -> Element {
                                             button {
                                                 class: "p-1 text-muted-foreground hover:text-destructive hover:bg-accent rounded transition",
                                                 onclick: move |_| handle_remove_file(file_id),
-                                                svg {
-                                                    class: "w-4 h-4",
-                                                    xmlns: "http://www.w3.org/2000/svg",
-                                                    width: "24",
-                                                    height: "24",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "none",
-                                                    stroke: "currentColor",
-                                                    stroke_width: "2",
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                                    line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                                }
+                                                crate::components::icons::CloseIcon { class: "w-4 h-4".to_string() }
                                             }
                                         }
                                     }
@@ -490,6 +435,7 @@ pub fn CodeRepoUpload(naddr: String) -> Element {
                         div { class: "bg-card border border-border rounded-lg p-4 space-y-3",
                             div { class: "flex items-center gap-3",
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-5 h-5 animate-spin text-primary shrink-0",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     fill: "none",
@@ -526,21 +472,7 @@ pub fn CodeRepoUpload(naddr: String) -> Element {
                         button {
                             class: "w-full px-4 py-2.5 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition font-medium flex items-center justify-center gap-2",
                             onclick: handle_upload,
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }
-                                polyline { points: "17 8 12 3 7 8" }
-                                line { x1: "12", y1: "3", x2: "12", y2: "15" }
-                            }
+                            crate::components::icons::UploadIcon { class: "w-4 h-4".to_string() }
                             "Upload {files_count} File{files_plural}"
                         }
                     }
@@ -550,20 +482,7 @@ pub fn CodeRepoUpload(naddr: String) -> Element {
                 if has_results {
                     div { class: "space-y-3",
                         h3 { class: "text-sm font-medium flex items-center gap-2",
-                            svg {
-                                class: "w-4 h-4 text-green-400",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M22 11.08V12a10 10 0 1 1-5.93-9.14" }
-                                polyline { points: "22 4 12 14.01 9 11.01" }
-                            }
+                            crate::components::icons::CheckCircleIcon { class: "w-4 h-4 text-green-400".to_string() }
                             "Uploaded Files"
                         }
                         div { class: "bg-green-500/10 border border-green-500/20 rounded-lg divide-y divide-green-500/10",
@@ -611,21 +530,7 @@ pub fn CodeRepoUpload(naddr: String) -> Element {
                 div { class: "p-4 bg-blue-500/10 rounded-lg border border-blue-500/20",
                     div { class: "flex items-start gap-3",
                         div { class: "w-8 h-8 rounded-lg bg-blue-500/20 flex items-center justify-center shrink-0",
-                            svg {
-                                class: "w-4 h-4 text-blue-500",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "10" }
-                                path { d: "M12 16v-4" }
-                                path { d: "M12 8h.01" }
-                            }
+                            crate::components::icons::InfoIcon { class: "w-4 h-4 text-blue-500".to_string() }
                         }
                         div {
                             p { class: "text-sm",
@@ -768,37 +673,3 @@ fn get_file_extension(name: &str) -> String {
     }
 }
 
-#[component]
-fn NotAuthenticatedState(naddr: String) -> Element {
-    rsx! {
-        div { class: "min-h-screen flex items-center justify-center p-4",
-            div { class: "text-center max-w-md",
-                div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                    svg {
-                        class: "w-10 h-10 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                        circle { cx: "12", cy: "7", r: "4" }
-                    }
-                }
-                h2 { class: "font-semibold text-xl mb-2", "Sign In Required" }
-                p { class: "text-muted-foreground mb-6",
-                    "Connect with your Nostr identity to upload files."
-                }
-                Link {
-                    to: Route::AddressViewer { address: naddr },
-                    class: "text-primary hover:underline",
-                    "Back to Repository"
-                }
-            }
-        }
-    }
-}

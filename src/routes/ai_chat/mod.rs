@@ -30,6 +30,8 @@ use dioxus::prelude::*;
 
 use types::*;
 use logic::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::QrCodeSvg;
 
 pub const DEFAULT_CONVERSATION_TITLE: &str = "New Chat";
 const AI_CHAT_HISTORY_LOAD_ENABLED: bool = true;
@@ -60,13 +62,13 @@ pub fn AIChat() -> Element {
     let mut ppq_bootstrap_loading = use_signal(|| false);
     let mut chat_history_loaded = use_signal(|| false);
     let mut chat_history_loading = use_signal(|| false);
-    let mut chat_history_generation = use_signal(|| 0u32);
+    let chat_history_generation = use_stale_guard();
     let mut persisted_messages_dirty = use_signal(|| false);
-    let persisted_messages_save_generation = use_signal(|| 0u32);
+    let persisted_messages_save_generation = use_stale_guard();
     let persisted_messages_save_in_flight = use_signal(|| false);
     let mut persisted_messages_failed_snapshot = use_signal(|| None::<FailedHistorySnapshot>);
-    let mut failed_snapshot_retry_generation = use_signal(|| 0u32);
-    let mut provider_models_generation = use_signal(|| 0u32);
+    let failed_snapshot_retry_generation = use_stale_guard();
+    let provider_models_generation = use_stale_guard();
     let mut initial_loaded_state = use_signal(PersistedChatState::default);
     let messages_container_id = use_signal(|| "ai-chat-messages".to_string());
     let mut last_account_key = use_signal(|| None::<String>);
@@ -161,8 +163,8 @@ pub fn AIChat() -> Element {
         let id = messages_container_id.read().clone();
         spawn(async move {
             let script = format!(
-                "(() => {{ const el = document.getElementById({:?}); if (el) {{ el.scrollTop = el.scrollHeight; return true; }} return false; }})()",
-                id
+                "(() => {{ const el = document.getElementById({}); if (el) {{ el.scrollTop = el.scrollHeight; return true; }} return false; }})()",
+                crate::platform::editor_dom::js_string_literal(&id)
             );
             let _ = document::eval(&script).await;
         });
@@ -214,8 +216,7 @@ pub fn AIChat() -> Element {
         if !AI_CHAT_HISTORY_LOAD_ENABLED && !AI_CHAT_HISTORY_SAVE_ENABLED {
             return;
         }
-        let next_generation = chat_history_generation.read().wrapping_add(1);
-        chat_history_generation.set(next_generation);
+        chat_history_generation.bump();
     });
 
     use_effect(move || {
@@ -233,10 +234,7 @@ pub fn AIChat() -> Element {
             persisted_messages_failed_snapshot.set(None);
             return;
         }
-        let generation = failed_snapshot_retry_generation.with_mut(|value| {
-            *value = value.wrapping_add(1);
-            *value
-        });
+        let generation = failed_snapshot_retry_generation.bump();
         let elapsed =
             crate::platform::timestamp::now_millis().saturating_sub(failed_snapshot.failed_at_ms);
         let remaining_ms = AI_CHAT_HISTORY_SAVE_FAILURE_COOLDOWN_MS.saturating_sub(elapsed);
@@ -244,7 +242,7 @@ pub fn AIChat() -> Element {
             if remaining_ms > 0 {
                 crate::platform::timer::sleep_ms(remaining_ms as u32).await;
             }
-            if *failed_snapshot_retry_generation.read() != generation {
+            if failed_snapshot_retry_generation.current() != generation {
                 return;
             }
             if persisted_messages_failed_snapshot
@@ -267,7 +265,7 @@ pub fn AIChat() -> Element {
         }
         let provider_state_ready = *provider_state_loaded.read();
         let chat_history_ready = *chat_history_loaded.read();
-        let generation = *chat_history_generation.read();
+        let generation = chat_history_generation.track();
         let account_key = ai_chat_store::current_account_key();
 
         if !provider_state_ready || chat_history_ready || *chat_history_loading.peek() {
@@ -418,24 +416,21 @@ pub fn AIChat() -> Element {
         }
 
         let mut persisted_messages_dirty_signal = persisted_messages_dirty;
-        let mut persisted_messages_save_generation_signal = persisted_messages_save_generation;
+        let persisted_messages_save_generation_signal = persisted_messages_save_generation;
         let mut persisted_messages_save_in_flight_signal = persisted_messages_save_in_flight;
         let persisted_state_signal = persisted_chat_state;
         let chat_history_generation_signal = chat_history_generation;
         let mut initial_loaded_state_signal = initial_loaded_state;
         let mut persisted_messages_failed_snapshot_signal = persisted_messages_failed_snapshot;
-        let generation = persisted_messages_save_generation_signal
-            .read()
-            .wrapping_add(1);
-        let chat_generation = *chat_history_generation_signal.read();
+        let generation = persisted_messages_save_generation_signal.bump();
+        let chat_generation = chat_history_generation_signal.track();
         persisted_messages_save_in_flight_signal.set(true);
-        persisted_messages_save_generation_signal.set(generation);
         spawn(async move {
             const MAX_SAVE_ATTEMPTS: u32 = 4;
 
             for attempt in 0..MAX_SAVE_ATTEMPTS {
-                if *persisted_messages_save_generation_signal.read() != generation
-                    || *chat_history_generation_signal.read() != chat_generation
+                if persisted_messages_save_generation_signal.current() != generation
+                    || chat_history_generation_signal.current() != chat_generation
                     || ai_chat_store::current_account_key() != account_key
                 {
                     persisted_messages_save_in_flight_signal.set(false);
@@ -450,8 +445,8 @@ pub fn AIChat() -> Element {
 
                 match result {
                     Ok(()) => {
-                        if *persisted_messages_save_generation_signal.read() == generation
-                            && *chat_history_generation_signal.read() == chat_generation
+                        if persisted_messages_save_generation_signal.current() == generation
+                            && chat_history_generation_signal.current() == chat_generation
                             && ai_chat_store::current_account_key() == account_key
                         {
                             let latest_persisted_state = persisted_state_signal.read().clone();
@@ -466,8 +461,8 @@ pub fn AIChat() -> Element {
                     }
                     Err(e) => {
                         if attempt + 1 == MAX_SAVE_ATTEMPTS {
-                            if *persisted_messages_save_generation_signal.read() == generation
-                                && *chat_history_generation_signal.read() == chat_generation
+                            if persisted_messages_save_generation_signal.current() == generation
+                                && chat_history_generation_signal.current() == chat_generation
                                 && ai_chat_store::current_account_key() == account_key
                             {
                                 error.set(Some(e));
@@ -498,10 +493,7 @@ pub fn AIChat() -> Element {
         }
 
         let available_providers = providers.read().clone();
-        let local_generation = provider_models_generation.with_mut(|generation| {
-            *generation = generation.wrapping_add(1);
-            *generation
-        });
+        let local_generation = provider_models_generation.bump();
         spawn(async move {
             let Some(provider) = available_providers
                 .into_iter()
@@ -519,7 +511,7 @@ pub fn AIChat() -> Element {
 
             match get_available_models(&provider).await {
                 Ok(available_models) => {
-                    if *provider_models_generation.peek() != local_generation
+                    if provider_models_generation.current() != local_generation
                         || provider_state.read().selected_provider_id != provider.id
                     {
                         return;
@@ -535,7 +527,7 @@ pub fn AIChat() -> Element {
                         &available_models,
                     );
 
-                    if *provider_models_generation.peek() != local_generation
+                    if provider_models_generation.current() != local_generation
                         || provider_state.read().selected_provider_id != provider.id
                     {
                         return;
@@ -562,7 +554,7 @@ pub fn AIChat() -> Element {
                     error.set(None);
                 }
                 Err(e) => {
-                    if *provider_models_generation.peek() != local_generation
+                    if provider_models_generation.current() != local_generation
                         || provider_state.read().selected_provider_id != provider.id
                     {
                         return;
@@ -984,13 +976,7 @@ pub fn AIChat() -> Element {
                                                 );
                                                 pending_provider_save_action
                                                     .set(PendingProviderSaveAction::BootstrapPpq);
-                                                if let Some(snapshot) =
-                                                    ai_provider_store::queue_provider_state_save(
-                                                        next_state,
-                                                    )
-                                                {
-                                                    ai_provider_store::process_queued_provider_state_saves(snapshot);
-                                                }
+                                                ai_provider_store::schedule_provider_state_save(next_state);
                                             }
                                             Err(err) => {
                                                 error.set(Some(err));
@@ -1020,11 +1006,7 @@ pub fn AIChat() -> Element {
                                             .map(|event| event.event_id)
                                             .unwrap_or(0),
                                     );
-                                    if let Some(snapshot) =
-                                        ai_provider_store::queue_provider_state_save(next_state)
-                                    {
-                                        ai_provider_store::process_queued_provider_state_saves(snapshot);
-                                    }
+                                    ai_provider_store::schedule_provider_state_save(next_state);
                                 }
                             }
                         } else if active_provider.id == routstr_provider(None).id {
@@ -1050,11 +1032,7 @@ pub fn AIChat() -> Element {
                                             .map(|event| event.event_id)
                                             .unwrap_or(0),
                                     );
-                                    if let Some(snapshot) =
-                                        ai_provider_store::queue_provider_state_save(next_state)
-                                    {
-                                        ai_provider_store::process_queued_provider_state_saves(snapshot);
-                                    }
+                                    ai_provider_store::schedule_provider_state_save(next_state);
                                 },
                             }
                         } else {
@@ -1284,26 +1262,11 @@ fn PpqSetupGate(
 fn RoutstrSetupGate(on_key_received: EventHandler<String>) -> Element {
     use crate::services::routstr::RoutstrLightningInvoice;
     use crate::platform;
-    use qrcode::{render::svg, QrCode};
 
     let mut amount_input = use_signal(|| "1000".to_string());
     let mut invoice = use_signal(|| None::<RoutstrLightningInvoice>);
     let mut creating = use_signal(|| false);
     let mut gate_error = use_signal(|| None::<String>);
-    let qr_svg = invoice
-        .read()
-        .as_ref()
-        .and_then(|inv| inv.bolt11.as_ref())
-        .map(|b| match QrCode::new(b.trim().to_uppercase()) {
-            Ok(code) => code
-                .render::<svg::Color>()
-                .min_dimensions(220, 220)
-                .dark_color(svg::Color("#000000"))
-                .light_color(svg::Color("#ffffff"))
-                .build(),
-            Err(_) => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"220\" height=\"220\" viewBox=\"0 0 220 220\"><rect width=\"220\" height=\"220\" fill=\"#ffffff\"/><text x=\"110\" y=\"110\" text-anchor=\"middle\" fill=\"#666666\" font-size=\"14\">QR Error</text></svg>".to_string(),
-        })
-        .unwrap_or_default();
 
     // Auto-poll for payment
     {
@@ -1398,12 +1361,16 @@ fn RoutstrSetupGate(on_key_received: EventHandler<String>) -> Element {
                     p { class: "mt-3 text-xs text-red-600 dark:text-red-400", "{err}" }
                 }
                 if invoice_display.is_some() {
-                    if !qr_svg.is_empty() {
+                    if let Some(bolt11) = invoice.read().as_ref().and_then(|inv| inv.bolt11.as_ref()) {
                         div { class: "mt-5 space-y-3",
                             p { class: "text-sm font-medium text-foreground", "Pay to Activate" }
                             div {
                                 class: "flex justify-center rounded-lg bg-white p-4",
-                                dangerous_inner_html: "{qr_svg}",
+                                QrCodeSvg {
+                                    value: bolt11.trim().to_uppercase(),
+                                    label: "A QR code with the invoice to pay".to_string(),
+                                    class: "w-[220px] h-[220px]".to_string(),
+                                }
                             }
                             div { class: "flex justify-center gap-2",
                                 button {
@@ -1515,17 +1482,30 @@ fn MessageBubble(message: DisplayMessage) -> Element {
                 if !message.images.is_empty() {
                     div { class: if message.content.is_empty() { "space-y-3" } else { "mt-3 space-y-3" },
                         for (index, image) in message.images.iter().enumerate() {
-                            a {
-                                key: "{message.id}-image-{index}",
-                                href: "{image.url}",
-                                target: "_blank",
-                                rel: "noreferrer noopener",
-                                class: "block overflow-hidden rounded-xl border border-border bg-background transition hover:opacity-95",
+                            if let Some(href) = crate::utils::validation::safe_external_href(&image.url) {
+                                a {
+                                    key: "{message.id}-image-{index}",
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noreferrer noopener",
+                                    class: "block overflow-hidden rounded-xl border border-border bg-background transition hover:opacity-95",
+                                    img {
+                                        src: "{image.url}",
+                                        alt: "{image.alt}",
+                                        title: "{image.title}",
+                                        class: "max-h-96 w-full object-contain bg-background",
+                                    }
+                                }
+                            } else {
+                                // Not linkable (a locally generated `data:`/`blob:`
+                                // image or a non-http(s) URL): keep the picture,
+                                // drop the anchor.
                                 img {
+                                    key: "{message.id}-image-{index}",
                                     src: "{image.url}",
                                     alt: "{image.alt}",
                                     title: "{image.title}",
-                                    class: "max-h-96 w-full object-contain bg-background",
+                                    class: "max-h-96 w-full object-contain bg-background rounded-xl border border-border",
                                 }
                             }
                         }

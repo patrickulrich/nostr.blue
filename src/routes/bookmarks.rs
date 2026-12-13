@@ -3,6 +3,7 @@ use crate::hooks::{use_infinite_scroll::use_infinite_scroll_with_generation, use
 use crate::stores::{auth_store, bookmarks, nostr_client};
 use dioxus::prelude::*;
 use nostr::event::Event as NostrEvent;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[component]
 pub fn Bookmarks() -> Element {
     let auth = auth_store::AUTH_STATE.read();
@@ -11,7 +12,7 @@ pub fn Bookmarks() -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut has_more = use_signal(|| true);
     let mut loaded_count = use_signal(|| 0usize);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     const BATCH_SIZE: usize = 50;
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     use_effect(move || {
@@ -28,7 +29,7 @@ pub fn Bookmarks() -> Element {
         bookmarked_events.set(Vec::new());
         // Unmounts the sentinel (empty state renders): re-attach the
         // infinite-scroll observer to the node that mounts with fresh data.
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
         has_more.set(true);
         spawn(async move {
             match bookmarks::init_bookmarks().await {

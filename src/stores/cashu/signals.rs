@@ -389,7 +389,7 @@ pub async fn load_pending_secrets() {
 /// This prevents stale entries from accumulating indefinitely.
 pub async fn cleanup_expired_pending_secrets() {
     const ONE_HOUR_SECS: u64 = 60 * 60;
-    let now = super::utils::now_secs();
+    let now = crate::platform::timestamp::now_secs();
     let (before_count, removed_count) = {
         let mut secrets = PENDING_BY_MINT_SECRETS.write();
         let before = secrets.len();
@@ -482,8 +482,13 @@ pub struct MintOperationGuard {
     mint_url: String,
 }
 impl MintOperationGuard {
+    /// `mint_url` is stored in its normalized lock-key form so that `Drop`
+    /// always releases exactly the key `try_acquire_mint_lock` inserted,
+    /// whatever spelling of the URL the caller hands in.
     pub fn new(mint_url: String) -> Self {
-        Self { mint_url }
+        Self {
+            mint_url: mint_lock_key(&mint_url),
+        }
     }
 }
 impl Drop for MintOperationGuard {
@@ -492,15 +497,27 @@ impl Drop for MintOperationGuard {
         log::debug!("Released operation lock for mint: {}", self.mint_url);
     }
 }
+/// Canonical lock key for a mint.
+///
+/// Raw mint URL strings are not canonical: `https://mint.example` and
+/// `https://mint.example/` (or a bare `mint.example`) name the same mint, so
+/// keying the lock by the raw string would hand out two different locks for
+/// one mint and let two operations on it run at the same time. Every lock is
+/// therefore keyed by the normalized URL, which is the same canonical form
+/// `mint_matches` compares by. Idempotent.
+fn mint_lock_key(mint_url: &str) -> String {
+    super::utils::normalize_mint_url(mint_url)
+}
 /// Try to acquire an operation lock for a mint
 /// Returns None if the mint is already being operated on
 pub fn try_acquire_mint_lock(mint_url: &str) -> Option<MintOperationGuard> {
+    let key = mint_lock_key(mint_url);
     let mut locks = MINT_OPERATION_LOCK.write();
-    if locks.contains(mint_url) {
+    if locks.contains(&key) {
         log::warn!("Operation already in progress for mint: {}", mint_url);
         None
     } else {
-        locks.insert(mint_url.to_string());
+        locks.insert(key);
         log::debug!("Acquired operation lock for mint: {}", mint_url);
         Some(MintOperationGuard::new(mint_url.to_string()))
     }
@@ -529,6 +546,10 @@ pub fn reset_wallet_state() {
     *TERMS_ACCEPTED.write() = None;
     MINT_OPERATION_LOCK.write().clear();
     PROOF_EVENT_MAP.write().clear();
+    // The proof counters of the mints this wallet removed. They belong to the
+    // wallet being wiped: left here, a wallet created after the next login
+    // that adds one of those mints starts from the previous wallet's counter.
+    COUNTER_BACKUPS.write().clear();
     ACTIVE_TRANSACTIONS.write().clear();
     PENDING_BY_MINT_SECRETS.write().clear();
     IN_FLIGHT_MELT_REQUESTS.write().clear();
@@ -553,4 +574,56 @@ pub fn reset_wallet_state() {
     }
     super::nutzap_signals::clear_nutzap_state();
     log::info!("Reset all wallet state");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mint_lock_key;
+
+    #[test]
+    fn mint_lock_key_treats_trailing_slash_and_bare_host_as_the_same_mint() {
+        let canonical = mint_lock_key("https://mint.example");
+        assert_eq!(mint_lock_key("https://mint.example/"), canonical);
+        assert_eq!(mint_lock_key("https://mint.example//"), canonical);
+        assert_eq!(mint_lock_key("mint.example"), canonical);
+        assert_eq!(mint_lock_key("  https://mint.example/  "), canonical);
+        assert_eq!(canonical, "https://mint.example");
+    }
+
+    #[test]
+    fn mint_lock_key_separates_different_mints() {
+        let a = mint_lock_key("https://mint.example");
+        let b = mint_lock_key("https://other.example");
+        let c = mint_lock_key("https://mint.example:3338");
+        let d = mint_lock_key("https://mint.example/v1");
+        assert_ne!(a, b, "different hosts are different mints");
+        assert_ne!(a, c, "different ports are different mints");
+        assert_ne!(
+            a, d,
+            "different paths are different mints (same rule as mint_matches)"
+        );
+        // The slash variants of two distinct mints must not collapse together.
+        assert_ne!(
+            mint_lock_key("https://mint.example/"),
+            mint_lock_key("https://other.example/")
+        );
+    }
+
+    #[test]
+    fn mint_lock_key_is_idempotent() {
+        // `MintOperationGuard::new` re-normalizes the key it is handed, so the
+        // released key must equal the inserted one.
+        for url in [
+            "https://mint.example/",
+            "mint.example",
+            "https://mint.example/v1/",
+        ] {
+            let key = mint_lock_key(url);
+            assert_eq!(
+                mint_lock_key(&key),
+                key,
+                "key of {url} must be a fixed point"
+            );
+        }
+    }
 }

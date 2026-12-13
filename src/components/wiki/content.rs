@@ -1,5 +1,6 @@
 //! Wiki Content Component
 //! Renders wiki page content with wikilinks (NIP-54 Kind 30818)
+use crate::utils::asciidoc::copy_formatted_content;
 use crate::components::icons::{
     AlertTriangleIcon, ArrowLeftIcon, CheckIcon, CopyIcon, ExternalLinkIcon, PenSquareIcon,
     Repeat2Icon,
@@ -7,7 +8,6 @@ use crate::components::icons::{
 use crate::components::{AsciiDocContent, CitationMetadata};
 use crate::routes::Route;
 use crate::stores::wiki_store::CachedWikiPage;
-use crate::utils::clipboard::copy_formatted_content;
 use dioxus::prelude::*;
 use nostr::nips::nip19::ToBech32;
 /// Wiki page content renderer
@@ -273,28 +273,10 @@ fn extract_headings(content: &str) -> Vec<(usize, String, String)> {
                 .get(2)
                 .map(|m| m.as_str().to_string())
                 .unwrap_or_default();
-            let id = slug_from_text(&text);
+            let id = crate::utils::slugify(&text);
             (level, text, id)
         })
         .collect()
-}
-/// Generate a URL-safe slug from heading text
-fn slug_from_text(text: &str) -> String {
-    text.chars()
-        .filter_map(|c| {
-            if c.is_alphanumeric() {
-                Some(c.to_lowercase().next().unwrap())
-            } else if c.is_whitespace() || c == '-' {
-                Some('-')
-            } else {
-                None
-            }
-        })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
 }
 /// Extract identifier from address (kind:pubkey:identifier)
 fn extract_identifier_from_addr(addr: &str) -> String {

@@ -102,7 +102,7 @@ pub fn SettingsMostro() -> Element {
 
     let on_reset = move || {
         spawn(async move {
-            if let Err(e) = mostro::reset_all_with_publish().await {
+            if let Err(e) = mostro::reset_mostro(true).await {
                 reset_error.set(Some(e));
             } else {
                 reset_error.set(None);

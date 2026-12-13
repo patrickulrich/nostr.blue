@@ -4,7 +4,8 @@ use std::time::Duration;
 ///
 /// Gated on target architecture, not feature: the `web` feature also compiles
 /// on native hosts (unit tests), where the gloo/wasm-bindgen backends are
-/// non-functional stubs that panic. Mirrors `nostr_client::platform_sleep_ms`.
+/// non-functional stubs that panic.
+#[allow(clippy::disallowed_methods, reason = "this module is the timer every other module goes through")]
 pub async fn sleep(duration: Duration) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -17,6 +18,7 @@ pub async fn sleep(duration: Duration) {
 }
 
 /// Sleep for the given number of milliseconds (async, cross-platform).
+#[allow(clippy::disallowed_methods, reason = "this module is the timer every other module goes through")]
 pub async fn sleep_ms(ms: u32) {
     #[cfg(target_arch = "wasm32")]
     {

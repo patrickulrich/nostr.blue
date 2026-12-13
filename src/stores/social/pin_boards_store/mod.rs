@@ -10,6 +10,7 @@
 #![allow(unused_imports)]
 mod fetch;
 mod publish;
+use crate::utils::event::{first_tag_value, all_tag_values};
 use crate::stores::nostr_client;
 use crate::utils::nip73::ExternalContentId;
 use dioxus::prelude::*;
@@ -362,11 +363,6 @@ pub static PINS_CACHE: GlobalSignal<LruCache<String, Pin>> =
 pub static LOADING_PINBOARDS: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Store initialization state
 pub static PINBOARDS_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
-/// Alias for old global signals
-pub static PIN_BOARDS_CACHE: GlobalSignal<LruCache<String, Pinboard>> =
-    GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(PINBOARD_CACHE_SIZE).unwrap()));
-pub static LOADING_PIN_BOARDS: GlobalSignal<bool> = GlobalSignal::new(|| false);
-pub static PIN_BOARDS_INITIALIZED: GlobalSignal<bool> = GlobalSignal::new(|| false);
 /// Get a pinboard from cache by a_tag
 pub fn get_cached_pinboard(a_tag: &str) -> Option<Pinboard> {
     PINBOARDS_CACHE.read().peek(a_tag).cloned()
@@ -459,31 +455,6 @@ fn is_video_url(url: &str) -> bool {
         || url.contains("youtu.be")
         || url.contains("vimeo.com")
 }
-/// Extract a tag value by tag name
-pub(crate) fn extract_tag_value(tags: &Tags, tag_name: &str) -> Option<String> {
-    tags.iter()
-        .find(|t| {
-            let slice = t.as_slice();
-            slice.first().map(|s| s.as_str()) == Some(tag_name)
-        })
-        .and_then(|t| {
-            let slice = t.as_slice();
-            slice.get(1).map(|s| s.to_string())
-        })
-}
-/// Extract all tag values for a repeatable tag
-pub(crate) fn extract_all_tag_values(tags: &Tags, tag_name: &str) -> Vec<String> {
-    tags.iter()
-        .filter(|t| {
-            let slice = t.as_slice();
-            slice.first().map(|s| s.as_str()) == Some(tag_name)
-        })
-        .filter_map(|t| {
-            let slice = t.as_slice();
-            slice.get(1).map(|s| s.to_string())
-        })
-        .collect()
-}
 /// Parse a pinboard event (Kind 30067)
 pub fn parse_pinboard_event(
     event: &NostrEvent,
@@ -512,10 +483,10 @@ pub fn parse_pinboard_event(
             return None;
         }
     };
-    let title = extract_tag_value(&event.tags, "title").unwrap_or_else(|| d_tag.clone());
-    let description = extract_tag_value(&event.tags, "description");
-    let image = extract_tag_value(&event.tags, "image");
-    let tags = extract_all_tag_values(&event.tags, "t");
+    let title = first_tag_value(&event.tags, "title").unwrap_or_else(|| d_tag.clone());
+    let description = first_tag_value(&event.tags, "description");
+    let image = first_tag_value(&event.tags, "image");
+    let tags = all_tag_values(&event.tags, "t");
     let collaborative = event
         .tags
         .iter()
@@ -600,8 +571,8 @@ pub fn parse_pin_event(event: &NostrEvent) -> Option<Pin> {
         log::warn!("Pin event {} has no content reference", event.id.to_hex());
         return None;
     };
-    let title = extract_tag_value(&event.tags, "title");
-    let tags = extract_all_tag_values(&event.tags, "t");
+    let title = first_tag_value(&event.tags, "title");
+    let tags = all_tag_values(&event.tags, "t");
     // Spec requires a d tag on pins; tolerate legacy pins without one.
     let d_tag = event
         .tags
@@ -626,9 +597,9 @@ pub fn parse_pin_event(event: &NostrEvent) -> Option<Pin> {
 /// Extract metadata from an event based on its kind
 pub(crate) fn extract_event_metadata(event: &NostrEvent, kind: u16) -> PinMetadata {
     let tags = &event.tags;
-    let title = extract_tag_value(tags, "title");
-    let image = extract_tag_value(tags, "image");
-    let summary = extract_tag_value(tags, "summary");
+    let title = first_tag_value(tags, "title");
+    let image = first_tag_value(tags, "image");
+    let summary = first_tag_value(tags, "summary");
     let content_type = match kind {
         30023 => {
             if tags

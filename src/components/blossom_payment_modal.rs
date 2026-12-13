@@ -11,6 +11,10 @@ use crate::stores::media::blossom_payment::{
     self, dismiss_prompt, parse_lightning_request, submit_proof, LightningDetails, PaymentPrompt,
     BLOSSOM_PAYMENT_PROMPT,
 };
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
+use crate::components::QrCodeSvg;
 
 /// Which payment method the modal can actually execute for this challenge.
 enum PaymentUi {
@@ -31,6 +35,7 @@ pub fn BlossomPaymentModal() -> Element {
 
 #[component]
 fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
+    let modal_shown = use_signal(|| true);
     let mut status = use_signal(|| None::<String>);
     let mut error = use_signal(|| None::<String>);
     let paying = use_signal(|| false);
@@ -74,62 +79,62 @@ fn PaymentModalInner(prompt: PaymentPrompt) -> Element {
     };
 
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4",
-            onclick: move |_| { close() },
-            div {
-                class: "bg-card border border-border rounded-xl max-w-md w-full p-5 space-y-4",
-                onclick: move |e: MouseEvent| e.stop_propagation(),
-                div { class: "flex items-start justify-between gap-2",
-                    h3 { class: "text-lg font-semibold", "Blossom server requires payment" }
-                    button {
-                        class: "text-muted-foreground hover:text-foreground",
-                        onclick: move |_| { close() },
-                        "✕"
-                    }
+        Modal {
+            open: modal_shown,
+            size: ModalSize::Md,
+            class: "rounded-xl p-5 space-y-4".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                close();
+            })),
+            div { class: "flex items-start justify-between gap-2",
+                DialogTitle { class: "text-lg font-semibold", "Blossom server requires payment" }
+                button {
+                    class: "text-muted-foreground hover:text-foreground",
+                    onclick: move |_| { close() },
+                    "✕"
                 }
-                if let Some(reason) = prompt.reason.as_deref() {
-                    p { class: "text-sm text-muted-foreground", "{reason}" }
-                }
-                p { class: "text-xs text-muted-foreground break-all",
-                    "Server: {server} · Blob: {sha}"
-                }
+            }
+            if let Some(reason) = prompt.reason.as_deref() {
+                p { class: "text-sm text-muted-foreground", "{reason}" }
+            }
+            p { class: "text-xs text-muted-foreground break-all",
+                "Server: {server} · Blob: {sha}"
+            }
 
-                match ui {
-                    PaymentUi::Lightning(details) => rsx! {
-                        LightningPaymentSection {
-                            details,
-                            server: server.clone(),
-                            sha: sha.clone(),
-                            paying,
-                            status,
-                            error,
-                        }
-                    },
-                    #[cfg(feature = "cashu")]
-                    PaymentUi::Cashu(details) => rsx! {
-                        CashuPaymentSection {
-                            details,
-                            server: server.clone(),
-                            sha: sha.clone(),
-                            paying,
-                            status,
-                            error,
-                        }
-                    },
-                    PaymentUi::Unsupported => rsx! {
-                        p { class: "text-sm text-red-500",
-                            "This server requested payment with a method the client could not read or support."
-                        }
-                    },
-                }
-
-                div { class: "flex justify-end pt-1",
-                    button {
-                        class: "px-4 py-2 text-sm rounded-lg bg-accent hover:bg-muted transition",
-                        onclick: move |_| { close() },
-                        "Cancel"
+            match ui {
+                PaymentUi::Lightning(details) => rsx! {
+                    LightningPaymentSection {
+                        details,
+                        server: server.clone(),
+                        sha: sha.clone(),
+                        paying,
+                        status,
+                        error,
                     }
+                },
+                #[cfg(feature = "cashu")]
+                PaymentUi::Cashu(details) => rsx! {
+                    CashuPaymentSection {
+                        details,
+                        server: server.clone(),
+                        sha: sha.clone(),
+                        paying,
+                        status,
+                        error,
+                    }
+                },
+                PaymentUi::Unsupported => rsx! {
+                    p { class: "text-sm text-red-500",
+                        "This server requested payment with a method the client could not read or support."
+                    }
+                },
+            }
+
+            div { class: "flex justify-end pt-1",
+                button {
+                    class: "px-4 py-2 text-sm rounded-lg bg-accent hover:bg-muted transition",
+                    onclick: move |_| { close() },
+                    "Cancel"
                 }
             }
         }
@@ -162,7 +167,11 @@ fn LightningPaymentSection(
             }
             div {
                 class: "flex justify-center bg-white rounded-lg p-2",
-                dangerous_inner_html: "{generate_invoice_qr_svg(&invoice_for_qr)}",
+                QrCodeSvg {
+                    value: invoice_for_qr.trim().to_uppercase(),
+                    label: "A QR code with the invoice to pay".to_string(),
+                    class: "w-[200px] h-[200px]".to_string(),
+                }
             }
             if let Some(err) = error.read().as_ref() {
                 p { class: "text-sm text-red-500", "{err}" }
@@ -284,14 +293,3 @@ fn amount_label(sats: u64) -> String {
     format!("{sats} sats")
 }
 
-fn generate_invoice_qr_svg(invoice: &str) -> String {
-    match qrcode::QrCode::new(invoice.trim().to_uppercase()) {
-        Ok(code) => code
-            .render::<qrcode::render::svg::Color>()
-            .min_dimensions(200, 200)
-            .dark_color(qrcode::render::svg::Color("#000000"))
-            .light_color(qrcode::render::svg::Color("#ffffff"))
-            .build(),
-        Err(_) => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"200\" viewBox=\"0 0 200 200\"><rect width=\"200\" height=\"200\" fill=\"#ffffff\"/></svg>".to_string(),
-    }
-}

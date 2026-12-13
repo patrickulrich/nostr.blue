@@ -1,26 +1,64 @@
-# DRY guardrails — see plan: ~/.opencode/plan/nostr-sdk-dry-facade.md
+# DRY guardrails for raw SDK and platform access. The rules themselves are
+# in AGENTS.md ("Nostr SDK Access Decision Table"); this file is what
+# makes them mechanical.
 #
-# Ratchet: uncomment an entry only when no violations remain outside the
-# allowlisted wrapper modules (stores/nostr_client, stores/relay,
-# stores/publish_queue, hooks/use_relay_subscription, tests/sdk45_semantics).
-# CI runs `clippy -D warnings` on all four feature targets, so activation is
-# enforced the moment it lands.
+# Ratchet: an entry is switched on only once no violation remains outside
+# the allowlisted wrapper modules. The allowlist is mechanical: the
+# `#[allow(clippy::disallowed_methods)]` module attributes in
+# `src/stores/mod.rs` (stores/nostr_client, stores/relay and the
+# subscription / notification wrappers), `src/stores/publish_queue/mod.rs`
+# (the queue itself), `src/hooks/mod.rs` (use_relay_subscription), plus
+# `tests/sdk45_semantics.rs`. CI runs `clippy -D warnings` on all four
+# feature targets, so activation is enforced the moment it lands.
 #
-# Activation checklist:
-#   [x] fetch_events   — ACTIVATED: every inline site now goes through
-#                        nostr_client::fetch / fetch_with_client /
-#                        fetch_event_by_id
-#   [ ] subscribe      — after sites move to subscription_manager / hook
-#   [ ] stream_events  — after progressive paths use nostr_client::streaming
-#   [ ] notifications  — after remaining hand-rolled loops move to the
-#                        dispatcher / spawn_subscription
-#   [ ] send_event     — only nip65 + ephemeral factory allowed outside queue
-
+# SDK checklist — every entry below is ACTIVE. A new raw call belongs in a
+# wrapper module, never behind a new allow:
+#   [x] fetch_events   — nostr_client::fetch / fetch_with_client /
+#                        fetch_event_by_id, or the quorum-EOSE collectors
+#   [x] subscribe      — subscription_manager::subscribe_target{,_with_id},
+#                        spawn_subscription*, ReqWatcher::open
+#   [x] stream_events  — nostr_client::streaming::stream_events_*
+#                        (stream_events_from for a targeted one)
+#   [x] notifications  — never at a call site: spawn_subscription*,
+#                        spawn_stream_listener, ReqWatcher, or a
+#                        DispatcherHandle for the REQ
+#   [x] send_event     — publish_queue::enqueue. Exceptions, each carrying
+#                        an inline allow with its reason: the nip65 indexer
+#                        advertise, and a throwaway client signing with a
+#                        throwaway key.
+#
+# Platform checklist — ACTIVE, with the platform layer's own use of what it
+# wraps carrying an inline allow and its reason (the panic hooks in main.rs
+# and platform/spawn.rs, the timer and storage modules, the one callback-style
+# timer in utils/timed_serializer.rs):
+#   [x] web_sys::Window::local_storage — platform::storage
+#   [x] gloo_storage (Storage::get/set/delete/clear) — platform::storage
+#   [x] gloo_timers (future::sleep, TimeoutFuture::new, callback::Timeout::new)
+#                        — platform::timer
+#   [x] web_sys::Clipboard::write_text — platform::clipboard (the shared CopyButton)
 disallowed-methods = [
   { path = "nostr_sdk::client::Client::fetch_events", reason = "use nostr_client::fetch / fetch_with_client / fetch_event_by_id (raw access allowed only in stores/nostr_client, stores/relay, sdk45 tests)" },
-  # Activate as remaining sites migrate:
-  # { path = "nostr_sdk::client::Client::subscribe", reason = "use subscription_manager / use_relay_subscription" },
-  # { path = "nostr_sdk::client::Client::stream_events", reason = "use nostr_client::streaming" },
-  # { path = "nostr_sdk::client::Client::notifications", reason = "use notification_dispatcher / spawn_subscription" },
-  # { path = "nostr_sdk::client::Client::send_event", reason = "use publish_queue (exceptions: nip65, ephemeral)" },
+  # std has no clock on wasm32-unknown-unknown: `SystemTime::now()` panics
+  # there ("time not implemented on this platform"). Every non-test use
+  # must sit behind a cfg that excludes wasm32 and carry an allow with a
+  # reason (the per-site allows name that reason), or go through
+  # `platform::timestamp`. NOT listed: `std::time::Instant::now` — on native
+  # targets `instant::Instant` is a type alias for it, so this lint cannot
+  # tell the sanctioned `instant::Instant::now()` from the bug (it fires on
+  # all ~50 of them). That class is guarded by the source-hygiene test in
+  # `platform/timestamp.rs` instead.
+  { path = "std::time::SystemTime::now", reason = "std has no clock on wasm32-unknown-unknown: use platform::timestamp::now_secs/now_millis, or allow with a reason behind a cfg that excludes wasm32" },
+  { path = "nostr_sdk::client::Client::subscribe", reason = "use subscription_manager (subscribe_target, spawn_subscription, ReqWatcher) or use_relay_subscription" },
+  { path = "nostr_sdk::client::Client::stream_events", reason = "use nostr_client::streaming (stream_events_from for a targeted one)" },
+  { path = "nostr_sdk::client::Client::notifications", reason = "never read the raw stream at a call site: spawn_subscription, spawn_stream_listener, ReqWatcher, or a DispatcherHandle" },
+  { path = "nostr_sdk::client::Client::send_event", reason = "use publish_queue (exceptions: nip65 indexer advertise, ephemeral_client — inline allow with reason)" },
+  { path = "web_sys::Window::local_storage", reason = "use platform::storage (the panic hooks are the documented exceptions, each with an inline allow)" },
+  { path = "gloo_storage::Storage::get", reason = "use platform::storage" },
+  { path = "gloo_storage::Storage::set", reason = "use platform::storage" },
+  { path = "gloo_storage::Storage::delete", reason = "use platform::storage" },
+  { path = "gloo_storage::Storage::clear", reason = "use platform::storage" },
+  { path = "gloo_timers::future::sleep", reason = "use platform::timer::sleep / sleep_ms" },
+  { path = "gloo_timers::future::TimeoutFuture::new", reason = "use platform::timer::sleep / sleep_ms" },
+  { path = "gloo_timers::callback::Timeout::new", reason = "use a platform::timer future; a callback-style timer needs an inline allow with its reason" },
+  { path = "web_sys::Clipboard::write_text", reason = "use platform::clipboard (the shared CopyButton goes through it)" },
 ]

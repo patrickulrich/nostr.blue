@@ -1,6 +1,7 @@
 //! Code Repository Tree Page
 //!
 //! Displays the file tree for a repository at a specific path and ref.
+use crate::components::code::RepoTabNav;
 use crate::components::code::FuzzyFinder;
 use crate::components::{BranchSelector, CodeFileTree, FilePathBreadcrumb, FileTreeSkeleton};
 use crate::routes::Route;
@@ -13,6 +14,7 @@ use dioxus_core::use_drop;
 use wasm_bindgen::prelude::*;
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[component]
 pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Element {
@@ -128,7 +130,7 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
         });
     }
 
-    let mut gen = use_signal(|| 0u32);
+    let gen = use_stale_guard();
     use_effect(use_reactive(
         (&naddr, &git_ref, &path),
         move |(naddr, git_ref, path)| {
@@ -136,15 +138,14 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
             if !client_initialized {
                 return;
             }
-            let current_gen = gen.peek().wrapping_add(1);
-            gen.set(current_gen);
+            let current_gen = gen.bump();
             spawn(async move {
                 loading.set(true);
                 error.set(None);
                 let repo = match fetch_repository(&naddr).await {
                     Ok(r) => r,
                     Err(e) => {
-                        if *gen.peek() != current_gen {
+                        if gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Repository not found: {}", e)));
@@ -152,13 +153,13 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                         return;
                     }
                 };
-                if *gen.peek() != current_gen {
+                if gen.current() != current_gen {
                     return;
                 }
                 repo_signal.set(Some(repo.clone()));
                 if !git_service::GitService::is_initialized() {
                     if let Err(e) = git_service::GitService::init().await {
-                        if *gen.peek() != current_gen {
+                        if gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Failed to initialize git: {}", e)));
@@ -166,28 +167,28 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                         return;
                     }
                 }
-                if *gen.peek() != current_gen {
+                if gen.current() != current_gen {
                     return;
                 }
                 match git_service().list_files(&repo, &path, Some(&git_ref)).await {
                     Ok(entries) => {
-                        if *gen.peek() != current_gen {
+                        if gen.current() != current_gen {
                             return;
                         }
                         files.set(entries);
                     }
                     Err(e) => {
-                        if *gen.peek() != current_gen {
+                        if gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Failed to load files: {}", e)));
                     }
                 }
-                if *gen.peek() != current_gen {
+                if gen.current() != current_gen {
                     return;
                 }
                 if let Ok(branch_list) = git_service().get_branches(&repo).await {
-                    if *gen.peek() != current_gen {
+                    if gen.current() != current_gen {
                         return;
                     }
                     branches.set(branch_list);
@@ -229,25 +230,16 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                         button {
                             class: "px-3 py-1.5 text-sm border border-border rounded-lg hover:bg-accent transition flex items-center gap-1.5",
                             onclick: move |_| show_fuzzy_finder.set(true),
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "11", cy: "11", r: "8" }
-                                line { x1: "21", y1: "21", x2: "16.65", y2: "16.65" }
-                            }
+                            crate::components::icons::MagnifierAltIcon { class: "w-4 h-4".to_string() }
                             "Find file"
                             span { class: "text-xs text-muted-foreground font-mono ml-1 border border-border rounded px-1", "t" }
                         }
                     }
                 }
+            }
+            RepoTabNav {
+                naddr: naddr.clone(),
+                active_tab: "code".to_string(),
             }
             div { class: "p-4",
                 if loading() {
@@ -255,31 +247,7 @@ pub fn CodeRepoTree(naddr: String, git_ref: String, path: Vec<String>) -> Elemen
                 } else if let Some(err) = error() {
                     div { class: "text-center py-12",
                         div { class: "text-red-400 mb-4",
-                            svg {
-                                class: "w-12 h-12 mx-auto",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "10" }
-                                line {
-                                    x1: "12",
-                                    y1: "8",
-                                    x2: "12",
-                                    y2: "12",
-                                }
-                                line {
-                                    x1: "12",
-                                    y1: "16",
-                                    x2: "12.01",
-                                    y2: "16",
-                                }
-                            }
+                            crate::components::icons::InfoCircleIcon { class: "w-12 h-12 mx-auto".to_string() }
                         }
                         p { class: "text-muted-foreground", "{err}" }
                         Link {

@@ -14,6 +14,7 @@ use dioxus::signals::ReadableExt;
 use nostr_sdk::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashSet;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Publish a review as a Kind 9807 event on Nostr
 pub async fn publish_review_event(
@@ -36,16 +37,13 @@ pub async fn publish_review_event(
         .tag(Tag::custom("state",
             [state.as_str()],
         ));
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("code_review".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 
@@ -223,11 +221,10 @@ pub fn PRReviewSection(
     let mut submitting = use_signal(|| false);
 
     // Increment the generation and reset local UI state only when the PR changes.
-    let mut gen = use_signal(|| 0u32);
+    let gen = use_stale_guard();
     use_effect(use_reactive(&pr_id, move |id| {
         let _ = id;
-        let current_gen = gen.peek().wrapping_add(1);
-        gen.set(current_gen);
+        gen.bump();
         reviews.set(Vec::new());
         publish_error.set(None);
         fetch_error.set(None);
@@ -244,11 +241,11 @@ pub fn PRReviewSection(
             if !is_ready {
                 return;
             }
-            let current_gen = *gen.peek();
+            let current_gen = gen.current();
             spawn(async move {
                 match fetch_pr_reviews(&id).await {
                     Ok(persisted) => {
-                        if *gen.peek() != current_gen {
+                        if gen.current() != current_gen {
                             return;
                         }
                         // Clear any previous fetch error on success
@@ -280,7 +277,7 @@ pub fn PRReviewSection(
                         reviews.set(sorted);
                     }
                     Err(e) => {
-                        if *gen.peek() != current_gen {
+                        if gen.current() != current_gen {
                             return;
                         }
                         log::warn!("Failed to fetch PR reviews for {}: {}", id, e);
@@ -360,11 +357,11 @@ pub fn PRReviewSection(
             let saved_pubkey = user_pubkey.clone();
             let author_pk = saved_pr_pubkey.clone();
             let on_review_submitted = on_review_submitted;
-            let submit_gen = *gen.peek();
+            let submit_gen = gen.current();
             spawn(async move {
                 match publish_review_event(&id, &author_pk, review_state, &saved_content).await {
                     Ok(event_id) => {
-                        if *gen.peek() != submit_gen {
+                        if gen.current() != submit_gen {
                             return;
                         }
                         let mut current = reviews.write();
@@ -382,7 +379,7 @@ pub fn PRReviewSection(
                         }
                     }
                     Err(e) => {
-                        if *gen.peek() != submit_gen {
+                        if gen.current() != submit_gen {
                             return;
                         }
                         submitting.set(false);
@@ -420,20 +417,7 @@ pub fn PRReviewSection(
         div { class: "border border-border rounded-lg",
             div { class: "px-4 py-3 border-b border-border bg-muted/30",
                 h3 { class: "font-semibold text-sm flex items-center gap-2",
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" }
-                        path { d: "M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" }
-                    }
+                    crate::components::icons::BookOpenIcon { class: "w-4 h-4".to_string() }
                     "Reviews"
                 }
             }

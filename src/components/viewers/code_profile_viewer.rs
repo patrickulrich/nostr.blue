@@ -10,12 +10,13 @@ use crate::services::git_hosting::{
     fetch_user_issues, fetch_user_prs, fetch_user_repositories, fetch_user_snippets,
 };
 use crate::stores::{auth_store, nostr_client, profiles};
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use crate::utils::nip34::{DisplaySnippet, Issue, PullRequest, Repository};
 use dioxus::prelude::*;
 use nostr::nips::nip19::ToBech32;
 use nostr::key::PublicKey;
 use std::collections::HashMap;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum CodeProfileTab {
@@ -59,7 +60,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
     let mut snippets = use_signal(Vec::<DisplaySnippet>::new);
 
     // Request staleness guard
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
 
     // Clipboard copied state
     #[allow(unused_mut)]
@@ -81,7 +82,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
 
     // Follow/unfollow error + request tracking (declared before effect so closure can capture)
     let mut follow_error = use_signal(|| None::<String>);
-    let mut follow_request_id = use_signal(|| 0u64);
+    let follow_request_id = use_stale_guard();
 
     // Phase 1: Load profile metadata + all counts on mount/pubkey change
     let pubkey_for_load = pubkey.clone();
@@ -110,12 +111,10 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
         is_following.set(false);
         follow_loading.set(false);
         follow_error.set(None);
-        let next_follow_id = follow_request_id.peek().wrapping_add(1);
-        follow_request_id.set(next_follow_id);
+        follow_request_id.bump();
         profile_meta_error.set(None);
 
-        let current_id = request_id.peek().wrapping_add(1);
-        request_id.set(current_id);
+        let current_id = request_id.bump();
 
         spawn(async move {
             // Wait for client
@@ -124,18 +123,18 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                     break;
                 }
                 crate::platform::timer::sleep_ms(100).await;
-                if *request_id.peek() != current_id {
+                if request_id.current() != current_id {
                     return;
                 }
             }
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 return;
             }
 
             let parsed = match PublicKey::parse(&pk) {
                 Ok(pk) => pk,
                 Err(e) => {
-                    if *request_id.peek() != current_id {
+                    if request_id.current() != current_id {
                         return;
                     }
                     error.set(Some(format!("Invalid public key: {}", e)));
@@ -147,13 +146,13 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
             // Load profile metadata
             match profiles::fetch_profile(parsed.to_hex()).await {
                 Ok(profile) => {
-                    if *request_id.peek() != current_id {
+                    if request_id.current() != current_id {
                         return;
                     }
                     profile_data.set(Some(profile));
                 }
                 Err(e) => {
-                    if *request_id.peek() == current_id {
+                    if request_id.current() == current_id {
                         profile_meta_error.set(Some(format!("Failed to load profile: {}", e)));
                     }
                     log::warn!("Failed to load profile: {}", e);
@@ -163,7 +162,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
             // Check following status
             if auth_store::is_authenticated() {
                 if let Ok(following) = nostr_client::is_following(parsed.to_hex()).await {
-                    if *request_id.peek() != current_id {
+                    if request_id.current() != current_id {
                         return;
                     }
                     is_following.set(following);
@@ -179,7 +178,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
             );
 
             // Discard stale results if pubkey changed during async fetch
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!("Discarding stale profile result");
                 return;
             }
@@ -225,8 +224,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
             return;
         }
         let pk = pubkey_for_follow.clone();
-        let captured = follow_request_id.peek().wrapping_add(1);
-        follow_request_id.set(captured);
+        let captured = follow_request_id.bump();
         follow_loading.set(true);
         follow_error.set(None);
         spawn(async move {
@@ -235,14 +233,14 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
             if is_following() {
                 match nostr_client::unfollow_user(hex).await {
                     Ok(()) => {
-                        if *follow_request_id.peek() != captured {
+                        if follow_request_id.current() != captured {
                             follow_loading.set(false);
                             return;
                         }
                         is_following.set(false);
                     }
                     Err(e) => {
-                        if *follow_request_id.peek() != captured {
+                        if follow_request_id.current() != captured {
                             follow_loading.set(false);
                             return;
                         }
@@ -253,14 +251,14 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
             } else {
                 match nostr_client::follow_user(hex).await {
                     Ok(()) => {
-                        if *follow_request_id.peek() != captured {
+                        if follow_request_id.current() != captured {
                             follow_loading.set(false);
                             return;
                         }
                         is_following.set(true);
                     }
                     Err(e) => {
-                        if *follow_request_id.peek() != captured {
+                        if follow_request_id.current() != captured {
                             follow_loading.set(false);
                             return;
                         }
@@ -269,7 +267,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                     }
                 }
             }
-            if *follow_request_id.peek() == captured {
+            if follow_request_id.current() == captured {
                 follow_loading.set(false);
             }
         });
@@ -357,6 +355,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                         to: Route::CodeHome {},
                         class: "flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground transition",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-4 h-4",
                             xmlns: "http://www.w3.org/2000/svg",
                             width: "24",
@@ -475,21 +474,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                                             target: "_blank",
                                             rel: "noopener noreferrer",
                                             class: "flex items-center gap-1 text-primary hover:underline",
-                                            svg {
-                                                class: "w-3.5 h-3.5",
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                width: "24",
-                                                height: "24",
-                                                view_box: "0 0 24 24",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                circle { cx: "12", cy: "12", r: "10" }
-                                                line { x1: "2", y1: "12", x2: "22", y2: "12" }
-                                                path { d: "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" }
-                                            }
+                                            crate::components::icons::CodeProfileViewerIcon { class: "w-3.5 h-3.5".to_string() }
                                             {
                                                 let display_url = website_url
                                                     .trim_start_matches("https://")
@@ -513,21 +498,10 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                                         onclick: on_copy_npub,
                                         "{npub_short}"
                                         if npub_copied() {
-                                            svg {
-                                                class: "w-3.5 h-3.5 text-green-500",
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                width: "24",
-                                                height: "24",
-                                                view_box: "0 0 24 24",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                polyline { points: "20 6 9 17 4 12" }
-                                            }
+                                            crate::components::icons::CheckIcon { class: "w-3.5 h-3.5 text-green-500".to_string() }
                                         } else {
                                             svg {
+                                                "aria-hidden": "true",
                                                 class: "w-3.5 h-3.5",
                                                 xmlns: "http://www.w3.org/2000/svg",
                                                 width: "24",
@@ -548,22 +522,10 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
                                 // View social profile link
                                 div { class: "mt-3",
                                     Link {
-                                        to: Route::Profile { pubkey: crate::utils::nip19_urls::profile_route_id(&pubkey_for_load) },
+                                        to: Route::Profile { pubkey: crate::utils::nips::nip19_urls::profile_route_id(&pubkey_for_load) },
                                         class: "inline-flex items-center gap-1 text-sm text-primary hover:underline",
                                         "View Social Profile"
-                                        svg {
-                                            class: "w-3.5 h-3.5",
-                                            xmlns: "http://www.w3.org/2000/svg",
-                                            width: "24",
-                                            height: "24",
-                                            view_box: "0 0 24 24",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            polyline { points: "9 18 15 12 9 6" }
-                                        }
+                                        crate::components::icons::ChevronRightAlt2Icon { class: "w-3.5 h-3.5".to_string() }
                                     }
                                 }
                             }
@@ -677,71 +639,16 @@ fn StatChip(label: &'static str, count: usize, icon: &'static str) -> Element {
         div { class: "flex items-center gap-1.5 px-3 py-1.5 bg-muted rounded-full text-sm",
             match icon {
                 "repo" => rsx! {
-                    svg {
-                        class: "w-4 h-4 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M4 19.5A2.5 2.5 0 0 1 6.5 17H20" }
-                        path { d: "M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" }
-                    }
+                    crate::components::icons::BookClosedIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                 },
                 "issue" => rsx! {
-                    svg {
-                        class: "w-4 h-4 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "12", cy: "12", r: "10" }
-                        line { x1: "12", y1: "8", x2: "12", y2: "12" }
-                        line { x1: "12", y1: "16", x2: "12.01", y2: "16" }
-                    }
+                    crate::components::icons::InfoCircleIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                 },
                 "pr" => rsx! {
-                    svg {
-                        class: "w-4 h-4 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "18", cy: "18", r: "3" }
-                        circle { cx: "6", cy: "6", r: "3" }
-                        path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
-                        line { x1: "6", y1: "9", x2: "6", y2: "21" }
-                    }
+                    crate::components::icons::PullRequestIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                 },
                 _ => rsx! {
-                    svg {
-                        class: "w-4 h-4 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        polyline { points: "16 18 22 12 16 6" }
-                        polyline { points: "8 6 2 12 8 18" }
-                    }
+                    crate::components::icons::CodeBracketIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                 },
             }
             span { class: "font-medium", "{count}" }
@@ -776,6 +683,7 @@ fn EmptyTabState(label: &'static str) -> Element {
     rsx! {
         div { class: "py-12 text-center",
             svg {
+                "aria-hidden": "true",
                 class: "w-12 h-12 mx-auto text-muted-foreground/50 mb-3",
                 xmlns: "http://www.w3.org/2000/svg",
                 width: "24",

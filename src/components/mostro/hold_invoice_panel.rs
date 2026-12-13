@@ -1,20 +1,7 @@
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::components::CopyButton;
 use dioxus::prelude::*;
-use qrcode::render::svg;
-use qrcode::QrCode;
 use std::time::Duration;
-
-fn generate_qr_svg(data: &str) -> String {
-    match QrCode::new(data) {
-        Ok(code) => code
-            .render::<svg::Color>()
-            .min_dimensions(200, 200)
-            .dark_color(svg::Color("#000000"))
-            .light_color(svg::Color("#ffffff"))
-            .build(),
-        Err(_) => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"200\" viewBox=\"0 0 200 200\"><rect width=\"200\" height=\"200\" fill=\"#ffffff\"/><text x=\"100\" y=\"100\" text-anchor=\"middle\" fill=\"#666666\" font-size=\"14\">QR Error</text></svg>".to_string(),
-    }
-}
+use crate::components::QrCodeSvg;
 
 #[derive(Props, Clone, PartialEq)]
 pub struct HoldInvoicePanelProps {
@@ -28,10 +15,8 @@ pub struct HoldInvoicePanelProps {
 
 #[component]
 pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
-    let mut copied = use_signal(|| false);
     let mut nwc_paying = use_signal(|| false);
     let mut nwc_error = use_signal(|| Option::<String>::None);
-    let qr = generate_qr_svg(&props.invoice);
 
     let header = if props.is_bond {
         "Bond Invoice"
@@ -84,6 +69,17 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
         "Invoice may have expired. Contact the daemon admin if payment fails."
     };
 
+    // The invoice is the Mostro daemon's, so there is no user-approved amount
+    // to compare against — but a non-mainnet, expired or unparseable invoice
+    // must never be paid. Checked here (a pure parse, like the QR above) to
+    // drive the Pay button, and again in the click handler right before the
+    // payment, since the user may sit on this panel for minutes.
+    let invoice_problem = crate::utils::bolt11::validate_invoice(
+        &props.invoice,
+        crate::utils::bolt11::InvoiceExpectation::default(),
+    )
+    .err();
+
     rsx! {
         div { class: "p-4 bg-card border border-border rounded-lg",
             h3 { class: "text-sm font-semibold mb-1", "{header}" }
@@ -112,7 +108,11 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
             div { class: "flex flex-col items-center gap-3",
                 div {
                     class: "bg-white rounded-lg p-2",
-                    dangerous_inner_html: "{qr}",
+                    QrCodeSvg {
+                        value: props.invoice.clone(),
+                        label: "A QR code with the invoice".to_string(),
+                        class: "w-[200px] h-[200px]".to_string(),
+                    }
                 }
                 div { class: "flex gap-2 w-full",
                     {
@@ -122,12 +122,20 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                             rsx! {
                                 button {
                                     class: "flex-1 px-3 py-2 bg-green-600 text-white rounded-lg text-sm font-medium disabled:opacity-50",
-                                    disabled: *nwc_paying.read(),
+                                    disabled: *nwc_paying.read() || invoice_problem.is_some(),
                                     onclick: move |_| {
                                         let inv = invoice_clone.clone();
                                         nwc_paying.set(true);
                                         nwc_error.set(None);
                                         spawn(async move {
+                                            if let Err(e) = crate::utils::bolt11::validate_invoice(
+                                                &inv,
+                                                crate::utils::bolt11::InvoiceExpectation::default(),
+                                            ) {
+                                                nwc_error.set(Some(format!("Refusing to pay: {}", e)));
+                                                nwc_paying.set(false);
+                                                return;
+                                            }
                                             match crate::stores::nwc_store::pay_invoice(inv).await {
                                                 Ok(_resp) => {
                                                     let toast = dioxus_primitives::toast::consume_toast();
@@ -164,28 +172,21 @@ pub fn HoldInvoicePanel(props: HoldInvoicePanelProps) -> Element {
                             }
                         }
                     }
-                    button {
-                        class: "px-3 py-2 border border-border rounded-lg text-sm",
-                        onclick: {
-                            let invoice = props.invoice.clone();
-                            move |_| {
-                                let inv = invoice.clone();
-                                spawn(async move {
-                                    if copy_to_clipboard(&inv).await.is_ok() {
-                                        copied.set(true);
-                                    }
-                                });
-                            }
-                        },
-                        if *copied.read() { "Copied!" } else { "Copy" }
+                    CopyButton {
+                        value: props.invoice.clone(),
+                        class: "px-3 py-2 border border-border rounded-lg text-sm".to_string(),
                     }
                 }
                 p { class: "text-xs text-muted-foreground text-center break-all mt-1",
                     {props.invoice.chars().take(40).collect::<String>()}
                     "..."
                 }
+                // A click-time refusal (or a wallet error) is the fresher
+                // message; the render-time check only speaks when it does not.
                 if let Some(err) = nwc_error.read().as_ref() {
                     p { class: "text-xs text-red-500 text-center mt-1", "{err}" }
+                } else if let Some(problem) = invoice_problem.as_ref() {
+                    p { class: "text-xs text-red-500 text-center mt-1", "Refusing to pay: {problem}" }
                 }
             }
         }

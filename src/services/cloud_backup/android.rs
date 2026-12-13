@@ -1,89 +1,28 @@
 use serde_json::Value;
 
+use crate::platform::android_jni::{
+    call_static_string_method, call_static_string_method_with_string_arg,
+    call_static_string_method_with_two_string_args, main_activity_class, with_attached_env,
+};
+
 use super::types::GoogleAuthResult;
 
+/// Call one of `MainActivity`'s Google Drive methods, each of which answers
+/// with a JSON string (or an `"error:..."`/`{"error":...}` payload). The
+/// call runs through the shared JNI bridge: a local-reference frame, no
+/// exception left pending, no null reference reaching `get_string`.
 fn call_drive(method: &str, arg1: Option<&str>, arg2: Option<&str>) -> Result<String, String> {
-    let vm = crate::platform::mobile::get_jvm()
-        .ok_or("Failed to get JavaVM for cloud backup")?;
-
-    // Import here to avoid polluting namespace on non-android
-    use jni::objects::JValue;
-
-    let mut env = vm
-        .attach_current_thread()
-        .map_err(|e| format!("JNI attach failed: {}", e))?;
-
-    let ctx = ndk_context::android_context();
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-
-    let class = crate::platform::mobile::find_app_class(
-        &mut env,
-        &context,
-        "dev/dioxus/main/MainActivity",
-    )
-    .ok_or("Failed to find MainActivity class for cloud backup")?;
-
-    match (arg1, arg2) {
-        (None, None) => {
-            let result = env
-                .call_static_method(
-                    &class,
-                    method,
-                    "(Landroid/content/Context;)Ljava/lang/String;",
-                    &[JValue::Object(&context)],
-                )
-                .map_err(|e| format!("Call {} failed: {}", method, e))?
-                .l()
-                .map_err(|e| format!("Cast {} result failed: {}", method, e))?;
-
-            let s = env
-                .get_string((&result).into())
-                .map_err(|e| format!("Get string failed: {}", e))?;
-            Ok(s.to_string_lossy().into_owned())
+    with_attached_env(|env, context| {
+        let class = main_activity_class(env, context)?;
+        match (arg1, arg2) {
+            (None, None) => call_static_string_method(env, &class, method),
+            (Some(a1), None) => call_static_string_method_with_string_arg(env, &class, method, a1),
+            (Some(a1), Some(a2)) => {
+                call_static_string_method_with_two_string_args(env, &class, method, a1, a2)
+            }
+            (None, Some(_)) => Err("Invalid argument combination".to_string()),
         }
-        (Some(a1), None) => {
-            let j_arg1 = env.new_string(a1).map_err(|e| e.to_string())?;
-            let result = env
-                .call_static_method(
-                    &class,
-                    method,
-                    "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
-                    &[JValue::Object(&context), JValue::Object(&j_arg1)],
-                )
-                .map_err(|e| format!("Call {} failed: {}", method, e))?
-                .l()
-                .map_err(|e| format!("Cast {} result failed: {}", method, e))?;
-
-            let s = env
-                .get_string((&result).into())
-                .map_err(|e| format!("Get string failed: {}", e))?;
-            Ok(s.to_string_lossy().into_owned())
-        }
-        (Some(a1), Some(a2)) => {
-            let j_arg1 = env.new_string(a1).map_err(|e| e.to_string())?;
-            let j_arg2 = env.new_string(a2).map_err(|e| e.to_string())?;
-            let result = env
-                .call_static_method(
-                    &class,
-                    method,
-                    "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-                    &[
-                        JValue::Object(&context),
-                        JValue::Object(&j_arg1),
-                        JValue::Object(&j_arg2),
-                    ],
-                )
-                .map_err(|e| format!("Call {} failed: {}", method, e))?
-                .l()
-                .map_err(|e| format!("Cast {} result failed: {}", method, e))?;
-
-            let s = env
-                .get_string((&result).into())
-                .map_err(|e| format!("Get string failed: {}", e))?;
-            Ok(s.to_string_lossy().into_owned())
-        }
-        _ => Err("Invalid argument combination".to_string()),
-    }
+    })
 }
 
 pub fn google_sign_in() -> Result<GoogleAuthResult, String> {
@@ -104,7 +43,10 @@ pub fn google_sign_in() -> Result<GoogleAuthResult, String> {
         .ok_or("Missing accessToken in sign-in result")?
         .to_string();
 
-    Ok(GoogleAuthResult { sub, access_token })
+    Ok(GoogleAuthResult {
+        sub,
+        access_token: crate::utils::zeroize_string::ZeroizeString(access_token),
+    })
 }
 
 pub fn list_backups(access_token: &str) -> Result<Vec<(String, String)>, String> {

@@ -17,19 +17,6 @@ enum ClaimState {
     Success(u64, String),
     Failed(String),
 }
-/// Format amount with thousands separators (works for any currency unit)
-fn format_amount(amount: u64) -> String {
-    let s = amount.to_string();
-    let mut result = String::new();
-    for (i, c) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 {
-            result.insert(0, ',');
-        }
-        result.insert(0, c);
-    }
-    result
-}
-
 /// Returns pluralized display string for currency unit.
 /// CDK's CurrencyUnit::Display returns lowercase singular (sat, msat, usd, eur)
 /// but nostr.blue uses plural forms for sats/msats.
@@ -45,28 +32,18 @@ fn unit_display(unit: &CurrencyUnit) -> &'static str {
     }
 }
 
-/// Safely truncate error message respecting UTF-8 char boundaries.
-fn truncate_error(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        let mut end = max_len.saturating_sub(3);
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &s[..end])
-    }
-}
-/// Extract hostname from mint URL for display
-fn extract_mint_hostname(url: &str) -> String {
-    url.trim_start_matches("https://")
-        .trim_start_matches("http://")
+use crate::platform::clipboard::copy_to_clipboard;
+use crate::utils::format::display_server_url;
+
+/// A mint's host, as a wallet shows its mints: the URL without its scheme
+/// and path.
+fn mint_host(url: &str) -> String {
+    display_server_url(url)
         .split('/')
         .next()
         .unwrap_or(url)
         .to_string()
 }
-use crate::utils::clipboard::copy_to_clipboard;
 /// Parsed token information
 #[derive(Clone, PartialEq)]
 struct ParsedTokenInfo {
@@ -174,8 +151,8 @@ pub fn CashuTokenCard(token: String) -> Element {
     };
     let parsed_info = parsed.read().clone();
     if let Some(info) = parsed_info {
-        let mint_display = extract_mint_hostname(&info.mint_url);
-        let amount_display = format_amount(info.amount);
+        let mint_display = mint_host(&info.mint_url);
+        let amount_display = crate::utils::format::format_sats_with_separator(info.amount);
         let unit_str = unit_display(&info.unit);
         rsx! {
             div {
@@ -197,12 +174,12 @@ pub fn CashuTokenCard(token: String) -> Element {
                 }
                 if let ClaimState::Success(amount, unit) = &*claim_state.read() {
                     div { class: "mb-3 p-2 bg-green-100 dark:bg-green-900/30 text-green-800 dark:text-green-200 rounded-lg text-center text-sm",
-                        "Claimed {format_amount(*amount)} {unit}!"
+                        "Claimed {crate::utils::format::format_sats_with_separator(*amount)} {unit}!"
                     }
                 }
                 if let ClaimState::Failed(error_msg) = &*claim_state.read() {
                     {
-                        let truncated = truncate_error(error_msg, 50);
+                        let truncated = format!("{}...", crate::utils::format::safe_slice(error_msg, 47));
                         rsx! {
                             div {
                                 class: "mb-3 p-2 bg-red-100 dark:bg-red-900/30 text-red-800 dark:text-red-200 rounded-lg text-center text-sm cursor-help",

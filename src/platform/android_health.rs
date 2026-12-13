@@ -9,6 +9,10 @@
 use crate::utils::nips::nip101e::ExerciseType;
 use crate::utils::workout_merger::DetectedWorkout;
 use serde::Deserialize;
+use crate::platform::android_jni::{
+    call_static_string_method, call_static_string_method_with_string_arg, main_activity_class,
+    with_attached_env,
+};
 
 /// How far back the composer carousel looks for workouts to offer.
 pub const LOOKBACK_DAYS: u64 = 7;
@@ -36,115 +40,26 @@ struct RawWorkout {
     source: String,
 }
 
+/// Call a `static String m(Context)` method on `MainActivity`. `None` when
+/// the call failed or Java returned null; the failure is logged.
 fn call_static_string(method_name: &str) -> Option<String> {
-    use jni::objects::JValue;
-
-    let ctx = ndk_context::android_context();
-    let vm = match unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) } {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!("HC JNI: JavaVM::from_raw failed in {}: {}", method_name, e);
-            return None;
-        }
-    };
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(e) => {
-            log::error!("HC JNI: attach_current_thread failed in {}: {}", method_name, e);
-            return None;
-        }
-    };
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-    let class =
-        crate::platform::mobile::find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")?;
-    let result = match env.call_static_method(
-        class,
-        method_name,
-        "(Landroid/content/Context;)Ljava/lang/String;",
-        &[JValue::Object(&context)],
-    ) {
-        Ok(v) => match v.l() {
-            Ok(l) => l,
-            Err(e) => {
-                log::error!("HC JNI: {}.l() failed: {}", method_name, e);
-                return None;
-            }
-        },
-        Err(e) => {
-            log::error!("HC JNI: {} call failed: {}", method_name, e);
-            return None;
-        }
-    };
-    if result.is_null() {
-        return None;
-    }
-    let ret = match env.get_string((&result).into()) {
-        Ok(jstr) => Some(jstr.to_string_lossy().into_owned()),
-        Err(e) => {
-            log::error!("HC JNI: get_string failed in {}: {}", method_name, e);
-            None
-        }
-    };
-    ret
+    with_attached_env(|env, context| {
+        let class = main_activity_class(env, context)?;
+        call_static_string_method(env, &class, method_name)
+    })
+    .map_err(|e| log::error!("Health Connect {}: {}", method_name, e))
+    .ok()
 }
 
+/// Call a `static String m(Context, String)` method on `MainActivity`. `None`
+/// when the call failed or Java returned null; the failure is logged.
 fn call_static_string_with_arg(method_name: &str, arg: &str) -> Option<String> {
-    use jni::objects::JValue;
-
-    let ctx = ndk_context::android_context();
-    let vm = match unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) } {
-        Ok(v) => v,
-        Err(e) => {
-            log::error!("HC JNI: JavaVM::from_raw failed in {}: {}", method_name, e);
-            return None;
-        }
-    };
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(e) => {
-            log::error!("HC JNI: attach_current_thread failed in {}: {}", method_name, e);
-            return None;
-        }
-    };
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-    let j_arg = match env.new_string(arg) {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!("HC JNI: new_string failed in {}: {}", method_name, e);
-            return None;
-        }
-    };
-    let class =
-        crate::platform::mobile::find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")?;
-    let result = match env.call_static_method(
-        class,
-        method_name,
-        "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
-        &[JValue::Object(&context), JValue::Object(&j_arg)],
-    ) {
-        Ok(v) => match v.l() {
-            Ok(l) => l,
-            Err(e) => {
-                log::error!("HC JNI: {}.l() failed: {}", method_name, e);
-                return None;
-            }
-        },
-        Err(e) => {
-            log::error!("HC JNI: {} call failed: {}", method_name, e);
-            return None;
-        }
-    };
-    if result.is_null() {
-        return None;
-    }
-    let ret = match env.get_string((&result).into()) {
-        Ok(jstr) => Some(jstr.to_string_lossy().into_owned()),
-        Err(e) => {
-            log::error!("HC JNI: get_string failed in {}: {}", method_name, e);
-            None
-        }
-    };
-    ret
+    with_attached_env(|env, context| {
+        let class = main_activity_class(env, context)?;
+        call_static_string_method_with_string_arg(env, &class, method_name, arg)
+    })
+    .map_err(|e| log::error!("Health Connect {}: {}", method_name, e))
+    .ok()
 }
 
 /// True when a Health Connect provider exists on the device.
@@ -220,7 +135,3 @@ pub fn read_health_workouts(since_epoch_seconds: u64) -> Vec<DetectedWorkout> {
     crate::utils::workout_merger::merge_close_workouts_default(workouts)
 }
 
-/// Current time in seconds since the epoch (platform timestamp helper).
-pub fn now_secs() -> u64 {
-    crate::platform::timestamp::now_secs()
-}

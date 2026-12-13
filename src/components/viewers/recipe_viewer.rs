@@ -1,12 +1,11 @@
-use crate::components::{
-    ClientInitializing, RecipeDetailView, RecipeDetailViewSkeleton, ShareModal, ZapModal,
-};
+use crate::components::{ClientInitializing, RecipeDetailView, RecipeDetailViewSkeleton, ZapModal};
 use crate::hooks::{use_nostr_resource_public, NostrResourceState};
 use crate::routes::Route;
 use crate::stores::auth_store;
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::recipe_store;
 use dioxus::prelude::*;
+use crate::components::{ShareModal, ShareTarget};
 
 #[component]
 pub fn RecipeViewer(naddr: String) -> Element {
@@ -39,18 +38,7 @@ pub fn RecipeViewer(naddr: String) -> Element {
                     Link {
                         to: Route::RecipesHome {},
                         class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition",
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M15 19l-7-7 7-7",
-                            }
-                        }
+                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
                         "Recipes"
                     }
                     if let NostrResourceState::Loaded(_) = &*recipe_state.read() {
@@ -59,30 +47,14 @@ pub fn RecipeViewer(naddr: String) -> Element {
                                 class: "p-2 rounded-lg hover:bg-muted transition",
                                 onclick: move |_| show_share_modal.set(true),
                                 title: "Share",
-                                svg {
-                                    class: "w-5 h-5",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    view_box: "0 0 24 24",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        stroke_width: "2",
-                                        d: "M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.367 2.684 3 3 0 00-5.367-2.684z",
-                                    }
-                                }
+                                crate::components::icons::ShareNodesAltIcon { class: "w-5 h-5".to_string() }
                             }
                             if *HAS_SIGNER.read() {
                                 button {
                                     class: "p-2 rounded-lg hover:bg-muted transition text-amber-500",
                                     onclick: move |_| show_zap_modal.set(true),
                                     title: "Zap",
-                                    svg {
-                                        class: "w-5 h-5",
-                                        fill: "currentColor",
-                                        view_box: "0 0 24 24",
-                                        path { d: "M13 10V3L4 14h7v7l9-11h-7z" }
-                                    }
+                                    crate::components::icons::ZapOutlineIcon { class: "w-5 h-5".to_string() }
                                 }
                             }
                             if *HAS_SIGNER.read() && !*is_owner.read() {
@@ -92,6 +64,7 @@ pub fn RecipeViewer(naddr: String) -> Element {
                                     },
                                     class: "px-3 py-1.5 rounded-lg hover:bg-muted transition text-sm font-medium flex items-center gap-1",
                                     svg {
+                                        "aria-hidden": "true",
                                         class: "w-4 h-4",
                                         fill: "none",
                                         stroke: "currentColor",
@@ -163,7 +136,7 @@ pub fn RecipeViewer(naddr: String) -> Element {
                     }
                     if *show_share_modal.read() {
                         ShareModal {
-                            event: r.event.clone(),
+                            target: ShareTarget::event(&r.event.clone(), None),
                             on_close: move |_| show_share_modal.set(false),
                         }
                     }

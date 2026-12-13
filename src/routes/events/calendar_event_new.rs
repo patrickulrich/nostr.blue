@@ -20,6 +20,9 @@ use nostr_sdk::prelude::ToBech32;
 use wasm_bindgen::JsCast;
 #[cfg(feature = "web")]
 use web_sys::HtmlInputElement;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Maximum ICS file size (1MB)
 #[cfg(feature = "web")]
 const MAX_ICS_FILE_SIZE: u64 = 1_048_576;
@@ -34,6 +37,7 @@ pub enum EventType {
 }
 #[component]
 pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
+    let open = use_signal(|| true);
     let navigator = navigator();
     let mut title = use_signal(String::new);
     let mut summary = use_signal(String::new);
@@ -581,19 +585,7 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                         button {
                             class: "p-1 hover:bg-accent rounded transition",
                             onclick: handle_close,
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M6 18L18 6M6 6l12 12",
-                                }
-                            }
+                            crate::components::icons::XMarkAlt2Icon { class: "w-5 h-5".to_string() }
                         }
                         h1 { class: "text-lg font-bold",
                             if *is_edit_mode.read() { "Edit Event" } else { "Create Event" }
@@ -675,37 +667,37 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                         }
                     }
                     if *show_ics_selector.read() && !ics_events.read().is_empty() {
-                        div {
-                            class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm",
-                            onclick: move |_| show_ics_selector.set(false),
-                            div {
-                                class: "bg-background rounded-lg shadow-xl max-w-lg w-full mx-4 max-h-[80vh] overflow-hidden",
-                                onclick: move |evt| evt.stop_propagation(),
-                                div { class: "p-4 border-b border-border flex items-center justify-between",
-                                    h3 { class: "font-bold text-lg", "Select Event to Import" }
-                                    button {
-                                        class: "p-1 hover:bg-muted rounded",
-                                        onclick: move |_| show_ics_selector.set(false),
-                                        "✕"
-                                    }
+                        Modal {
+                            open: open,
+                            size: ModalSize::Lg,
+                            class: "bg-background mx-4 max-h-[80vh] overflow-hidden".to_string(),
+                            on_close: Some(EventHandler::new(move |_| {
+                                show_ics_selector.set(false);
+                            })),
+                            div { class: "p-4 border-b border-border flex items-center justify-between",
+                                DialogTitle { class: "font-bold text-lg", "Select Event to Import" }
+                                button {
+                                    class: "p-1 hover:bg-muted rounded",
+                                    onclick: move |_| show_ics_selector.set(false),
+                                    "✕"
                                 }
-                                div { class: "p-4 overflow-y-auto max-h-[60vh]",
-                                    for (idx , evt) in ics_events.read().iter().enumerate() {
-                                        {
-                                            let evt_clone = evt.clone();
-                                            let key_str = format!("{}-{}", idx, evt.title);
-                                            rsx! {
-                                                button {
-                                                    key: "{key_str}",
-                                                    class: "w-full p-3 mb-2 text-left bg-muted/50 hover:bg-muted rounded-lg transition",
-                                                    onclick: move |_| apply_ics_event(&evt_clone),
-                                                    div { class: "font-medium", "{evt.title}" }
-                                                    if let Some(ref start) = evt.start {
-                                                        div { class: "text-sm text-muted-foreground", {format_ics_datetime(start)} }
-                                                    }
-                                                    if !evt.location.is_empty() {
-                                                        div { class: "text-sm text-muted-foreground", "📍 {evt.location}" }
-                                                    }
+                            }
+                            div { class: "p-4 overflow-y-auto max-h-[60vh]",
+                                for (idx , evt) in ics_events.read().iter().enumerate() {
+                                    {
+                                        let evt_clone = evt.clone();
+                                        let key_str = format!("{}-{}", idx, evt.title);
+                                        rsx! {
+                                            button {
+                                                key: "{key_str}",
+                                                class: "w-full p-3 mb-2 text-left bg-muted/50 hover:bg-muted rounded-lg transition",
+                                                onclick: move |_| apply_ics_event(&evt_clone),
+                                                div { class: "font-medium", "{evt.title}" }
+                                                if let Some(ref start) = evt.start {
+                                                    div { class: "text-sm text-muted-foreground", {format_ics_datetime(start)} }
+                                                }
+                                                if !evt.location.is_empty() {
+                                                    div { class: "text-sm text-muted-foreground", "📍 {evt.location}" }
                                                 }
                                             }
                                         }
@@ -916,12 +908,11 @@ pub fn CalendarEventNew(edit_naddr: Option<String>) -> Element {
                     div { class: "mb-4",
                         label { class: "block text-sm font-medium mb-2", "Cover Image" }
                         MediaUploader {
-                            accept: "image/*".to_string(),
+                            accept: "image/*",
                             on_upload: move |url: String| {
                                 image_url.set(url);
                             },
                             button_label: "Upload Event Image".to_string(),
-                            input_id: "event-image-upload".to_string(),
                             show_server_selector: true,
                         }
                         if !image_url.read().is_empty() {
@@ -1175,14 +1166,11 @@ fn parse_datetime_to_timestamp(date: &str, time: &str) -> u64 {
         Some(m) if (0..=59).contains(&m) => m,
         _ => return 0,
     };
-    // Accurate days since Unix epoch using Hinnant's civil calendar algorithm
-    let (y, m) = if month <= 2 {
-        (year - 1, month + 9)
-    } else {
-        (year, month - 3)
-    };
-    let era_days = 365 * y + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1;
-    let days = era_days - 719468; // days_from_civil(1970, 1, 1) = 719468
+    let days = i64::from(crate::utils::date_helpers::unix_days_from_civil(
+        year as i32,
+        month as i32,
+        day as i32,
+    ));
     let total_secs = days * 86400 + hours * 3600 + minutes * 60;
     if total_secs < 0 {
         0u64

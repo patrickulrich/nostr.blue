@@ -827,7 +827,7 @@ pub async fn fetch_publication_by_naddr(
     if let Some(pub_) = get_cached_publication_by_naddr(naddr) {
         return Ok(Some(pub_));
     }
-    let parsed = crate::utils::nip19::parse_naddr(naddr)?;
+    let parsed = crate::utils::nips::nip19::parse_naddr(naddr)?;
     let identifier = parsed.identifier;
     if identifier.is_empty() {
         return Err("No identifier in naddr".to_string());
@@ -1174,16 +1174,13 @@ pub async fn publish_publication_section(
         tags.extend(book_tags);
     }
     let builder = EventBuilder::new(Kind::Custom(KIND_CONTENT), content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("publication".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)}
 /// Update publication index with new section order
 pub async fn update_publication_sections(

@@ -184,6 +184,7 @@ pub fn P2PDepthChart(orders: Vec<P2POrder>) -> Element {
                     }
                 } else {
                     svg {
+                        "aria-hidden": "true",
                         view_box: "0 0 {width} {height}",
                         preserve_aspect_ratio: "xMidYMid meet",
                         class: "w-full h-full",

@@ -5,10 +5,9 @@
 //! - Episode list with infinite scroll
 //! - V4V payment support
 //! - Follow/subscribe functionality
-use crate::components::{
-    icons, ContentShareModal, ContentType, DisplayEpisode, PodcastEpisodeList,
-};
-use crate::hooks::use_infinite_scroll;
+use crate::components::viewers::ViewerHeader;
+use crate::components::{icons, DisplayEpisode, PodcastEpisodeList};
+use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
 use crate::routes::Route;
 use crate::stores::{auth_store, nostr_client, podcast_subscription};
 use crate::utils::pagination::{is_likely_future_secs, safe_cursor_from_timestamps};
@@ -17,6 +16,7 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::{Filter, Kind, PublicKey, Timestamp};
 use std::collections::HashSet;
 use std::time::Duration;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 #[derive(Props, Clone, PartialEq)]
 pub struct PodcastNostrDetailProps {
     pub naddr: String,
@@ -36,6 +36,7 @@ pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
     let mut error = use_signal(|| None::<String>);
     // NIP-F4 authorship verification: (author pubkey hex, verified?) pairs.
     let mut verified_authors: Signal<Vec<(String, bool)>> = use_signal(Vec::new);
+    let list_generation = use_stale_guard();
 
     // Initial load - metadata then first batch of episodes
     use_effect(move || {
@@ -71,6 +72,7 @@ pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
                             }
                             has_more.set(eps.len() >= 30);
                             episodes.set(eps);
+                            list_generation.bump();
                         }
                         Err(e) => log::error!("Failed to load episodes: {}", e),
                     }
@@ -133,19 +135,14 @@ pub fn PodcastNostrViewer(props: PodcastNostrDetailProps) -> Element {
         });
     };
 
-    let sentinel_id = use_infinite_scroll(load_more, has_more, loading_more);
+    let sentinel_id =
+        use_infinite_scroll_with_generation(load_more, has_more, loading_more, list_generation);
 
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-4",
-                    Link {
-                        to: Route::PodcastHome {},
-                        class: "p-2 hover:bg-muted rounded-full transition",
-                        dangerous_inner_html: icons::ARROW_LEFT,
-                    }
-                    h1 { class: "text-xl font-bold", "Podcast" }
-                }
+            ViewerHeader {
+                back_to: Some(Route::PodcastHome {}),
+                title: "Podcast".to_string(),
             }
             if !*nostr_client::CLIENT_INITIALIZED.read() || *loading.read() {
                 PodcastDetailSkeleton {}
@@ -350,11 +347,14 @@ fn PodcastDetailContent(props: PodcastDetailContentProps) -> Element {
                 }
             }
             if *show_share_modal.read() {
-                ContentShareModal {
-                    title: metadata.title.clone(),
-                    url: format!("https://nostr.blue/podcast/nostr/{}", coordinate),
-                    content_type: ContentType::Podcast,
-                    image_url: metadata.image.clone(),
+                ShareModal {
+                    target: ShareTarget::content(
+                        metadata.title.clone(),
+                        format!("https://nostr.blue/podcast/nostr/{}", coordinate),
+                        ShareKind::Podcast,
+                        metadata.image.clone(),
+                        None,
+                    ),
                     on_close: move |_| show_share_modal.set(false),
                 }
             }
@@ -368,12 +368,21 @@ fn PodcastDetailContent(props: PodcastDetailContentProps) -> Element {
                     h3 { class: "font-semibold mb-2", "Support this podcast" }
                     div { class: "flex flex-wrap gap-2",
                         for link in &metadata.funding {
-                            a {
-                                key: "{link.url}",
-                                href: "{link.url}",
-                                target: "_blank",
-                                class: "px-3 py-1.5 text-sm bg-muted hover:bg-muted/80 rounded-full transition",
-                                {link.name.as_deref().unwrap_or("Support")}
+                            if let Some(href) = crate::utils::validation::safe_external_href(&link.url) {
+                                a {
+                                    key: "{link.url}",
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "px-3 py-1.5 text-sm bg-muted hover:bg-muted/80 rounded-full transition",
+                                    {link.name.as_deref().unwrap_or("Support")}
+                                }
+                            } else {
+                                span {
+                                    key: "{link.url}",
+                                    class: "px-3 py-1.5 text-sm bg-muted rounded-full transition",
+                                    {link.name.as_deref().unwrap_or("Support")}
+                                }
                             }
                         }
                     }
@@ -456,7 +465,7 @@ fn PodcastDetailSkeleton() -> Element {
 async fn fetch_nostr_podcast_metadata(
     naddr: &str,
 ) -> std::result::Result<(PodcastMetadata, String), String> {
-    let parsed = crate::utils::nip19::parse_naddr(naddr)?;
+    let parsed = crate::utils::nips::nip19::parse_naddr(naddr)?;
     if parsed.kind == podcast::KIND_F4_PODCAST_META {
         let filter = Filter::new()
             .kind(Kind::from(podcast::KIND_F4_PODCAST_META))

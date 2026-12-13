@@ -112,8 +112,8 @@ pub static MUTE_BLOCK_INVALIDATE: GlobalSignal<u32> = Signal::global(|| 0);
 /// (network refresh that differs from the last observed set, or a
 /// successful follow/unfollow publish) — never on routine refreshes with
 /// an unchanged set, so reactive consumers can re-key subscriptions
-/// without REQ churn (plan wave B3; mirrors Amethyst's reactive
-/// `followsPerRelay` chain at app level).
+/// without REQ churn (plan wave B3; an app-level reactive
+/// follows-per-relay chain).
 pub static CONTACTS_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 /// Invalidate mute/block caches across all components
 /// Call after mute_post, unmute_post, block_user, unblock_user succeed.

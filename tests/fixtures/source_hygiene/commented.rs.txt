@@ -1,0 +1,3 @@
+// Fixture: commented-out code is not judged.
+// div { dangerous_inner_html: "<b>no</b>" }
+// spawn(async {});

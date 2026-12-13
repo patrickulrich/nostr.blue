@@ -1,3 +1,4 @@
+use crate::components::weather::WeatherMetricCard;
 use dioxus::prelude::*;
 use crate::services::weather::units::*;
 use crate::stores::weather::weather_settings::WEATHER_SETTINGS;
@@ -19,12 +20,9 @@ pub fn WindCard(speed: f64, direction: i32, gusts: f64) -> Element {
     };
 
     rsx! {
-        div { class: "bg-card border border-border rounded-2xl p-3 aspect-square flex flex-col overflow-hidden relative",
-            div { class: "flex items-center justify-center gap-1.5 text-sm font-medium text-foreground",
-                crate::components::icons::WindIcon { class: "w-4 h-4".to_string() }
-                span { class: "truncate", "Wind" }
-            }
-            div { class: "flex-1 flex flex-col items-center justify-center min-h-0",
+        WeatherMetricCard {
+            title: "Wind",
+            icon: rsx! { crate::components::icons::WindIcon { class: "w-4 h-4".to_string() } },
                 WindCompass {
                     direction: direction as f64,
                     speed: match settings.wind_speed_unit {
@@ -44,7 +42,6 @@ pub fn WindCard(speed: f64, direction: i32, gusts: f64) -> Element {
                         "Gusts: {gusts_str}"
                     }
                 }
-            }
         }
     }
 }

@@ -10,6 +10,9 @@ use crate::stores::profiles;
 use crate::utils::list_encryption::{decrypt_private_tags, remove_person_from_list};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{PublicKey, ToBech32};
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// A member in a people list
 #[derive(Clone, PartialEq)]
 struct ListMember {
@@ -28,6 +31,7 @@ pub struct PeopleListMembersModalProps {
 }
 #[component]
 pub fn PeopleListMembersModal(props: PeopleListMembersModalProps) -> Element {
+    let open = use_signal(|| true);
     let mut members = use_signal(Vec::<ListMember>::new);
     let mut loading = use_signal(|| true);
     let mut error_msg = use_signal(|| None::<String>);
@@ -111,71 +115,71 @@ pub fn PeopleListMembersModal(props: PeopleListMembersModalProps) -> Element {
         }
     });
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50",
-            onclick: move |_| props.on_close.call(()),
-            div {
-                class: "bg-background border border-border rounded-lg p-6 max-w-lg mx-4 w-full max-h-[80vh] flex flex-col",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex justify-between items-center mb-4",
-                    div {
-                        h2 { class: "text-xl font-bold flex items-center gap-2", "👥 {list.name}" }
-                        p { class: "text-sm text-muted-foreground", "{members.read().len()} members" }
-                    }
-                    button {
-                        class: "text-muted-foreground hover:text-foreground text-xl",
-                        onclick: move |_| props.on_close.call(()),
-                        "×"
+        Modal {
+            open: open,
+            size: ModalSize::Lg,
+            class: "bg-background p-6 mx-4 max-h-[80vh] flex flex-col".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                props.on_close.call(());
+            })),
+            div { class: "flex justify-between items-center mb-4",
+                div {
+                    DialogTitle { class: "text-xl font-bold flex items-center gap-2", "👥 {list.name}" }
+                    p { class: "text-sm text-muted-foreground", "{members.read().len()} members" }
+                }
+                button {
+                    class: "text-muted-foreground hover:text-foreground text-xl",
+                    onclick: move |_| props.on_close.call(()),
+                    "×"
+                }
+            }
+            if let Some(err) = error_msg.read().as_ref() {
+                div { class: "mb-4 p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-600",
+                    "{err}"
+                }
+            }
+            if let Some(err) = remove_error.read().as_ref() {
+                div { class: "mb-4 p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-600",
+                    "Failed to remove: {err}"
+                }
+            }
+            if *loading.read() {
+                div { class: "flex-1 flex items-center justify-center py-8",
+                    div { class: "text-center",
+                        div { class: "text-4xl animate-spin mb-2", "⏳" }
+                        p { class: "text-muted-foreground", "Loading members..." }
                     }
                 }
-                if let Some(err) = error_msg.read().as_ref() {
-                    div { class: "mb-4 p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-600",
-                        "{err}"
+            } else if members.read().is_empty() {
+                div { class: "flex-1 flex items-center justify-center py-8",
+                    div { class: "text-center",
+                        div { class: "text-4xl mb-2", "👻" }
+                        p { class: "text-muted-foreground", "This list has no members yet." }
                     }
                 }
-                if let Some(err) = remove_error.read().as_ref() {
-                    div { class: "mb-4 p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-600",
-                        "Failed to remove: {err}"
-                    }
-                }
-                if *loading.read() {
-                    div { class: "flex-1 flex items-center justify-center py-8",
-                        div { class: "text-center",
-                            div { class: "text-4xl animate-spin mb-2", "⏳" }
-                            p { class: "text-muted-foreground", "Loading members..." }
-                        }
-                    }
-                } else if members.read().is_empty() {
-                    div { class: "flex-1 flex items-center justify-center py-8",
-                        div { class: "text-center",
-                            div { class: "text-4xl mb-2", "👻" }
-                            p { class: "text-muted-foreground", "This list has no members yet." }
-                        }
-                    }
-                } else {
-                    div { class: "flex-1 overflow-y-auto space-y-2",
-                        for member in members.read().iter() {
-                            {
-                                let member_pk = member.pubkey.clone();
-                                let is_removing_this = removing.read().as_ref() == Some(&member.pubkey);
-                                rsx! {
-                                    MemberRow {
-                                        key: "{member_pk}",
-                                        member: member.clone(),
-                                        is_removing: is_removing_this,
-                                        on_remove: move |pk: String| pubkey_to_remove.set(Some(pk)),
-                                    }
+            } else {
+                div { class: "flex-1 overflow-y-auto space-y-2",
+                    for member in members.read().iter() {
+                        {
+                            let member_pk = member.pubkey.clone();
+                            let is_removing_this = removing.read().as_ref() == Some(&member.pubkey);
+                            rsx! {
+                                MemberRow {
+                                    key: "{member_pk}",
+                                    member: member.clone(),
+                                    is_removing: is_removing_this,
+                                    on_remove: move |pk: String| pubkey_to_remove.set(Some(pk)),
                                 }
                             }
                         }
                     }
                 }
-                div { class: "mt-4 pt-4 border-t border-border flex justify-end",
-                    button {
-                        class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90",
-                        onclick: move |_| props.on_close.call(()),
-                        "Done"
-                    }
+            }
+            div { class: "mt-4 pt-4 border-t border-border flex justify-end",
+                button {
+                    class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90",
+                    onclick: move |_| props.on_close.call(()),
+                    "Done"
                 }
             }
         }

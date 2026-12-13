@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 /// Millisecond clock. Gated on target arch (not the `web` feature) so host
 /// unit tests with the default feature set don't hit wasm-bindgen panics —
 /// same pattern as `nostr_client::fetching::now_ms`.
+#[allow(clippy::disallowed_methods, reason = "the platform clock split: this branch is cfg'd out of wasm32, which reads the JS clock")]
 fn now_millis() -> u64 {
     #[cfg(target_arch = "wasm32")]
     {
@@ -54,7 +55,12 @@ pub struct CachedRadioList {
 impl CachedRadioList {
     /// Whether the TTL is still unexpired.
     pub fn fresh(&self) -> bool {
-        now_millis().saturating_sub(self.fetched_at_ms) < FRESH_TTL_MS
+        self.fresh_at(now_millis())
+    }
+
+    /// [`Self::fresh`] read against one clock reading.
+    fn fresh_at(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.fetched_at_ms) < FRESH_TTL_MS
     }
 
     /// Whether the entry may be served without a refresh: within the TTL
@@ -143,12 +149,17 @@ mod tests {
         }
     }
 
+    /// An entry a millisecond short of the TTL is fresh and one at it is
+    /// not. The edge is read against one clock reading: with `fresh()`,
+    /// which reads the clock again, the test failed whenever the thread
+    /// was held for a millisecond between the two reads.
     #[test]
     fn test_fresh_within_ttl_and_stale_after() {
-        let now = now_millis();
-        assert!(entry(now, None).fresh());
-        assert!(entry(now.saturating_sub(FRESH_TTL_MS - 1), None).fresh());
-        assert!(!entry(now.saturating_sub(FRESH_TTL_MS), None).fresh());
+        assert!(entry(now_millis(), None).fresh());
+        let now = 1_700_000_000_000;
+        assert!(entry(now, None).fresh_at(now));
+        assert!(entry(now - (FRESH_TTL_MS - 1), None).fresh_at(now));
+        assert!(!entry(now - FRESH_TTL_MS, None).fresh_at(now));
     }
 
     #[test]

@@ -1,0 +1,1606 @@
+//! Central registry of account-scoped state resets (logout).
+//!
+//! Every piece of in-memory state that belongs to the signed-in account — and
+//! the account's persistent cache keys — is reset here, and only here, so the
+//! list is reviewable as a whole and testable as a whole: the registry test
+//! seeds every signal `reset_account_signals` touches, runs it, and asserts
+//! each one is back to its logged-out value. `auth_store::logout` is the
+//! single caller.
+//!
+//! # Two halves: pure memory, and storage
+//!
+//! [`reset_account_signals`] is the half the registry test runs, so it stays
+//! free of storage and network I/O: in a host test binary the web storage
+//! backend cannot run, and the native one writes the app's real data
+//! directory. Resets that also delete from storage are called from
+//! [`reset_all_account_state`] instead, right after it and in the same
+//! synchronous span — the Mostro stores (identity keys, terms cache, node
+//! config, trades, notifications, restore state), the global NIP-78
+//! localStorage caches and the per-pubkey cache keys — and the one reset that
+//! must await is [`reset_all_account_state_async`]. The test does not run
+//! those two, so a signal that lives only behind a storage delete is not
+//! covered by it.
+//!
+//! # What deliberately stays in `logout`
+//!
+//! Steps whose *order* is the point stay with the caller: the publish-queue
+//! drain and client rebuild (`nostr_client::set_read_only`), the unified-blob
+//! flush and subscription stop (`user_prefs::sidecar`), the credential
+//! storage deletes, the NWC disconnect, the monitor unregistration, the
+//! app-level signer drop (`signer::clear_signer`) and the auth state itself.
+//! The publish queue has no in-memory reset here on purpose: its pending
+//! events are signed and may be the only copy (web persistence no-ops without
+//! the wallet localstore), so the in-memory queue is left for the per-account
+//! reload.
+//!
+//! # Placement
+//!
+//! `logout` runs the sync half in the synchronous span right after
+//! `clear_auth()` and before the next `await`: no reactive effect can run
+//! between the resets, so none can re-populate the state just cleared while
+//! the account is still signed in. The relay-list signals in particular must
+//! not be reset before the publish-queue drain — the relay admission policy
+//! (`services::admission_policy`) reads them while a signer is attached, and
+//! clearing them mid-drain would refuse NIP-42 AUTH on the user's own write
+//! relays.
+
+use crate::stores::ui::sidebar_store::Nip78LoadState;
+use crate::stores::user_prefs::{MOSTRO_PREFS_CACHE_PREFIX, PREFS_CACHE_PREFIX};
+use crate::stores::{ai_provider_store, mostro, nostr_client, relay};
+
+/// The localStorage keys of the legacy NIP-78 stores. They are global (not
+/// per-account), so the next login must not read the previous user's values
+/// from them before its own have loaded.
+const LEGACY_NIP78_CACHE_KEYS: [&str; 5] = [
+    "nostr_blue_settings",
+    "nostr_blue_sidebar_prefs",
+    "nostr_blue_reaction_prefs",
+    "nostr_blue_p2p_settings",
+    "nostr_blue_blossom_servers",
+];
+
+/// Reset every account-scoped in-memory signal and static to its logged-out
+/// value, then delete the account's persistent caches.
+///
+/// `pubkey` is the account being logged out, captured before `clear_auth`:
+/// `None` (already signed out) skips the per-pubkey deletes.
+///
+/// Synchronous; the resets that must await are in
+/// [`reset_all_account_state_async`].
+pub fn reset_all_account_state(pubkey: Option<&str>) {
+    reset_account_signals();
+    // The device-local broadcast list survives logout; the account's
+    // kind-10088 portion was dropped by the signal reset above, so re-seed
+    // the signal from the local copy (what `init_local_relays_from_cache`
+    // loads at boot).
+    *relay::BROADCAST_RELAYS.write() = relay::load_broadcast_relays();
+    mostro::admin_keys::clear();
+    // Storage-backed resets (see the module docs for why these are not in
+    // `reset_account_signals`). The Mostro reset drops the monitor-owned
+    // stores, so `logout` unregisters the monitors before coming here: a
+    // monitor callback still queued could otherwise repopulate them. (The
+    // pure-memory Mostro stores are already cleared, in `reset_account_signals`.)
+    mostro::reset_mostro_state();
+    for key in LEGACY_NIP78_CACHE_KEYS {
+        let _ = crate::platform::storage::delete(key);
+    }
+    if let Some(pubkey) = pubkey {
+        delete_per_pubkey_cache_keys(pubkey);
+    }
+}
+
+/// The resets that must await: the AI-provider credentials clear (the web
+/// IndexedDB delete is async) and the search-relay cache, a tokio lock.
+/// Logout calls it after `signer::clear_signer`.
+pub async fn reset_all_account_state_async() {
+    ai_provider_store::clear_local_credentials().await;
+    crate::services::search::search_relays::invalidate_search_relay_cache().await;
+}
+
+/// Every account-scoped in-memory signal and static, in one place. Pure
+/// memory writes — no storage, no async — which is what makes it testable
+/// as a whole.
+fn reset_account_signals() {
+    // Mostro solver/admin keys (the stored nsec is deleted by the caller).
+    *mostro::admin_keys::ADMIN_KEYS.write() = None;
+    // Replaceable-list bookkeeping: the rebased-mutation queue, the remembered
+    // published events and the mutation locks. Left in place, one account's
+    // undelivered change was reconciled — and resolved its base — under the
+    // next account that logged in.
+    crate::stores::replaceable_publish::clear_account_state();
+    // NIP-51 lists: bookmarks (10003), pinned notes (10001), pinned
+    // communities (10004) — the optimistic signal, the sync status and the
+    // failed deltas.
+    crate::stores::bookmarks::reset_bookmarks();
+    crate::stores::pinned_notes::reset_pinned_notes();
+    crate::stores::pinned_communities::reset_pinned_communities();
+    // Following list (kind 3) cache; the generation bump also retires any
+    // in-flight refresh for the previous account.
+    nostr_client::invalidate_contacts_cache();
+    // Note edits (kind 1010) and their history.
+    crate::stores::edit_cache::clear_edit_cache();
+    // Relay coverage map (pubkey → relays) and the account's relay lists.
+    relay::coverage::clear_coverage();
+    reset_relay_list_signals();
+    // Blossom: the kind-10063 server list and the media listing.
+    crate::stores::blossom_store::clear_in_memory_state();
+    // Cashu wallet: the repository, derived seed, NIP-44 decrypt cache and
+    // every wallet signal (which also drops the shared localstore).
+    #[cfg(feature = "cashu")]
+    {
+        crate::stores::cashu_cdk_bridge::clear_multi_wallet();
+        crate::stores::cashu::internal::clear_seed_cache();
+        crate::stores::cashu::internal::clear_nip44_decrypt_cache();
+        crate::stores::cashu::signals::reset_wallet_state();
+    }
+    reset_nip78_preference_signals();
+    reset_user_prefs_markers();
+    reset_per_account_content();
+    reset_caches();
+    // The Mostro stores whose reset is a pure signal write. The ones that
+    // also delete their persisted copies are reset by `reset_all_account_state`
+    // (see the module docs); this half is the one the contract test covers.
+    mostro::reset_mostro_memory();
+    // The mute/block cache generation is bumped (not zeroed): every mounted
+    // cache refetches for the logged-out state instead of showing the
+    // previous account's muted and blocked lists.
+    nostr_client::invalidate_mute_block_cache();
+    reset_platform_and_prompt_state();
+}
+
+/// The legacy NIP-78 preference stores that run alongside the unified blobs:
+/// their values and load state. Left in place, the next login briefly rendered
+/// the previous user's settings, sidebar, reactions and notification pointer.
+fn reset_nip78_preference_signals() {
+    *crate::stores::settings_store::SETTINGS.write() = crate::stores::settings_store::AppSettings::default();
+    *crate::stores::settings_store::SETTINGS_STATE.write() = Nip78LoadState::default();
+    *crate::stores::sidebar_store::SIDEBAR_ITEMS.write() = crate::stores::sidebar_store::default_sidebar_items();
+    *crate::stores::sidebar_store::SIDEBAR_SLOT_COUNT.write() = crate::stores::sidebar_store::DEFAULT_MAIN_SIDEBAR_SLOTS;
+    *crate::stores::sidebar_store::SIDEBAR_STATE.write() = Nip78LoadState::default();
+    *crate::stores::reactions_store::PREFERRED_REACTIONS.write() =
+        crate::stores::reactions_store::default_reactions();
+    *crate::stores::reactions_store::REACTIONS_STATE.write() = Nip78LoadState::default();
+    *crate::stores::p2p_settings::MOSTRO_SETTINGS.write() =
+        crate::stores::p2p_settings::MostroSettings::default();
+    *crate::stores::p2p_settings::MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::default();
+    *crate::stores::notifications::UNREAD_COUNT.write() = 0;
+    *crate::stores::notifications::NOTIFICATIONS_CHECKED_AT.write() = 0;
+    *crate::stores::notifications::LAST_PUBLISHED_AT.write() = 0;
+}
+
+/// The unified preference blobs' markers: the applied and the self-published
+/// event ids (the dedup guard in `apply::apply_if_newer` and the
+/// phantom-decrypt skip) and the load states. Left in place, the next
+/// account's blob was skipped as not newer than the previous account's event.
+fn reset_user_prefs_markers() {
+    use crate::stores::user_prefs;
+    *user_prefs::USER_PREFS_EVENT_ID.write() = None;
+    *user_prefs::LAST_PUBLISHED_EVENT_ID.write() = None;
+    *user_prefs::USER_PREFS_STATE.write() = Nip78LoadState::default();
+    *user_prefs::MOSTRO_PREFS_EVENT_ID.write() = None;
+    *user_prefs::LAST_PUBLISHED_MOSTRO_EVENT_ID.write() = None;
+    *user_prefs::MOSTRO_PREFS_LOAD_STATE.write() = Nip78LoadState::default();
+}
+
+/// Content that belongs to the account: the stories rail, the account's own
+/// posts inserted in the feeds as pending, the emoji list, the private-relay
+/// list, podcast subscriptions, web bookmarks, radio favorites and the group
+/// membership/muted/pinned state.
+fn reset_per_account_content() {
+    crate::stores::stories_store::reset();
+    crate::stores::feed_cache::clear_optimistic_feed_items();
+    crate::stores::ui::emoji_store::reset_custom_emojis();
+    crate::stores::draft_store::reset();
+    crate::stores::podcast_subscription::reset();
+    crate::stores::webbookmarks::reset();
+    crate::stores::audio::radio_favorites::reset();
+    crate::stores::social::group_store::reset_account_state();
+}
+
+/// Caches that hold the previous account's data: shop, DMs, search results,
+/// the code/recipe/citation/wiki/publication/Quran stores, and the nest room
+/// (a nest viewer that outlives the logout must not keep running its room
+/// tasks under the signed-out state; its own unmount reset is idempotent).
+fn reset_caches() {
+    crate::stores::shop_store::clear_caches();
+    crate::stores::shop_store::reset_orders_loaded_flag();
+    crate::stores::dms::clear_caches();
+    crate::stores::ui::search_results_cache::invalidate_all();
+    crate::stores::code_store::clear_caches();
+    crate::stores::recipe_store::clear_cache();
+    crate::stores::citation_store::clear_cache();
+    crate::stores::wiki_store::clear_cache();
+    crate::stores::publication_store::clear_cache();
+    crate::stores::quran_store::clear_store();
+    crate::stores::nest_room_store::reset();
+}
+
+/// UI state tied to the account leaving: a pending password prompt (it holds
+/// an ncryptsec), and the Google Drive backup flow on the platforms that have
+/// it.
+fn reset_platform_and_prompt_state() {
+    *crate::stores::auth_store::PASSWORD_PROMPT.write() =
+        crate::stores::auth_store::PasswordPromptState::default();
+    #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+    {
+        *crate::stores::auth_store::GOOGLE_BACKUP_STATE.write() =
+            crate::services::cloud_backup::GoogleBackupState::Idle;
+    }
+}
+
+/// The account's relay-list signals: the NIP-65 metadata (kind 10002/10050)
+/// and the NIP-51 relay lists (10006/07/12/13/86/87/88/89), each to the
+/// empty value the accessors fall back to defaults from. `LOCAL_RELAYS` is
+/// device-level (never published) and is left alone.
+fn reset_relay_list_signals() {
+    *relay::USER_RELAY_METADATA.write() = None;
+    *relay::SEARCH_RELAYS.write() = Vec::new();
+    *relay::BLOCKED_RELAYS.write() = Vec::new();
+    *relay::INDEXER_RELAYS.write() = Vec::new();
+    *relay::PROXY_RELAYS.write() = Vec::new();
+    *relay::TRUSTED_RELAYS.write() = Vec::new();
+    *relay::OUTBOX_RELAYS.write() = Vec::new();
+    *relay::FAVORITE_RELAYS.write() = Vec::new();
+    *relay::BROADCAST_RELAYS.write() = Vec::new();
+    // The "newest own list applied per kind" guard is account-scoped: left
+    // in place it would skip the next account's lists as stale.
+    relay::nip65::reset_own_list_guard();
+}
+
+/// Delete the persistent caches that are keyed by the account's pubkey: the
+/// Cashu terms acceptance, the decrypted unified-blob caches (S8 — the next
+/// login of this account must not briefly render a stale blob, and the Mostro
+/// sidecar reads its archive cursor from this cache) and the story
+/// view-receipt lists.
+fn delete_per_pubkey_cache_keys(pubkey: &str) {
+    let _ = crate::platform::storage::delete(&format!("cashu_terms_accepted/{pubkey}"));
+    for prefix in [PREFS_CACHE_PREFIX, MOSTRO_PREFS_CACHE_PREFIX] {
+        let _ = crate::platform::storage::delete(&format!("{prefix}{pubkey}"));
+    }
+    crate::stores::stories_store::receipts::clear(pubkey);
+}
+
+// ─── The classification of every global signal ──────────────────────────
+//
+// Two lists, and every `Signal::global` static in the crate is on exactly
+// one of them; a test scans the sources to check. A new static therefore
+// cannot appear without a decision being recorded here: the logout path
+// clears it (and the test checks that the file named for it really writes
+// it), or it does not, on the record.
+//
+// The first list was derived by following what the logout path executes —
+// the registry above, `auth_store::logout`, `clear_auth` and
+// `signer::clear_signer`, and what those call — two ways: every call a
+// reset-named function makes (which catches a signal cleared through a
+// parameter), and every call at all, keeping only clearing writes (which
+// catches a signal cleared behind a helper whose name says nothing). What
+// only one of the two found was read by hand. Two signals the second walk
+// turned up were left off on purpose: `PUBLISH_NOTICES` and `RELAY_CONNECTED`
+// are written while the logout path runs (a notice is pushed; the relay
+// readiness check empties its set), not cleared by it.
+//
+// The second list is everything else. Account scope cannot be read off a
+// name, so it was gone through once, by what writes each signal — which is
+// what turned up the ones that were account-scoped and not cleared: the
+// Mostro creation ledger (merged into the next account's ledger), the
+// publish queue (the next account's session published the previous
+// account's signed, undelivered events), the emoji list (the next account's
+// first toggle republished it), the wallet's counter backups, the feeds'
+// optimistic inserts and the story-receipt dropped count. All cleared now.
+// What is known to remain there: caches of public data (profiles, relay
+// metadata, prices, maps), device-level settings and UI state, lifecycle
+// flags, version counters, and state that is bearer rather than account
+// state (ecash received while signed out). When you check one and find it
+// account-scoped: clear it in the registry above and move it to the first
+// list.
+//
+// Not covered: a plain `static` cache (a lock, an atomic) is not a signal
+// and is on neither list; the registry test names the ones it checks.
+
+/// Statics the logout path clears: the file that declares the signal, the
+/// signal, and a file whose logout-path code writes it.
+#[cfg(test)]
+const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
+    ("stores/audio/radio_cache.rs", "RADIO_LIST_CACHE", "stores/audio/radio_cache.rs"),
+    ("stores/audio/radio_favorites.rs", "RADIO_FAVORITES", "stores/audio/radio_favorites.rs"),
+    ("stores/auth_store.rs", "AUTH_STATE", "stores/auth_store.rs"),
+    ("stores/auth_store.rs", "GOOGLE_BACKUP_STATE", "stores/account_reset.rs"),
+    ("stores/auth_store.rs", "KEYS", "stores/auth_store.rs"),
+    ("stores/auth_store.rs", "PASSWORD_PROMPT", "stores/account_reset.rs"),
+    ("stores/bookmarks.rs", "BOOKMARKED_EVENTS", "stores/bookmarks.rs"),
+    ("stores/bookmarks.rs", "BOOKMARK_SYNC_STATUS", "stores/bookmarks.rs"),
+    ("stores/cashu/nutzap_signals.rs", "MY_NUTZAP_INFO", "stores/cashu/nutzap_signals.rs"),
+    ("stores/cashu/nutzap_signals.rs", "NUTZAP_ENABLED", "stores/cashu/nutzap_signals.rs"),
+    ("stores/cashu/nutzap_signals.rs", "NUTZAP_INFO_CACHE", "stores/cashu/nutzap_signals.rs"),
+    ("stores/cashu/nutzap_signals.rs", "NUTZAP_SUBSCRIPTION_ACTIVE", "stores/cashu/nutzap_signals.rs"),
+    ("stores/cashu/nutzap_signals.rs", "PENDING_NUTZAPS", "stores/cashu/nutzap_signals.rs"),
+    ("stores/cashu/signals.rs", "ACTIVE_OPERATIONS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "ACTIVE_TRANSACTIONS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "COUNTER_BACKUPS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "IN_FLIGHT_MELT_REQUESTS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "IN_FLIGHT_SEND_REQUESTS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "MELT_PROGRESS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "MINT_OPERATION_LOCK", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "PAYMENT_REQUEST_PROGRESS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "PENDING_BY_MINT_SECRETS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "PENDING_MELT_QUOTES", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "PENDING_MINT_QUOTES", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "PENDING_NOSTR_EVENTS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "PENDING_PAYMENT_REQUESTS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "PROOF_EVENT_MAP", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "SHARED_LOCALSTORE", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "SYNC_STATE", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "TERMS_ACCEPTED", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "TRANSFER_PROGRESS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "WALLET_HISTORY", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "WALLET_STATE", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "WALLET_STATUS", "stores/cashu/signals.rs"),
+    ("stores/cashu/signals.rs", "WALLET_TOKENS", "stores/cashu/signals.rs"),
+    ("stores/cashu_cdk_bridge.rs", "MULTI_WALLET", "stores/cashu_cdk_bridge.rs"),
+    ("stores/cashu_cdk_bridge.rs", "WALLET_BALANCES", "stores/cashu/signals.rs"),
+    ("stores/content/draft_store.rs", "PRIVATE_RELAYS", "stores/content/draft_store.rs"),
+    ("stores/content/draft_store.rs", "PRIVATE_RELAYS_LOADED", "stores/content/draft_store.rs"),
+    ("stores/edit_cache.rs", "EDIT_HISTORY", "stores/edit_cache.rs"),
+    ("stores/feed_cache.rs", "OPTIMISTIC_FEED_INSERTS", "stores/feed_cache.rs"),
+    ("stores/media/blossom_store.rs", "BLOSSOM_SERVERS", "stores/media/blossom_store.rs"),
+    ("stores/media/blossom_store.rs", "LAST_FETCH_TIME", "stores/media/blossom_store.rs"),
+    ("stores/media/blossom_store.rs", "MEDIA_ERROR", "stores/media/blossom_store.rs"),
+    ("stores/media/blossom_store.rs", "MEDIA_ITEMS", "stores/media/blossom_store.rs"),
+    ("stores/media/blossom_store.rs", "MEDIA_LOADING", "stores/media/blossom_store.rs"),
+    ("stores/media/blossom_store.rs", "SERVERS_LOADED", "stores/media/blossom_store.rs"),
+    ("stores/mostro/admin_keys.rs", "ADMIN_KEYS", "stores/mostro/admin_keys.rs"),
+    ("stores/mostro/creation_ledger.rs", "CREATION_LEDGER", "stores/mostro/creation_ledger.rs"),
+    ("stores/mostro/creation_ledger.rs", "CREATION_LEDGER_VERSION", "stores/mostro/creation_ledger.rs"),
+    ("stores/mostro/dispute_store.rs", "DISPUTES", "stores/mostro/dispute_store.rs"),
+    ("stores/mostro/keys.rs", "MOSTRO_KEYS", "stores/mostro/keys.rs"),
+    ("stores/mostro/keys.rs", "MOSTRO_PRIVACY_MODE", "stores/mostro/keys.rs"),
+    ("stores/mostro/mod.rs", "MOSTRO_BACKGROUND_TOASTS", "stores/mostro/mod.rs"),
+    ("stores/mostro/mod.rs", "PENDING_CREATE_SUB", "stores/mostro/mod.rs"),
+    ("stores/mostro/mod.rs", "TRADE_UNREAD", "stores/mostro/mod.rs"),
+    ("stores/mostro/nip78.rs", "P2P_TERMS_ACCEPTED", "stores/mostro/nip78.rs"),
+    ("stores/mostro/nip78.rs", "P2P_TERMS_VERSION_ACCEPTED", "stores/mostro/nip78.rs"),
+    ("stores/mostro/node_config.rs", "MOSTRO_NODE_CONFIG", "stores/mostro/node_config.rs"),
+    ("stores/mostro/node_config.rs", "MOSTRO_NODE_INFO", "stores/mostro/node_config.rs"),
+    ("stores/mostro/notification_store.rs", "NOTIFICATIONS", "stores/mostro/notification_store.rs"),
+    ("stores/mostro/ratings.rs", "RATINGS", "stores/mostro/ratings.rs"),
+    ("stores/mostro/restore.rs", "RESTORE_STATE", "stores/mostro/restore.rs"),
+    ("stores/mostro/trade_store.rs", "TRADES", "stores/mostro/trade_store.rs"),
+    ("stores/nostr_client/signals.rs", "CURRENT_SIGNER", "stores/nostr_client/mod.rs"),
+    ("stores/nostr_client/signals.rs", "HAS_SIGNER", "stores/nostr_client/mod.rs"),
+    ("stores/nostr_client/signals.rs", "MUTE_BLOCK_INVALIDATE", "stores/nostr_client/signals.rs"),
+    ("stores/nostr_client/signals.rs", "NOSTR_CLIENT", "stores/nostr_client/signals.rs"),
+    ("stores/nwc_store.rs", "NWC_BALANCE", "stores/nwc_store.rs"),
+    ("stores/nwc_store.rs", "NWC_CLIENT", "stores/nwc_store.rs"),
+    ("stores/nwc_store.rs", "NWC_STATUS", "stores/nwc_store.rs"),
+    ("stores/publish_queue/mod.rs", "PUBLISH_QUEUE", "stores/publish_queue/mod.rs"),
+    ("stores/relay/coverage.rs", "RELAY_COVERAGE", "stores/relay/coverage.rs"),
+    ("stores/relay/nip65.rs", "BLOCKED_RELAYS", "stores/account_reset.rs"),
+    ("stores/relay/nip65.rs", "BROADCAST_RELAYS", "stores/account_reset.rs"),
+    ("stores/relay/nip65.rs", "FAVORITE_RELAYS", "stores/account_reset.rs"),
+    ("stores/relay/nip65.rs", "INDEXER_RELAYS", "stores/account_reset.rs"),
+    ("stores/relay/nip65.rs", "OUTBOX_RELAYS", "stores/account_reset.rs"),
+    ("stores/relay/nip65.rs", "OWN_LIST_APPLIED_AT", "stores/relay/nip65.rs"),
+    ("stores/relay/nip65.rs", "PROXY_RELAYS", "stores/account_reset.rs"),
+    ("stores/relay/nip65.rs", "RELAY_LIST_LISTENER_TASK", "stores/relay/nip65.rs"),
+    ("stores/relay/nip65.rs", "RELAY_LIST_SUBSCRIPTION_ID", "stores/relay/nip65.rs"),
+    ("stores/relay/nip65.rs", "SEARCH_RELAYS", "stores/account_reset.rs"),
+    ("stores/relay/nip65.rs", "TRUSTED_RELAYS", "stores/account_reset.rs"),
+    ("stores/relay/nip65.rs", "USER_RELAY_METADATA", "stores/account_reset.rs"),
+    ("stores/relay/signals.rs", "RELAY_POOL", "stores/relay/pool.rs"),
+    ("stores/relay/signals.rs", "USER_RELAYS_APPLIED", "stores/nostr_client/mod.rs"),
+    ("stores/signer.rs", "CURRENT_SIGNER", "stores/signer.rs"),
+    ("stores/signer.rs", "SIGNER_INFO", "stores/signer.rs"),
+    ("stores/social/dms.rs", "CONVERSATIONS", "stores/social/dms.rs"),
+    ("stores/social/dms.rs", "DECRYPTED_BY_PARTNER", "stores/social/dms.rs"),
+    ("stores/social/dms.rs", "LAST_DM_SYNC", "stores/social/dms.rs"),
+    ("stores/social/pinned_communities.rs", "PINNED_COMMUNITIES", "stores/social/pinned_communities.rs"),
+    ("stores/social/pinned_communities.rs", "PINNED_COMMUNITIES_SYNC_STATUS", "stores/social/pinned_communities.rs"),
+    ("stores/social/pinned_notes.rs", "PINNED_EVENTS", "stores/social/pinned_notes.rs"),
+    ("stores/social/pinned_notes.rs", "PINNED_SYNC_STATUS", "stores/social/pinned_notes.rs"),
+    ("stores/social/reactions_store.rs", "PREFERRED_REACTIONS", "stores/account_reset.rs"),
+    ("stores/social/reactions_store.rs", "REACTIONS_STATE", "stores/account_reset.rs"),
+    ("stores/stories_store/mod.rs", "STORIES", "stores/stories_store/mod.rs"),
+    ("stores/stories_store/mod.rs", "STORIES_LOADED", "stores/stories_store/mod.rs"),
+    ("stores/stories_store/receipts.rs", "DROPPED_BATCHES", "stores/stories_store/receipts.rs"),
+    ("stores/stories_store/receipts.rs", "OWNER", "stores/stories_store/receipts.rs"),
+    ("stores/stories_store/receipts.rs", "PENDING", "stores/stories_store/receipts.rs"),
+    ("stores/stories_store/receipts.rs", "SENT", "stores/stories_store/receipts.rs"),
+    ("stores/ui/ai_provider_store.rs", "AI_PROVIDER_STATE", "stores/ui/ai_provider_store.rs"),
+    ("stores/ui/emoji_store.rs", "CUSTOM_EMOJIS", "stores/ui/emoji_store.rs"),
+    ("stores/ui/emoji_store.rs", "EMOJI_FETCH_TIME", "stores/ui/emoji_store.rs"),
+    ("stores/ui/emoji_store.rs", "EMOJI_PACK_REFS", "stores/ui/emoji_store.rs"),
+    ("stores/ui/emoji_store.rs", "EMOJI_SETS", "stores/ui/emoji_store.rs"),
+    ("stores/ui/notifications.rs", "ETAG_QTAG_SUBS", "stores/ui/notifications.rs"),
+    ("stores/ui/notifications.rs", "LAST_PUBLISHED_AT", "stores/account_reset.rs"),
+    ("stores/ui/notifications.rs", "NOTIFICATIONS_CHECKED_AT", "stores/account_reset.rs"),
+    ("stores/ui/notifications.rs", "OBSERVE_BADGE_GUARD", "stores/ui/notifications.rs"),
+    ("stores/ui/notifications.rs", "REALTIME_SUB", "stores/ui/notifications.rs"),
+    ("stores/ui/notifications.rs", "SUBSCRIPTION_ID", "stores/ui/notifications.rs"),
+    ("stores/ui/notifications.rs", "UNREAD_COUNT", "stores/account_reset.rs"),
+    ("stores/ui/p2p_settings.rs", "MOSTRO_SETTINGS", "stores/account_reset.rs"),
+    ("stores/ui/p2p_settings.rs", "MOSTRO_SETTINGS_STATE", "stores/account_reset.rs"),
+    ("stores/ui/search_results_cache.rs", "SEARCH_RESULTS_CACHE", "stores/ui/search_results_cache.rs"),
+    ("stores/ui/settings_store.rs", "SETTINGS", "stores/account_reset.rs"),
+    ("stores/ui/settings_store.rs", "SETTINGS_STATE", "stores/account_reset.rs"),
+    ("stores/ui/sidebar_store.rs", "SIDEBAR_ITEMS", "stores/account_reset.rs"),
+    ("stores/ui/sidebar_store.rs", "SIDEBAR_SLOT_COUNT", "stores/account_reset.rs"),
+    ("stores/ui/sidebar_store.rs", "SIDEBAR_STATE", "stores/account_reset.rs"),
+    ("stores/user_prefs/mod.rs", "LAST_PUBLISHED_EVENT_ID", "stores/account_reset.rs"),
+    ("stores/user_prefs/mod.rs", "LAST_PUBLISHED_MOSTRO_EVENT_ID", "stores/account_reset.rs"),
+    ("stores/user_prefs/mod.rs", "MAIN_SUBSCRIPTION", "stores/user_prefs/sidecar.rs"),
+    ("stores/user_prefs/mod.rs", "MOSTRO_PREFS_EVENT_ID", "stores/account_reset.rs"),
+    ("stores/user_prefs/mod.rs", "MOSTRO_PREFS_LOAD_STATE", "stores/account_reset.rs"),
+    ("stores/user_prefs/mod.rs", "MOSTRO_SUBSCRIPTION", "stores/user_prefs/sidecar.rs"),
+    ("stores/user_prefs/mod.rs", "USER_PREFS_EVENT_ID", "stores/account_reset.rs"),
+    ("stores/user_prefs/mod.rs", "USER_PREFS_STATE", "stores/account_reset.rs"),
+    ("stores/webbookmarks.rs", "WEB_BOOKMARKS", "stores/webbookmarks.rs"),
+];
+
+/// Statics the logout path does not clear: the declaring file and the
+/// signal. See the module text above for what that does and does not mean.
+#[cfg(test)]
+const NOT_CLEARED_AT_LOGOUT: &[(&str, &str)] = &[
+    ("components/media/lightbox.rs", "VIEWPORT_KNOWN"),
+    ("components/media/lightbox.rs", "VIEWPORT_SIZE"),
+    ("components/viewers/profile_viewer.rs", "REPOST_ORIGINALS"),
+    ("feeds/repost_hydration.rs", "HYDRATION_EXHAUSTED"),
+    ("hooks/use_global_interaction.rs", "INTERACTION_GLOBAL_CACHE"),
+    ("hooks/use_global_interaction.rs", "INTERACTION_QUEUE"),
+    ("hooks/use_viewport_engagement.rs", "ENGAGED_IDS"),
+    ("services/nip05.rs", "NIP05_CACHE"),
+    ("services/payments/btc_price.rs", "BTC_PRICES"),
+    ("services/payments/btc_price.rs", "MOSTRO_RATES"),
+    ("services/payments/btc_price.rs", "MOSTRO_RATES_FETCHED_AT"),
+    ("services/payments/btc_price.rs", "PRICE_LAST_FETCH"),
+    ("services/payments/lnurl.rs", "LNURL_PUBKEY_VERSION"),
+    ("services/payments/yadio.rs", "YADIO_LAST_FETCH"),
+    ("services/payments/yadio.rs", "YADIO_RATES"),
+    ("stores/audio/nostr_music.rs", "NOSTR_PLAYLIST_CACHE"),
+    ("stores/audio/nostr_music.rs", "NOSTR_TRACK_CACHE"),
+    ("stores/audio/voice_messages_store.rs", "RECORDING_STATE"),
+    ("stores/audio/voice_messages_store.rs", "VOICE_PLAYBACK"),
+    ("stores/bible_store.rs", "FAVORITE_TRANSLATIONS"),
+    ("stores/cashu/mpp.rs", "MINT_MPP_CACHE"),
+    ("stores/cashu/nutzap_signals.rs", "NUTZAP_AUTO_REDEEM"),
+    ("stores/cashu/offline_receive.rs", "PENDING_OFFLINE_TOKENS"),
+    ("stores/chess/lobby_state.rs", "CHESS_LOBBY"),
+    ("stores/deflock_store.rs", "CAMERAS"),
+    ("stores/deflock_store.rs", "CAMERAS_LOADING"),
+    ("stores/deflock_store.rs", "FETCHED_BBOXES"),
+    ("stores/deflock_store.rs", "FILTERS"),
+    ("stores/deflock_store.rs", "LAST_ERROR"),
+    ("stores/deflock_store.rs", "VIEWPORT"),
+    ("stores/dvm_store.rs", "DVM_FEED_ERROR"),
+    ("stores/dvm_store.rs", "DVM_FEED_EVENTS"),
+    ("stores/dvm_store.rs", "DVM_FEED_LOADING"),
+    ("stores/dvm_store.rs", "DVM_LAST_REQUEST_ID"),
+    ("stores/dvm_store.rs", "DVM_PROVIDERS"),
+    ("stores/dvm_store.rs", "DVM_PROVIDERS_LOADING"),
+    ("stores/dvm_store.rs", "SELECTED_DVM_PROVIDER"),
+    ("stores/edit_cache.rs", "EDIT_VERSION"),
+    ("stores/grasp_servers.rs", "GRASP_SERVERS"),
+    ("stores/media/blossom_payment.rs", "ANSWERED_PROMPTS"),
+    ("stores/media/blossom_payment.rs", "BLOSSOM_PAYMENT_PROMPT"),
+    ("stores/media/blossom_payment.rs", "BLOSSOM_PAYMENT_PROOFS"),
+    ("stores/media/blossom_store.rs", "MEDIA_OPTIMIZATION_ENABLED"),
+    ("stores/media/blossom_store.rs", "UPLOAD_PROGRESS"),
+    ("stores/media/blossom_store.rs", "UPLOAD_PROGRESS_GEN"),
+    ("stores/media/blossom_uri.rs", "BLOSSOM_MISS_CACHE"),
+    ("stores/media/blossom_uri.rs", "BLOSSOM_URL_CACHE"),
+    ("stores/media/gif_store.rs", "CURRENT_SEARCH_QUERY"),
+    ("stores/media/gif_store.rs", "GIF_LOADING"),
+    ("stores/media/gif_store.rs", "GIF_OLDEST_TIMESTAMP"),
+    ("stores/media/gif_store.rs", "GIF_RESULTS"),
+    ("stores/media/gif_store.rs", "GIF_SEARCH_SEQ"),
+    ("stores/media/gif_store.rs", "RECENT_GIFS"),
+    ("stores/media/imeta.rs", "IMETA_ATTACHMENTS"),
+    ("stores/media/lightbox_store.rs", "LIGHTBOX_STATE"),
+    ("stores/media/nip96_store.rs", "CURRENT_UPLOAD_ID"),
+    ("stores/media/nip96_store.rs", "NIP96_UPLOAD_PROGRESS"),
+    ("stores/mostro/dedup.rs", "SEEN_EVENTS"),
+    ("stores/mostro/deeplink.rs", "PENDING_DEEP_LINK"),
+    ("stores/mostro/i18n.rs", "ACTIVE_LOCALE"),
+    ("stores/mostro/keys.rs", "MOSTRO_KEYS_VERSION"),
+    ("stores/mostro/waiter.rs", "WAITERS"),
+    ("stores/ndb/mod.rs", "NDB_LIVE_EVENTS"),
+    ("stores/nostr_client/signals.rs", "CLIENT_INITIALIZED"),
+    ("stores/nostr_client/signals.rs", "CONTACTS_VERSION"),
+    ("stores/notification_event_cache.rs", "NOTIFICATION_EVENT_CACHE"),
+    ("stores/payto_targets_cache.rs", "PAYTO_TARGETS_CACHE"),
+    ("stores/payto_targets_cache.rs", "PAYTO_TARGETS_VERSION"),
+    ("stores/places_store.rs", "BTCMAP_LOADING"),
+    ("stores/places_store.rs", "BTCMAP_PLACES"),
+    ("stores/places_store.rs", "DIRECTIONS"),
+    ("stores/places_store.rs", "FETCHED_GEOHASHES"),
+    ("stores/places_store.rs", "GEOCHAT_HASH"),
+    ("stores/places_store.rs", "LAST_BTCMAP_FETCH"),
+    ("stores/places_store.rs", "LOC_LOADING"),
+    ("stores/places_store.rs", "MAP_MODE"),
+    ("stores/places_store.rs", "PENDING_PLACE_COORDS"),
+    ("stores/places_store.rs", "PLACES"),
+    ("stores/places_store.rs", "PLACES_FEED_TYPE"),
+    ("stores/places_store.rs", "PLACES_LOADING"),
+    ("stores/places_store.rs", "SELECTED_PLACE"),
+    ("stores/places_store.rs", "SHOW_BTCMAP"),
+    ("stores/places_store.rs", "USER_LOCATION"),
+    ("stores/places_store.rs", "VIEWPORT"),
+    ("stores/places_store.rs", "VIEWPORT_ZOOM"),
+    ("stores/profiles.rs", "PROFILE_CACHE"),
+    ("stores/profiles.rs", "PROFILE_CACHE_VERSION"),
+    ("stores/profiles.rs", "PROFILE_EXHAUSTED"),
+    ("stores/profiles.rs", "PROFILE_FETCH_ERRORED"),
+    ("stores/profiles.rs", "PROFILE_QUEUE_VERSION"),
+    ("stores/profiles.rs", "PROFILE_REQUEST_QUEUE"),
+    ("stores/profiles.rs", "RECENT_FEED_PUBKEYS"),
+    ("stores/publish_queue/mod.rs", "PUBLISH_NOTICES"),
+    ("stores/quran_store.rs", "FAVORITE_EDITIONS"),
+    ("stores/relay/health.rs", "RELAY_HEALTH"),
+    ("stores/relay/nip11_info.rs", "NIP11_INFO"),
+    ("stores/relay/nip65.rs", "LOCAL_RELAYS"),
+    ("stores/relay/signals.rs", "RELAY_CONNECTED"),
+    ("stores/relay/suggestions.rs", "RELAY_SUGGESTIONS"),
+    ("stores/social/nest_room_store.rs", "CLIFF_TASK"),
+    ("stores/social/nest_room_store.rs", "HEARTBEAT_TASK"),
+    ("stores/social/nest_room_store.rs", "JWT_REFRESH_TASK"),
+    ("stores/social/nest_room_store.rs", "LEVEL_POLL_TASK"),
+    ("stores/stories_store/mod.rs", "STORIES_TICK"),
+    ("stores/stories_store/seen.rs", "SEEN_STORIES"),
+    ("stores/ui/ai_chat_seed_store.rs", "PENDING_AI_CHAT_SEED"),
+    ("stores/ui/ai_provider_store.rs", "PROVIDER_STATE_SAVE_EVENT"),
+    ("stores/ui/back_navigation.rs", "ACTIVE_NOTE_BACK_CONTEXT"),
+    ("stores/ui/back_navigation.rs", "ADDRESS_WIDE_MODE"),
+    ("stores/ui/back_navigation.rs", "MOBILE_SEARCH_OPEN"),
+    ("stores/ui/back_navigation.rs", "MOBILE_SIDEBAR_OPEN"),
+    ("stores/ui/back_navigation.rs", "MOBILE_SIDEBAR_PAGE"),
+    ("stores/ui/back_navigation.rs", "RADIAL_MENU_OPEN"),
+    ("stores/ui/back_navigation.rs", "SIDEBAR_CUSTOMIZER_OPEN"),
+    ("stores/ui/emoji_store.rs", "DISCOVERABLE_EMOJI_PACKS"),
+    ("stores/ui/emoji_store.rs", "DISCOVERABLE_EMOJI_PACKS_FETCH_TIME"),
+    ("stores/ui/emoji_store.rs", "DISCOVERABLE_EMOJI_PACKS_LOADING"),
+    ("stores/ui/emoji_store.rs", "RECENT_EMOJIS"),
+    ("stores/ui/online_status.rs", "ONLINE_STATUS"),
+    ("stores/ui/scroll_restore.rs", "HOME_SCROLL_ANCHOR"),
+    ("stores/ui/scroll_restore.rs", "PENDING_SCROLL_TARGET"),
+    ("stores/ui/scroll_restore.rs", "SCROLL_POSITIONS"),
+    ("stores/ui/settings_store.rs", "PUBLISH_CLIENT_TAG_SAVE_PENDING"),
+    ("stores/ui/settings_store.rs", "SETTINGS_ERROR"),
+    ("stores/ui/settings_store.rs", "SETTINGS_LOADING"),
+    ("stores/ui/sync_store.rs", "SYNC_SERVICE_STATE"),
+    ("stores/ui/theme_store.rs", "SYSTEM_THEME_IS_DARK"),
+    ("stores/ui/theme_store.rs", "THEME"),
+    ("stores/user_prefs/mod.rs", "AUTH_RESTORING"),
+    ("stores/weather/location_store.rs", "LOCATIONS"),
+    ("stores/weather/location_store.rs", "SELECTED_LOCATION_INDEX"),
+    ("stores/weather/weather_settings.rs", "WEATHER_SETTINGS"),
+    ("stores/weather/weather_store.rs", "WEATHER_DATA"),
+    ("stores/weather/weather_store.rs", "WEATHER_ERROR"),
+    ("stores/weather/weather_store.rs", "WEATHER_LOADING"),
+    ("stores/workout_template_cache.rs", "WORKOUT_TEMPLATE_CACHE"),
+    ("stores/workout_template_cache.rs", "WORKOUT_TEMPLATE_CACHE_VERSION"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every `Signal::global` static is on exactly one of the two lists, the
+    /// lists do not rot, and every "cleared" entry names a file that really
+    /// writes its signal — so a new account-scoped signal cannot appear
+    /// unrecorded, which is how the creation ledger's missing reset went
+    /// unnoticed.
+    #[test]
+    fn every_global_signal_is_classified() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        collect_rust_files(&manifest.join("src"), &mut files);
+        let sources: Vec<(String, String)> = files
+            .iter()
+            .map(|file| {
+                let path = file
+                    .strip_prefix(manifest.join("src"))
+                    .expect("source under src/")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let text = std::fs::read_to_string(file).expect("read source");
+                (path, without_test_items(&text))
+            })
+            .collect();
+
+        // The universe: every `static NAME: … Signal::global(…)`.
+        let universe: std::collections::BTreeSet<(String, String)> = sources
+            .iter()
+            .flat_map(|(path, code)| {
+                global_signal_statics(code).map(move |name| (path.clone(), name))
+            })
+            .collect();
+
+        let cleared: std::collections::BTreeSet<(String, String)> = CLEARED_AT_LOGOUT
+            .iter()
+            .map(|(file, signal, _)| ((*file).to_string(), (*signal).to_string()))
+            .collect();
+        let not_cleared: std::collections::BTreeSet<(String, String)> =
+            NOT_CLEARED_AT_LOGOUT
+                .iter()
+                .map(|(file, signal)| ((*file).to_string(), (*signal).to_string()))
+                .collect();
+
+        let both: Vec<_> = cleared.intersection(&not_cleared).collect();
+        assert!(both.is_empty(), "on both lists: {both:?}");
+
+        let classified: std::collections::BTreeSet<(String, String)> =
+            cleared.union(&not_cleared).cloned().collect();
+        let unclassified: Vec<_> = universe.difference(&classified).collect();
+        assert!(
+            unclassified.is_empty(),
+            "a global signal that is on neither list — decide: clear it at logout (add it to the \
+             registry above and to CLEARED_AT_LOGOUT) or record that it is not account-scoped \
+             (NOT_CLEARED_AT_LOGOUT):\n{unclassified:?}"
+        );
+        let stale: Vec<_> = classified.difference(&universe).collect();
+        assert!(
+            stale.is_empty(),
+            "an entry for a global signal that no longer exists — move or delete it:\n{stale:?}"
+        );
+
+        // Each "cleared" entry names a file whose logout-path code writes the
+        // signal. (The registry's own test module seeds every signal it
+        // lists, so test items are removed before looking.)
+        let code_of = |file: &str| {
+            sources
+                .iter()
+                .find(|(path, _)| path == file)
+                .map(|(_, code)| code.as_str())
+                .unwrap_or_else(|| panic!("`{file}` names no source file"))
+        };
+        for (file, signal, resetter) in CLEARED_AT_LOGOUT {
+            assert!(
+                writes_signal(code_of(resetter), code_of(file), signal),
+                "`{resetter}` is named as clearing `{signal}` (declared in `{file}`) \
+                 but never writes it"
+            );
+        }
+    }
+
+    /// The checker must know each way this crate writes a signal — and must
+    /// not be satisfied by a read, by another signal's handle, or by a longer
+    /// name. (Its handle rule once looked ahead from inside the name, saw
+    /// the handle it was looking at as "the next one", and never matched.)
+    #[test]
+    fn writes_signal_knows_the_write_idioms() {
+        let writes = |code: &str| writes_signal(code, "", "LIST");
+        assert!(writes("*LIST.write() = None;"));
+        assert!(writes("LIST.with_mut(|items| items.clear());"));
+        assert!(writes("*LIST.peek().data().write() = Vec::new();"));
+        assert!(writes(
+            "let store = LIST.read();\nlet mut data = store.data();\ndata.write().clear();"
+        ));
+        assert!(writes("let mut slot = LIST.write();\nslot.drain(..);\n*slot = kept;"));
+        assert!(!writes("let current = LIST.read().peek().clone();"));
+        assert!(!writes(
+            "let mine = LIST.read();\nlet theirs = OTHER.read();\nlet mut data = theirs.data();\ndata.write().clear();"
+        ));
+        assert!(!writes("*MY_LIST.write() = None;"));
+
+        // Handed to another module as a `&'static` field, written there.
+        let declared_in = "const SLOT: Slot = Slot { list: &LIST, other: &LIST_SUFFIX };";
+        assert!(writes_signal("B::SLOT.list.write().take();", declared_in, "LIST"));
+        assert!(!writes_signal("B::SLOT.list.read().is_some();", declared_in, "LIST"));
+    }
+
+    fn collect_rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                collect_rust_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The names of the `Signal::global` statics declared in `code`: every
+    /// `static NAME: …` declaration (the keyword on its own — not the tail of
+    /// a longer name, and not the `'static` lifetime) whose initializer up to
+    /// its `;` is a `Signal::global(`.
+    fn global_signal_statics(code: &str) -> impl Iterator<Item = String> + '_ {
+        code.match_indices("static")
+            .filter(|(at, _)| {
+                code[..*at]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '\''))
+            })
+            .filter_map(move |(at, _)| {
+                let rest = code[at + "static".len()..].trim_start();
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                // A declaration reads `static NAME:`; `'static str` does not.
+                let after_name = rest[name.len()..].trim_start();
+                if !after_name.starts_with(':') {
+                    return None;
+                }
+                let end = rest.find(';')?;
+                (name.len() > 2 && rest[..end].contains("Signal::global(")).then_some(name)
+            })
+    }
+
+    /// Whether `code` writes the signal `name`, which `declared_in` declares:
+    ///
+    /// * directly — `NAME.write()`, `NAME.set(..)`, `NAME.with_mut(..)`; or
+    /// * through a `Store` handle taken from the signal and written through
+    ///   `data()`, in one expression (`*NAME.peek().data().write() = …`) or
+    ///   in steps (`let store = NAME.read(); let mut data = store.data();
+    ///   data.write().clear();`) — the look-ahead ends where a handle is
+    ///   next taken from any other signal, or 240 characters on; or
+    /// * through a `&'static` reference: `declared_in` hands the signal to
+    ///   another module as a field (`subscription: &NAME`) and `code` writes
+    ///   that field (`slot.subscription.write()`).
+    fn writes_signal(code: &str, declared_in: &str, name: &str) -> bool {
+        let direct = [".write()", ".set(", ".with_mut("]
+            .iter()
+            .any(|suffix| whole_occurrences(code, &format!("{name}{suffix}")).next().is_some());
+        if direct {
+            return true;
+        }
+        let through_handle = [".read()", ".peek()"].iter().any(|handle| {
+            whole_occurrences(code, &format!("{name}{handle}")).any(|at| {
+                let rest = &code[at + name.len() + handle.len()..];
+                let next_handle = [rest.find(".read()"), rest.find(".peek()")]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .unwrap_or(rest.len());
+                let window = &rest[..crate::utils::format::floor_char_boundary(rest, next_handle.min(240))];
+                match window.find(".data()") {
+                    Some(data) => window[data..].contains(".write()"),
+                    None => false,
+                }
+            })
+        });
+        through_handle || fields_holding(declared_in, name).iter().any(|field| {
+            [".write()", ".set(", ".with_mut("]
+                .iter()
+                .any(|suffix| code.contains(&format!(".{field}{suffix}")))
+        })
+    }
+
+    /// The struct fields `declared_in` initialises with `&name`: the signal
+    /// handed to another module, to be written through that field.
+    fn fields_holding(declared_in: &str, name: &str) -> Vec<String> {
+        let needle = format!(": &{name}");
+        declared_in
+            .match_indices(&needle)
+            // `: &NAME`, not `: &NAME_SUFFIX`.
+            .filter(|(at, _)| {
+                declared_in[*at + needle.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+            })
+            .filter_map(|(at, _)| {
+                // The identifier that ends just before the `:`.
+                let field = declared_in[..at]
+                    .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("");
+                (!field.is_empty()).then(|| field.to_string())
+            })
+            .collect()
+    }
+
+    /// Offsets of `needle` in `code` where it is not the tail of a longer
+    /// identifier (`FOO.write()` is not `MY_FOO.write()`).
+    fn whole_occurrences<'a>(code: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
+        code.match_indices(needle)
+            .filter(|(at, _)| {
+                code[..*at]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+            })
+            .map(|(at, _)| at)
+    }
+
+    /// `text` without its `#[cfg(test)]` items, wherever they sit (this
+    /// crate keeps test modules in the middle of files too). The attribute
+    /// only counts at the start of a line, where an item's attribute is
+    /// written; a mention of it inside a comment is text.
+    fn without_test_items(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = item_test_attribute(rest) {
+            out.push_str(&rest[..at]);
+            // The item the attribute is on: skip any further attributes and
+            // doc lines, then the item itself.
+            let mut k = at + "#[cfg(test)]".len();
+            loop {
+                let tail = rest[k..].trim_start();
+                k = rest.len() - tail.len();
+                if tail.starts_with("#[") {
+                    k = rest[k..].find(']').map_or(rest.len(), |o| k + o + 1);
+                } else if tail.starts_with("///") {
+                    k = rest[k..].find('\n').map_or(rest.len(), |o| k + o + 1);
+                } else {
+                    break;
+                }
+            }
+            rest = match (rest[k..].find(';'), rest[k..].find('{')) {
+                // A block item (`mod`, `fn`, `impl`): ends with its block.
+                (Some(semi), Some(open)) if open < semi => split_block(&rest[k + open..]).1,
+                (Some(semi), _) => &rest[k + semi + 1..],
+                (None, Some(open)) => split_block(&rest[k + open..]).1,
+                (None, None) => "",
+            };
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The offset of the first `#[cfg(test)]` in `text` that starts its line
+    /// (only whitespace before it since the previous newline).
+    fn item_test_attribute(text: &str) -> Option<usize> {
+        text.match_indices("#[cfg(test)]")
+            .find(|(at, _)| text[..*at].rsplit('\n').next().unwrap_or("").trim().is_empty())
+            .map(|(at, _)| at)
+    }
+
+    /// `text` starting at `{`: the block, and what follows it.
+    fn split_block(text: &str) -> (&str, &str) {
+        let mut depth = 0usize;
+        for (i, ch) in text.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return (&text[..=i], &text[i + 1..]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (text, "")
+    }
+
+    use crate::stores::edit_cache::{self, EDIT_CACHE_TEST_LOCK};
+    use crate::stores::mostro::admin_keys;
+    use crate::stores::relay::coverage;
+    use crate::stores::{blossom_store, bookmarks, pinned_communities, pinned_notes};
+    #[cfg(feature = "cashu")]
+    use crate::stores::cashu;
+    use dioxus::prelude::*;
+    use dioxus::signals::ReadableExt;
+    use crate::stores::bookmarks::BookmarkedEventsStoreStoreExt;
+    use crate::stores::media::blossom_store::BlossomServersStoreStoreExt;
+    use crate::stores::social::pinned_communities::PinnedCommunitiesStoreStoreExt;
+    use crate::stores::social::pinned_notes::PinnedEventsStoreStoreExt;
+    use crate::stores::social::dms::LastDmSyncStoreStoreExt;
+    use crate::stores::webbookmarks::WebBookmarksStoreStoreExt;
+    use crate::stores::replaceable_publish::ListSyncStatus;
+    use crate::stores::ui::emoji_store::{
+        CustomEmojisStoreStoreExt, EmojiPackRefsStoreStoreExt, EmojiSetsStoreStoreExt,
+    };
+    #[cfg(feature = "cashu")]
+    use crate::stores::cashu::{
+        PendingMeltQuotesStoreStoreExt, PendingMintQuotesStoreStoreExt, WalletHistoryStoreStoreExt,
+    };
+    use nostr::event::{EventBuilder, EventId, FinalizeEvent, Tag};
+    use nostr::key::Keys;
+
+    /// One listed signal: its name, a seed that makes it non-empty, and the
+    /// predicate that holds once the registry has reset it.
+    type Check = (&'static str, fn(), fn() -> bool);
+
+    // The contract: every signal `reset_account_signals` touches is listed
+    // here, and everything listed here is reset there. The test seeds each
+    // entry, checks the seed registered, runs the reset, and checks each
+    // entry — so a signal added to the registry but not here (or vice
+    // versa) fails this test, not the next logout.
+    const LISTED: &[Check] = &[
+        ("mostro::admin_keys::ADMIN_KEYS", seed_admin_keys, admin_keys_cleared),
+        (
+            "mostro::TRADE_UNREAD, MOSTRO_BACKGROUND_TOASTS, PENDING_CREATE_SUB, creation_ledger::CREATION_LEDGER",
+            seed_mostro_memory,
+            mostro_memory_cleared,
+        ),
+        (
+            "replaceable_publish::REBASED_MUTATIONS, LAST_PUBLISHED, MUTATION_LOCKS",
+            crate::stores::replaceable_publish::account_state_test_hooks::seed,
+            crate::stores::replaceable_publish::account_state_test_hooks::is_empty,
+        ),
+        (
+            "settings_store::SETTINGS, SETTINGS_STATE; sidebar_store::SIDEBAR_ITEMS, SIDEBAR_SLOT_COUNT, SIDEBAR_STATE; reactions_store::PREFERRED_REACTIONS, REACTIONS_STATE; p2p_settings::MOSTRO_SETTINGS, MOSTRO_SETTINGS_STATE; notifications::UNREAD_COUNT, NOTIFICATIONS_CHECKED_AT, LAST_PUBLISHED_AT",
+            seed_nip78_preferences,
+            nip78_preferences_cleared,
+        ),
+        (
+            "user_prefs::USER_PREFS_EVENT_ID, LAST_PUBLISHED_EVENT_ID, USER_PREFS_STATE, MOSTRO_PREFS_EVENT_ID, LAST_PUBLISHED_MOSTRO_EVENT_ID, MOSTRO_PREFS_LOAD_STATE",
+            seed_user_prefs_markers,
+            user_prefs_markers_cleared,
+        ),
+        (
+            "stories_store::STORIES, STORIES_LOADED; draft_store::PRIVATE_RELAYS, PRIVATE_RELAYS_LOADED",
+            seed_stories_and_private_relays,
+            stories_and_private_relays_cleared,
+        ),
+        (
+            "feed_cache::OPTIMISTIC_FEED_INSERTS",
+            seed_optimistic_feed_inserts,
+            optimistic_feed_inserts_cleared,
+        ),
+        (
+            "ui::emoji_store::CUSTOM_EMOJIS, EMOJI_SETS, EMOJI_PACK_REFS, EMOJI_FETCH_TIME",
+            seed_emoji_list,
+            emoji_list_cleared,
+        ),
+        (
+            "podcast_subscription::PODCAST_SUBS; webbookmarks::WEB_BOOKMARKS",
+            seed_subscriptions_and_bookmarks,
+            subscriptions_and_bookmarks_cleared,
+        ),
+        (
+            "group_store::GROUP_MEMBERSHIP_CACHE, MUTED_GROUPS, GROUP_PINNED_CACHE, GROUP_INITIALIZED",
+            crate::stores::social::group_store::account_reset_test_hooks::seed,
+            crate::stores::social::group_store::account_reset_test_hooks::is_cleared,
+        ),
+        (
+            "audio::radio_favorites::RADIO_FAVORITES",
+            seed_radio_favorites,
+            radio_favorites_cleared,
+        ),
+        (
+            "shop_store::CART_TOTAL_SATS, SHOP_INITIALIZED; dms::LAST_DM_SYNC; ui::search_results_cache::SEARCH_RESULTS_CACHE",
+            seed_interaction_caches,
+            interaction_caches_cleared,
+        ),
+        (
+            "code_store, recipe_store, citation_store, wiki_store, publication_store, quran_store (*_INITIALIZED)",
+            seed_content_caches,
+            content_caches_cleared,
+        ),
+        (
+            "nest_room_store::NEST_ROOM",
+            seed_nest_room,
+            nest_room_cleared,
+        ),
+        (
+            "auth_store::PASSWORD_PROMPT",
+            seed_password_prompt,
+            password_prompt_cleared,
+        ),
+        (
+            "bookmarks::BOOKMARKED_EVENTS, BOOKMARK_SYNC_STATUS",
+            seed_bookmarks,
+            bookmarks_cleared,
+        ),
+        (
+            "pinned_notes::PINNED_EVENTS, PINNED_SYNC_STATUS",
+            seed_pinned_notes,
+            pinned_notes_cleared,
+        ),
+        (
+            "pinned_communities::PINNED_COMMUNITIES, PINNED_COMMUNITIES_SYNC_STATUS",
+            seed_pinned_communities,
+            pinned_communities_cleared,
+        ),
+        (
+            "nostr_client contacts cache",
+            seed_contacts,
+            contacts_cleared,
+        ),
+        (
+            "edit_cache::EDIT_CACHE, EDIT_HISTORY",
+            seed_edits,
+            edits_cleared,
+        ),
+        (
+            "relay::coverage::RELAY_COVERAGE",
+            seed_coverage,
+            coverage_cleared,
+        ),
+        (
+            "relay::USER_RELAY_METADATA",
+            seed_user_relay_metadata,
+            user_relay_metadata_cleared,
+        ),
+        ("relay::SEARCH_RELAYS", seed_search_relays, search_relays_cleared),
+        ("relay::BLOCKED_RELAYS", seed_blocked_relays, blocked_relays_cleared),
+        ("relay::INDEXER_RELAYS", seed_indexer_relays, indexer_relays_cleared),
+        ("relay::PROXY_RELAYS", seed_proxy_relays, proxy_relays_cleared),
+        ("relay::TRUSTED_RELAYS", seed_trusted_relays, trusted_relays_cleared),
+        ("relay::OUTBOX_RELAYS", seed_outbox_relays, outbox_relays_cleared),
+        ("relay::FAVORITE_RELAYS", seed_favorite_relays, favorite_relays_cleared),
+        (
+            "relay::BROADCAST_RELAYS",
+            seed_broadcast_relays,
+            broadcast_relays_cleared,
+        ),
+        (
+            "blossom_store::BLOSSOM_SERVERS, SERVERS_LOADED, MEDIA_*",
+            seed_blossom,
+            blossom_cleared,
+        ),
+    ];
+
+    #[cfg(feature = "cashu")]
+    const FEATURE_LISTED: &[Check] = &[(
+        "cashu::WALLET_STATUS, TERMS_ACCEPTED, MINT_OPERATION_LOCK, PROOF_EVENT_MAP, NUTZAP_*, \
+         COUNTER_BACKUPS, WALLET_HISTORY, PENDING_MINT_QUOTES, PENDING_MELT_QUOTES",
+        seed_cashu,
+        cashu_cleared,
+    )];
+    #[cfg(not(feature = "cashu"))]
+    const FEATURE_LISTED: &[Check] = &[];
+
+    // The Google Drive backup flow exists only on the platforms that have it.
+    #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+    const PLATFORM_LISTED: &[Check] = &[(
+        "auth_store::GOOGLE_BACKUP_STATE",
+        seed_google_backup_state,
+        google_backup_state_cleared,
+    )];
+    #[cfg(not(any(target_family = "wasm", feature = "mobile_platform")))]
+    const PLATFORM_LISTED: &[Check] = &[];
+
+    fn listed() -> impl Iterator<Item = Check> {
+        LISTED
+            .iter()
+            .chain(FEATURE_LISTED.iter())
+            .chain(PLATFORM_LISTED.iter())
+            .copied()
+    }
+
+    fn seed_admin_keys() {
+        *admin_keys::ADMIN_KEYS.write() = Some(admin_keys::AdminKeys {
+            keys: Keys::generate(),
+        });
+    }
+    fn admin_keys_cleared() -> bool {
+        admin_keys::ADMIN_KEYS.peek().is_none()
+    }
+
+    /// The Mostro stores whose reset is a pure signal write, cleared by the
+    /// registry's memory half. The creation ledger is the one that was
+    /// missed: it had no reset, so it survived logout and was merged into the
+    /// next account's ledger.
+    fn seed_mostro_memory() {
+        *mostro::TRADE_UNREAD.write() = 3;
+        *mostro::MOSTRO_BACKGROUND_TOASTS.write() = vec![("a".to_string(), "b".to_string())];
+        *mostro::PENDING_CREATE_SUB.write() = Some((
+            nostr::prelude::SubscriptionId::generate(),
+            Keys::generate().public_key(),
+        ));
+        mostro::creation_ledger::append(mostro::creation_ledger::CreationLedgerEntry {
+            order_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            role: mostro::trade_store::TradeRole::Maker,
+            kind: "sell".to_string(),
+            trade_index: Some(1),
+            my_trade_pubkey: None,
+            daemon_pubkey: "seed".to_string(),
+            created_at: 1,
+            confirmed: true,
+        });
+    }
+    fn mostro_memory_cleared() -> bool {
+        *mostro::TRADE_UNREAD.peek() == 0
+            && mostro::MOSTRO_BACKGROUND_TOASTS.peek().is_empty()
+            && mostro::PENDING_CREATE_SUB.peek().is_none()
+            && mostro::creation_ledger::CREATION_LEDGER.peek().is_empty()
+    }
+
+    fn seed_bookmarks() {
+        *bookmarks::BOOKMARKED_EVENTS.peek().data().write() = vec!["aa".repeat(32)];
+        *bookmarks::BOOKMARK_SYNC_STATUS.write() = ListSyncStatus::Failed {
+            error: "seed".into(),
+            retry_count: 1,
+        };
+    }
+    fn bookmarks_cleared() -> bool {
+        bookmarks::get_bookmarks_count() == 0
+            && matches!(
+                *bookmarks::BOOKMARK_SYNC_STATUS.peek(),
+                ListSyncStatus::Idle
+            )
+    }
+
+    fn seed_pinned_notes() {
+        *pinned_notes::PINNED_EVENTS.peek().data().write() = vec!["bb".repeat(32)];
+        *pinned_notes::PINNED_SYNC_STATUS.write() = ListSyncStatus::Syncing;
+    }
+    fn pinned_notes_cleared() -> bool {
+        pinned_notes::get_pinned_count() == 0
+            && matches!(
+                *pinned_notes::PINNED_SYNC_STATUS.peek(),
+                ListSyncStatus::Idle
+            )
+    }
+
+    fn seed_pinned_communities() {
+        *pinned_communities::PINNED_COMMUNITIES.peek().data().write() =
+            vec!["34550:cc:seed".to_string()];
+        *pinned_communities::PINNED_COMMUNITIES_SYNC_STATUS.write() =
+            ListSyncStatus::Failed {
+                error: "seed".into(),
+                retry_count: 1,
+            };
+    }
+    fn pinned_communities_cleared() -> bool {
+        pinned_communities::get_pinned_communities_count() == 0
+            && matches!(
+                *pinned_communities::PINNED_COMMUNITIES_SYNC_STATUS.peek(),
+                ListSyncStatus::Idle
+            )
+    }
+
+    fn seed_contacts() {
+        nostr_client::warm_contacts_cache(&"11".repeat(32), vec!["22".repeat(32)]);
+    }
+    fn contacts_cleared() -> bool {
+        nostr_client::get_contacts_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none()
+    }
+
+    fn seed_edits() {
+        let author = Keys::generate();
+        let original = EventId::from_slice(&[0x5E; 32]).unwrap();
+        let edit = EventBuilder::new(
+            nostr::event::Kind::Custom(crate::stores::nostr_client::edits::KIND_NOTE_EDIT),
+            "seeded edit",
+        )
+        .tags(vec![Tag::parse(["e", &original.to_hex()]).unwrap()])
+        .finalize(&author)
+        .unwrap();
+        edit_cache::process_edit_event(&original, &edit, author.public_key());
+    }
+    fn edits_cleared() -> bool {
+        edit_cache::edit_cache_size() == 0
+            && edit_cache::EDIT_HISTORY
+                .peek()
+                .values()
+                .all(|entries| entries.is_empty())
+    }
+
+    fn seed_coverage() {
+        let pubkey = "33".repeat(32);
+        coverage::record_user_relays(&pubkey, &["wss://relay.example".to_string()]);
+        coverage::record_provenance(&pubkey, "wss://relay.example");
+        coverage::record_relay_hint(&pubkey, "wss://relay.example");
+    }
+    fn coverage_cleared() -> bool {
+        coverage::coverage_size() == 0 && coverage::known_coverage_urls().is_empty()
+    }
+
+    fn seed_user_relay_metadata() {
+        *relay::USER_RELAY_METADATA.write() = Some(relay::RelayListMetadata {
+            relays: vec![relay::RelayConfig {
+                url: "wss://relay.example".to_string(),
+                read: true,
+                write: true,
+            }],
+            dm_relays: vec!["wss://dm.example".to_string()],
+            updated_at: 1,
+        });
+    }
+    fn user_relay_metadata_cleared() -> bool {
+        relay::USER_RELAY_METADATA.peek().is_none()
+    }
+
+    fn seed_search_relays() {
+        *relay::SEARCH_RELAYS.write() = vec!["wss://search.example".to_string()];
+    }
+    fn search_relays_cleared() -> bool {
+        relay::SEARCH_RELAYS.peek().is_empty()
+    }
+
+    fn seed_blocked_relays() {
+        *relay::BLOCKED_RELAYS.write() = vec!["wss://blocked.example".to_string()];
+    }
+    fn blocked_relays_cleared() -> bool {
+        relay::BLOCKED_RELAYS.peek().is_empty()
+    }
+
+    fn seed_indexer_relays() {
+        *relay::INDEXER_RELAYS.write() = vec!["wss://indexer.example".to_string()];
+    }
+    fn indexer_relays_cleared() -> bool {
+        relay::INDEXER_RELAYS.peek().is_empty()
+    }
+
+    fn seed_proxy_relays() {
+        *relay::PROXY_RELAYS.write() = vec!["wss://proxy.example".to_string()];
+    }
+    fn proxy_relays_cleared() -> bool {
+        relay::PROXY_RELAYS.peek().is_empty()
+    }
+
+    fn seed_trusted_relays() {
+        *relay::TRUSTED_RELAYS.write() = vec!["wss://trusted.example".to_string()];
+    }
+    fn trusted_relays_cleared() -> bool {
+        relay::TRUSTED_RELAYS.peek().is_empty()
+    }
+
+    fn seed_outbox_relays() {
+        *relay::OUTBOX_RELAYS.write() = vec!["wss://outbox.example".to_string()];
+    }
+    fn outbox_relays_cleared() -> bool {
+        relay::OUTBOX_RELAYS.peek().is_empty()
+    }
+
+    fn seed_favorite_relays() {
+        *relay::FAVORITE_RELAYS.write() = vec!["wss://favorite.example".to_string()];
+    }
+    fn favorite_relays_cleared() -> bool {
+        relay::FAVORITE_RELAYS.peek().is_empty()
+    }
+
+    fn seed_broadcast_relays() {
+        *relay::BROADCAST_RELAYS.write() = vec!["wss://broadcast.example".to_string()];
+    }
+    fn broadcast_relays_cleared() -> bool {
+        relay::BROADCAST_RELAYS.peek().is_empty()
+    }
+
+    fn seed_blossom() {
+        *blossom_store::BLOSSOM_SERVERS.peek().data().write() =
+            vec!["wss://blossom.example".to_string()];
+        *blossom_store::SERVERS_LOADED.write() = true;
+        *blossom_store::MEDIA_ITEMS.write() = vec![blossom_store::MediaItem {
+            sha256: "00".repeat(32),
+            mime_type: "image/png".to_string(),
+            url: "https://blossom.example/00.png".to_string(),
+            size: 1,
+            uploaded: 1,
+            mirrors: Vec::new(),
+        }];
+        *blossom_store::MEDIA_LOADING.write() = true;
+        *blossom_store::MEDIA_ERROR.write() = Some("seed".to_string());
+        *blossom_store::LAST_FETCH_TIME.write() = 42;
+    }
+    fn blossom_cleared() -> bool {
+        let servers = blossom_store::get_servers();
+        servers.len() == 1
+            && servers[0] == blossom_store::DEFAULT_SERVER
+            && !*blossom_store::SERVERS_LOADED.peek()
+            && blossom_store::MEDIA_ITEMS.peek().is_empty()
+            && !*blossom_store::MEDIA_LOADING.peek()
+            && blossom_store::MEDIA_ERROR.peek().is_none()
+            && *blossom_store::LAST_FETCH_TIME.peek() == 0
+    }
+
+    #[cfg(feature = "cashu")]
+    fn seed_cashu() {
+        *cashu::WALLET_STATUS.write() = cashu::WalletStatus::Loading;
+        *cashu::TERMS_ACCEPTED.write() = Some(true);
+        cashu::MINT_OPERATION_LOCK.with_mut(|locks| {
+            locks.insert("https://mint.example".to_string());
+        });
+        cashu::PROOF_EVENT_MAP.with_mut(|map| {
+            map.insert("proof-secret".to_string(), "event-id".to_string());
+        });
+        *cashu::NUTZAP_ENABLED.write() = true;
+        *cashu::NUTZAP_SUBSCRIPTION_ACTIVE.write() = true;
+        // The wallet's own record: the proof counters it kept for its mints,
+        // its history and the quotes it was waiting on.
+        *cashu::COUNTER_BACKUPS.write() = vec![cashu::CounterBackup {
+            mint_url: "https://mint.example".to_string(),
+            counters: vec![("keyset".to_string(), 7)],
+            created_at: 1,
+        }];
+        *cashu::WALLET_HISTORY.peek().data().write() = vec![cashu::HistoryItem {
+            event_id: "event-id".to_string(),
+            direction: nostr::nips::nip60::TransactionDirection::In,
+            amount: 1,
+            unit: "sat".to_string(),
+            created_at: 1,
+            created_tokens: Vec::new(),
+            destroyed_tokens: Vec::new(),
+            redeemed_events: Vec::new(),
+        }];
+        *cashu::PENDING_MINT_QUOTES.peek().data().write() = vec![cashu::MintQuoteInfo {
+            quote_id: "mint-quote".to_string(),
+            invoice: "lnbc1seed".to_string(),
+            amount: 1,
+            expiry: None,
+            mint_url: "https://mint.example".to_string(),
+        }];
+        *cashu::PENDING_MELT_QUOTES.peek().data().write() = vec![cashu::MeltQuoteInfo {
+            quote_id: "melt-quote".to_string(),
+            invoice: "lnbc1seed".to_string(),
+            amount: 1,
+            fee_reserve: 1,
+            mint_url: "https://mint.example".to_string(),
+            expiry: None,
+        }];
+    }
+    #[cfg(feature = "cashu")]
+    fn cashu_cleared() -> bool {
+        matches!(
+            *cashu::WALLET_STATUS.peek(),
+            cashu::WalletStatus::Uninitialized
+        ) && cashu::TERMS_ACCEPTED.peek().is_none()
+            && cashu::MINT_OPERATION_LOCK.peek().is_empty()
+            && cashu::PROOF_EVENT_MAP.peek().is_empty()
+            && !*cashu::NUTZAP_ENABLED.peek()
+            && !*cashu::NUTZAP_SUBSCRIPTION_ACTIVE.peek()
+            && cashu::COUNTER_BACKUPS.peek().is_empty()
+            && cashu::WALLET_HISTORY.peek().data().peek().is_empty()
+            && cashu::PENDING_MINT_QUOTES.peek().data().peek().is_empty()
+            && cashu::PENDING_MELT_QUOTES.peek().data().peek().is_empty()
+    }
+
+    // ── Seeds for the entries added with the Phase 1 registry completion ──
+
+    fn seed_nip78_preferences() {
+        *crate::stores::settings_store::SETTINGS.write() = crate::stores::settings_store::AppSettings {
+            theme: "seed-theme".to_string(),
+            ..Default::default()
+        };
+        *crate::stores::settings_store::SETTINGS_STATE.write() = Nip78LoadState::Loaded;
+        crate::stores::sidebar_store::SIDEBAR_ITEMS.write().clear();
+        *crate::stores::sidebar_store::SIDEBAR_SLOT_COUNT.write() = 3;
+        *crate::stores::sidebar_store::SIDEBAR_STATE.write() = Nip78LoadState::Loaded;
+        crate::stores::reactions_store::PREFERRED_REACTIONS.write().clear();
+        *crate::stores::reactions_store::REACTIONS_STATE.write() = Nip78LoadState::Loaded;
+        *crate::stores::p2p_settings::MOSTRO_SETTINGS.write() = crate::stores::p2p_settings::MostroSettings {
+            default_fiat_code: Some("EUR".to_string()),
+            ..Default::default()
+        };
+        *crate::stores::p2p_settings::MOSTRO_SETTINGS_STATE.write() = Nip78LoadState::Loaded;
+        *crate::stores::notifications::UNREAD_COUNT.write() = 3;
+        *crate::stores::notifications::NOTIFICATIONS_CHECKED_AT.write() = 123;
+        *crate::stores::notifications::LAST_PUBLISHED_AT.write() = 456;
+    }
+    fn nip78_preferences_cleared() -> bool {
+        *crate::stores::settings_store::SETTINGS.peek()
+            == crate::stores::settings_store::AppSettings::default()
+            && *crate::stores::settings_store::SETTINGS_STATE.peek() == Nip78LoadState::default()
+            && *crate::stores::sidebar_store::SIDEBAR_ITEMS.peek()
+                == crate::stores::sidebar_store::default_sidebar_items()
+            && *crate::stores::sidebar_store::SIDEBAR_SLOT_COUNT.peek()
+                == crate::stores::sidebar_store::DEFAULT_MAIN_SIDEBAR_SLOTS
+            && *crate::stores::sidebar_store::SIDEBAR_STATE.peek() == Nip78LoadState::default()
+            && *crate::stores::reactions_store::PREFERRED_REACTIONS.peek()
+                == crate::stores::reactions_store::default_reactions()
+            && *crate::stores::reactions_store::REACTIONS_STATE.peek() == Nip78LoadState::default()
+            && *crate::stores::p2p_settings::MOSTRO_SETTINGS.peek()
+                == crate::stores::p2p_settings::MostroSettings::default()
+            && *crate::stores::p2p_settings::MOSTRO_SETTINGS_STATE.peek()
+                == Nip78LoadState::default()
+            && *crate::stores::notifications::UNREAD_COUNT.peek() == 0
+            && *crate::stores::notifications::NOTIFICATIONS_CHECKED_AT.peek() == 0
+            && *crate::stores::notifications::LAST_PUBLISHED_AT.peek() == 0
+    }
+
+    fn seed_user_prefs_markers() {
+        use crate::stores::user_prefs;
+        let id = || Some(EventId::from_slice(&[7; 32]).unwrap());
+        *user_prefs::USER_PREFS_EVENT_ID.write() = id();
+        *user_prefs::LAST_PUBLISHED_EVENT_ID.write() = id();
+        *user_prefs::USER_PREFS_STATE.write() = Nip78LoadState::Loaded;
+        *user_prefs::MOSTRO_PREFS_EVENT_ID.write() = id();
+        *user_prefs::LAST_PUBLISHED_MOSTRO_EVENT_ID.write() = id();
+        *user_prefs::MOSTRO_PREFS_LOAD_STATE.write() = Nip78LoadState::Loaded;
+    }
+    fn user_prefs_markers_cleared() -> bool {
+        use crate::stores::user_prefs;
+        user_prefs::USER_PREFS_EVENT_ID.peek().is_none()
+            && user_prefs::LAST_PUBLISHED_EVENT_ID.peek().is_none()
+            && *user_prefs::USER_PREFS_STATE.peek() == Nip78LoadState::default()
+            && user_prefs::MOSTRO_PREFS_EVENT_ID.peek().is_none()
+            && user_prefs::LAST_PUBLISHED_MOSTRO_EVENT_ID.peek().is_none()
+            && *user_prefs::MOSTRO_PREFS_LOAD_STATE.peek() == Nip78LoadState::default()
+    }
+
+    fn seed_stories_and_private_relays() {
+        *crate::stores::stories_store::STORIES.write() = vec![crate::stores::stories_store::StoryGroup {
+            author: "npub1seed".to_string(),
+            stories: Vec::new(),
+        }];
+        *crate::stores::stories_store::STORIES_LOADED.write() = true;
+        *crate::stores::draft_store::PRIVATE_RELAYS.write() = vec!["wss://private.example".to_string()];
+        *crate::stores::draft_store::PRIVATE_RELAYS_LOADED.write() = true;
+    }
+    fn stories_and_private_relays_cleared() -> bool {
+        crate::stores::stories_store::STORIES.peek().is_empty()
+            && !*crate::stores::stories_store::STORIES_LOADED.peek()
+            && crate::stores::draft_store::PRIVATE_RELAYS.peek().is_empty()
+            && !*crate::stores::draft_store::PRIVATE_RELAYS_LOADED.peek()
+    }
+
+    /// The account's own post, waiting for the relays to echo it back. It
+    /// used to stay in the feeds after logout, marked pending.
+    fn seed_optimistic_feed_inserts() {
+        let note = EventBuilder::new(nostr::event::Kind::TextNote, "seed")
+            .finalize(&Keys::generate())
+            .unwrap();
+        crate::stores::feed_cache::push_optimistic_feed_item(crate::utils::FeedItem::OriginalPost(
+            note,
+        ));
+    }
+    fn optimistic_feed_inserts_cleared() -> bool {
+        crate::stores::feed_cache::OPTIMISTIC_FEED_INSERTS.peek().is_empty()
+    }
+
+    /// The account's emoji list. A toggle republishes it from memory, so it
+    /// used to carry the previous account's emojis into the next account's
+    /// first change.
+    fn seed_emoji_list() {
+        use crate::stores::ui::emoji_store as emoji;
+        *emoji::EMOJI_FETCH_TIME.write() = Some(nostr::types::Timestamp::now());
+        emoji::CUSTOM_EMOJIS.peek().data().write().push(emoji::CustomEmoji {
+            shortcode: "seed".to_string(),
+            image_url: "https://example.test/seed.png".to_string(),
+        });
+        emoji::EMOJI_SETS.peek().data().write().push(emoji::EmojiSet {
+            identifier: "seed".to_string(),
+            name: None,
+            emojis: Vec::new(),
+            author: "npub1seed".to_string(),
+            picture: None,
+            about: None,
+        });
+        emoji::EMOJI_PACK_REFS.peek().data().write().push(emoji::EmojiPackReference {
+            coordinate: "30030:npub1seed:seed".to_string(),
+            identifier: "seed".to_string(),
+            author: "npub1seed".to_string(),
+        });
+    }
+    fn emoji_list_cleared() -> bool {
+        use crate::stores::ui::emoji_store as emoji;
+        emoji::CUSTOM_EMOJIS.peek().data().peek().is_empty()
+            && emoji::EMOJI_SETS.peek().data().peek().is_empty()
+            && emoji::EMOJI_PACK_REFS.peek().data().peek().is_empty()
+            && emoji::EMOJI_FETCH_TIME.peek().is_none()
+    }
+
+    fn seed_subscriptions_and_bookmarks() {
+        crate::stores::podcast_subscription::PODCAST_SUBS.write().loaded = true;
+        let bookmark = EventBuilder::new(nostr::event::Kind::TextNote, "seed")
+            .finalize(&Keys::generate())
+            .unwrap();
+        crate::stores::webbookmarks::WEB_BOOKMARKS
+            .read()
+            .data()
+            .write()
+            .push(bookmark);
+    }
+    fn subscriptions_and_bookmarks_cleared() -> bool {
+        let subs = crate::stores::podcast_subscription::PODCAST_SUBS.read();
+        !subs.loaded
+            && subs.subscriptions.is_empty()
+            && crate::stores::webbookmarks::WEB_BOOKMARKS
+                .read()
+                .data()
+                .read()
+                .is_empty()
+    }
+
+    fn seed_radio_favorites() {
+        *crate::stores::audio::radio_favorites::RADIO_FAVORITES.write() =
+            crate::stores::audio::radio_favorites::RadioFavoritesState {
+                favorites: std::collections::HashSet::from(["31237:pubkey:seed".to_string()]),
+                ..Default::default()
+            };
+    }
+    fn radio_favorites_cleared() -> bool {
+        *crate::stores::audio::radio_favorites::RADIO_FAVORITES.peek()
+            == crate::stores::audio::radio_favorites::RadioFavoritesState::default()
+    }
+
+    fn seed_interaction_caches() {
+        *crate::stores::shop_store::CART_TOTAL_SATS.write() = 5;
+        *crate::stores::shop_store::SHOP_INITIALIZED.write() = true;
+        *crate::stores::dms::LAST_DM_SYNC.read().data().write() =
+            nostr::types::Timestamp::from(1_700_000_000);
+        crate::stores::ui::search_results_cache::SEARCH_RESULTS_CACHE
+            .write()
+            .insert("seed".to_string(), Default::default());
+    }
+    fn interaction_caches_cleared() -> bool {
+        *crate::stores::shop_store::CART_TOTAL_SATS.peek() == 0
+            && !*crate::stores::shop_store::SHOP_INITIALIZED.peek()
+            && *crate::stores::dms::LAST_DM_SYNC.read().data().read()
+                == nostr::types::Timestamp::from(0)
+            && crate::stores::ui::search_results_cache::SEARCH_RESULTS_CACHE
+                .peek()
+                .is_empty()
+    }
+
+    /// One sentinel per store: the `*_INITIALIZED` flag each clear function
+    /// resets.
+    fn seed_content_caches() {
+        *crate::stores::code_store::CODE_INITIALIZED.write() = true;
+        *crate::stores::recipe_store::RECIPE_STORE_INITIALIZED.write() = true;
+        *crate::stores::citation_store::CITATION_STORE_INITIALIZED.write() = true;
+        *crate::stores::wiki_store::WIKI_STORE_INITIALIZED.write() = true;
+        *crate::stores::publication_store::PUBLICATION_STORE_INITIALIZED.write() = true;
+        *crate::stores::quran_store::QURAN_STORE_INITIALIZED.write() = true;
+    }
+    fn content_caches_cleared() -> bool {
+        !*crate::stores::code_store::CODE_INITIALIZED.peek()
+            && !*crate::stores::recipe_store::RECIPE_STORE_INITIALIZED.peek()
+            && !*crate::stores::citation_store::CITATION_STORE_INITIALIZED.peek()
+            && !*crate::stores::wiki_store::WIKI_STORE_INITIALIZED.peek()
+            && !*crate::stores::publication_store::PUBLICATION_STORE_INITIALIZED.peek()
+            && !*crate::stores::quran_store::QURAN_STORE_INITIALIZED.peek()
+    }
+
+    fn seed_nest_room() {
+        crate::stores::nest_room_store::set_joined(true);
+    }
+    fn nest_room_cleared() -> bool {
+        !crate::stores::nest_room_store::NEST_ROOM.read().is_joined
+    }
+
+    fn seed_password_prompt() {
+        crate::stores::auth_store::PASSWORD_PROMPT.write().loading = true;
+        crate::stores::auth_store::PASSWORD_PROMPT.write().ncryptsec = Some("ncryptsec1seed".to_string());
+    }
+    fn password_prompt_cleared() -> bool {
+        let prompt = crate::stores::auth_store::PASSWORD_PROMPT.peek();
+        !prompt.loading
+            && !prompt.required
+            && prompt.ncryptsec.is_none()
+            && prompt.error.is_none()
+    }
+
+    #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+    fn seed_google_backup_state() {
+        *crate::stores::auth_store::GOOGLE_BACKUP_STATE.write() =
+            crate::services::cloud_backup::GoogleBackupState::SigningIn;
+    }
+    #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+    fn google_backup_state_cleared() -> bool {
+        *crate::stores::auth_store::GOOGLE_BACKUP_STATE.peek()
+            == crate::services::cloud_backup::GoogleBackupState::Idle
+    }
+
+    #[test]
+    fn registry_resets_every_listed_signal() {
+        // `clear_edit_cache` empties the process-wide edit cache, which the
+        // `edit_cache` tests read: serialize with them.
+        let _edits = EDIT_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // GlobalSignal and `Store` access need a Dioxus runtime and a current
+        // scope. The dom must outlive the guard: it owns the runtime.
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus_core::ScopeId::ROOT, || {
+            for (name, seed, cleared) in listed() {
+                seed();
+                assert!(
+                    !cleared(),
+                    "{name}: the seed did not register, so the reset check would be vacuous"
+                );
+            }
+
+            let mute_block_generation = *nostr_client::MUTE_BLOCK_INVALIDATE.peek();
+
+            reset_account_signals();
+
+            // The mute/block cache generation is bumped, not reset to a
+            // logged-out value, so it has no `LISTED` entry: assert the bump
+            // directly — it is what makes every mounted cache refetch.
+            assert_ne!(
+                *nostr_client::MUTE_BLOCK_INVALIDATE.peek(),
+                mute_block_generation,
+                "the mute/block cache generation must be bumped on logout"
+            );
+
+            for (name, _, cleared) in listed() {
+                assert!(cleared(), "{name} survived the account reset");
+            }
+        });
+    }
+}

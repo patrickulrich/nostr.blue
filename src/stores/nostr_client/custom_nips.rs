@@ -116,16 +116,13 @@ pub async fn publish_custom_nip_tracked(
             vec![kind.to_string()],
         ));
     }
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign custom NIP: {}", e))?;
-    let event_id = event.id.to_hex();
-    let queue_id = crate::stores::publish_queue::enqueue(
-        event,
+    let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("custom_nip".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign custom NIP: {}", e))?;
+    let event_id = event.id.to_hex();
     let result = PublishResult::queued(queue_id, event_id);
     log::info!("Custom NIP queued: {}", result.event_id);
     Ok(result)

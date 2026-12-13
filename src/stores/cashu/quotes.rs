@@ -7,7 +7,7 @@ use super::signals::{PENDING_MELT_QUOTES, PENDING_MINT_QUOTES};
 use super::types::{
     MeltQuoteInfo, MintQuoteInfo, PendingMeltQuotesStoreStoreExt, PendingMintQuotesStoreStoreExt,
 };
-use super::utils::now_secs;
+use crate::platform::timestamp::now_secs;
 use dioxus::prelude::*;
 /// Quote validity status
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +256,7 @@ pub fn get_quote_stats() -> QuoteStats {
     }
 }
 #[cfg(all(test, not(feature = "web")))]
+#[allow(clippy::disallowed_methods, reason = "test-only: runs on the host, where std has a clock")]
 mod tests {
     use super::*;
 

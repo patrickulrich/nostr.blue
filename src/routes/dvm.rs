@@ -37,13 +37,12 @@ pub fn DVM() -> Element {
         if !client_initialized {
             return;
         }
-        if let Some(handle) = interaction_stream_handle.peek().clone() {
+        if let Some(handle) = interaction_stream_handle.write().take() {
             spawn(async move {
                 log::info!("Cleaning up interaction stream due to refresh");
                 handle.unsubscribe().await;
             });
         }
-        interaction_stream_handle.set(None);
         interactions_loaded.set(false);
         fetch_in_progress.set(false);
         let provider = *SELECTED_DVM_PROVIDER.peek();

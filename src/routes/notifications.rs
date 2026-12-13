@@ -7,7 +7,8 @@ use crate::error::NostrBlueError;
 use crate::hooks::{use_infinite_scroll_with_generation, use_mute_block_cache};
 use crate::routes::Route;
 use crate::stores::{auth_store, nostr_client, notifications as notif_store, profiles};
-use crate::utils::bolt11::parse_bolt11_amount;
+use crate::services::payments::lnurl;
+use crate::utils::nips::nip57_verify::{self, ZapExpectation, ZapError};
 use crate::utils::debounced_collector::DebouncedCollector;
 use crate::utils::nips::dip03;
 use dioxus::prelude::*;
@@ -17,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 use futures::join;
+use crate::hooks::use_stale_guard::use_stale_guard;
 #[derive(Clone, Debug, PartialEq)]
 #[allow(dead_code)]
 enum NotificationType {
@@ -108,14 +110,14 @@ pub fn Notifications() -> Element {
     let mut active_filter = use_signal(|| NotificationFilter::All);
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut load_generation = use_signal(|| 0u64);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let load_generation = use_stale_guard();
+    let feed_reset_generation = use_stale_guard();
     // Both a pull-to-refresh (clears the list) and switching `active_filter`
     // (can empty the filtered view) unmount the sentinel while `has_more`
     // stays true. Bump the generation so the observer re-attaches.
     use_effect(move || {
         let _ = *active_filter.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
     let mut active_task: Signal<Option<dioxus_core::Task>> = use_signal(|| None);
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
@@ -177,8 +179,8 @@ pub fn Notifications() -> Element {
         }
 
         // Increment generation for stale detection (matches polls/home.rs pattern)
-        load_generation.with_mut(|v| *v = v.wrapping_add(1));
-        let current_gen = *load_generation.peek();
+        load_generation.bump();
+        let current_gen = load_generation.current();
 
         let now = Timestamp::now().as_secs() as i64;
         notif_store::set_checked_at(now);
@@ -200,7 +202,7 @@ pub fn Notifications() -> Element {
             .await;
 
             // Stale check after relay wait
-            if *load_generation.peek() != current_gen {
+            if load_generation.current() != current_gen {
                 log::debug!("Notification load stale after relay wait, aborting");
                 return;
             }
@@ -217,7 +219,7 @@ pub fn Notifications() -> Element {
             let collector = DebouncedCollector::<NotificationType>::new(50);
             let result = stream_notifications(None, |notif| {
                 // Stale check in stream callback
-                if *load_generation.peek() != current_gen {
+                if load_generation.current() != current_gen {
                     return;
                 }
                 let event_id = get_event_id(&notif);
@@ -228,7 +230,7 @@ pub fn Notifications() -> Element {
                         let mut notifications = notifications;
                         move |batch| {
                             // Stale check in flush callback
-                            if *load_generation.peek() != current_gen {
+                            if load_generation.current() != current_gen {
                                 return;
                             }
                             let mut current = notifications.peek().clone();
@@ -249,7 +251,7 @@ pub fn Notifications() -> Element {
             .await;
 
             // Stale check before tail flush
-            if *load_generation.peek() != current_gen {
+            if load_generation.current() != current_gen {
                 return;
             }
 
@@ -266,7 +268,7 @@ pub fn Notifications() -> Element {
 
             match result {
                 Ok(page) => {
-                    if *load_generation.peek() != current_gen {
+                    if load_generation.current() != current_gen {
                         return;
                     }
                     log::debug!(
@@ -296,7 +298,7 @@ pub fn Notifications() -> Element {
                     has_more.set(false);
                 }
             }
-            if *load_generation.peek() == current_gen {
+            if load_generation.current() == current_gen {
                 loading.set(false);
             }
         });
@@ -311,20 +313,20 @@ pub fn Notifications() -> Element {
         if let Some(task) = active_task.write().take() {
             task.cancel();
         }
-        load_generation.with_mut(|v| *v = v.wrapping_add(1));
-        let current_gen = *load_generation.peek();
+        load_generation.bump();
+        let current_gen = load_generation.current();
 
         refreshing.set(true);
         // Clear existing notifications for fresh load
         notifications.set(Vec::new());
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
 
         let task = spawn(async move {
             let mut seen_ids: HashSet<nostr::event::EventId> = HashSet::new();
 
             let collector = DebouncedCollector::<NotificationType>::new(50);
             let result = stream_notifications(None, |notif| {
-                if *load_generation.peek() != current_gen {
+                if load_generation.current() != current_gen {
                     return;
                 }
                 let event_id = get_event_id(&notif);
@@ -332,7 +334,7 @@ pub fn Notifications() -> Element {
                     collector.extend([notif], {
                         let mut notifications = notifications;
                         move |batch| {
-                            if *load_generation.peek() != current_gen {
+                            if load_generation.current() != current_gen {
                                 return;
                             }
                             let mut current = notifications.peek().clone();
@@ -350,7 +352,7 @@ pub fn Notifications() -> Element {
                 }
             })
             .await;
-            if *load_generation.peek() != current_gen {
+            if load_generation.current() != current_gen {
                 return;
             }
             // Flush tail items buffered after the last debounce window.
@@ -366,7 +368,7 @@ pub fn Notifications() -> Element {
 
             match result {
                 Ok(page) => {
-                    if *load_generation.peek() != current_gen {
+                    if load_generation.current() != current_gen {
                         return;
                     }
                     oldest_timestamp.set(page.cursor());
@@ -385,7 +387,7 @@ pub fn Notifications() -> Element {
                     error.set(Some(e));
                 }
             }
-            if *load_generation.peek() == current_gen {
+            if load_generation.current() == current_gen {
                 refreshing.set(false);
             }
         });
@@ -396,8 +398,8 @@ pub fn Notifications() -> Element {
             return;
         }
         // Bump generation to invalidate any concurrent loads
-        load_generation.with_mut(|v| *v = v.wrapping_add(1));
-        let current_gen = *load_generation.peek();
+        load_generation.bump();
+        let current_gen = load_generation.current();
 
         let until = *oldest_timestamp.read();
         loading.set(true);
@@ -411,7 +413,7 @@ pub fn Notifications() -> Element {
 
             let collector = DebouncedCollector::<NotificationType>::new(50);
             let result = stream_notifications(until, |notif| {
-                if *load_generation.peek() != current_gen {
+                if load_generation.current() != current_gen {
                     return;
                 }
                 let event_id = get_event_id(&notif);
@@ -419,7 +421,7 @@ pub fn Notifications() -> Element {
                     collector.extend([notif], {
                         let mut notifications = notifications;
                         move |batch| {
-                            if *load_generation.peek() != current_gen {
+                            if load_generation.current() != current_gen {
                                 return;
                             }
                             let mut current = notifications.peek().clone();
@@ -437,7 +439,7 @@ pub fn Notifications() -> Element {
                 }
             })
             .await;
-            if *load_generation.peek() != current_gen {
+            if load_generation.current() != current_gen {
                 return;
             }
             // Flush tail items buffered after the last debounce window.
@@ -453,7 +455,7 @@ pub fn Notifications() -> Element {
 
             match result {
                 Ok(page) => {
-                    if *load_generation.peek() != current_gen {
+                    if load_generation.current() != current_gen {
                         return;
                     }
                     let new_count = seen_ids.len() - initial_count;
@@ -490,7 +492,7 @@ pub fn Notifications() -> Element {
                     has_more.set(false);
                 }
             }
-            if *load_generation.peek() == current_gen {
+            if load_generation.current() == current_gen {
                 loading.set(false);
             }
         });
@@ -920,7 +922,7 @@ fn ReactionNotification(
             div { class: "flex items-center gap-3 mb-2",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&reactor_pubkey_for_link),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&reactor_pubkey_for_link),
                     },
                     onclick: move |e: MouseEvent| e.stop_propagation(),
                     img {
@@ -941,7 +943,7 @@ fn ReactionNotification(
                     }
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nip19_urls::profile_route_id(&reactor_pubkey_for_link),
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&reactor_pubkey_for_link),
                         },
                         onclick: move |e: MouseEvent| e.stop_propagation(),
                         class: "font-semibold hover:underline",
@@ -957,7 +959,7 @@ fn ReactionNotification(
                     } else if validated_reacted_eid.is_some() {
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nip19_urls::note_route_id(&validated_reacted_eid.clone().unwrap(), None),
+                                address: crate::utils::nips::nip19_urls::note_route_id(&validated_reacted_eid.clone().unwrap(), None),
                             },
                             class: "text-muted-foreground hover:underline",
                             "your post"
@@ -1089,7 +1091,7 @@ fn RepostNotification(
             div { class: "flex items-center gap-3 mb-2",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&reposter_pubkey_for_link),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&reposter_pubkey_for_link),
                     },
                     onclick: move |e: MouseEvent| e.stop_propagation(),
                     img {
@@ -1102,7 +1104,7 @@ fn RepostNotification(
                     span { class: "text-green-500 text-2xl", "🔁" }
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nip19_urls::profile_route_id(&reposter_pubkey_for_link),
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&reposter_pubkey_for_link),
                         },
                         onclick: move |e: MouseEvent| e.stop_propagation(),
                         class: "font-semibold hover:underline",
@@ -1118,7 +1120,7 @@ fn RepostNotification(
                     } else if validated_reposted_eid.is_some() {
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nip19_urls::note_route_id(&validated_reposted_eid.clone().unwrap(), None),
+                                address: crate::utils::nips::nip19_urls::note_route_id(&validated_reposted_eid.clone().unwrap(), None),
                             },
                             class: "text-muted-foreground hover:underline",
                             "your post"
@@ -1154,7 +1156,21 @@ fn ZapNotification(
     let mut profile = use_signal(|| None::<profiles::Profile>);
     let mut zapped_post = use_signal(|| None::<NostrEvent>);
     let mut loading = use_signal(|| true);
-    let mut hidden = use_signal(|| false);
+    // The receipt is remote input: it is verified before any amount or
+    // identity from it is shown (`utils::nips::nip57_verify`). A receipt that
+    // fails verification outright is a forgery and is hidden; one whose
+    // recipient is not resolved yet is shown once the key is known — this
+    // read re-renders the notification when a provider key resolves.
+    let _lnurl_keys = lnurl::LNURL_PUBKEY_VERSION();
+    let verification = nip57_verify::verify_zap_receipt(&event, &ZapExpectation::default());
+    if let Err(ZapError::UnboundSigner) = &verification {
+        if let Some(recipient) = nip57_verify::zap_receipt_recipient(&event) {
+            lnurl::request_lnurl_pubkey_resolution(&recipient);
+        }
+    }
+    let forged = matches!(&verification, Err(e) if *e != ZapError::UnboundSigner);
+    let verified = verification.ok();
+    let mut hidden = use_signal(|| forged);
     let private_zap_resolved = use_signal(|| None::<dip03::DecryptedPrivateZap>);
     let private_zap_failed = use_signal(|| false);
     let zap_request_event = dip03::parse_description_event(&event);
@@ -1166,12 +1182,18 @@ fn ZapNotification(
     let is_anonymous_zap = matches!(anon_kind, dip03::AnonKind::Anonymous);
     // For anon/private zaps the description pubkey is an ephemeral key — never
     // treat it as the sender identity (empty string keeps downstream links inert).
+    // The identity only ever comes from a verified receipt; the receipt's own
+    // pubkey is the LNURL provider's and is never shown as the zapper.
     let zapper_pubkey = if is_private_zap || is_anonymous_zap {
         String::new()
     } else {
-        extract_zapper_pubkey(&event).unwrap_or_else(|| event.pubkey.to_string())
+        verified
+            .as_ref()
+            .and_then(|zap| zap.sender)
+            .map(|sender| sender.to_hex())
+            .unwrap_or_default()
     };
-    let zap_amount_sats = extract_zap_amount(&event);
+    let zap_amount_sats = verified.as_ref().map(|zap| zap.amount_sats());
     let zapped_event_id = event
         .tags
         .iter()
@@ -1332,7 +1354,7 @@ fn ZapNotification(
                         ZapperDisplay::Named => rsx! {
                             Link {
                                 to: Route::AddressViewer {
-                                    address: crate::utils::nip19_urls::profile_route_id(&zapper_link_pubkey),
+                                    address: crate::utils::nips::nip19_urls::profile_route_id(&zapper_link_pubkey),
                                 },
                                 onclick: move |e: MouseEvent| e.stop_propagation(),
                                 img {
@@ -1363,7 +1385,7 @@ fn ZapNotification(
                             ZapperDisplay::Named => rsx! {
                                 Link {
                                     to: Route::AddressViewer {
-                                        address: crate::utils::nip19_urls::profile_route_id(&zapper_link_pubkey),
+                                        address: crate::utils::nips::nip19_urls::profile_route_id(&zapper_link_pubkey),
                                     },
                                     onclick: move |e: MouseEvent| e.stop_propagation(),
                                     class: "font-semibold hover:underline",
@@ -1402,7 +1424,7 @@ fn ZapNotification(
                     } else if validated_zapped_eid.is_some() {
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nip19_urls::note_route_id(&validated_zapped_eid.clone().unwrap(), None),
+                                address: crate::utils::nips::nip19_urls::note_route_id(&validated_zapped_eid.clone().unwrap(), None),
                             },
                             class: "text-muted-foreground hover:underline",
                             "your post"
@@ -1548,7 +1570,7 @@ fn QuoteNotification(
             div { class: "flex items-center gap-3 mb-2",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&quoter_pubkey_for_link),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&quoter_pubkey_for_link),
                     },
                     onclick: move |e: MouseEvent| e.stop_propagation(),
                     img {
@@ -1561,7 +1583,7 @@ fn QuoteNotification(
                     span { class: "text-blue-500 text-2xl", "📝" }
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nip19_urls::profile_route_id(&quoter_pubkey_for_link),
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&quoter_pubkey_for_link),
                         },
                         onclick: move |e: MouseEvent| e.stop_propagation(),
                         class: "font-semibold hover:underline",
@@ -1577,7 +1599,7 @@ fn QuoteNotification(
                     } else if validated_quoted_eid.is_some() {
                         Link {
                             to: Route::AddressViewer {
-                                address: crate::utils::nip19_urls::note_route_id(&validated_quoted_eid.clone().unwrap(), None),
+                                address: crate::utils::nips::nip19_urls::note_route_id(&validated_quoted_eid.clone().unwrap(), None),
                             },
                             class: "text-muted-foreground hover:underline",
                             "your post"
@@ -1612,52 +1634,11 @@ fn QuoteNotification(
         }
     }
 }
-/// Helper to extract the actual zapper's pubkey from a zap receipt event (kind 9735)
-/// The event.pubkey is the Lightning node's pubkey, the actual zapper is in the description
-fn extract_zapper_pubkey(event: &NostrEvent) -> Option<String> {
-    if let Some(description_tag) = event.tags.iter().find(|tag| {
-        tag.as_slice()
-            .first()
-            .map(|k| k == "description")
-            .unwrap_or(false)
-    }) {
-        if let Some(description) = description_tag.as_slice().get(1) {
-            if let Ok(zap_request) = serde_json::from_str::<serde_json::Value>(description) {
-                if let Some(pubkey_str) = zap_request.get("pubkey").and_then(|p| p.as_str()) {
-                    return Some(pubkey_str.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-/// Helper to extract zap amount in sats from a zap receipt event (kind 9735)
+/// Zap amount in whole sats from a verified zap receipt (kind 9735). The
+/// bolt11 invoice is the only source of the amount, and only from a receipt
+/// that verifies (`utils::nips::nip57_verify`).
 fn extract_zap_amount(event: &NostrEvent) -> Option<u64> {
-    if let Some(bolt11_tag) = event.tags.iter().find(|tag| {
-        tag.as_slice()
-            .first()
-            .map(|k| k == "bolt11")
-            .unwrap_or(false)
-    }) {
-        if let Some(bolt11) = bolt11_tag.as_slice().get(1) {
-            return parse_bolt11_amount(bolt11);
-        }
-    }
-    if let Some(description_tag) = event.tags.iter().find(|tag| {
-        tag.as_slice()
-            .first()
-            .map(|k| k == "description")
-            .unwrap_or(false)
-    }) {
-        if let Some(description) = description_tag.as_slice().get(1) {
-            if let Ok(zap_request) = serde_json::from_str::<serde_json::Value>(description) {
-                if let Some(amount_msat) = zap_request.get("amount").and_then(|a| a.as_u64()) {
-                    return Some(amount_msat / 1000);
-                }
-            }
-        }
-    }
-    None
+    crate::services::aggregation::verified_zap(event, None).map(|zap| zap.amount_sats())
 }
 /// Helper to get timestamp from notification
 fn get_timestamp(notification: &NotificationType) -> u64 {

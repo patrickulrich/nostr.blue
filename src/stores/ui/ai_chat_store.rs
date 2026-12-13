@@ -89,7 +89,7 @@ fn migrate_legacy_messages(messages: Vec<PersistedChatMessage>) -> PersistedChat
         return PersistedChatState::default();
     }
 
-    let timestamp = fallback_now_millis();
+    let timestamp = crate::platform::timestamp::now_millis();
     let conversation = PersistedConversation {
         id: format!("conversation-{timestamp}"),
         title: "New Chat".to_string(),
@@ -104,24 +104,9 @@ fn migrate_legacy_messages(messages: Vec<PersistedChatMessage>) -> PersistedChat
     }
 }
 
-fn fallback_now_millis() -> u64 {
-    #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-    {
-        crate::platform::timestamp::now_millis()
-    }
-
-    #[cfg(not(all(target_arch = "wasm32", feature = "web", not(feature = "native"))))]
-    {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(0)
-    }
-}
-
 pub fn account_key_for_pubkey(pubkey: Option<&str>) -> String {
     pubkey
-        .and_then(|value| crate::utils::nip19::normalize_pubkey(value).ok())
+        .and_then(|value| crate::utils::nips::nip19::normalize_pubkey(value).ok())
         .unwrap_or_else(|| ANONYMOUS_ACCOUNT_KEY.to_string())
 }
 
@@ -152,118 +137,54 @@ fn storage_key(account_key: &str) -> String {
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 mod web_db {
     use super::{PersistedChatState, StoredChatData};
-    use crate::stores::ui::ai_web_db::{open_ai_db_with_schema, STORE_CHAT_HISTORY};
-    use indexed_db_futures::prelude::*;
+    use crate::platform::indexeddb::IdbKvDb;
+    use crate::stores::ui::ai_web_db;
     use std::cell::RefCell;
     use std::rc::Rc;
-    use wasm_bindgen::JsValue;
-    use web_sys::IdbTransactionMode;
-
-    #[derive(Clone, Debug)]
-    pub struct AiChatDb {
-        db: Rc<IdbDatabase>,
-    }
 
     thread_local! {
-        static AI_CHAT_DB: RefCell<Option<AiChatDb>> = const { RefCell::new(None) };
+        static AI_CHAT_DB: RefCell<Option<Rc<IdbKvDb>>> = const { RefCell::new(None) };
     }
 
-    impl AiChatDb {
-        pub async fn new() -> Result<Self, String> {
-            let db = open_ai_db_with_schema("AI chat")
-                .await
-                .map_err(|e| format!("Failed to open AI chat database: {}", e))?;
-            Ok(Self { db: Rc::new(db) })
-        }
-
-        pub async fn load_chat_history(
-            &self,
-            account_key: &str,
-        ) -> Result<PersistedChatState, String> {
-            let tx = self
-                .db
-                .transaction_on_one_with_mode(STORE_CHAT_HISTORY, IdbTransactionMode::Readonly)
-                .map_err(|e| format!("Transaction error: {:?}", e))?;
-            let store = tx
-                .object_store(STORE_CHAT_HISTORY)
-                .map_err(|e| format!("Store error: {:?}", e))?;
-            let value = store
-                .get(&JsValue::from_str(account_key))
-                .map_err(|e| format!("Get error: {:?}", e))?
-                .await
-                .map_err(|e| format!("Get await error: {:?}", e))?;
-            let Some(value) = value else {
-                return Ok(PersistedChatState::default());
-            };
-            let json = value
-                .as_string()
-                .ok_or_else(|| "Stored AI chat history was not a string".to_string())?;
-            serde_json::from_str::<StoredChatData>(&json)
-                .map(StoredChatData::into_state)
-                .map_err(|e| format!("Failed to parse AI chat history: {}", e))
-        }
-
-        pub async fn save_chat_history(
-            &self,
-            account_key: &str,
-            state: &PersistedChatState,
-        ) -> Result<(), String> {
-            let tx = self
-                .db
-                .transaction_on_one_with_mode(STORE_CHAT_HISTORY, IdbTransactionMode::Readwrite)
-                .map_err(|e| format!("Transaction error: {:?}", e))?;
-            let store = tx
-                .object_store(STORE_CHAT_HISTORY)
-                .map_err(|e| format!("Store error: {:?}", e))?;
-            let json = serde_json::to_string(state)
-                .map_err(|e| format!("Failed to serialize AI chat history: {}", e))?;
-            store
-                .put_key_val(&JsValue::from_str(account_key), &JsValue::from_str(&json))
-                .map_err(|e| format!("Put error: {:?}", e))?;
-            tx.await
-                .into_result()
-                .map_err(|e| format!("Transaction commit error: {:?}", e))?;
-            Ok(())
-        }
-
-        pub async fn clear_chat_history(&self, account_key: &str) -> Result<(), String> {
-            let tx = self
-                .db
-                .transaction_on_one_with_mode(STORE_CHAT_HISTORY, IdbTransactionMode::Readwrite)
-                .map_err(|e| format!("Transaction error: {:?}", e))?;
-            let store = tx
-                .object_store(STORE_CHAT_HISTORY)
-                .map_err(|e| format!("Store error: {:?}", e))?;
-            store
-                .delete(&JsValue::from_str(account_key))
-                .map_err(|e| format!("Delete error: {:?}", e))?;
-            tx.await
-                .into_result()
-                .map_err(|e| format!("Transaction commit error: {:?}", e))?;
-            Ok(())
-        }
-    }
-
-    pub async fn get_cached_db() -> Result<AiChatDb, String> {
+    /// The database, opened once: a chat's history is read and written often.
+    async fn get_cached_db() -> Result<Rc<IdbKvDb>, String> {
         if let Some(db) = AI_CHAT_DB.with(|cached| cached.borrow().clone()) {
             return Ok(db);
         }
-
-        let db = AiChatDb::new().await?;
+        let db = Rc::new(ai_web_db::open("AI chat").await?);
         AI_CHAT_DB.with(|cached| {
             *cached.borrow_mut() = Some(db.clone());
         });
         Ok(db)
+    }
+
+    pub(super) async fn load_chat_history(account_key: &str) -> Result<PersistedChatState, String> {
+        let stored = get_cached_db()
+            .await?
+            .get_json::<StoredChatData>(ai_web_db::STORE_CHAT_HISTORY, account_key)
+            .await?;
+        Ok(stored.map(StoredChatData::into_state).unwrap_or_default())
+    }
+
+    pub(super) async fn save_chat_history(account_key: &str, state: &PersistedChatState) -> Result<(), String> {
+        get_cached_db()
+            .await?
+            .put_json(ai_web_db::STORE_CHAT_HISTORY, account_key, state)
+            .await
+    }
+
+    pub(super) async fn clear_chat_history(account_key: &str) -> Result<(), String> {
+        get_cached_db()
+            .await?
+            .delete(ai_web_db::STORE_CHAT_HISTORY, account_key)
+            .await
     }
 }
 
 pub async fn load_chat_state(account_key: &str) -> Result<PersistedChatState, String> {
     #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
     {
-        return web_db::get_cached_db()
-            .await?
-            .load_chat_history(account_key)
-            .await;
+        return web_db::load_chat_history(account_key).await;
     }
 
     #[cfg(not(all(target_arch = "wasm32", feature = "web", not(feature = "native"))))]
@@ -281,10 +202,7 @@ pub async fn load_chat_state(account_key: &str) -> Result<PersistedChatState, St
 pub async fn save_chat_state(account_key: &str, state: &PersistedChatState) -> Result<(), String> {
     #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
     {
-        return web_db::get_cached_db()
-            .await?
-            .save_chat_history(account_key, state)
-            .await;
+        return web_db::save_chat_history(account_key, state).await;
     }
 
     #[cfg(not(all(target_arch = "wasm32", feature = "web", not(feature = "native"))))]
@@ -296,10 +214,7 @@ pub async fn save_chat_state(account_key: &str, state: &PersistedChatState) -> R
 pub async fn clear_chat_state(account_key: &str) -> Result<(), String> {
     #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
     {
-        return web_db::get_cached_db()
-            .await?
-            .clear_chat_history(account_key)
-            .await;
+        return web_db::clear_chat_history(account_key).await;
     }
 
     #[cfg(not(all(target_arch = "wasm32", feature = "web", not(feature = "native"))))]

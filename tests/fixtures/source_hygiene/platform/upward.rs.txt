@@ -1,0 +1,3 @@
+// Fixture: a platform file that imports upward, and a utils leaf that is not lateral.
+use crate::stores::auth_store;
+use crate::utils::relay::is_public_relay_url;

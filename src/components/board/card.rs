@@ -11,6 +11,7 @@ use crate::stores::pin_boards_store::{
 };
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Hashtag badge for displaying board tags
 #[component]
 pub fn HashtagBadge(tag: String) -> Element {
@@ -159,7 +160,7 @@ pub fn PinBoardCardMosaic(
     let mut has_reacted = use_signal(|| false);
     let mut reaction_count = use_signal(|| 0usize);
     let mut reaction_loading = use_signal(|| false);
-    let mut reaction_request_gen = use_signal(|| 0u32);
+    let reaction_request_gen = use_stale_guard();
     let mut reaction_bootstrapped = use_signal(|| false);
     let mut reaction_error = use_signal(|| None::<String>);
     let a_tag_for_reactions = board.a_tag.clone();
@@ -170,15 +171,14 @@ pub fn PinBoardCardMosaic(
         ),
         move |(a_tag, _pubkey)| {
             let a_tag = a_tag.clone();
-            let current_gen = reaction_request_gen.peek().wrapping_add(1);
-            reaction_request_gen.set(current_gen);
+            let current_gen = reaction_request_gen.bump();
             reaction_loading.set(true);
             reaction_error.set(None);
             reaction_bootstrapped.set(false);
             spawn(async move {
                 match fetch_pinboard_reaction_state(&a_tag).await {
                     Ok((count, reacted)) => {
-                        if *reaction_request_gen.peek() != current_gen {
+                        if reaction_request_gen.current() != current_gen {
                             return;
                         }
                         reaction_count.set(count);
@@ -188,7 +188,7 @@ pub fn PinBoardCardMosaic(
                         reaction_loading.set(false);
                     }
                     Err(_) => {
-                        if *reaction_request_gen.peek() != current_gen {
+                        if reaction_request_gen.current() != current_gen {
                             return;
                         }
                         has_reacted.set(false);
@@ -270,8 +270,7 @@ pub fn PinBoardCardMosaic(
                         }
                         // If not bootstrapped, retry the bootstrap fetch first
                         if !*reaction_bootstrapped.read() {
-                            let next_gen = reaction_request_gen.peek().wrapping_add(1);
-                            reaction_request_gen.set(next_gen);
+                            let next_gen = reaction_request_gen.bump();
                             let current_gen = next_gen;
                             let a_tag = board_for_react.a_tag.clone();
                             reaction_loading.set(true);
@@ -279,7 +278,7 @@ pub fn PinBoardCardMosaic(
                             spawn(async move {
                                 match fetch_pinboard_reaction_state(&a_tag).await {
                                     Ok((count, reacted)) => {
-                                        if *reaction_request_gen.peek() != current_gen {
+                                        if reaction_request_gen.current() != current_gen {
                                             return;
                                         }
                                         reaction_count.set(count);
@@ -289,7 +288,7 @@ pub fn PinBoardCardMosaic(
                                         reaction_loading.set(false);
                                     }
                                     Err(_e) => {
-                                        if *reaction_request_gen.peek() != current_gen {
+                                        if reaction_request_gen.current() != current_gen {
                                             return;
                                         }
                                         reaction_error.set(Some(
@@ -303,8 +302,7 @@ pub fn PinBoardCardMosaic(
                             return;
                         }
                         // Invalidate any in-flight bootstrap fetch before optimistic update
-                        let next_gen = reaction_request_gen.peek().wrapping_add(1);
-                        reaction_request_gen.set(next_gen);
+                        reaction_request_gen.bump();
                         let board = board_for_react.clone();
                         let currently_reacted = *has_reacted.peek();
                         let current_count = *reaction_count.peek();
@@ -316,17 +314,17 @@ pub fn PinBoardCardMosaic(
                             reaction_count.set(current_count + 1);
                         }
                         reaction_loading.set(true);
-                        let current_gen = *reaction_request_gen.peek();
+                        let current_gen = reaction_request_gen.current();
                         spawn(async move {
                             match toggle_pinboard_reaction(&board, "+").await {
                                 Ok(added) => {
-                                    if *reaction_request_gen.peek() != current_gen {
+                                    if reaction_request_gen.current() != current_gen {
                                         return;
                                     }
                                     if added == currently_reacted {
                                         match fetch_pinboard_reaction_state(&board.a_tag).await {
                                             Ok((count, reacted)) => {
-                                                if *reaction_request_gen.peek() != current_gen {
+                                                if reaction_request_gen.current() != current_gen {
                                                     return;
                                                 }
                                                 has_reacted.set(reacted);
@@ -352,7 +350,7 @@ pub fn PinBoardCardMosaic(
                                     }
                                 }
                                 Err(e) => {
-                                    if *reaction_request_gen.peek() != current_gen {
+                                    if reaction_request_gen.current() != current_gen {
                                         return;
                                     }
                                     log::error!("Failed to toggle reaction: {}", e);
@@ -363,7 +361,7 @@ pub fn PinBoardCardMosaic(
                                     reaction_count.set(current_count);
                                 }
                             }
-                            if *reaction_request_gen.peek() == current_gen {
+                            if reaction_request_gen.current() == current_gen {
                                 reaction_loading.set(false);
                             }
                         });
@@ -376,6 +374,7 @@ pub fn PinBoardCardMosaic(
                         "Like"
                     },
                     svg {
+                        "aria-hidden": "true",
                         class: "w-5 h-5 {heart_fill_class}",
                         fill: if *has_reacted.read() { "currentColor" } else { "none" },
                         stroke: "currentColor",
@@ -398,12 +397,7 @@ pub fn PinBoardCardMosaic(
                         }
                     },
                     title: "Zap",
-                    svg {
-                        class: "w-5 h-5",
-                        fill: "currentColor",
-                        view_box: "0 0 24 24",
-                        path { d: "M13 10V3L4 14h7v7l9-11h-7z" }
-                    }
+                    crate::components::icons::ZapOutlineIcon { class: "w-5 h-5".to_string() }
                 }
                 if let Some(error) = reaction_error.read().as_ref() {
                     div {
@@ -573,19 +567,7 @@ pub fn PinBoardCardCompact(board: Pinboard, #[props(default)] pin_count: Option<
                     p { class: "text-xs text-muted-foreground", "{text}" }
                 }
             }
-            svg {
-                class: "w-4 h-4 text-muted-foreground shrink-0",
-                xmlns: "http://www.w3.org/2000/svg",
-                width: "24",
-                height: "24",
-                view_box: "0 0 24 24",
-                fill: "none",
-                stroke: "currentColor",
-                stroke_width: "2",
-                stroke_linecap: "round",
-                stroke_linejoin: "round",
-                polyline { points: "9 18 15 12 9 6" }
-            }
+            crate::components::icons::ChevronRightAlt2Icon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
         }
     }
 }

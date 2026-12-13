@@ -120,18 +120,7 @@ pub fn RecipeChef(npub: String) -> Element {
                     Link {
                         to: Route::RecipesHome {},
                         class: "flex items-center gap-2 text-muted-foreground hover:text-foreground transition mb-3",
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M15 19l-7-7 7-7",
-                            }
-                        }
+                        crate::components::icons::ChevronLeftAltIcon { class: "w-5 h-5".to_string() }
                         "All Recipes"
                     }
                 }
@@ -200,7 +189,7 @@ pub fn RecipeChef(npub: String) -> Element {
                             if let Some(ref pk) = *pubkey_hex.read() {
                                 Link {
                                     to: Route::AddressViewer {
-                                        address: crate::utils::nip19_urls::profile_route_id(pk),
+                                        address: crate::utils::nips::nip19_urls::profile_route_id(pk),
                                     },
                                     class: "text-sm text-primary hover:underline mt-2 inline-block",
                                     "View full profile →"

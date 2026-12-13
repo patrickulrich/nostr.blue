@@ -13,6 +13,7 @@
 //! - If the order can't be found (relay fetch returns nothing in 10s) →
 //!   show "Order unavailable" toast.
 
+use crate::utils::event::{build_naddr};
 use nostr::prelude::*;
 
 use crate::stores::mostro::source_tag::ParsedSourceTag;
@@ -110,22 +111,13 @@ pub async fn handle_mostro_deep_link(link: &ParsedSourceTag) -> Result<(), Strin
         return Ok(());
     }
 
-    let naddr = build_naddr(&daemon_pk_hex, &order_id_str)
+    let naddr = build_naddr(38383, &daemon_pk_hex, &order_id_str)
         .ok_or_else(|| "Failed to build naddr".to_string())?;
 
     // Store the naddr for the root component to pick up.
     crate::stores::mostro::deeplink::set_pending_deep_link(naddr);
 
     Ok(())
-}
-
-/// Build a NIP-19 naddr from a daemon pubkey and order ID.
-fn build_naddr(pubkey_hex: &str, order_id: &str) -> Option<String> {
-    let pk = PublicKey::from_hex(pubkey_hex).ok()?;
-    let coordinate = nostr::nips::nip01::Coordinate::new(nostr::event::Kind::Custom(38383), pk)
-        .identifier(order_id);
-    let nip19 = nostr::nips::nip19::Nip19Coordinate::new(coordinate, vec![]);
-    nip19.to_bech32().ok()
 }
 
 /// Try to fetch a kind 38383 order event by its d-tag (order UUID).

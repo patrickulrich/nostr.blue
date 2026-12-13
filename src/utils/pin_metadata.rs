@@ -2,6 +2,7 @@
 //!
 //! Utilities for fetching metadata (title, image, description) from URLs and Nostr events
 //! for pin creation previews.
+use crate::utils::event::{first_tag, imeta_fields, imeta_tags};
 use crate::stores::nostr_client;
 use crate::utils::url_metadata::fetch_url_metadata;
 use nostr_sdk::prelude::*;
@@ -49,29 +50,19 @@ pub async fn fetch_address_preview(naddr: &str) -> Result<PinPreviewMetadata, St
         .limit(1);
     let events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await?;
     let event = events.first().ok_or("Event not found on relays")?;
-    Ok(extract_addressable_metadata(event, coord.kind.as_u16()))
+    Ok(extract_addressable_metadata(event))
 }
 /// Parse an event ID from various formats (note1, nevent1, hex)
 fn parse_event_id(input: &str) -> Result<EventId, String> {
-    let trimmed = input.trim();
-    let normalized = trimmed.strip_prefix("nostr:").unwrap_or(trimmed);
-    if normalized.starts_with("nevent1") {
-        let nip19 = Nip19::from_bech32(normalized).map_err(|e| format!("Invalid nevent: {}", e))?;
-        match nip19 {
-            Nip19::Event(nip19_event) => Ok(nip19_event.event_id),
-            _ => Err("Not an event reference".to_string()),
-        }
-    } else if normalized.starts_with("note1") {
-        EventId::from_bech32(normalized).map_err(|e| format!("Invalid note: {}", e))
-    } else {
-        EventId::from_hex(normalized).map_err(|e| format!("Invalid event ID: {}", e))
-    }
+    crate::utils::nips::nip19::parse_event_id(input)
+        .map(|parsed| parsed.event_id)
+        .ok_or_else(|| format!("Invalid event ID: {input}"))
 }
 /// Extract metadata from a regular note (Kind 1)
 fn extract_event_metadata(event: &Event) -> PinPreviewMetadata {
     let kind = event.kind.as_u16();
     if (30000..40000).contains(&kind) {
-        return extract_addressable_metadata(event, kind);
+        return extract_addressable_metadata(event);
     }
     let image =
         extract_imeta_image(event).or_else(|| extract_first_image_from_content(&event.content));
@@ -96,15 +87,7 @@ fn extract_event_metadata(event: &Event) -> PinPreviewMetadata {
     } else {
         Some(event.content.clone())
     };
-    let source_type = match kind {
-        1 => "Note",
-        6 => "Repost",
-        7 => "Reaction",
-        20 => "Picture",
-        21 | 22 => "Video",
-        _ => "Event",
-    }
-    .to_string();
+    let source_type = crate::utils::route_for_kind::content_label_for_event(event).to_string();
     PinPreviewMetadata {
         title,
         description,
@@ -113,7 +96,7 @@ fn extract_event_metadata(event: &Event) -> PinPreviewMetadata {
     }
 }
 /// Extract metadata from addressable events (Kind 30000+)
-fn extract_addressable_metadata(event: &Event, kind: u16) -> PinPreviewMetadata {
+fn extract_addressable_metadata(event: &Event) -> PinPreviewMetadata {
     let title = extract_tag_value(&event.tags, "title");
     let image = extract_tag_value(&event.tags, "image")
         .or_else(|| extract_imeta_image(event))
@@ -131,35 +114,7 @@ fn extract_addressable_metadata(event: &Event, kind: u16) -> PinPreviewMetadata 
             None
         }
     });
-    let source_type = match kind {
-        30023 => {
-            let is_recipe = event.tags.iter().any(|t| {
-                let slice = t.as_slice();
-                slice.first().map(|s| s.as_str()) == Some("t")
-                    && slice
-                        .get(1)
-                        .map(|s| s.to_lowercase().contains("nostrcooking"))
-                        .unwrap_or(false)
-            });
-            if is_recipe {
-                "Recipe"
-            } else {
-                "Article"
-            }
-        }
-        30078 => "Recipe",
-        30067 => "Pinboard",
-        34550 => "Community",
-        30617 => "Repository",
-        31922 | 31923 => "Event",
-        30311 => "Live Stream",
-        30009 => "Badge",
-        31337 | 32267 => "Music",
-        30818 => "Wiki",
-        30040 | 30041 => "Publication",
-        _ => "Event",
-    }
-    .to_string();
+    let source_type = crate::utils::route_for_kind::content_label_for_event(event).to_string();
     PinPreviewMetadata {
         title,
         description,
@@ -167,21 +122,11 @@ fn extract_addressable_metadata(event: &Event, kind: u16) -> PinPreviewMetadata 
         source_type,
     }
 }
-/// Extract image URL from imeta tags (NIP-92)
+/// The first image URL among the event's `imeta` tags (NIP-92).
 fn extract_imeta_image(event: &Event) -> Option<String> {
-    for tag in event.tags.iter() {
-        let tag_slice = tag.as_slice();
-        if tag_slice.first().map(|s| s.as_str()) == Some("imeta") {
-            for field in tag_slice.iter().skip(1) {
-                if let Some(url) = field.strip_prefix("url ") {
-                    if is_image_url(url) {
-                        return Some(url.to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
+    imeta_tags(event)
+        .flat_map(imeta_fields)
+        .find_map(|(key, url)| (key == "url" && is_image_url(url)).then(|| url.to_string()))
 }
 /// Extract first image URL from note content using regex
 fn extract_first_image_from_content(content: &str) -> Option<String> {
@@ -206,15 +151,12 @@ fn is_image_url(url: &str) -> bool {
         .iter()
         .any(|ext| lower.ends_with(ext) || lower.contains(&format!("{ext}?")))
 }
-/// Extract a tag value by name (first match)
+/// The first `name` tag's value, when it is not empty: an empty tag is no value.
 fn extract_tag_value(tags: &Tags, name: &str) -> Option<String> {
-    for tag in tags.iter() {
-        let vec = tag.as_slice();
-        if vec.first().map(|s| s.as_str()) == Some(name) {
-            return vec.get(1).map(|s| s.to_string()).filter(|s| !s.is_empty());
-        }
-    }
-    None
+    first_tag(tags, name)
+        .and_then(|tag| tag.content())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 #[cfg(test)]
 mod tests {

@@ -600,15 +600,22 @@ pub fn resolve_marketplace_relay_urls() -> Vec<String> {
 /// Add and connect the marketplace commerce relays, returning the
 /// added/connecting URL strings.
 ///
-/// Follows the **indexer pattern** (`nip65::add_indexer_relays_to_client`),
-/// not the P2P one: `capabilities(DISCOVERY)` keeps these relays out of the
-/// READ pool so auto-fanout REQs never include them, while targeted fetches
-/// reach them directly (pool manual targets bypass capability checks).
-/// `add_relay`'s default `READ | WRITE` caps would instead widen every
-/// future auto REQ. Connections are initiated, not awaited (the SDK queues
-/// REQs until the socket opens; per-relay fetch timeouts bound the rest).
-/// Session-lifetime membership like indexers — no cleanup; called per browse
-/// so the set self-heals across client rebuilds.
+/// These relays are **subscription/fetch targets**: product listings are
+/// pulled from them by targeted REQs, the user never publishes to them and
+/// they are not directory services. Like every other subscription-target
+/// add they get `GOSSIP`-only capabilities: out of the READ pool, so
+/// auto-fanout REQs never include them, while targeted fetches reach them
+/// directly (`can_read()` includes GOSSIP; pool manual targets bypass
+/// capability checks). `add_relay`'s default `READ | WRITE` caps would
+/// instead widen every future auto REQ, and `DISCOVERY` is reserved for
+/// indexers (kind 0/10002/10050 lookups) — a DISCOVERY-only marketplace
+/// relay was exempt from `cleanup_gossip_relays`, so it sat in the pool for
+/// the whole session.
+/// GOSSIP-only members are evictable by `cleanup_gossip_relays`, which is
+/// fine here: every browse calls this again, so the set self-heals (also
+/// across client rebuilds). Connections are initiated, not awaited (the SDK
+/// queues REQs until the socket opens; per-relay fetch timeouts bound the
+/// rest).
 pub async fn ensure_marketplace_relays_connected(client: &Client) -> Vec<String> {
     let relay_urls = resolve_marketplace_relay_urls();
     let mut all_urls = Vec::with_capacity(relay_urls.len());
@@ -624,11 +631,11 @@ pub async fn ensure_marketplace_relays_connected(client: &Client) -> Vec<String>
         } else {
             match client
                 .add_relay(url.clone())
-                .capabilities(nostr_sdk::relay::RelayCapabilities::DISCOVERY)
+                .capabilities(nostr_sdk::relay::RelayCapabilities::GOSSIP)
                 .await
             {
                 Ok(_) => {
-                    log::debug!("Added DISCOVERY-only marketplace relay: {}", relay_url);
+                    log::debug!("Added GOSSIP-only marketplace relay: {}", relay_url);
                 }
                 Err(e) => {
                     log::warn!("Failed to add marketplace relay {}: {}", relay_url, e);

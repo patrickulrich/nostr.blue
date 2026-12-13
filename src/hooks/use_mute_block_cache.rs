@@ -6,11 +6,9 @@ use crate::utils::format::safe_slice;
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use std::rc::Rc;
+use crate::platform::timestamp::now_secs;
 /// Cooldown period after fetch error before retrying (prevents immediate retry loops)
 const FETCH_ERROR_COOLDOWN_SECS: u64 = 30;
-fn now_secs() -> u64 {
-    chrono::Utc::now().timestamp().try_into().unwrap_or(0)
-}
 /// Cache signal type for muted posts / blocked users
 pub type MuteBlockCache = Signal<Option<Rc<HashSet<String>>>>;
 /// Returns (cached_muted_posts, cached_blocked_users, cached_muted_words) signals
@@ -22,7 +20,7 @@ pub fn use_mute_block_cache() -> (MuteBlockCache, MuteBlockCache, MuteBlockCache
     let mut cached_muted_words: Signal<Option<Rc<HashSet<String>>>> = use_signal(|| None);
     let mut last_fetch_error_at: Signal<Option<u64>> = use_signal(|| None);
     let mut last_pubkey: Signal<Option<String>> = use_signal(|| None);
-    let mut last_invalidate_token: Signal<u32> = use_signal(|| 0);
+    let mut last_invalidate_token = use_signal(|| 0u32);
     use_effect(move || {
         let is_authenticated = crate::stores::auth_store::is_authenticated();
         let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();

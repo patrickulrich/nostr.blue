@@ -345,22 +345,17 @@ pub fn PodcastEpisodeCard(props: PodcastEpisodeCardProps) -> Element {
             // Guard against clicks on interactive elements inside the card
             #[cfg(feature = "web")]
             {
-                use wasm_bindgen::JsCast;
-                use web_sys::Element;
-                // Use the event in web builds to check target
-                let e = _e;
-                if let Some(target) = e
-                    .data()
+                let on_a_control = _e
+                    .data
                     .try_as_web_event()
-                    .and_then(|evt: web_sys::MouseEvent| evt.target())
-                    .and_then(|t| t.dyn_into::<Element>().ok())
-                {
-                    if let Some(_closest) = target.closest(
-                        "a,button,input,textarea,select,summary,[role='button'],[role='link'],[contenteditable='true']"
-                    ).ok().flatten() {
-                        // Click was on an interactive element - don't trigger play
-                        return;
-                    }
+                    .is_some_and(|event| {
+                        crate::platform::dom::target_matches(
+                            event.as_ref(),
+                            crate::platform::dom::INTERACTIVE_ELEMENT_SELECTOR,
+                        )
+                    });
+                if on_a_control {
+                    return;
                 }
             }
             let track = episode.to_music_track();

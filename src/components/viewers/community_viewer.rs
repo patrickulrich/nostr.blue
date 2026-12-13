@@ -19,6 +19,7 @@ use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::profiles::{fetch_profiles_batch, get_cached_profile};
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommunityTab {
@@ -41,13 +42,13 @@ pub fn CommunityViewer(naddr: String) -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut active_tab = use_signal(|| CommunityTab::Posts);
     let mut has_more = use_signal(|| true);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     // The posts sentinel lives in the Posts tab arm; switching to Pending/About
     // unmounts it while `has_more` stays true. Bump the generation to
     // re-attach the observer when the Posts tab re-renders.
     use_effect(move || {
         let _ = *active_tab.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
     let mut refresh_trigger = use_signal(|| 0u32);
     let mut interaction_counts = use_signal(HashMap::<String, InteractionCounts>::new);
@@ -118,13 +119,12 @@ pub fn CommunityViewer(naddr: String) -> Element {
         if let Some(comm) = community.read().as_ref() {
             let community_clone = comm.clone();
             loading_posts.set(true);
-            if let Some(handle) = interaction_stream_handle.peek().clone() {
+            if let Some(handle) = interaction_stream_handle.write().take() {
                 spawn(async move {
                     log::info!("Cleaning up interaction stream due to refresh");
                     handle.unsubscribe().await;
                 });
             }
-            interaction_stream_handle.set(None);
             spawn(async move {
                 match fetch_community_posts(&community_clone, 50, false, None).await {
                     Ok(community_posts) => {
@@ -282,25 +282,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
                             let nav = navigator();
                             nav.go_back();
                         },
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            line {
-                                x1: "19",
-                                y1: "12",
-                                x2: "5",
-                                y2: "12",
-                            }
-                            polyline { points: "12 19 5 12 12 5" }
-                        }
+                        crate::components::icons::ArrowLeftIcon { class: "w-5 h-5".to_string() }
                     }
                     if let Some(comm) = community.read().as_ref() {
                         div { class: "flex-1 min-w-0",
@@ -349,22 +331,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
                             }
                         } else {
                             div { class: "w-16 h-16 rounded-full bg-gradient-to-br from-purple-400 to-blue-500 flex items-center justify-center text-white",
-                                svg {
-                                    class: "w-8 h-8",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    path { d: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" }
-                                    circle { cx: "9", cy: "7", r: "4" }
-                                    path { d: "M22 21v-2a4 4 0 0 0-3-3.87" }
-                                    path { d: "M16 3.13a4 4 0 0 1 0 7.75" }
-                                }
+                                crate::components::icons::UsersIcon { class: "w-8 h-8".to_string() }
                             }
                         }
                         div { class: "flex-1",
@@ -381,19 +348,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
                         div { class: "flex gap-4 text-sm text-muted-foreground",
                             if !comm.moderators.is_empty() {
                                 span { class: "flex items-center gap-1",
-                                    svg {
-                                        class: "w-4 h-4",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        width: "24",
-                                        height: "24",
-                                        view_box: "0 0 24 24",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        path { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" }
-                                    }
+                                    crate::components::icons::ShieldIcon { class: "w-4 h-4".to_string() }
                                     "{comm.moderators.len()} moderator"
                                     if comm.moderators.len() != 1 {
                                         "s"
@@ -521,19 +476,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
                             }
                         } else if !*loading_posts.read() {
                             div { class: "text-center py-12",
-                                svg {
-                                    class: "w-16 h-16 mx-auto mb-4 text-muted-foreground",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    path { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }
-                                }
+                                crate::components::icons::CommentIcon { class: "w-16 h-16 mx-auto mb-4 text-muted-foreground".to_string() }
                                 h3 { class: "text-xl font-semibold mb-2", "No posts yet" }
                                 p { class: "text-muted-foreground",
                                     if has_signer {
@@ -570,20 +513,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
                             }
                         } else {
                             div { class: "text-center py-12",
-                                svg {
-                                    class: "w-16 h-16 mx-auto mb-4 text-muted-foreground",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    width: "24",
-                                    height: "24",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    path { d: "M22 11.08V12a10 10 0 1 1-5.93-9.14" }
-                                    polyline { points: "22 4 12 14.01 9 11.01" }
-                                }
+                                crate::components::icons::CheckCircleIcon { class: "w-16 h-16 mx-auto mb-4 text-muted-foreground".to_string() }
                                 h3 { class: "text-xl font-semibold mb-2", "All caught up!" }
                                 p { class: "text-muted-foreground", "No pending posts to review" }
                             }
@@ -629,19 +559,7 @@ pub fn CommunityViewer(naddr: String) -> Element {
                                                             }
                                                         } else {
                                                             div { class: "w-8 h-8 rounded-full bg-gradient-to-br from-blue-400 to-purple-500 flex items-center justify-center text-white text-sm",
-                                                                svg {
-                                                                    class: "w-4 h-4",
-                                                                    xmlns: "http://www.w3.org/2000/svg",
-                                                                    width: "24",
-                                                                    height: "24",
-                                                                    view_box: "0 0 24 24",
-                                                                    fill: "none",
-                                                                    stroke: "currentColor",
-                                                                    stroke_width: "2",
-                                                                    stroke_linecap: "round",
-                                                                    stroke_linejoin: "round",
-                                                                    path { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" }
-                                                                }
+                                                                crate::components::icons::ShieldIcon { class: "w-4 h-4".to_string() }
                                                             }
                                                         }
                                                         span { class: "text-sm font-medium truncate", "{display_name}" }

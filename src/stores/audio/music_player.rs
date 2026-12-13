@@ -1,5 +1,6 @@
 #[cfg(feature = "mobile_platform")]
 use crate::platform::android_media::{self, AndroidPlaybackSnapshot};
+use crate::utils::event::build_naddr;
 use crate::platform::storage;
 use crate::routes::Route;
 use crate::services::podcast_index::{Episode as PodcastIndexEpisode, PodcastFeed};
@@ -235,7 +236,7 @@ impl MusicTrack {
                 format!("https://nostr.blue/music/track/{}", self.id)
             }
             TrackSource::Nostr { pubkey, d_tag, .. } => {
-                Self::build_naddr_url(KIND_MUSIC_TRACK, pubkey, d_tag)
+                build_naddr(KIND_MUSIC_TRACK, pubkey, d_tag)
                     .map(|n| format!("https://nostr.blue/music/track/{}", n))
                     .unwrap_or_else(|| format!("https://nostr.blue/music/track/{}", self.id))
             }
@@ -270,7 +271,7 @@ impl MusicTrack {
                 )
             }
             TrackSource::Radio { pubkey, d_tag, .. } => {
-                Self::build_naddr_url(KIND_RADIO_STATION, pubkey, d_tag)
+                build_naddr(KIND_RADIO_STATION, pubkey, d_tag)
                     .map(|n| format!("https://nostr.blue/radio/{}", n))
                     .unwrap_or_else(|| format!("https://nostr.blue/radio/{}", self.id))
             }
@@ -289,12 +290,6 @@ impl MusicTrack {
                 format!("https://nostr.blue/quran/{}", surah)
             }
         }
-    }
-    fn build_naddr_url(kind: u16, pubkey: &str, d_tag: &str) -> Option<String> {
-        let pk = nostr::key::PublicKey::from_hex(pubkey).ok()?;
-        let coord = Coordinate::new(Kind::Custom(kind), pk).identifier(d_tag);
-        use nostr::nips::nip19::ToBech32;
-        coord.to_bech32().ok()
     }
     fn resolve_image_url<'a>(
         episode: &'a PodcastIndexEpisode,
@@ -768,7 +763,11 @@ pub fn play_track(
     }
     log::info!("Playing track: {}", track.title);
     #[cfg(feature = "mobile_platform")]
-    if let Err(e) = android_media::set_queue(&state.playlist, state.current_index, true) {
+    if let Err(e) = android_media::set_queue(
+        &native_queue(&state.playlist),
+        state.current_index,
+        true,
+    ) {
         log::error!("Failed to start native Android playback queue: {}", e);
         state.playback_error = Some(format!("Android playback failed: {}", e));
     }
@@ -808,14 +807,14 @@ pub fn play_track(
         publish_music_status(&track).await;
     });
     spawn(async move {
-        crate::utils::media_session::update_metadata(
+        crate::platform::media_session::update_metadata(
             &ms_track.title,
             &ms_track.artist,
             ms_track.album.as_deref().unwrap_or(""),
             ms_track.album_art_url.as_deref(),
         )
         .await;
-        crate::utils::media_session::set_playback_state(true).await;
+        crate::platform::media_session::set_playback_state(true).await;
     });
     // Continue-listening: auto-resume podcasts from their saved position.
     // Music always starts fresh. The short delay lets the new media source
@@ -855,12 +854,40 @@ pub fn play_or_toggle_track(
     }
 }
 
+/// What the Android native player is told about each track: exactly the
+/// fields its Kotlin parser reads (see `NativeQueueItem`). The platform layer
+/// takes this instead of the player's own track type, so it does not depend
+/// on the store.
+#[cfg(feature = "mobile_platform")]
+fn native_queue(
+    playlist: &[MusicTrack],
+) -> Vec<crate::platform::android_media::NativeQueueItem> {
+    playlist
+        .iter()
+        .map(|track| crate::platform::android_media::NativeQueueItem {
+            id: track.id.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            media_url: track.media_url.clone(),
+            album_art_url: track.album_art_url.clone(),
+            duration: track.duration,
+            is_live_stream: track.is_live_stream,
+            is_podcast: track.is_podcast,
+        })
+        .collect()
+}
+
 pub fn append_to_playlist(tracks: Vec<MusicTrack>) {
     let mut state = MUSIC_PLAYER.write();
     state.playlist.extend(tracks);
     #[cfg(feature = "mobile_platform")]
     if !state.playlist.is_empty() {
-        let _ = android_media::set_queue(&state.playlist, state.current_index, state.is_playing);
+        let _ = android_media::set_queue(
+            &native_queue(&state.playlist),
+            state.current_index,
+            state.is_playing,
+        );
     }
 }
 /// Toggle play/pause
@@ -884,7 +911,7 @@ pub fn toggle_play() {
             clear_music_status().await;
         });
         spawn(async move {
-            crate::utils::media_session::set_playback_state(false).await;
+            crate::platform::media_session::set_playback_state(false).await;
         });
         crate::platform::mpris::update_now_playing("", "", "", 0.0, 0.0, false, None);
     } else if let Some(track) = state.current_track.clone() {
@@ -898,10 +925,69 @@ pub fn toggle_play() {
             publish_music_status(&track).await;
         });
         spawn(async move {
-            crate::utils::media_session::set_playback_state(true).await;
+            crate::platform::media_session::set_playback_state(true).await;
         });
     }
     mark_queue_dirty();
+}
+
+/// Transport commands from desktop media keys / MPRIS.
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportCommand {
+    /// Start playback; a no-op while already playing.
+    Play,
+    /// Pause playback; a no-op while already paused.
+    Pause,
+    /// Flip between playing and paused.
+    Toggle,
+}
+
+/// Map a transport command onto the single `is_playing` flag: `Play` and
+/// `Pause` only flip when the player is in the opposite state; `Toggle`
+/// always flips.
+///
+/// All three MPRIS commands used to collapse into `toggle_play`, so a `Play`
+/// while already playing paused the player.
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+pub fn transport_flips_playback(command: TransportCommand, is_playing: bool) -> bool {
+    match command {
+        TransportCommand::Play => !is_playing,
+        TransportCommand::Pause => is_playing,
+        TransportCommand::Toggle => true,
+    }
+}
+
+/// Apply a transport command to the player (see `transport_flips_playback`).
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+pub fn apply_transport_command(command: TransportCommand) {
+    let flip = transport_flips_playback(command, MUSIC_PLAYER.read().is_playing);
+    if flip {
+        toggle_play();
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "desktop"))]
+mod transport_command_tests {
+    use super::*;
+
+    #[test]
+    fn play_is_idempotent() {
+        assert!(transport_flips_playback(TransportCommand::Play, false));
+        assert!(!transport_flips_playback(TransportCommand::Play, true));
+    }
+
+    #[test]
+    fn pause_is_idempotent() {
+        assert!(transport_flips_playback(TransportCommand::Pause, true));
+        assert!(!transport_flips_playback(TransportCommand::Pause, false));
+    }
+
+    #[test]
+    fn toggle_always_flips() {
+        assert!(transport_flips_playback(TransportCommand::Toggle, false));
+        assert!(transport_flips_playback(TransportCommand::Toggle, true));
+    }
 }
 /// Play next track in playlist
 pub fn next_track() {
@@ -979,14 +1065,14 @@ pub fn next_track() {
             publish_music_status(&t).await;
         });
         spawn(async move {
-            crate::utils::media_session::update_metadata(
+            crate::platform::media_session::update_metadata(
                 &track.title,
                 &track.artist,
                 track.album.as_deref().unwrap_or(""),
                 track.album_art_url.as_deref(),
             )
             .await;
-            crate::utils::media_session::set_playback_state(true).await;
+            crate::platform::media_session::set_playback_state(true).await;
         });
     }
     mark_queue_dirty();
@@ -1062,14 +1148,14 @@ pub fn previous_track() {
             publish_music_status(&t).await;
         });
         spawn(async move {
-            crate::utils::media_session::update_metadata(
+            crate::platform::media_session::update_metadata(
                 &track.title,
                 &track.artist,
                 track.album.as_deref().unwrap_or(""),
                 track.album_art_url.as_deref(),
             )
             .await;
-            crate::utils::media_session::set_playback_state(true).await;
+            crate::platform::media_session::set_playback_state(true).await;
         });
     }
     mark_queue_dirty();
@@ -1514,8 +1600,9 @@ pub fn try_next_stream_mobile() -> bool {
     // push it onto a blocking thread to avoid stalling event dispatch.
     // Signal work is already complete above; the continuation runs on the
     // dioxus runtime (main thread) so error writes stay legal there.
+    let queue = native_queue(&playlist);
     let handle = tokio::task::spawn_blocking(move || {
-        crate::platform::android_media::set_queue(&playlist, index, true)
+        crate::platform::android_media::set_queue(&queue, index, true)
     });
     spawn(async move {
         let result = handle.await.unwrap_or_else(|e| Err(e.to_string()));
@@ -1545,6 +1632,89 @@ pub fn clear_now_playing() {
     *MUSIC_PLAYER.resolve().now_playing().write() = None;
 }
 
+/// The playback fields the native snapshot poller mirrors into the store,
+/// as plain values (on Android, copied from `AndroidPlaybackSnapshot`).
+/// Kept free of platform types so the diff rules are testable everywhere.
+#[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ObservedPlayback {
+    pub is_playing: bool,
+    pub is_buffering: bool,
+    pub current_time: f64,
+    pub duration: f64,
+    pub playback_error: Option<String>,
+}
+
+/// Current store values an observation is diffed against (read by the
+/// caller with untracked peeks).
+#[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlaybackView {
+    pub is_playing: bool,
+    pub is_buffering: bool,
+    pub current_time: f64,
+    pub duration: f64,
+    pub playback_error: Option<String>,
+    /// HLS/ID3 `now_playing` metadata is set; it is only ever cleared, and
+    /// only for a non-live track.
+    pub now_playing_is_set: bool,
+    /// The current track is a live stream.
+    pub track_is_live: bool,
+}
+
+/// The store writes one observation requires. A `None`/`false` field means
+/// "unchanged — leave the signal alone": a store write notifies every
+/// subscriber on drop even when the value is identical, and the Android
+/// snapshot poller lands here once a second — which re-rendered the player
+/// at 1 Hz even while paused and idle.
+#[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct SnapshotWrites {
+    pub is_playing: Option<bool>,
+    pub is_buffering: Option<bool>,
+    pub current_time: Option<f64>,
+    pub duration: Option<f64>,
+    /// `Some(Some(msg))` sets an error, `Some(None)` clears one.
+    pub playback_error: Option<Option<String>>,
+    pub clear_now_playing: bool,
+}
+
+/// A usable position/duration: NaN or `Infinity` from the player is not one.
+#[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
+fn is_position(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+/// Diff `observed` against `current`. Position and duration are mirrored
+/// only when they are real positions; `now_playing` is cleared only for a
+/// non-live track.
+#[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
+pub(crate) fn plan_snapshot_writes(
+    current: &PlaybackView,
+    observed: &ObservedPlayback,
+) -> SnapshotWrites {
+    let mut writes = SnapshotWrites::default();
+    if current.is_playing != observed.is_playing {
+        writes.is_playing = Some(observed.is_playing);
+    }
+    if current.is_buffering != observed.is_buffering {
+        writes.is_buffering = Some(observed.is_buffering);
+    }
+    if is_position(observed.current_time) && current.current_time != observed.current_time {
+        writes.current_time = Some(observed.current_time);
+    }
+    if is_position(observed.duration) && current.duration != observed.duration {
+        writes.duration = Some(observed.duration);
+    }
+    if current.playback_error != observed.playback_error {
+        writes.playback_error = Some(observed.playback_error.clone());
+    }
+    if !current.track_is_live && current.now_playing_is_set {
+        writes.clear_now_playing = true;
+    }
+    writes
+}
+
 #[cfg(feature = "mobile_platform")]
 pub fn sync_native_playback_snapshot(snapshot: AndroidPlaybackSnapshot) {
     let store = MUSIC_PLAYER.resolve();
@@ -1555,26 +1725,54 @@ pub fn sync_native_playback_snapshot(snapshot: AndroidPlaybackSnapshot) {
         let track = store.playlist().peek().get(snapshot.current_index).cloned();
         *store.current_track().write() = track;
     }
-    *store.is_playing().write() = snapshot.is_playing;
-    *store.is_buffering().write() = snapshot.is_buffering;
-    if snapshot.current_time.is_finite() && snapshot.current_time >= 0.0 {
-        *store.current_time().write() = snapshot.current_time;
-    }
-    if snapshot.duration.is_finite() && snapshot.duration >= 0.0 {
-        *store.duration().write() = snapshot.duration;
-    }
-    *store.playback_error().write() = snapshot.playback_error.clone();
+    let observed = ObservedPlayback {
+        is_playing: snapshot.is_playing,
+        is_buffering: snapshot.is_buffering,
+        current_time: snapshot.current_time,
+        duration: snapshot.duration,
+        playback_error: snapshot.playback_error.clone(),
+    };
+    // The track may have just been replaced above, so liveness is read
+    // after that write. Untracked peeks: the current values are diffed,
+    // not subscribed to.
     let is_live = store
         .current_track()
         .peek()
         .as_ref()
         .map(|t| t.is_live_stream)
         .unwrap_or(false);
-    if !is_live {
+    let current = PlaybackView {
+        is_playing: *store.is_playing().peek(),
+        is_buffering: *store.is_buffering().peek(),
+        current_time: *store.current_time().peek(),
+        duration: *store.duration().peek(),
+        playback_error: store.playback_error().peek().clone(),
+        now_playing_is_set: store.now_playing().peek().is_some(),
+        track_is_live: is_live,
+    };
+    let writes = plan_snapshot_writes(&current, &observed);
+    if let Some(v) = writes.is_playing {
+        *store.is_playing().write() = v;
+    }
+    if let Some(v) = writes.is_buffering {
+        *store.is_buffering().write() = v;
+    }
+    if let Some(v) = writes.current_time {
+        *store.current_time().write() = v;
+    }
+    if let Some(v) = writes.duration {
+        *store.duration().write() = v;
+    }
+    if let Some(err) = writes.playback_error {
+        *store.playback_error().write() = err;
+    }
+    if writes.clear_now_playing {
         *store.now_playing().write() = None;
     }
-    if snapshot.playback_error.is_some() {
-        *store.is_buffering().write() = false;
+    if observed.playback_error.is_some() {
+        if *store.is_buffering().peek() {
+            *store.is_buffering().write() = false;
+        }
         try_next_stream_mobile();
     }
     // Continue-listening: persist position (throttled) and mirror it into
@@ -1612,5 +1810,125 @@ pub fn sync_native_playback_snapshot(snapshot: AndroidPlaybackSnapshot) {
                 android_media::save_browse_position(&track_id, quantized_ms)
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_sync_tests {
+    use super::*;
+
+    fn observed(
+        is_playing: bool,
+        is_buffering: bool,
+        current_time: f64,
+        duration: f64,
+        playback_error: Option<&str>,
+    ) -> ObservedPlayback {
+        ObservedPlayback {
+            is_playing,
+            is_buffering,
+            current_time,
+            duration,
+            playback_error: playback_error.map(str::to_string),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn view(
+        is_playing: bool,
+        is_buffering: bool,
+        current_time: f64,
+        duration: f64,
+        playback_error: Option<&str>,
+        now_playing_is_set: bool,
+        track_is_live: bool,
+    ) -> PlaybackView {
+        PlaybackView {
+            is_playing,
+            is_buffering,
+            current_time,
+            duration,
+            playback_error: playback_error.map(str::to_string),
+            now_playing_is_set,
+            track_is_live,
+        }
+    }
+
+    /// The 1 s poll on an idle, paused player used to write five signals
+    /// per tick; an unchanged snapshot now plans nothing.
+    #[test]
+    fn an_unchanged_snapshot_writes_nothing() {
+        let current = view(false, false, 30.0, 200.0, None, false, false);
+        let snap = observed(false, false, 30.0, 200.0, None);
+        assert_eq!(plan_snapshot_writes(&current, &snap), SnapshotWrites::default());
+    }
+
+    /// Only the fields that moved are written.
+    #[test]
+    fn only_changed_fields_are_written() {
+        let current = view(false, true, 30.0, 200.0, None, false, false);
+        let snap = observed(true, true, 31.5, 200.0, None);
+        assert_eq!(
+            plan_snapshot_writes(&current, &snap),
+            SnapshotWrites {
+                is_playing: Some(true),
+                is_buffering: None,
+                current_time: Some(31.5),
+                duration: None,
+                playback_error: None,
+                clear_now_playing: false,
+            }
+        );
+    }
+
+    /// NaN, infinity or a negative value from the player is not a position
+    /// and never overwrites the store.
+    #[test]
+    fn non_positions_are_never_mirrored() {
+        let current = view(false, false, 30.0, 200.0, None, false, false);
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            let writes = plan_snapshot_writes(&current, &observed(false, false, bad, bad, None));
+            assert!(writes.current_time.is_none() && writes.duration.is_none(), "{bad}");
+        }
+        // Zero is a real position (a rewound player).
+        let writes = plan_snapshot_writes(&current, &observed(false, false, 0.0, 0.0, None));
+        assert_eq!(writes.current_time, Some(0.0));
+        assert_eq!(writes.duration, Some(0.0));
+    }
+
+    /// An error is set once, not rewritten while identical, and cleared by a
+    /// clean snapshot.
+    #[test]
+    fn playback_error_sets_once_and_clears() {
+        let clean = view(false, false, 0.0, 0.0, None, false, false);
+        let broken = observed(false, false, 0.0, 0.0, Some("stream failed"));
+        assert_eq!(
+            plan_snapshot_writes(&clean, &broken).playback_error,
+            Some(Some("stream failed".to_string()))
+        );
+        let failing = view(false, false, 0.0, 0.0, Some("stream failed"), false, false);
+        assert_eq!(
+            plan_snapshot_writes(&failing, &broken).playback_error,
+            None,
+            "the same error is not rewritten every tick"
+        );
+        let recovered = observed(false, false, 0.0, 0.0, None);
+        assert_eq!(
+            plan_snapshot_writes(&failing, &recovered).playback_error,
+            Some(None)
+        );
+    }
+
+    /// ID3 `now_playing` belongs to live streams: it is cleared for a
+    /// non-live track and never for a live one or when nothing is set.
+    #[test]
+    fn now_playing_is_cleared_only_for_a_non_live_track() {
+        let snap = observed(false, false, 0.0, 0.0, None);
+        let live = view(false, false, 0.0, 0.0, None, true, true);
+        assert!(!plan_snapshot_writes(&live, &snap).clear_now_playing);
+        let track = view(false, false, 0.0, 0.0, None, true, false);
+        assert!(plan_snapshot_writes(&track, &snap).clear_now_playing);
+        let empty = view(false, false, 0.0, 0.0, None, false, false);
+        assert!(!plan_snapshot_writes(&empty, &snap).clear_now_playing);
     }
 }

@@ -1,6 +1,6 @@
 //! Shop Home - Browse marketplace products (NIP-99)
 use crate::components::shop::{CategorySelector, ProductCard, ProductCardSkeleton};
-use crate::hooks::use_infinite_scroll::use_infinite_scroll;
+use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
 use crate::routes::Route;
 use crate::stores::nostr_client::{fetch_contacts, get_cached_pubkey, CLIENT_INITIALIZED};
 use crate::stores::shop_store::{
@@ -32,6 +32,7 @@ pub fn ShopHome() -> Element {
     let mut wot_enabled = use_signal(|| false);
     let mut wot_contacts = use_signal(Vec::<String>::new);
     let mut wot_loading = use_signal(|| false);
+    let list_generation = use_stale_guard();
     // Initial load: gate on CLIENT_INITIALIZED so a direct/deep page load waits for the
     // client instead of erroring "Client not initialized". Browse is anonymous-capable
     // (fetch_all_products does a best-effort wait_for_user_relays that's a no-op logged-out).
@@ -58,6 +59,7 @@ pub fn ShopHome() -> Element {
                 match query_products_db_cache().await {
                     Ok(cached) if !cached.is_empty() => {
                         products.set(cached);
+                        list_generation.bump();
                         if is_first_load {
                             loading.set(false);
                         }
@@ -70,6 +72,7 @@ pub fn ShopHome() -> Element {
                 match fetch_all_products().await {
                     Ok(p) => {
                         products.set(p);
+                        list_generation.bump();
                     }
                     Err(e) => {
                         // Cached (phase-1) products stay on screen.
@@ -135,6 +138,7 @@ pub fn ShopHome() -> Element {
         ),
         move |_| {
             visible_count.set(PAGE_SIZE);
+            list_generation.bump();
         },
     ));
     let has_filters = !ShopFilterState {
@@ -167,7 +171,8 @@ pub fn ShopHome() -> Element {
         let vc = *visible_count.peek();
         visible_count.set(vc + PAGE_SIZE);
     };
-    let sentinel_id = use_infinite_scroll(load_more, has_more, loading);
+    let sentinel_id =
+        use_infinite_scroll_with_generation(load_more, has_more, loading, list_generation);
     // Snapshot the visible page (owned) so no signal read-lock is held across the rsx.
     let displayed: Vec<Product> = {
         let fp = filtered_products.read();
@@ -312,6 +317,7 @@ pub fn ShopHome() -> Element {
                             label { class: "flex items-center justify-between cursor-pointer p-2 rounded-lg hover:bg-accent transition",
                                 div { class: "flex items-center gap-2",
                                     svg {
+                                        "aria-hidden": "true",
                                         class: "w-5 h-5 text-blue-500",
                                         xmlns: "http://www.w3.org/2000/svg",
                                         fill: "none",

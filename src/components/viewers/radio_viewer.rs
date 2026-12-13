@@ -1,5 +1,5 @@
 use crate::components::icons::{self, MoreHorizontalIcon};
-use crate::components::{ConfirmModal, ContentShareModal, ContentType};
+use crate::components::{ConfirmModal};
 use crate::routes::Route;
 use crate::stores::music_player::{self, MusicPlayerStateStoreExt, MusicTrack, MUSIC_PLAYER};
 use crate::stores::{auth_store, nostr_client};
@@ -13,6 +13,7 @@ use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::{EventId, Filter};
 use std::collections::HashSet;
 use std::time::Duration;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 #[component]
 pub fn RadioViewer(naddr: String) -> Element {
     let mut station = use_signal(|| None::<RadioStationData>);
@@ -479,11 +480,14 @@ pub fn RadioViewer(naddr: String) -> Element {
                     {
                         let naddr_val = crate::utils::audio::radio::station_share_naddr(s, &naddr);
                         rsx! {
-                            ContentShareModal {
-                                title: s.name.clone(),
-                                url: format!("https://nostr.blue/radio/{}", naddr_val),
-                                content_type: ContentType::RadioStation,
-                                image_url: s.thumbnail.clone(),
+                            ShareModal {
+                                target: ShareTarget::content(
+                                    s.name.clone(),
+                                    format!("https://nostr.blue/radio/{}", naddr_val),
+                                    ShareKind::RadioStation,
+                                    s.thumbnail.clone(),
+                                    None,
+                                ),
                                 on_close: move |_| show_share_modal.set(false),
                             }
                         }

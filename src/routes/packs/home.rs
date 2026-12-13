@@ -12,6 +12,7 @@ use crate::stores::{auth_store, nostr_client, packs_store, profiles};
 use crate::utils::time::format_relative_time;
 use crate::utils::truncate_pubkey;
 use crate::utils::validation::is_valid_http_url;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Tab selection
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -41,7 +42,7 @@ pub fn PacksHome() -> Element {
     let mut packs = use_signal(Vec::<StarterPack>::new);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
 
     let is_authenticated = auth_store::is_authenticated();
 
@@ -54,8 +55,7 @@ pub fn PacksHome() -> Element {
         if !client_initialized {
             return;
         }
-        let current_id = request_id.peek().wrapping_add(1);
-        request_id.set(current_id);
+        let current_id = request_id.bump();
         loading.set(true);
         error.set(None);
         spawn(async move {
@@ -89,7 +89,7 @@ pub fn PacksHome() -> Element {
                 }
             };
 
-            if *request_id.peek() != current_id {
+            if request_id.current() != current_id {
                 log::debug!("Discarding stale packs request");
                 return;
             }
@@ -152,18 +152,7 @@ pub fn PacksHome() -> Element {
                         Link {
                             to: Route::PackNew {},
                             class: "flex items-center gap-2 px-3 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition text-sm font-medium",
-                            svg {
-                                class: "w-4 h-4",
-                                fill: "none",
-                                stroke: "currentColor",
-                                view_box: "0 0 24 24",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M12 4v16m8-8H4",
-                                }
-                            }
+                            crate::components::icons::PlusSignAlt2Icon { class: "w-4 h-4".to_string() }
                             "Create"
                         }
                     }

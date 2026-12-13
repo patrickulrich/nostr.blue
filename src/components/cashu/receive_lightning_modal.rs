@@ -1,8 +1,12 @@
+use crate::hooks::use_selected_mint;
 use crate::stores::cashu;
 use crate::stores::cashu::ws as cashu_ws;
 use crate::utils::shorten_url;
 use dioxus::prelude::*;
-use qrcode::{render::svg, QrCode};
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
+use crate::components::QrCodeSvg;
 
 /// Pre-mint delay for WebSocket path in milliseconds. WebSocket uses shorter delay
 /// because payment confirmation is real-time. HTTP fallback loop uses 2000ms
@@ -135,9 +139,10 @@ async fn poll_mint_quote_http(
 
 #[component]
 pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
+    let open = use_signal(|| true);
     let mut amount = use_signal(String::new);
     let mints = cashu::get_mints();
-    let mut selected_mint = use_signal(|| mints.first().cloned().unwrap_or_default());
+    let mut selected_mint = use_selected_mint();
     let mut is_generating = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
     let mut quote_info = use_signal(|| Option::<cashu::MintQuoteInfo>::None);
@@ -145,21 +150,6 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
     let mut success_message = use_signal(|| Option::<String>::None);
     let mut mint_status = use_signal(|| Option::<String>::None);
     let mut copy_error = use_signal(|| Option::<String>::None);
-    use_effect(move || {
-        let current_mints = cashu::get_mints();
-        let current_selection = selected_mint.read().clone();
-        if current_selection.is_empty() {
-            if let Some(first_mint) = current_mints.first() {
-                selected_mint.set(first_mint.clone());
-            }
-        } else if !current_mints.contains(&current_selection) {
-            if let Some(first_mint) = current_mints.first() {
-                selected_mint.set(first_mint.clone());
-            } else {
-                selected_mint.set(String::new());
-            }
-        }
-    });
     use_effect(move || {
         if let Some(q) = quote_info.read().as_ref() {
             if !*is_polling.read() && success_message.read().is_none() {
@@ -389,186 +379,157 @@ pub fn CashuReceiveLightningModal(on_close: EventHandler<()>) -> Element {
         });
     };
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-card border border-border rounded-lg max-w-md w-full shadow-xl",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                    h3 { class: "text-xl font-bold flex items-center gap-2",
-                        span { "⚡" }
-                        "Receive Lightning"
-                    }
-                    button {
-                        class: "text-2xl text-muted-foreground hover:text-foreground transition",
-                        onclick: move |_| on_close.call(()),
-                        "×"
+        Modal {
+            open: open,
+            size: ModalSize::Md,
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
+                DialogTitle { class: "text-xl font-bold flex items-center gap-2",
+                    span { "⚡" }
+                    "Receive Lightning"
+                }
+                button {
+                    class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                    onclick: move |_| on_close.call(()),
+                    "×"
+                }
+            }
+            div { class: "p-6 space-y-4",
+                if let Some(msg) = success_message.read().as_ref() {
+                    div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
+                        div { class: "flex items-start gap-3",
+                            div { class: "text-2xl", "✅" }
+                            div {
+                                p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
+                                    "{msg}"
+                                }
+                            }
+                        }
                     }
                 }
-                div { class: "p-6 space-y-4",
-                    if let Some(msg) = success_message.read().as_ref() {
-                        div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
-                            div { class: "flex items-start gap-3",
-                                div { class: "text-2xl", "✅" }
-                                div {
-                                    p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
-                                        "{msg}"
-                                    }
+                if let Some(msg) = error_message.read().as_ref() {
+                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
+                        div { class: "flex items-start gap-3",
+                            div { class: "text-2xl", "⚠️" }
+                            div {
+                                p { class: "text-sm text-red-800 dark:text-red-200",
+                                    "{msg}"
                                 }
                             }
                         }
                     }
-                    if let Some(msg) = error_message.read().as_ref() {
-                        div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
-                            div { class: "flex items-start gap-3",
-                                div { class: "text-2xl", "⚠️" }
-                                div {
-                                    p { class: "text-sm text-red-800 dark:text-red-200",
-                                        "{msg}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(q) = quote_info.read().as_ref() {
-                        div { class: "space-y-4",
-                            div {
-                                class: "flex justify-center p-4 bg-white dark:bg-gray-900 rounded-lg",
-                                dangerous_inner_html: "{generate_qr_svg(&q.invoice)}",
-                            }
-                            div {
-                                label { class: "block text-xs font-semibold mb-1", "Lightning Invoice:" }
-                                div { class: "flex gap-2",
-                                    textarea {
-                                        id: "lightning-invoice",
-                                        class: "flex-1 px-3 py-2 bg-background border border-border rounded font-mono text-xs min-h-[80px]",
-                                        readonly: true,
-                                        value: q.invoice.clone(),
-                                        onclick: move |_| {
-                                            #[cfg(feature = "web")]
-                                            {
-                                                use wasm_bindgen::JsCast;
-                                                if let Some(window) = web_sys::window() {
-                                                    if let Some(document) = window.document() {
-                                                        if let Some(textarea) = document
-                                                            .query_selector("#lightning-invoice")
-                                                            .ok()
-                                                            .flatten()
-                                                        {
-                                                            if let Ok(element) = textarea
-                                                                .dyn_into::<web_sys::HtmlTextAreaElement>()
-                                                            {
-                                                                element.select();
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        },
-                                    }
-                                    button {
-                                        class: "px-3 py-2 bg-blue-500 hover:bg-blue-600 text-white text-xs rounded transition",
-                                        onclick: move |_| {
-                                            if let Some(invoice_to_copy) = quote_info.read().as_ref() {
-                                                let invoice = invoice_to_copy.invoice.clone();
-                                                spawn(async move {
-                                                    match crate::platform::clipboard::copy_to_clipboard(&invoice).await {
-                                                        Ok(()) => copy_error.set(None),
-                                                        Err(e) => copy_error.set(Some(e)),
-                                                    }
-                                                });
-                                            }
-                                        },
-                                        "Copy"
-                                    }
-                                }
-                                if let Some(copy_err) = copy_error.read().as_ref() {
-                                    p { class: "text-xs text-red-500", "{copy_err}" }
-                                }
-                            }
-                            if *is_polling.read() {
-                                div { class: "flex items-center justify-center text-sm text-muted-foreground",
-                                    if let Some(status) = mint_status.read().as_ref() {
-                                        span { class: "animate-pulse", "{status}" }
-                                    } else {
-                                        span { "Waiting for payment..." }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
+                }
+                if let Some(q) = quote_info.read().as_ref() {
+                    div { class: "space-y-4",
                         div {
-                            label { class: "block text-sm font-semibold mb-2", "Amount (sats)" }
-                            input {
-                                class: "w-full px-4 py-3 bg-background border border-border rounded-lg text-lg",
-                                r#type: "number",
-                                placeholder: "1000",
-                                min: "1",
-                                value: amount.read().clone(),
-                                oninput: move |evt| amount.set(evt.value()),
+                            class: "flex justify-center p-4 bg-white dark:bg-gray-900 rounded-lg",
+                            QrCodeSvg {
+                                value: q.invoice.clone(),
+                                label: "A QR code with the invoice".to_string(),
+                                class: "w-[200px] h-[200px]".to_string(),
                             }
                         }
-                        if !mints.is_empty() {
-                            div {
-                                label { class: "block text-sm font-semibold mb-2", "Select Mint" }
-                                select {
-                                    class: "w-full px-4 py-3 bg-background border border-border rounded-lg",
-                                    value: selected_mint.read().clone(),
-                                    onchange: move |evt| selected_mint.set(evt.value()),
-                                    for mint_url in mints.iter() {
-                                        option { value: mint_url.clone(), "{shorten_url(mint_url, 35)}" }
-                                    }
+                        div {
+                            label { class: "block text-xs font-semibold mb-1", "Lightning Invoice:" }
+                            div { class: "flex gap-2",
+                                textarea {
+                                    id: "lightning-invoice",
+                                    class: "flex-1 px-3 py-2 bg-background border border-border rounded font-mono text-xs min-h-[80px]",
+                                    readonly: true,
+                                    value: q.invoice.clone(),
+onclick: move |_| {
+                                        #[cfg(feature = "web")]
+                                        crate::platform::dom::select_text("lightning-invoice");
+                                    },
+                                }
+                                button {
+                                    class: "px-3 py-2 bg-blue-500 hover:bg-blue-600 text-white text-xs rounded transition",
+                                    onclick: move |_| {
+                                        if let Some(invoice_to_copy) = quote_info.read().as_ref() {
+                                            let invoice = invoice_to_copy.invoice.clone();
+                                            spawn(async move {
+                                                match crate::platform::clipboard::copy_to_clipboard(&invoice).await {
+                                                    Ok(()) => copy_error.set(None),
+                                                    Err(e) => copy_error.set(Some(e)),
+                                                }
+                                            });
+                                        }
+                                    },
+                                    "Copy"
+                                }
+                            }
+                            if let Some(copy_err) = copy_error.read().as_ref() {
+                                p { class: "text-xs text-red-500", "{copy_err}" }
+                            }
+                        }
+                        if *is_polling.read() {
+                            div { class: "flex items-center justify-center text-sm text-muted-foreground",
+                                if let Some(status) = mint_status.read().as_ref() {
+                                    span { class: "animate-pulse", "{status}" }
+                                } else {
+                                    span { "Waiting for payment..." }
                                 }
                             }
                         }
                     }
-                }
-                div { class: "px-6 py-4 border-t border-border flex gap-3",
-                    button {
-                        class: "flex-1 px-4 py-3 bg-accent hover:bg-accent/80 rounded-lg transition",
-                        onclick: move |_| {
-                            quote_info.set(None);
-                            is_polling.set(false);
-                            error_message.set(None);
-                            success_message.set(None);
-                            on_close.call(());
-                        },
-                        if quote_info.read().is_some() {
-                            "Close"
-                        } else {
-                            "Cancel"
+                } else {
+                    div {
+                        label { class: "block text-sm font-semibold mb-2", "Amount (sats)" }
+                        input {
+                            class: "w-full px-4 py-3 bg-background border border-border rounded-lg text-lg",
+                            r#type: "number",
+                            placeholder: "1000",
+                            min: "1",
+                            value: amount.read().clone(),
+                            oninput: move |evt| amount.set(evt.value()),
                         }
                     }
-                    if quote_info.read().is_none() {
-                        button {
-                            class: if *is_generating.read() || amount.read().is_empty() { "flex-1 px-4 py-3 bg-blue-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition" },
-                            disabled: *is_generating.read() || amount.read().is_empty(),
-                            onclick: on_generate,
-                            if *is_generating.read() {
-                                "Generating..."
-                            } else {
-                                "Generate Invoice"
+                    if !mints.is_empty() {
+                        div {
+                            label { class: "block text-sm font-semibold mb-2", "Select Mint" }
+                            select {
+                                class: "w-full px-4 py-3 bg-background border border-border rounded-lg",
+                                value: selected_mint.read().clone(),
+                                onchange: move |evt| selected_mint.set(evt.value()),
+                                for mint_url in mints.iter() {
+                                    option { value: mint_url.clone(), "{shorten_url(mint_url, 35)}" }
+                                }
                             }
                         }
                     }
                 }
             }
+            div { class: "px-6 py-4 border-t border-border flex gap-3",
+                button {
+                    class: "flex-1 px-4 py-3 bg-accent hover:bg-accent/80 rounded-lg transition",
+                    onclick: move |_| {
+                        quote_info.set(None);
+                        is_polling.set(false);
+                        error_message.set(None);
+                        success_message.set(None);
+                        on_close.call(());
+                    },
+                    if quote_info.read().is_some() {
+                        "Close"
+                    } else {
+                        "Cancel"
+                    }
+                }
+                if quote_info.read().is_none() {
+                    button {
+                        class: if *is_generating.read() || amount.read().is_empty() { "flex-1 px-4 py-3 bg-blue-500 text-white font-semibold rounded-lg transition opacity-50 cursor-not-allowed" } else { "flex-1 px-4 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition" },
+                        disabled: *is_generating.read() || amount.read().is_empty(),
+                        onclick: on_generate,
+                        if *is_generating.read() {
+                            "Generating..."
+                        } else {
+                            "Generate Invoice"
+                        }
+                    }
+                }
+            }
         }
-    }
-}
-/// Generate QR code SVG
-fn generate_qr_svg(data: &str) -> String {
-    match QrCode::new(data) {
-        Ok(code) => {
-            let svg = code
-                .render::<svg::Color>()
-                .min_dimensions(200, 200)
-                .dark_color(svg::Color("#000000"))
-                .light_color(svg::Color("#ffffff"))
-                .build();
-            svg
-        }
-        Err(_) => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"200\" viewBox=\"0 0 200 200\"><rect width=\"200\" height=\"200\" fill=\"#ffffff\"/><text x=\"100\" y=\"100\" text-anchor=\"middle\" fill=\"#666666\" font-size=\"14\">QR Error</text></svg>".to_string(),
     }
 }

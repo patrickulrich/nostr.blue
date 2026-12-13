@@ -5,6 +5,9 @@
 use crate::services::podcast_index;
 use crate::stores::{nostr_client, podcast_subscription};
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Modal for adding a podcast RSS feed subscription
 #[component]
 pub fn PodcastAddFeedModal(
@@ -13,6 +16,7 @@ pub fn PodcastAddFeedModal(
     /// Handler called when feed is successfully added (passes feed URL)
     on_added: EventHandler<String>,
 ) -> Element {
+    let open = use_signal(|| true);
     let mut feed_url = use_signal(String::new);
     let mut preview = use_signal(|| None::<PodcastPreview>);
     let mut is_fetching = use_signal(|| false);
@@ -125,136 +129,123 @@ pub fn PodcastAddFeedModal(
         }
     };
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-card border border-border rounded-xl max-w-md w-full shadow-xl overflow-hidden",
-                role: "dialog",
-                aria_modal: "true",
-                aria_labelledby: "modal-title",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "p-4 border-b border-border",
-                    div { class: "flex items-center justify-between",
-                        h2 { class: "text-lg font-bold", id: "modal-title", "Add Podcast Feed" }
+        Modal {
+            open: open,
+            size: ModalSize::Md,
+            class: "rounded-xl overflow-hidden".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            div { class: "p-4 border-b border-border",
+                div { class: "flex items-center justify-between",
+                    DialogTitle { class: "text-lg font-bold", "Add Podcast Feed" }
+                    button {
+                        class: "p-2 hover:bg-accent rounded-lg transition",
+                        onclick: move |_| on_close.call(()),
+                        crate::components::icons::XMarkAlt3Icon { class: "w-5 h-5".to_string() }
+                    }
+                }
+            }
+            div { class: "p-4 space-y-4",
+                div {
+                    label { class: "block text-sm font-medium mb-1.5", "RSS Feed URL" }
+                    div { class: "flex gap-2",
+                        input {
+                            class: "flex-1 px-3 py-2 bg-muted rounded-lg border border-border focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
+                            r#type: "url",
+                            placeholder: "https://example.com/feed.xml",
+                            value: "{feed_url}",
+                            oninput: move |e| feed_url.set(e.value()),
+                            onkeydown: handle_keydown,
+                            disabled: *is_fetching.read() || *is_saving.read(),
+                        }
                         button {
-                            class: "p-2 hover:bg-accent rounded-lg transition",
+                            class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 text-sm font-medium",
+                            onclick: move |_| do_preview(),
+                            disabled: *is_fetching.read() || *is_saving.read() || feed_url.read().is_empty(),
+                            if *is_fetching.read() {
+                                "Loading..."
+                            } else {
+                                "Preview"
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = error_msg.read().as_ref() {
+                    div { class: "p-3 bg-destructive/10 text-destructive rounded-lg text-sm",
+                        "{err}"
+                    }
+                }
+                if let Some(ref podcast) = *preview.read() {
+                    div { class: "border border-border rounded-lg overflow-hidden",
+                        div { class: "flex gap-3 p-3",
+                            div { class: "w-16 h-16 rounded-lg overflow-hidden bg-muted shrink-0",
+                                if let Some(ref img) = podcast.image {
+                                    img {
+                                        src: "{img}",
+                                        alt: "{podcast.title}",
+                                        class: "w-full h-full object-cover",
+                                    }
+                                } else {
+                                    div { class: "w-full h-full flex items-center justify-center text-muted-foreground",
+                                        svg {
+                                            "aria-hidden": "true",
+                                            class: "w-8 h-8",
+                                            fill: "none",
+                                            stroke: "currentColor",
+                                            stroke_width: "1.5",
+                                            view_box: "0 0 24 24",
+                                            path {
+                                                stroke_linecap: "round",
+                                                stroke_linejoin: "round",
+                                                d: "M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z",
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            div { class: "flex-1 min-w-0",
+                                h3 { class: "font-semibold truncate", "{podcast.title}" }
+                                if let Some(ref author) = podcast.author {
+                                    p { class: "text-sm text-muted-foreground truncate",
+                                        "{author}"
+                                    }
+                                }
+                                if podcast.has_v4v {
+                                    div { class: "mt-1",
+                                        span { class: "px-1.5 py-0.5 text-xs font-medium bg-amber-500/20 text-amber-500 rounded",
+                                            "V4V"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ref desc) = podcast.description {
+                            div { class: "px-3 pb-3",
+                                p { class: "text-sm text-muted-foreground line-clamp-2",
+                                    "{desc}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if preview.read().is_some() {
+                div { class: "p-4 border-t border-border bg-muted/30",
+                    div { class: "flex gap-3 justify-end",
+                        button {
+                            class: "px-4 py-2 rounded-lg hover:bg-accent transition text-sm",
                             onclick: move |_| on_close.call(()),
-                            svg {
-                                class: "w-5 h-5",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                view_box: "0 0 24 24",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M6 18L18 6M6 6l12 12",
-                                }
-                            }
+                            "Cancel"
                         }
-                    }
-                }
-                div { class: "p-4 space-y-4",
-                    div {
-                        label { class: "block text-sm font-medium mb-1.5", "RSS Feed URL" }
-                        div { class: "flex gap-2",
-                            input {
-                                class: "flex-1 px-3 py-2 bg-muted rounded-lg border border-border focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
-                                r#type: "url",
-                                placeholder: "https://example.com/feed.xml",
-                                value: "{feed_url}",
-                                oninput: move |e| feed_url.set(e.value()),
-                                onkeydown: handle_keydown,
-                                disabled: *is_fetching.read() || *is_saving.read(),
-                            }
-                            button {
-                                class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 text-sm font-medium",
-                                onclick: move |_| do_preview(),
-                                disabled: *is_fetching.read() || *is_saving.read() || feed_url.read().is_empty(),
-                                if *is_fetching.read() {
-                                    "Loading..."
-                                } else {
-                                    "Preview"
-                                }
-                            }
-                        }
-                    }
-                    if let Some(err) = error_msg.read().as_ref() {
-                        div { class: "p-3 bg-destructive/10 text-destructive rounded-lg text-sm",
-                            "{err}"
-                        }
-                    }
-                    if let Some(ref podcast) = *preview.read() {
-                        div { class: "border border-border rounded-lg overflow-hidden",
-                            div { class: "flex gap-3 p-3",
-                                div { class: "w-16 h-16 rounded-lg overflow-hidden bg-muted shrink-0",
-                                    if let Some(ref img) = podcast.image {
-                                        img {
-                                            src: "{img}",
-                                            alt: "{podcast.title}",
-                                            class: "w-full h-full object-cover",
-                                        }
-                                    } else {
-                                        div { class: "w-full h-full flex items-center justify-center text-muted-foreground",
-                                            svg {
-                                                class: "w-8 h-8",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "1.5",
-                                                view_box: "0 0 24 24",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z",
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                div { class: "flex-1 min-w-0",
-                                    h3 { class: "font-semibold truncate", "{podcast.title}" }
-                                    if let Some(ref author) = podcast.author {
-                                        p { class: "text-sm text-muted-foreground truncate",
-                                            "{author}"
-                                        }
-                                    }
-                                    if podcast.has_v4v {
-                                        div { class: "mt-1",
-                                            span { class: "px-1.5 py-0.5 text-xs font-medium bg-amber-500/20 text-amber-500 rounded",
-                                                "V4V"
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(ref desc) = podcast.description {
-                                div { class: "px-3 pb-3",
-                                    p { class: "text-sm text-muted-foreground line-clamp-2",
-                                        "{desc}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if preview.read().is_some() {
-                    div { class: "p-4 border-t border-border bg-muted/30",
-                        div { class: "flex gap-3 justify-end",
-                            button {
-                                class: "px-4 py-2 rounded-lg hover:bg-accent transition text-sm",
-                                onclick: move |_| on_close.call(()),
-                                "Cancel"
-                            }
-                            button {
-                                class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 text-sm font-medium",
-                                onclick: handle_subscribe,
-                                disabled: *is_saving.read(),
-                                if *is_saving.read() {
-                                    "Subscribing..."
-                                } else {
-                                    "Subscribe"
-                                }
+                        button {
+                            class: "px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 text-sm font-medium",
+                            onclick: handle_subscribe,
+                            disabled: *is_saving.read(),
+                            if *is_saving.read() {
+                                "Subscribing..."
+                            } else {
+                                "Subscribe"
                             }
                         }
                     }

@@ -34,6 +34,7 @@ fn FileIcon(is_directory: bool, name: String) -> Element {
     if is_directory {
         rsx! {
             svg {
+                "aria-hidden": "true",
                 class: "w-4 h-4 text-blue-400",
                 xmlns: "http://www.w3.org/2000/svg",
                 width: "24",
@@ -64,20 +65,7 @@ fn FileIcon(is_directory: bool, name: String) -> Element {
             _ => "text-muted-foreground",
         };
         rsx! {
-            svg {
-                class: "w-4 h-4 {icon_class}",
-                xmlns: "http://www.w3.org/2000/svg",
-                width: "24",
-                height: "24",
-                view_box: "0 0 24 24",
-                fill: "none",
-                stroke: "currentColor",
-                stroke_width: "2",
-                stroke_linecap: "round",
-                stroke_linejoin: "round",
-                path { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }
-                polyline { points: "14 2 14 8 20 8" }
-            }
+            crate::components::icons::FileSheetIcon { class: format!("w-4 h-4 {icon_class}") }
         }
     }
 }
@@ -111,19 +99,7 @@ pub fn FileTreeEntry(
             FileIcon { is_directory: is_dir, name: entry.name.clone() }
             span { class: "text-sm truncate", "{entry.name}" }
             if is_dir {
-                svg {
-                    class: "w-3 h-3 text-muted-foreground ml-auto",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    polyline { points: "9 18 15 12 9 6" }
-                }
+                crate::components::icons::ChevronRightAlt2Icon { class: "w-3 h-3 text-muted-foreground ml-auto".to_string() }
             }
         }
     }
@@ -175,6 +151,7 @@ pub fn CodeFileTree(
                             },
                             class: "flex items-center gap-2 px-3 py-1.5 hover:bg-accent/50 transition rounded text-muted-foreground",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 width: "24",
@@ -259,41 +236,9 @@ pub fn BranchSelector(
             button {
                 class: "flex items-center gap-2 px-3 py-1.5 bg-muted rounded-lg hover:bg-accent transition text-sm",
                 onclick: move |_| is_open.set(!is_open()),
-                svg {
-                    class: "w-4 h-4",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    line {
-                        x1: "6",
-                        y1: "3",
-                        x2: "6",
-                        y2: "15",
-                    }
-                    circle { cx: "18", cy: "6", r: "3" }
-                    circle { cx: "6", cy: "18", r: "3" }
-                    path { d: "M18 9a9 9 0 0 1-9 9" }
-                }
+                crate::components::icons::GitBranchIcon { class: "w-4 h-4".to_string() }
                 span { class: "max-w-[120px] truncate", "{current_ref}" }
-                svg {
-                    class: "w-3 h-3",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    polyline { points: "6 9 12 15 18 9" }
-                }
+                crate::components::icons::ChevronDownIcon { class: "w-3 h-3".to_string() }
             }
             if is_open() {
                 div {
@@ -314,19 +259,7 @@ pub fn BranchSelector(
                                     onclick: move |_| is_open.set(false),
                                     class: if *branch == current_ref { "flex items-center gap-2 px-3 py-1.5 bg-accent text-accent-foreground" } else { "flex items-center gap-2 px-3 py-1.5 hover:bg-accent/50 transition" },
                                     if *branch == current_ref {
-                                        svg {
-                                            class: "w-4 h-4",
-                                            xmlns: "http://www.w3.org/2000/svg",
-                                            width: "24",
-                                            height: "24",
-                                            view_box: "0 0 24 24",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            polyline { points: "20 6 9 17 4 12" }
-                                        }
+                                        crate::components::icons::CheckIcon { class: "w-4 h-4".to_string() }
                                     } else {
                                         div { class: "w-4" }
                                     }

@@ -14,7 +14,7 @@ use crate::services::{
 use crate::stores::{music_player, music_player::MusicPlayerStateStoreExt, settings_store};
 use crate::utils::format::format_sats_with_unit;
 use crate::utils::nip73;
-use crate::utils::validation::is_valid_http_url;
+use crate::utils::validation::{is_valid_http_url, safe_external_href};
 use dioxus::prelude::*;
 use nostr::nips::nip73::ExternalContentId;
 /// Truncate a GUID for privacy-conscious logging (first 8 chars + "...")
@@ -1339,36 +1339,68 @@ struct GenericContentCardProps {
 #[component]
 fn GenericContentCard(props: GenericContentCardProps) -> Element {
     let display_name = nip73::get_display_name(&props.content);
+    // A hashtag resolves to an in-app route that never leaves the app; every
+    // other id carries a remote URL, which must be absolute http(s) to link.
+    let href = match &props.content {
+        ExternalContentId::Hashtag(_) => Some(props.url.clone()),
+        _ => safe_external_href(&props.url),
+    };
     if props.compact {
         return rsx! {
-            a {
-                href: "{props.url}",
-                target: "_blank",
-                rel: "noopener noreferrer",
-                class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-muted text-muted-foreground rounded-full hover:bg-muted/80 transition",
-                span {
-                    class: "w-3.5 h-3.5",
-                    dangerous_inner_html: icons::EXTERNAL_LINK,
+            if let Some(href) = href {
+                a {
+                    href: "{href}",
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-muted text-muted-foreground rounded-full hover:bg-muted/80 transition",
+                    span {
+                        class: "w-3.5 h-3.5",
+                        dangerous_inner_html: icons::EXTERNAL_LINK,
+                    }
+                    "{display_name}"
                 }
-                "{display_name}"
+            } else {
+                span {
+                    class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-muted text-muted-foreground rounded-full transition",
+                    span {
+                        class: "w-3.5 h-3.5",
+                        dangerous_inner_html: icons::EXTERNAL_LINK,
+                    }
+                    "{display_name}"
+                }
             }
         };
     }
     rsx! {
-        a {
-            href: "{props.url}",
-            target: "_blank",
-            rel: "noopener noreferrer",
-            class: "flex items-center gap-3 p-3 rounded-lg border border-border bg-card hover:bg-muted/50 transition max-w-sm",
-            div { class: "w-10 h-10 rounded bg-muted flex items-center justify-center shrink-0",
-                span {
-                    class: "w-5 h-5 text-muted-foreground",
-                    dangerous_inner_html: icons::EXTERNAL_LINK,
+        if let Some(href) = href {
+            a {
+                href: "{href}",
+                target: "_blank",
+                rel: "noopener noreferrer",
+                class: "flex items-center gap-3 p-3 rounded-lg border border-border bg-card hover:bg-muted/50 transition max-w-sm",
+                div { class: "w-10 h-10 rounded bg-muted flex items-center justify-center shrink-0",
+                    span {
+                        class: "w-5 h-5 text-muted-foreground",
+                        dangerous_inner_html: icons::EXTERNAL_LINK,
+                    }
+                }
+                div { class: "flex flex-col min-w-0",
+                    h4 { class: "font-semibold text-sm truncate", "{display_name}" }
+                    span { class: "text-xs text-primary mt-0.5", "Open link →" }
                 }
             }
-            div { class: "flex flex-col min-w-0",
-                h4 { class: "font-semibold text-sm truncate", "{display_name}" }
-                span { class: "text-xs text-primary mt-0.5", "Open link →" }
+        } else {
+            span {
+                class: "flex items-center gap-3 p-3 rounded-lg border border-border bg-card transition max-w-sm",
+                div { class: "w-10 h-10 rounded bg-muted flex items-center justify-center shrink-0",
+                    span {
+                        class: "w-5 h-5 text-muted-foreground",
+                        dangerous_inner_html: icons::EXTERNAL_LINK,
+                    }
+                }
+                div { class: "flex flex-col min-w-0",
+                    h4 { class: "font-semibold text-sm truncate", "{display_name}" }
+                }
             }
         }
     }

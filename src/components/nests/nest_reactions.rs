@@ -163,13 +163,10 @@ async fn send_reaction(room_coordinate: &str, emoji: &str) -> Result<(), String>
     ];
     let builder =
         nostr::event::EventBuilder::new(nostr::event::Kind::Reaction, emoji).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder).await?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("nest-reaction".to_string()),
-        None,
-        std::collections::HashMap::new(),
     )
-    .await;
+    .await?;
     Ok(())
 }

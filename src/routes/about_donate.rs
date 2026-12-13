@@ -5,29 +5,17 @@ use crate::stores::zap_goals_store::{
 };
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
-use qrcode::render::svg;
-use qrcode::QrCode;
-
-fn donation_qr_svg() -> Result<String, String> {
-    let code = QrCode::new(format!("lightning:{PROJECT_DONATION_LUD16}"))
-        .map_err(|e| format!("Failed to generate QR code: {e}"))?;
-    Ok(code
-        .render::<svg::Color<'_>>()
-        .min_dimensions(220, 220)
-        .dark_color(svg::Color("#0f172a"))
-        .light_color(svg::Color("#ffffff"))
-        .build())
-}
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_stale_guard::StaleGuard;
+use crate::components::QrCodeSvg;
 
 fn load_project_goals(
     mut goals: Signal<Vec<zap_goals_store::ZapGoalProgress>>,
     mut loading: Signal<bool>,
     mut error_message: Signal<Option<String>>,
-    request_generation: &Signal<u32>,
+    request_generation: StaleGuard,
 ) {
-    let mut request_generation = *request_generation;
-    let generation = request_generation.peek().wrapping_add(1);
-    request_generation.set(generation);
+    let generation = request_generation.bump();
     loading.set(true);
     error_message.set(None);
     spawn(async move {
@@ -36,7 +24,7 @@ fn load_project_goals(
             Err(error) => Err(error),
         };
 
-        if *request_generation.peek() != generation {
+        if request_generation.current() != generation {
             return;
         }
 
@@ -45,7 +33,7 @@ fn load_project_goals(
             Err(error) => error_message.set(Some(error)),
         }
 
-        if *request_generation.peek() != generation {
+        if request_generation.current() != generation {
             return;
         }
         loading.set(false);
@@ -60,17 +48,16 @@ pub fn AboutDonate() -> Element {
     let loading = use_signal(|| true);
     let goals = use_signal(Vec::<zap_goals_store::ZapGoalProgress>::new);
     let error_message = use_signal(|| None::<String>);
-    let request_generation = use_signal(|| 0u32);
+    let request_generation = use_stale_guard();
     let mut selected_goal_event_id = use_signal(|| None::<String>);
     let mut selected_goal_relays = use_signal(|| None::<Vec<String>>);
-    let qr_svg = donation_qr_svg().ok();
 
     use_effect(move || {
         let initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
         if !initialized {
             return;
         }
-        load_project_goals(goals, loading, error_message, &request_generation);
+        load_project_goals(goals, loading, error_message, request_generation);
     });
 
     let copy_address = move |_| {
@@ -102,14 +89,16 @@ pub fn AboutDonate() -> Element {
                     p { class: "mt-2 break-all font-mono text-lg font-semibold text-foreground",
                         "{PROJECT_DONATION_LUD16}"
                     }
-                    if let Some(svg) = qr_svg.clone() {
-                        div {
-                            class: "mt-5 inline-block overflow-hidden rounded-2xl border border-border bg-white p-4",
-                            dangerous_inner_html: "{svg}",
+                    div {
+                        class: "mt-5 inline-block overflow-hidden rounded-2xl border border-border bg-white p-4",
+                        QrCodeSvg {
+                            value: "lightning:{PROJECT_DONATION_LUD16}",
+                            label: "A QR code with the project's Lightning address".to_string(),
+                            class: "block w-[220px] h-[220px]".to_string(),
                         }
-                        p { class: "mt-3 text-xs text-muted-foreground",
-                            "QR payload: lightning:{PROJECT_DONATION_LUD16}"
-                        }
+                    }
+                    p { class: "mt-3 text-xs text-muted-foreground",
+                        "QR payload: lightning:{PROJECT_DONATION_LUD16}"
                     }
                     div { class: "mt-4 flex flex-wrap gap-2",
                         button {
@@ -213,7 +202,7 @@ pub fn AboutDonate() -> Element {
                         selected_goal_event_id.set(None);
                         selected_goal_relays.set(None);
                         if *crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
-                            load_project_goals(goals, loading, error_message, &request_generation);
+                            load_project_goals(goals, loading, error_message, request_generation);
                         }
                     },
                 }

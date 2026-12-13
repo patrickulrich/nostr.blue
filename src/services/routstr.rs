@@ -1,5 +1,5 @@
-use crate::platform::http::http_client;
-use reqwest::{Method, Response};
+use crate::services::http_json::{self, number_field, pretty_json, string_field};
+use reqwest::Method;
 use serde_json::{json, Value};
 use url::Url;
 
@@ -140,93 +140,15 @@ pub async fn refund(api_key: &str) -> Result<RoutstrRefundResult, String> {
     })
 }
 
-fn string_field(value: &Value, keys: &[&str]) -> Option<String> {
-    for key in keys {
-        if let Some(found) = value.get(*key) {
-            if let Some(as_str) = found.as_str() {
-                let trimmed = as_str.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn number_field(value: &Value, keys: &[&str]) -> Option<f64> {
-    for key in keys {
-        if let Some(found) = value.get(*key) {
-            if let Some(number) = found.as_f64() {
-                return Some(number);
-            }
-            if let Some(as_str) = found.as_str() {
-                if let Ok(number) = as_str.parse::<f64>() {
-                    return Some(number);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn pretty_json(value: &Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
-}
-
 async fn send_request(
     method: Method,
     url: &str,
     headers: Option<Vec<(String, String)>>,
     body: Option<Value>,
 ) -> Result<Value, String> {
-    let client = http_client().map_err(|e| format!("HTTP client init failed: {}", e))?;
-    let mut request = client.request(method, url);
-    if let Some(headers) = headers {
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-    }
-    if let Some(body) = body {
-        request = request
-            .header("Content-Type", "application/json")
-            .json(&body);
-    }
-
-    let response = request
-        .send()
-        .await
-        .map_err(|e| format!("Failed to send Routstr request: {}", e))?;
-    parse_response(response).await
-}
-
-async fn parse_response(response: Response) -> Result<Value, String> {
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read Routstr response: {}", e))?;
-    if !status.is_success() {
-        return Err(format!(
-            "Routstr request failed ({}). {}",
-            status,
-            redacted_response_body(body.as_str())
-        ));
-    }
-    if body.trim().is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_str(&body).map_err(|e| {
-        format!(
-            "Failed to parse Routstr response: {}. {}",
-            e,
-            redacted_response_body(body.as_str())
-        )
-    })
-}
-
-fn redacted_response_body(body: &str) -> String {
-    format!("Response body redacted ({} bytes).", body.len())
+    let no_headers = Vec::new();
+    let headers = headers.as_ref().unwrap_or(&no_headers);
+    http_json::send_ok("Routstr", method, url, headers, body.as_ref()).await
 }
 
 #[cfg(test)]
@@ -305,13 +227,5 @@ mod tests {
             raw_json: pretty_json(&value),
         };
         assert_eq!(topup.msats, Some(1000000));
-    }
-
-    #[test]
-    fn redacted_response_body_hides_content() {
-        let body = r#"{"api_key":"sk-secret-key-123","detail":"some error"}"#;
-        let redacted = redacted_response_body(body);
-        assert!(redacted.contains("bytes"));
-        assert!(!redacted.contains("sk-secret-key-123"));
     }
 }

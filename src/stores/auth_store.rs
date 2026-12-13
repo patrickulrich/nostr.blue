@@ -28,6 +28,21 @@ pub enum LoginMethod {
     #[cfg(feature = "mobile_platform")]
     AndroidSigner,
 }
+
+impl LoginMethod {
+    /// Whether this login method signs through a signer that has to be
+    /// asked and can refuse — an extension prompt, a remote signer, the
+    /// Android app — or with a key held in memory. Read-only login has no
+    /// signer to wait for.
+    pub fn requires_signer(&self) -> bool {
+        match self {
+            Self::BrowserExtension | Self::PrivateKey | Self::RemoteSigner => true,
+            #[cfg(feature = "mobile_platform")]
+            Self::AndroidSigner => true,
+            _ => false,
+        }
+    }
+}
 /// Global authentication state
 pub static AUTH_STATE: GlobalSignal<AuthState> = Signal::global(AuthState::default);
 
@@ -56,6 +71,11 @@ fn write_auth_state(state: AuthState) {
 
 /// Read the current pubkey from any thread, Dioxus runtime not required.
 /// Mirrors `get_pubkey()` (which is runtime-bound).
+///
+/// Kept as the thread-safe reader for code that runs on SDK relay threads:
+/// the read-side NIP-70 check that used it moved to the publish side, so it
+/// currently has no production caller.
+#[allow(dead_code)]
 pub fn mirrored_pubkey() -> Option<String> {
     pubkey_mirror()
         .read()
@@ -102,7 +122,7 @@ pub fn init_auth() {
             "extension" => {
                 log::info!("Found extension login method");
                 if let Ok(npub) = crate::platform::storage::get::<String>(STORAGE_KEY_NPUB) {
-                    match crate::utils::nip19::normalize_pubkey(&npub) {
+                    match crate::utils::nips::nip19::normalize_pubkey(&npub) {
                         Ok(pubkey_hex) => {
                             write_auth_state(AuthState {
                                 pubkey: Some(pubkey_hex),
@@ -121,7 +141,7 @@ pub fn init_auth() {
             "private_key" => {
                 if let Ok(npub) = crate::platform::storage::get::<String>(STORAGE_KEY_NPUB) {
                     log::info!("Found stored private key session");
-                    match crate::utils::nip19::normalize_pubkey(&npub) {
+                    match crate::utils::nips::nip19::normalize_pubkey(&npub) {
                         Ok(pubkey_hex) => {
                             write_auth_state(AuthState {
                                 pubkey: Some(pubkey_hex),
@@ -140,7 +160,7 @@ pub fn init_auth() {
             "read_only" => {
                 if let Ok(npub) = crate::platform::storage::get::<String>(STORAGE_KEY_NPUB) {
                     log::info!("Found stored read-only session");
-                    match crate::utils::nip19::normalize_pubkey(&npub) {
+                    match crate::utils::nips::nip19::normalize_pubkey(&npub) {
                         Ok(pubkey_hex) => {
                             write_auth_state(AuthState {
                                 pubkey: Some(pubkey_hex),
@@ -160,7 +180,7 @@ pub fn init_auth() {
                 if let Ok(stored_pubkey) = crate::platform::storage::get::<String>(STORAGE_KEY_NPUB)
                 {
                     log::info!("Found stored remote signer session");
-                    match crate::utils::nip19::normalize_pubkey(&stored_pubkey) {
+                    match crate::utils::nips::nip19::normalize_pubkey(&stored_pubkey) {
                         Ok(pubkey_hex) => {
                             write_auth_state(AuthState {
                                 pubkey: Some(pubkey_hex),
@@ -182,7 +202,7 @@ pub fn init_auth() {
             "android_signer" => {
                 if let Ok(npub) = crate::platform::storage::get::<String>(STORAGE_KEY_NPUB) {
                     log::info!("Found stored Android signer session");
-                    match crate::utils::nip19::normalize_pubkey(&npub) {
+                    match crate::utils::nips::nip19::normalize_pubkey(&npub) {
                         Ok(pubkey_hex) => {
                             write_auth_state(AuthState {
                                 pubkey: Some(pubkey_hex),
@@ -203,6 +223,31 @@ pub fn init_auth() {
     }
 }
 /// Restore session asynchronously (call this after app initialization)
+/// Ask for the password of a stored encrypted session.
+///
+/// A session restored from an encrypted Google Drive backup is encrypted
+/// with a generated password the user never sees, and that password is no
+/// longer stored next to the ciphertext (keeping it there made the
+/// encryption at rest meaningless). For such a session there is nothing to
+/// answer: it is cleared so the login page — and its Google sign-in, which
+/// re-fetches the key — is shown instead of a prompt that can only be
+/// cancelled.
+fn prompt_for_password(ncryptsec: String) {
+    if crate::platform::storage::get::<String>(STORAGE_KEY_GOOGLE_BACKUP_USER).is_ok() {
+        log::info!(
+            "Stored session came from a Google Drive backup; sign in with Google to restore it"
+        );
+        clear_auth();
+        return;
+    }
+    *PASSWORD_PROMPT.write() = PasswordPromptState {
+        required: true,
+        ncryptsec: Some(ncryptsec),
+        error: None,
+        loading: false,
+    };
+}
+
 pub async fn restore_session_async() {
     log::info!("Restoring session...");
     if let Ok(method_str) = crate::platform::storage::get::<String>(STORAGE_KEY_METHOD) {
@@ -237,21 +282,11 @@ pub async fn restore_session_async() {
                                     log::warn!(
                                         "Auto-password decryption failed, prompting user"
                                     );
-                                    *PASSWORD_PROMPT.write() = PasswordPromptState {
-                                        required: true,
-                                        ncryptsec: Some(ncryptsec),
-                                        error: None,
-                                        loading: false,
-                                    };
+                                    prompt_for_password(ncryptsec);
                                 }
                             }
                         } else {
-                            *PASSWORD_PROMPT.write() = PasswordPromptState {
-                                required: true,
-                                ncryptsec: Some(ncryptsec),
-                                error: None,
-                                loading: false,
-                            };
+                            prompt_for_password(ncryptsec);
                             log::info!("Password required to restore encrypted session");
                         }
                     } else {
@@ -467,9 +502,8 @@ async fn enrich_with_temp_client(
 }
 
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-pub async fn restore_google_backup(file_id: &str) {
+pub async fn restore_google_backup(file_id: &str, passphrase: &str) {
     use crate::services::cloud_backup;
-
 
     let state = GOOGLE_BACKUP_STATE.read().clone();
     let auth = match state {
@@ -483,19 +517,28 @@ pub async fn restore_google_backup(file_id: &str) {
 
     *GOOGLE_BACKUP_STATE.write() = cloud_backup::GoogleBackupState::Working;
 
-    match cloud_backup::restore_from_cloud(file_id, &auth).await {
-        Ok(bundle) => match store_key_from_google_restore(&bundle.nsec_hex, bundle.nwc_uri.as_deref())
-            .await
-        {
+    match cloud_backup::restore_from_cloud_with_passphrase(file_id, &auth, passphrase).await {
+        Ok(restored) => {
+            if restored.legacy {
+                log::warn!(
+                    "Restored a legacy (passphrase-less) backup; re-encrypt it from \
+                     Settings → Cloud Backup"
+                );
+            }
+            let bundle = restored.bundle;
+            match store_key_from_google_restore(&bundle.nsec_hex, bundle.nwc_uri.as_deref())
+                .await
+            {
             Ok(()) => {
                 *GOOGLE_BACKUP_STATE.write() =
                     cloud_backup::GoogleBackupState::Done { is_new_account: false };
             }
-            Err(e) => {
-                *GOOGLE_BACKUP_STATE.write() =
-                    cloud_backup::GoogleBackupState::Error(format!("Failed to store key: {}", e));
+                Err(e) => {
+                    *GOOGLE_BACKUP_STATE.write() =
+                        cloud_backup::GoogleBackupState::Error(format!("Failed to store key: {}", e));
+                }
             }
-        },
+        }
         Err(e) => {
             *GOOGLE_BACKUP_STATE.write() =
                 cloud_backup::GoogleBackupState::Error(format!("Failed to restore: {}", e));
@@ -504,7 +547,7 @@ pub async fn restore_google_backup(file_id: &str) {
 }
 
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-pub async fn import_key_to_google(nsec: &str) {
+pub async fn import_key_to_google(nsec: &str, passphrase: &str) {
     use crate::services::cloud_backup;
 
 
@@ -531,7 +574,9 @@ pub async fn import_key_to_google(nsec: &str) {
     };
     let nsec_hex = keys.secret_key().to_secret_hex();
 
-    if let Err(e) = cloud_backup::backup_to_cloud(&nsec_hex, None, None, &auth).await {
+    if let Err(e) =
+        cloud_backup::backup_to_cloud_with_passphrase(&nsec_hex, None, None, &auth, passphrase).await
+    {
         *GOOGLE_BACKUP_STATE.write() =
             cloud_backup::GoogleBackupState::Error(format!("Upload failed: {}", e));
         return;
@@ -550,7 +595,7 @@ pub async fn import_key_to_google(nsec: &str) {
 }
 
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-pub async fn create_key_with_google() {
+pub async fn create_key_with_google(passphrase: &str) {
     use crate::services::cloud_backup;
 
 
@@ -578,6 +623,7 @@ pub async fn create_key_with_google() {
         auth,
         words,
         acknowledged: false,
+        passphrase: crate::utils::zeroize_string::ZeroizeString(passphrase.to_string()),
     };
 }
 
@@ -587,8 +633,10 @@ pub async fn confirm_mnemonic_and_create() {
 
 
     let state = GOOGLE_BACKUP_STATE.read().clone();
-    let (auth, words) = match state {
-        cloud_backup::GoogleBackupState::ShowMnemonic { auth, words, .. } => (auth, words),
+    let (auth, words, passphrase) = match state {
+        cloud_backup::GoogleBackupState::ShowMnemonic { auth, words, passphrase, .. } => {
+            (auth, words, passphrase)
+        }
         _ => {
             *GOOGLE_BACKUP_STATE.write() =
                 cloud_backup::GoogleBackupState::Error("Invalid state".to_string());
@@ -608,7 +656,9 @@ pub async fn confirm_mnemonic_and_create() {
     };
     let nsec_hex = keys.secret_key().to_secret_hex();
 
-    if let Err(e) = cloud_backup::backup_to_cloud(&nsec_hex, None, None, &auth).await {
+    if let Err(e) =
+        cloud_backup::backup_to_cloud_with_passphrase(&nsec_hex, None, None, &auth, &passphrase).await
+    {
         *GOOGLE_BACKUP_STATE.write() =
             cloud_backup::GoogleBackupState::Error(format!("Upload failed: {}", e));
         return;
@@ -632,36 +682,6 @@ pub fn reset_google_backup_state() {
     *GOOGLE_BACKUP_STATE.write() = crate::services::cloud_backup::GoogleBackupState::Idle;
 }
 
-#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-pub async fn backup_current_account_to_cloud(
-    auth: &crate::services::cloud_backup::GoogleAuthResult,
-) -> Result<(), String> {
-    use crate::services::cloud_backup;
-
-    let keys = get_keys().ok_or("Not logged in with private key")?;
-    let nsec_hex = keys.secret_key().to_secret_hex();
-    let nwc_uri = crate::stores::nwc_store::current_nwc_uri();
-    let label = AUTH_STATE
-        .read()
-        .pubkey
-        .as_ref()
-        .and_then(|p| {
-            let cache = crate::stores::profiles::PROFILE_CACHE.read();
-            cache.peek(p).and_then(|prof| {
-                prof.display_name
-                    .clone()
-                    .or(prof.name.clone())
-            })
-        });
-
-    cloud_backup::backup_to_cloud(
-        &nsec_hex,
-        nwc_uri.as_deref(),
-        label.as_deref(),
-        auth,
-    )
-    .await
-}
 
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 async fn store_key_from_google_restore(
@@ -677,7 +697,12 @@ async fn store_key_from_google_restore(
 
     let pubkey_str = keys.public_key().to_string();
     crate::platform::storage::set(STORAGE_KEY_NCRYPTSEC, &ncryptsec)?;
-    crate::platform::storage::set(STORAGE_KEY_AUTO_PASSWORD, &auto_password)?;
+    // S8: the auto password is deliberately NOT persisted. Stored beside
+    // its ncryptsec it decrypts the key without the user — the key is then
+    // effectively plaintext at rest. It lives only in this call frame: the
+    // session runs on `KEYS` below, and the next boot sends a Google-backup
+    // user back through "Sign in with Google" (the unlock prompt's Cancel
+    // returns to the login page) instead of silently resuming.
     crate::platform::storage::set(STORAGE_KEY_GOOGLE_BACKUP_USER, "true")?;
     crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_str)?;
     crate::platform::storage::set(STORAGE_KEY_METHOD, "private_key")?;
@@ -757,7 +782,17 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     log::info!("Logging in with public key (read-only)...");
     let pubkey = PublicKey::parse(npub).map_err(|e| format!("Invalid public key: {}", e))?;
     let pubkey_str = pubkey.to_string();
+    // Switching sessions (e.g. from a signed-in account to read-only):
+    // invalidate any in-flight post-login pipeline, save the previous
+    // session's pending preference snapshots while its signer is still
+    // attached (no-op when nothing is pending), then drop that signer and
+    // its persisted `signer_info`, so nothing can keep signing / decrypting
+    // as the old account while read-only.
+    supersede_session();
+    crate::stores::user_prefs::sidecar::flush_all().await;
+    crate::stores::signer::clear_signer();
     nostr_client::set_read_only().await?;
+    crate::stores::user_prefs::save::discard_pending();
     write_auth_state(AuthState {
         pubkey: Some(pubkey_str.clone()),
         is_authenticated: false,
@@ -888,15 +923,91 @@ async fn restore_nostr_connect(
         .map_err(|e| format!("Remote signer not responding: {}", e))?;
     Ok((nostr_connect, public_key))
 }
+/// Monotonic session counter. `run_post_login_init` captures a generation
+/// at the start of its pipeline and re-checks it after every `.await`;
+/// `logout` and `login_with_npub` bump it so a logout or a second login
+/// during the pipeline cannot let the stale pipeline write state.
+static SESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `generation` is still the current session.
+pub(crate) fn session_current(generation: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    SESSION_GENERATION.load(Ordering::SeqCst) == generation
+}
+
+/// The current session generation, to be re-checked with
+/// [`session_current`] after an `.await` that must not outlive its session.
+pub(crate) fn session_generation() -> u64 {
+    use std::sync::atomic::Ordering;
+    SESSION_GENERATION.load(Ordering::SeqCst)
+}
+
+/// Invalidate any in-flight post-login pipeline (logout / session switch).
+fn supersede_session() {
+    use std::sync::atomic::Ordering;
+    SESSION_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod session_generation_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// A logout / second login bumps the counter, so a pipeline that
+    /// captured the previous generation observes itself superseded and
+    /// bails at its next checkpoint instead of writing state.
+    #[test]
+    fn superseding_invalidates_the_captured_generation() {
+        let captured = SESSION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(session_current(captured));
+        supersede_session();
+        assert!(
+            !session_current(captured),
+            "the stale pipeline must see itself superseded"
+        );
+        assert!(session_current(
+            SESSION_GENERATION.load(Ordering::SeqCst)
+        ));
+    }
+}
+
 /// Run post-login initialization steps (notifications, subscriptions, emoji fetch)
 /// This should be called after any successful login or session restoration
+///
+/// Every step is followed by a session-generation check: if a logout or a
+/// newer login superseded this pipeline, the task exits instead of letting
+/// a stale pipeline write auth-scoped state (relay lists, preference blobs,
+/// Mostro settings) under the new session.
 fn run_post_login_init() {
+    use std::sync::atomic::Ordering;
+    // Each call is a new generation: the most recent login wins, and every
+    // older pipeline that is still running sees itself superseded.
+    let generation = SESSION_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    // From this moment the preference blobs count as loading, so a route
+    // that deep-links in during boot waits for them instead of answering
+    // from an older source (`user_prefs::migration`).
+    crate::stores::user_prefs::migration::mark_load_scheduled();
     dioxus_core::spawn_forever(async move {
         log::info!("Running post-login initialization...");
+        // Settles the preference-load states if this pipeline ends before
+        // it reaches them.
+        let _settle_preference_loads =
+            crate::stores::user_prefs::migration::SettleOnExit::new(generation);
         crate::stores::notifications::load_checked_at();
 
         let Some(pubkey_str) = get_pubkey() else { return; };
         let Ok(pk) = PublicKey::from_hex(&pubkey_str) else { return; };
+
+        // Bail out (with a log) as soon as the session this pipeline
+        // belongs to is no longer the current one.
+        macro_rules! superseded {
+            () => {
+                if !session_current(generation) {
+                    log::info!("post-login init superseded");
+                    return;
+                }
+            };
+        }
 
         // Track A (profile warming — Phase 1: DB-only, instant paint):
         // `warmup_profiles_from_db` reads contacts + metadata from the SDK
@@ -920,6 +1031,7 @@ fn run_post_login_init() {
             }
         };
         crate::stores::relay::apply_local_relays_to_client(client.clone()).await;
+        superseded!();
 
         // SEED relay lists from disk (localStorage mirror + SDK DB) BEFORE the
         // first connect(). This eliminates the USER_RELAYS_APPLIED race (the
@@ -936,6 +1048,7 @@ fn run_post_login_init() {
             crate::stores::relay::persistence::collect_relay_lists_from_disk(&client, pk).await;
         crate::stores::relay::persistence::apply_seeded_relays_to_pool(client.clone(), &seeded)
             .await;
+        superseded!();
 
         // Add indexer relays as early as possible — before the first connect()
         // — so they connect in the FIRST wave (in parallel with the default
@@ -946,6 +1059,7 @@ fn run_post_login_init() {
         // within ~1-3s on a cold start instead of after the NIP-65 fetch, and
         // widens the relay set the connect-poll below can succeed on.
         crate::stores::relay::nip65::add_indexer_relays_to_client(client.clone()).await;
+        superseded!();
 
         // Write seeded relay lists to signals synchronously (no awaits between
         // writes — Dioxus WritableRef must not be held across a yield point).
@@ -957,6 +1071,7 @@ fn run_post_login_init() {
         // start. This poll loop keeps checking every 200ms for up to 15s.
         // (Also connects the indexer relays added above.)
         client.connect().await;
+        superseded!();
         let connect_start = instant::Instant::now();
         loop {
             let relays = client.relays().await;
@@ -974,7 +1089,8 @@ fn run_post_login_init() {
                 log::warn!("No relays connected after 15s, proceeding anyway");
                 break;
             }
-            crate::stores::nostr_client::platform_sleep_ms(200).await;
+            crate::platform::timer::sleep_ms(200).await;
+            superseded!();
         }
 
         // Flip the readiness gate synchronously when the disk seed provided the
@@ -998,6 +1114,7 @@ fn run_post_login_init() {
                 "post_login_init/early-flip",
             )
             .await;
+            superseded!();
             *crate::stores::relay::USER_RELAYS_APPLIED.write() = true;
             log::info!(
                 "User relays seeded from disk — USER_RELAYS_APPLIED flipped early ({} user read relays connected)",
@@ -1019,9 +1136,11 @@ fn run_post_login_init() {
                 log::warn!("Failed to load user relay lists (skipping mirror persist): {}", e);
             }
         }
+        superseded!();
 
         // Connect the user's NIP-65 relays that were just added.
         client.connect().await;
+        superseded!();
 
         if !*crate::stores::relay::USER_RELAYS_APPLIED.peek() {
             // connect() is non-blocking: the NIP-65 relays above are in the
@@ -1038,6 +1157,7 @@ fn run_post_login_init() {
                 "post_login_init/late-flip",
             )
             .await;
+            superseded!();
             *crate::stores::relay::USER_RELAYS_APPLIED.write() = true;
             log::info!(
                 "User relays applied and connected ({} user read relays live), feed fetching unblocked",
@@ -1059,48 +1179,36 @@ fn run_post_login_init() {
             });
         }
 
-        // NIP-78 LOADERS — run immediately after `USER_RELAYS_APPLIED`
+        // PREFERENCE LOADS — run immediately after `USER_RELAYS_APPLIED`
         // flips (above). Their only precondition is the user's NIP-65
         // relays being in the pool + connected; the NIP-51 chain below
         // (favorite/outbox/blocked lists, custom indexers) is NOT needed
-        // by any of these loaders, and previously serialized ~60s of
-        // relay-list fetching ahead of prefs loading (sidebar/settings
-        // visibly late on mobile). All loaders self-gate via
-        // `wait_for_user_relays` anyway.
-        // Mostro + Cashu terms checks are included here so they too
-        // benefit from `wait_for_user_relays` gating.
-        //
-        // The unified blob loaders (`user_prefs::load_user_prefs` and
-        // `load_mostro_prefs`) are Phase 1 dual-read: they try the unified
-        // d-tag first, falling back to the legacy per-store loaders below.
-        // Until Phase 2 starts writing unified blobs, they return Not Found
-        // and the legacy loaders handle everything.
+        // by any of them, and previously serialized ~60s of relay-list
+        // fetching ahead of prefs loading (sidebar/settings visibly late
+        // on mobile). `load_preferences` self-gates via
+        // `wait_for_user_relays` and decides which sources to read: the
+        // unified blobs first, then only the legacy d-tags a blob did not
+        // supply.
         futures::join!(
-            crate::stores::notifications::fetch_and_merge_from_nip78(),
             async {
                 if let Err(e) = crate::stores::blossom_store::fetch_user_servers().await {
                     log::warn!("Failed to fetch Blossom servers: {}", e);
                 }
             },
-            crate::stores::sidebar_store::load_sidebar_preferences(),
-            crate::stores::reactions_store::load_preferred_reactions(),
-            crate::stores::ai_provider_store::sync_provider_state_from_relays(),
+            // Radio favorites (kind 30078 WaveFunc list): load detached from
+            // component scopes here (root-scoped task — component spawns are
+            // cancelled on unmount and used to strand the favorites loading
+            // latch). UI call sites (favorites tab, hearts, viewer) coalesce
+            // onto this attempt or retry after a failure.
             async {
-                if let Err(e) = crate::stores::settings_store::load_settings().await {
-                    log::warn!("Failed to load settings: {}", e);
+                if let Err(e) = crate::stores::audio::radio_favorites::load().await {
+                    log::warn!("Failed to load radio favorites: {}", e);
                 }
             },
+            // The Cashu auto-load follows the preferences: it reads
+            // `cashu_wallet_auto_load` and the resolved terms acceptance.
             async {
-                if let Err(e) = crate::stores::ui::p2p_settings::load_settings().await {
-                    log::warn!("Failed to load P2P settings: {e}");
-                }
-            },
-            async {
-                if let Err(e) = crate::stores::mostro::nip78::check_p2p_terms_accepted().await {
-                    log::warn!("Failed to check Mostro terms: {}", e);
-                }
-            },
-            async {
+                crate::stores::user_prefs::migration::load_preferences().await;
                 #[cfg(feature = "cashu")]
                 {
                     let settings = crate::stores::settings_store::SETTINGS.read().clone();
@@ -1113,9 +1221,7 @@ fn run_post_login_init() {
                                 }
                             }
                             Ok(false) => {
-                                log::debug!(
-                                    "Cashu terms not yet accepted, skipping auto-load"
-                                );
+                                log::debug!("Cashu terms not yet accepted, skipping auto-load");
                             }
                             Err(e) => {
                                 log::warn!("Failed to check Cashu terms: {}", e);
@@ -1128,23 +1234,8 @@ fn run_post_login_init() {
                     // Cashu feature disabled at compile time; nothing to do.
                 }
             },
-            async {
-                let _ = crate::stores::user_prefs::load::load_user_prefs().await;
-            },
-            async {
-                let _ = crate::stores::user_prefs::load::load_mostro_prefs().await;
-            },
-            // Radio favorites (kind 30078 WaveFunc list): load detached from
-            // component scopes here (root-scoped task — component spawns are
-            // cancelled on unmount and used to strand the favorites
-            // loading latch). UI call sites (favorites tab, hearts, viewer)
-            // coalesce onto this attempt or retry after a failure.
-            async {
-                if let Err(e) = crate::stores::audio::radio_favorites::load().await {
-                    log::warn!("Failed to load radio favorites: {e}");
-                }
-            },
         );
+        superseded!();
 
         // Post-relay-setup init (was previously in set_signer's spawn_forever).
         // Unified NIP-51 relay-list load: one REQ for kinds
@@ -1157,17 +1248,24 @@ fn run_post_login_init() {
             log::warn!("Failed to load own NIP-51 relay lists (keeping seeded values): {}", e);
             crate::stores::relay::persistence::persist_public_relay_lists();
         }
+        superseded!();
         // Make the user's kind 10086 indexer list authoritative in the pool
         // (adds custom indexers, removes stale defaults — see
         // `reconcile_indexer_pool`).
         crate::stores::relay::nip65::reconcile_indexer_pool(client.clone()).await;
+        superseded!();
         crate::stores::relay::pool::remove_blocked_relays_from_pool(&client).await;
+        superseded!();
         crate::stores::relay::nip65::fetch_own_lists_from_indexers(client.clone()).await;
+        superseded!();
 
         crate::stores::notifications::start_realtime_subscription().await;
+        superseded!();
         crate::stores::relay::start_relay_list_subscription().await;
+        superseded!();
         crate::stores::emoji_store::init_emoji_fetch();
         crate::stores::mostro::client::start_background_trade_monitor().await;
+        superseded!();
         // E6 invariant: `mostro::init_node_config_from_cache()` and
         // `mostro::init()` both run synchronously in `main.rs:66-67`
         // (well before this function), so the monitor can rely on
@@ -1191,6 +1289,31 @@ fn run_post_login_init() {
         // arrive while the app is closed. Best-effort — silently fails
         // if the push server is unreachable.
         crate::services::mostro_push::register_all_active_trades().await;
+        superseded!();
+
+        // Live cross-device sync for the unified preference blobs, now that
+        // the initial load has completed. Restart (stop → start) rather than
+        // rely on the "already running" guards: a re-login over a live
+        // session leaves the previous subscription bound to the client that
+        // `set_signer` just replaced. `stop_subscriptions` is idempotent.
+        crate::stores::user_prefs::sidecar::stop_subscriptions().await;
+        superseded!();
+        crate::stores::user_prefs::sidecar::start_subscriptions().await;
+        // List changes made offline were applied to a local copy; now that
+        // the relays are reachable, check they survived (see
+        // `replaceable_publish`).
+        crate::platform::spawn::spawn_forever_catch_unwind("rebase_reconcile", async move {
+            // Inside the task: a superseded session just ends the task.
+            if !session_current(generation) {
+                return;
+            }
+            let conflicts = crate::stores::replaceable_publish::reconcile_rebased_mutations().await;
+            if !conflicts.is_empty() {
+                crate::stores::publish_queue::push_notice(
+                    crate::stores::publish_queue::PublishNotice::Rebased { count: conflicts.len() },
+                );
+            }
+        });
     });
 }
 
@@ -1410,34 +1533,30 @@ pub fn is_google_backup_user() -> bool {
 /// keep the user signed in and surface the failure.
 pub async fn logout() -> Result<(), String> {
     log::info!("Logging out...");
+    // Captured up front: the account-state registry (called after
+    // `clear_auth` below) needs the pubkey for its per-pubkey cache deletes.
+    let account = AUTH_STATE.read().pubkey.clone();
     let ai_chat_account_key = crate::stores::ai_chat_store::current_account_key();
     crate::stores::ai_chat_store::clear_chat_state(&ai_chat_account_key)
         .await
         .map_err(|e| format!("Failed to clear AI chat history during logout: {}", e))?;
+    // Invalidate any in-flight post-login pipeline first, so a load that is
+    // mid-fetch cannot apply the previous account's state after this point.
+    // (After the fallible step above: a failed clear keeps the user signed
+    // in, and that session's pipeline must keep running.)
+    supersede_session();
     crate::stores::notifications::stop_realtime_subscription().await;
     crate::stores::relay::stop_relay_list_subscription().await;
-    crate::stores::audio::radio_favorites::reset();
-    // Flush any pending unified blob saves before clearing auth state.
+    // Live cross-device sync for the unified preference blobs: stop before
+    // the flush so a remote blob cannot land mid-flush, and before the
+    // client is rebuilt without a signer. Idempotent.
+    crate::stores::user_prefs::sidecar::stop_subscriptions().await;
+    // Flush any pending unified blob save before clearing auth state (also
+    // resets the queues' in_flight flags), then drop anything that slipped
+    // in behind the flush: it belongs to the account being logged out and
+    // must not be published under the next account's key.
     crate::stores::user_prefs::sidecar::flush_all().await;
-    #[cfg(feature = "cashu")]
-    crate::stores::cashu_cdk_bridge::clear_multi_wallet();
-    crate::stores::shop_store::clear_caches();
-    crate::stores::dms::clear_caches();
-    crate::stores::ui::search_results_cache::invalidate_all();
-    crate::stores::shop_store::reset_orders_loaded_flag();
-    #[cfg(feature = "cashu")]
-    {
-        crate::stores::cashu::internal::clear_seed_cache();
-        crate::stores::cashu::internal::clear_nip44_decrypt_cache();
-    }
-    spawn(async move {
-        crate::services::search_relays::invalidate_search_relay_cache().await;
-    });
-    // Clear per-pubkey Cashu terms cache before we lose the pubkey reference.
-    if let Some(ref pk) = AUTH_STATE.read().pubkey {
-        let cashu_cache_key = format!("cashu_terms_accepted/{pk}");
-        let _ = crate::platform::storage::delete(&cashu_cache_key);
-    }
+    crate::stores::user_prefs::save::discard_pending();
     nostr_client::set_read_only()
         .await
         .map_err(|e| format!("Failed to set client to read-only during logout: {}", e))?;
@@ -1456,39 +1575,32 @@ pub async fn logout() -> Result<(), String> {
             .map_err(|e| format!("Failed to delete {} during logout: {}", label, e))?;
     }
     crate::stores::nwc_store::disconnect_nwc(false);
-    // Clear global NIP-78 preference caches so the next login doesn't briefly
-    // show the previous user's sidebar/reactions/settings. These keys are
-    // global (not per-account); proper per-account namespacing arrives with
-    // the unified prefs blob refactor (Phase 0).
-    for nip78_cache_key in [
-        "nostr_blue_settings",
-        "nostr_blue_sidebar_prefs",
-        "nostr_blue_reaction_prefs",
-        "nostr_blue_p2p_settings",
-        "nostr_blue_ai_provider_state",
-        "nostr_blue_blossom_servers",
-    ] {
-        let _ = crate::platform::storage::delete(nip78_cache_key);
-    }
-    // Reset NIP-78 GlobalSignals to defaults so the UI doesn't flash stale
-    // data between logout and the next login's cache load.
-    *crate::stores::settings_store::SETTINGS.write() =
-        crate::stores::settings_store::AppSettings::default();
-    *crate::stores::settings_store::SETTINGS_STATE.write() =
-        crate::stores::ui::sidebar_store::Nip78LoadState::default();
-    *crate::stores::sidebar_store::SIDEBAR_STATE.write() =
-        crate::stores::ui::sidebar_store::Nip78LoadState::default();
-    *crate::stores::reactions_store::REACTIONS_STATE.write() =
-        crate::stores::ui::sidebar_store::Nip78LoadState::default();
-    *crate::stores::ui::p2p_settings::MOSTRO_SETTINGS_STATE.write() =
-        crate::stores::ui::sidebar_store::Nip78LoadState::default();
+    // The background trade/dispute monitor subscriptions must not outlive
+    // their owner (S8), and they must be gone before the account-state
+    // registry clears the Mostro stores below: a monitor callback still
+    // queued could otherwise repopulate them for the signed-out state.
+    // It is the one Mostro step that cannot live in the synchronous
+    // registry, because it awaits.
+    crate::stores::mostro::client::unregister_monitors().await;
     clear_auth();
-    crate::stores::mostro::reset_all();
-    #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-    {
-        *GOOGLE_BACKUP_STATE.write() = crate::services::cloud_backup::GoogleBackupState::Idle;
-    }
-    *PASSWORD_PROMPT.write() = PasswordPromptState::default();
+    // Every account-scoped in-memory reset and the per-pubkey cache deletes,
+    // in one place (`stores::account_reset`). Runs in this sync span — after
+    // `clear_auth`, before the next `await` — so no reactive effect can
+    // re-populate the reset state while the account is still signed in. It
+    // must also stay after the publish-queue drain (inside `set_read_only`):
+    // the relay admission policy reads the relay-list signals this resets
+    // while a signer is attached.
+    crate::stores::account_reset::reset_all_account_state(account.as_deref());
+    // Drop the app-level signer (`signer::CURRENT_SIGNER` / `SIGNER_INFO`)
+    // and its persisted `signer_info`. `set_read_only` above only cleared
+    // the nostr-sdk copy; until now the stale signer stayed reachable via
+    // `signer::get_signer()` for the whole logged-out window, so a
+    // preference-blob save or list decrypt could still prompt / sign with
+    // the previous account.
+    crate::stores::signer::clear_signer();
+    // The registry's awaiting resets (the AI-provider credentials'
+    // IndexedDB delete on web, and the search-relay cache).
+    crate::stores::account_reset::reset_all_account_state_async().await;
     Ok(())
 }
 /// Clear authentication state
@@ -1583,6 +1695,13 @@ pub fn cancel_password_prompt() {
     }
     if let Err(e) = crate::platform::storage::delete(STORAGE_KEY_METHOD) {
         log::error!("Failed to delete method: {}", e);
+    }
+    // S8: an auto password stored beside its ncryptsec decrypts it without
+    // the user, so it is a credential in its own right and must not
+    // outlive the prompt it was stored for (e.g. a legacy build that
+    // persisted one, or a restore that did).
+    if let Err(e) = crate::platform::storage::delete(STORAGE_KEY_AUTO_PASSWORD) {
+        log::error!("Failed to delete auto password: {}", e);
     }
 }
 /// Sign a message with current keys
@@ -1693,7 +1812,7 @@ pub async fn login_with_android_signer_auto() -> Result<AndroidSignerAutoResult,
         const LOGIN_POLL_INTERVAL: Duration = Duration::from_millis(500);
         const LOGIN_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 
-        let start = std::time::Instant::now();
+        let start = instant::Instant::now();
         loop {
             crate::platform::timer::sleep(LOGIN_POLL_INTERVAL).await;
             match Nip55Signer::poll_intent_result() {

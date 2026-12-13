@@ -14,13 +14,16 @@ use crate::services::aggregation::{
 };
 use crate::stores::back_navigation;
 use crate::stores::nostr_client;
-use crate::stores::nostr_client::fetching::{fetch_event_targeted, parse_event_id};
+use crate::stores::nostr_client::fetching::fetch_event_targeted;
+use crate::utils::nips::nip19::parse_event_id;
 use crate::stores::relay;
 use crate::stores::relay::coverage::RelayPurpose;
 use crate::utils::{
     build_thread_tree, event::is_voice_message, filter_replies_to_descendants,
     resolve_thread_root_id, ThreadNode,
 };
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_stale_guard::StaleGuard;
 
 async fn fetch_main_note(note_id: &str) -> std::result::Result<NostrEvent, String> {
     let parsed = parse_event_id(note_id).ok_or("Invalid note ID")?;
@@ -626,7 +629,7 @@ async fn fetch_replies_bfs(
 
         let ids_hex: Vec<String> = ids_to_query.iter().map(|id| id.to_hex()).collect();
 
-        // 500/round (Amethyst parity: their engagement REQs use limit 1000
+        // 500/round (engagement REQs are commonly limited to 1000
         // per relay): 200/round truncated busy threads to a fraction of
         // the badge's claimed reply count.
         let filter_lower = Filter::new()
@@ -691,8 +694,8 @@ async fn fetch_replies_phase2(
     reply_authors: HashSet<PublicKey>,
     replies_signal: Signal<Vec<NostrEvent>>,
     reply_ids_signal: Signal<HashSet<EventId>>,
-    load_generation: Signal<u32>,
-    this_generation: u32,
+    load_generation: StaleGuard,
+    this_generation: u64,
 ) {
     if reply_authors.is_empty() {
         return;
@@ -772,7 +775,7 @@ async fn fetch_replies_phase2(
             )
             .await
             {
-                if *load_generation.peek() != this_generation {
+                if load_generation.current() != this_generation {
                     relay::coverage::cleanup_ephemeral_relays(&client, &ephemeral.newly_added).await;
                     return;
                 }
@@ -825,9 +828,9 @@ const THREAD_COUNT_AUTHOR_CAP: usize = 10;
 /// Concurrent resolution width + overall deadline for the sweep authors'
 /// kind-10002 lists (R3 review): resolving serially awaited each author's
 /// tier-3 indexer fetch (5s each) back-to-back — ~8 uncached authors ≈ 40s
-/// before the sweep even connected, blocking the counts paint. Amethyst's
-/// equivalent (`User.inboxRelays()`) is a pure cache read and never blocks
-/// thread-open on network resolution.
+/// before the sweep even connected, blocking the counts paint. An
+/// inbox-relay lookup that is a pure cache read never blocks thread-open
+/// on network resolution.
 const SWEEP_RESOLVE_CONCURRENCY: usize = 4;
 const SWEEP_RESOLVE_DEADLINE: Duration = Duration::from_secs(8);
 
@@ -941,8 +944,8 @@ fn collect_thread_count_authors(
 /// Sweep the relays where a thread's interactions actually land: each
 /// thread author's NIP-65 read/inbox relays (NIP-25/57 outbox — reactors
 /// and zappers publish to the reacted-to author's read relays), plus
-/// coverage-ranked seen-on relays for the same authors. This mirrors
-/// Amethyst's `relayUrlsForReactions` (author inbox + seen-on).
+/// coverage-ranked seen-on relays for the same authors (the engagement
+/// relay set: author inbox + seen-on).
 ///
 /// The count backfill's pool leg (3c-8) only reaches ≤3 relays already in
 /// the connected READ|WRITE pool and structurally cannot see these
@@ -992,7 +995,7 @@ async fn fetch_thread_interactions_from_author_inbox(
     let ephemeral = relay::coverage::connect_ephemeral_relays(&client, &urls).await;
 
     // Already-connected READ pool relays are free targets (no ephemeral
-    // connect, one bounded REQ each) — Amethyst's engagement set is author
+    // connect, one bounded REQ each) — the engagement set is author
     // inbox ∪ seen-on ∪ the user's own relays, and reshares/reactions by
     // third parties propagate on the user's pool (that's how the feed
     // received the note). The batch's 3c-8 pool leg only reaches ≤3
@@ -1027,8 +1030,8 @@ async fn fetch_thread_interactions_from_author_inbox(
             .until(backfill_until)
             .limit(SWEEP_FETCH_LIMIT);
         // NIP-18 quote arm: `q`-tag quotes are reshares the `#e` filter can
-        // never see (Amethyst parity: `FilterRepliesAndReactionsToNotes`
-        // carries the same second filter).
+        // never see (the engagement filter set carries the same second
+        // filter).
         let quote_filter = Filter::new()
             .kinds(vec![Kind::TextNote, Kind::Comment])
             .custom_tags(
@@ -1065,8 +1068,8 @@ async fn fetch_thread_interactions_from_author_inbox(
 async fn retry_missing_parents(
     missing_ids: HashSet<EventId>,
     _thread_root_id: EventId,
-    load_generation: Signal<u32>,
-    this_generation: u32,
+    load_generation: StaleGuard,
+    this_generation: u64,
     mut parent_events: Signal<Vec<NostrEvent>>,
 ) {
     let mut still_missing: Vec<EventId> = missing_ids.into_iter().collect();
@@ -1075,13 +1078,13 @@ async fn retry_missing_parents(
         if still_missing.is_empty() {
             break;
         }
-        if *load_generation.peek() != this_generation {
+        if load_generation.current() != this_generation {
             return;
         }
 
         crate::platform::timer::sleep_ms(2000).await;
 
-        if *load_generation.peek() != this_generation {
+        if load_generation.current() != this_generation {
             return;
         }
 
@@ -1164,7 +1167,7 @@ pub fn NoteViewer(
     let mut interaction_stream_handle: Signal<Option<InteractionStreamHandle>> =
         use_signal(|| None);
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
-    let mut load_generation = use_signal(|| 0u32);
+    let load_generation = use_stale_guard();
     let mut reply_ids: Signal<HashSet<EventId>> = use_signal(HashSet::new);
 
     // Memoized thread tree. The closure reads `note_data` and `replies`
@@ -1196,8 +1199,7 @@ pub fn NoteViewer(
     use_effect(use_reactive!(|note_id| {
         let note_id_str = note_id.clone();
 
-        let this_generation = load_generation.peek().wrapping_add(1);
-        load_generation.set(this_generation);
+        let this_generation = load_generation.bump();
 
         if let Some(handle) = interaction_stream_handle.write().take() {
             spawn(async move {
@@ -1260,7 +1262,7 @@ pub fn NoteViewer(
 
         spawn(async move {
             if let Ok(db_replies) = fetch_replies_db(event_id).await {
-                if *lg.peek() != gen { return; }
+                if lg.current() != gen { return; }
                 let db_count = db_replies.len();
                 merge_new_replies(db_replies, replies_early, reply_ids_early, event_id);
                 log::info!("Phase 0: loaded {} replies from DB cache", db_count);
@@ -1274,7 +1276,7 @@ pub fn NoteViewer(
         let deltas_for_spawn = std::sync::Arc::clone(&stream_deltas);
         spawn(async move {
             let note_result = fetch_main_note(&note_id_str).await;
-            if *load_generation.peek() != this_generation {
+            if load_generation.current() != this_generation {
                 return;
             }
 
@@ -1327,7 +1329,7 @@ pub fn NoteViewer(
                 fetch_replies_from_root_inbox(thread_root_id, &root_author)
             );
 
-            if *load_generation.peek() != this_generation {
+            if load_generation.current() != this_generation {
                 return;
             }
 
@@ -1466,7 +1468,7 @@ pub fn NoteViewer(
                     #[allow(clippy::arc_with_non_send_sync)]
                     let delta_ledger: StreamDeltaRecorder =
                         std::sync::Arc::new(move |anchor, delta| {
-                            if *ledger_load_gen.peek() == ledger_gen {
+                            if ledger_load_gen.current() == ledger_gen {
                                 deltas_ledger
                                     .lock()
                                     .unwrap()
@@ -1480,7 +1482,7 @@ pub fn NoteViewer(
                     // Merged (not `set`) because the stream started below
                     // may have applied increments before this lands.
                     let local_counts = fetch_local_db_counts(&ids_clone).await;
-                    if !local_counts.is_empty() && *load_generation.peek() == this_generation {
+                    if !local_counts.is_empty() && load_generation.current() == this_generation {
                         let mut map = ic.write();
                         for (id, counts) in local_counts {
                             match map.get_mut(&id) {
@@ -1510,7 +1512,7 @@ pub fn NoteViewer(
                     .await
                     {
                         Ok(handle) => {
-                            if *load_generation.peek() != lg_stream {
+                            if load_generation.current() != lg_stream {
                                 handle.unsubscribe().await;
                                 return;
                             }
@@ -1545,7 +1547,7 @@ pub fn NoteViewer(
                             backfill_until,
                         )
                         .await;
-                        if *load_generation.peek() != this_generation {
+                        if load_generation.current() != this_generation {
                             return;
                         }
                         invalidate_interaction_counts_batch(
@@ -1561,7 +1563,7 @@ pub fn NoteViewer(
                     .await
                     {
                         Ok(batch) => {
-                            if *load_generation.peek() != this_generation {
+                            if load_generation.current() != this_generation {
                                 return;
                             }
                             // R3 review merge policy — see
@@ -1674,13 +1676,13 @@ pub fn NoteViewer(
     // `Some(saved_y)` for a Back navigation (restore prior position).
     use_effect(move || {
         let has_note = note_data.read().is_some();
-        let gen = *load_generation.peek();
+        let gen = load_generation.current();
         if has_note {
             spawn(async move {
                 // Yield one frame so DB-parent writes (set a few lines after
                 // `note_data` in the main load effect) land before the reset.
                 crate::platform::timer::sleep_ms(16).await;
-                if *load_generation.peek() != gen {
+                if load_generation.current() != gen {
                     return;
                 }
                 // Apply only when a target is actually pending. This effect
@@ -1711,7 +1713,7 @@ pub fn NoteViewer(
     // load. Re-keyed on `load_generation` so it re-disables on each
     // thread→thread navigation (same component, new note_id).
     use_effect(move || {
-        let _gen = *load_generation.read();
+        let _gen = load_generation.track();
         spawn(async move {
             let _ = dioxus::document::eval(
                 "document.documentElement.style.overflowAnchor = 'none'",
@@ -1738,7 +1740,7 @@ pub fn NoteViewer(
     use_drop(move || {
         back_navigation::clear_active_note_back_context(&note_id);
         if let Some(handle) = interaction_stream_handle.write().take() {
-            spawn(async move {
+            crate::platform::spawn::spawn_forever_catch_unwind("note_sub_cleanup", async move {
                 handle.unsubscribe().await;
             });
         }
@@ -1785,6 +1787,7 @@ pub fn NoteViewer(
                                     }
                                 },
                                 svg {
+                                    "aria-hidden": "true",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     width: "20",
                                     height: "20",

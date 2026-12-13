@@ -1,3 +1,8 @@
+//! Opening and paying Lightning invoices, on whichever of WebLN or the
+//! system's `lightning:` handler the platform has.
+
+/// Open `invoice` in the user's wallet: through WebLN where the page has a
+/// provider, and otherwise through the `lightning:` URI.
 pub async fn open_lightning_invoice(invoice: &str) -> Result<(), String> {
     let invoice = invoice.trim();
     if invoice.is_empty() {
@@ -29,59 +34,103 @@ pub async fn open_lightning_invoice(invoice: &str) -> Result<(), String> {
     }
 }
 
+/// Whether the page has a WebLN provider — a wallet extension such as Alby —
+/// so that an invoice can be paid without leaving the page.
+pub fn webln_available() -> bool {
+    #[cfg(feature = "web")]
+    {
+        web_sys::window().is_some_and(|window| {
+            js_sys::Reflect::has(&wasm_bindgen::JsValue::from(window), &"webln".into())
+                .unwrap_or(false)
+        })
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        false
+    }
+}
+
+/// Pay `invoice` through WebLN. Fails when the page has no provider or the
+/// user dismisses the wallet's prompt; a caller then offers the invoice
+/// itself ([`open_lightning_invoice`], a QR code, a copy button).
+pub async fn pay_webln(invoice: &str) -> Result<(), String> {
+    pay_webln_preimage(invoice).await.map(|_| ())
+}
+
 #[cfg(feature = "web")]
 async fn open_lightning_invoice_web(invoice: &str) -> Result<(), String> {
-    use js_sys::{Function, Promise, Reflect};
-    use wasm_bindgen::{JsCast, JsValue};
-    use wasm_bindgen_futures::JsFuture;
-
-    let window = web_sys::window().ok_or_else(|| "No window".to_string())?;
-    let window_value = JsValue::from(window.clone());
-    let webln = Reflect::get(&window_value, &JsValue::from_str("webln"))
-        .map_err(|error| format!("Failed to inspect WebLN: {error:?}"))?;
-
-    if !webln.is_undefined() && !webln.is_null() {
-        let enable_result = async {
-            let enable_fn = Reflect::get(&webln, &JsValue::from_str("enable"))
-                .map_err(|error| format!("Failed to read WebLN enable(): {error:?}"))?
-                .dyn_into::<Function>()
-                .map_err(|_| "WebLN enable() is not callable".to_string())?;
-            let enable_promise = enable_fn
-                .call0(&webln)
-                .map_err(|error| format!("WebLN enable() failed to start: {error:?}"))?
-                .dyn_into::<Promise>()
-                .map_err(|_| "WebLN enable() did not return a Promise".to_string())?;
-            JsFuture::from(enable_promise)
-                .await
-                .map_err(|error| format!("WebLN enable() failed: {error:?}"))?;
-
-            let send_payment_fn = Reflect::get(&webln, &JsValue::from_str("sendPayment"))
-                .map_err(|error| format!("Failed to read WebLN sendPayment(): {error:?}"))?
-                .dyn_into::<Function>()
-                .map_err(|_| "WebLN sendPayment() is not callable".to_string())?;
-            let send_payment_promise = send_payment_fn
-                .call1(&webln, &JsValue::from_str(invoice))
-                .map_err(|error| format!("WebLN sendPayment() failed to start: {error:?}"))?
-                .dyn_into::<Promise>()
-                .map_err(|_| "WebLN sendPayment() did not return a Promise".to_string())?;
-            JsFuture::from(send_payment_promise)
-                .await
-                .map_err(|error| format!("WebLN sendPayment() failed: {error:?}"))?;
-
-            Ok::<(), String>(())
-        }
-        .await;
-
-        if enable_result.is_ok() {
-            return Ok(());
-        }
+    // A provider that fails (the user dismissed its prompt) gives way to the URI.
+    if webln_send_payment_web(invoice).await.is_ok() {
+        return Ok(());
     }
-
+    let window = web_sys::window().ok_or_else(|| "No window".to_string())?;
     let uri = format!("lightning:{invoice}");
     window
         .open_with_url(&uri)
         .map_err(|error| format!("Failed to open Lightning wallet: {error:?}"))?;
     Ok(())
+}
+
+/// The page's WebLN provider.
+#[cfg(feature = "web")]
+fn webln_provider() -> Result<wasm_bindgen::JsValue, String> {
+    use wasm_bindgen::JsValue;
+
+    let window = web_sys::window().ok_or_else(|| "No window".to_string())?;
+    let webln = js_sys::Reflect::get(&JsValue::from(window), &"webln".into())
+        .map_err(|error| format!("Failed to inspect WebLN: {error:?}"))?;
+    if webln.is_undefined() || webln.is_null() {
+        return Err("No WebLN provider available".to_string());
+    }
+    Ok(webln)
+}
+
+/// Ask the provider to enable itself and to pay `invoice`; its answer is the
+/// value the payment resolved to.
+#[cfg(feature = "web")]
+async fn webln_send_payment_web(invoice: &str) -> Result<wasm_bindgen::JsValue, String> {
+    use js_sys::{Function, Promise, Reflect};
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::JsFuture;
+
+    let webln = webln_provider()?;
+    let enable_fn = Reflect::get(&webln, &JsValue::from_str("enable"))
+        .map_err(|error| format!("Failed to read WebLN enable(): {error:?}"))?
+        .dyn_into::<Function>()
+        .map_err(|_| "WebLN enable() is not callable".to_string())?;
+    let enable_promise = enable_fn
+        .call0(&webln)
+        .map_err(|error| format!("WebLN enable() failed to start: {error:?}"))?
+        .dyn_into::<Promise>()
+        .map_err(|_| "WebLN enable() did not return a Promise".to_string())?;
+    JsFuture::from(enable_promise)
+        .await
+        .map_err(|error| cancelled_or("WebLN enable() failed", error))?;
+
+    let send_payment_fn = Reflect::get(&webln, &JsValue::from_str("sendPayment"))
+        .map_err(|error| format!("Failed to read WebLN sendPayment(): {error:?}"))?
+        .dyn_into::<Function>()
+        .map_err(|_| "WebLN sendPayment() is not callable".to_string())?;
+    let send_payment_promise = send_payment_fn
+        .call1(&webln, &JsValue::from_str(invoice))
+        .map_err(|error| format!("WebLN sendPayment() failed to start: {error:?}"))?
+        .dyn_into::<Promise>()
+        .map_err(|_| "WebLN sendPayment() did not return a Promise".to_string())?;
+    JsFuture::from(send_payment_promise)
+        .await
+        .map_err(|error| cancelled_or("WebLN payment failed", error))
+}
+
+/// A wallet says that the user closed its prompt in a few ways; one sentence
+/// for all of them.
+#[cfg(feature = "web")]
+fn cancelled_or(what: &str, error: wasm_bindgen::JsValue) -> String {
+    let text = format!("{error:?}");
+    if text.contains("Prompt was closed") || text.contains("User rejected") {
+        "Payment cancelled by user".to_string()
+    } else {
+        format!("{what}: {text}")
+    }
 }
 
 /// Pay a BOLT11 invoice through WebLN and return the payment **preimage**
@@ -98,46 +147,10 @@ pub async fn pay_webln_preimage(invoice: &str) -> Result<String, String> {
 
     #[cfg(feature = "web")]
     {
-        use js_sys::{Function, Promise, Reflect};
-        use wasm_bindgen::JsCast;
+        use js_sys::Reflect;
         use wasm_bindgen::JsValue;
-        use wasm_bindgen_futures::JsFuture;
 
-        let window = web_sys::window().ok_or_else(|| "No window".to_string())?;
-        let window_value = JsValue::from(window.clone());
-        let webln = Reflect::get(&window_value, &JsValue::from_str("webln"))
-            .map_err(|error| format!("Failed to inspect WebLN: {error:?}"))?;
-        if webln.is_undefined() || webln.is_null() {
-            return Err("No WebLN provider available".to_string());
-        }
-
-        // enable()
-        let enable_fn = Reflect::get(&webln, &JsValue::from_str("enable"))
-            .map_err(|error| format!("Failed to read WebLN enable(): {error:?}"))?
-            .dyn_into::<Function>()
-            .map_err(|_| "WebLN enable() is not callable".to_string())?;
-        let enable_promise = enable_fn
-            .call0(&webln)
-            .map_err(|error| format!("WebLN enable() failed to start: {error:?}"))?
-            .dyn_into::<Promise>()
-            .map_err(|_| "WebLN enable() did not return a Promise".to_string())?;
-        JsFuture::from(enable_promise)
-            .await
-            .map_err(|error| format!("WebLN enable() failed: {error:?}"))?;
-
-        // sendPayment(invoice) -> { preimage }
-        let send_payment_fn = Reflect::get(&webln, &JsValue::from_str("sendPayment"))
-            .map_err(|error| format!("Failed to read WebLN sendPayment(): {error:?}"))?
-            .dyn_into::<Function>()
-            .map_err(|_| "WebLN sendPayment() is not callable".to_string())?;
-        let send_payment_promise = send_payment_fn
-            .call1(&webln, &JsValue::from_str(invoice))
-            .map_err(|error| format!("WebLN sendPayment() failed to start: {error:?}"))?
-            .dyn_into::<Promise>()
-            .map_err(|_| "WebLN sendPayment() did not return a Promise".to_string())?;
-        let result = JsFuture::from(send_payment_promise)
-            .await
-            .map_err(|error| format!("WebLN payment failed: {error:?}"))?;
+        let result = webln_send_payment_web(invoice).await?;
         let preimage = Reflect::get(&result, &JsValue::from_str("preimage"))
             .map_err(|error| format!("WebLN result missing preimage: {error:?}"))?;
         let preimage = preimage

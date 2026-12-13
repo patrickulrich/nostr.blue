@@ -143,7 +143,13 @@ pub struct PersonCardProps {
 #[component]
 pub fn PersonCard(props: PersonCardProps) -> Element {
     let person = &props.person;
-    let has_link = person.href.is_some();
+    // Only an absolute http(s) href becomes a link; anything else (a
+    // `javascript:` or relative value in the feed) renders as plain text.
+    let safe_href = person
+        .href
+        .as_deref()
+        .and_then(crate::utils::validation::safe_external_href);
+    let has_link = safe_href.is_some();
     let role_display = person.role.as_deref().unwrap_or("");
     if props.compact {
         rsx! {
@@ -159,7 +165,7 @@ pub fn PersonCard(props: PersonCardProps) -> Element {
                 div { class: "flex-1 min-w-0",
                     if has_link {
                         a {
-                            href: "{person.href.as_ref().unwrap()}",
+                            href: "{safe_href.as_ref().unwrap()}",
                             target: "_blank",
                             rel: "noopener noreferrer",
                             class: "font-medium text-sm hover:text-primary hover:underline truncate block",
@@ -176,7 +182,7 @@ pub fn PersonCard(props: PersonCardProps) -> Element {
                 }
                 if has_link {
                     a {
-                        href: "{person.href.as_ref().unwrap()}",
+                        href: "{safe_href.as_ref().unwrap()}",
                         target: "_blank",
                         rel: "noopener noreferrer",
                         class: "text-muted-foreground hover:text-foreground",

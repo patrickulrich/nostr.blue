@@ -1,14 +1,15 @@
 //! New Issue Page
 //!
 //! Create a new NIP-34 Git issue (Kind 1621) for a repository.
+use crate::components::code::page_header::{CodeIcon, CodePageHeader, PublishButton};
 use crate::components::code::LabelPicker;
-use crate::components::icons;
 use crate::routes::Route;
-use crate::services::git_hosting::{fetch_repo_issues, fetch_repository, publish_issue_by_naddr};
+use crate::services::git_hosting::{fetch_repo_issues, publish_issue_by_naddr};
 use crate::stores::{auth_store, nostr_client};
-use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
 use std::collections::HashSet;
+use crate::hooks::{use_code_repo, use_stale_guard};
+use crate::components::ApiAuthRequiredState;
 /// New issue page component
 #[component]
 pub fn CodeIssueNew(naddr: String) -> Element {
@@ -20,32 +21,12 @@ pub fn CodeIssueNew(naddr: String) -> Element {
     let mut assignees_input = use_signal(String::new);
     let mut is_publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
-    let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
+    let repo = use_code_repo(&naddr, true);
     let nav = use_navigator();
-    let naddr_for_effect = naddr.clone();
     let naddr_for_labels = naddr.clone();
-    let mut repo_gen = use_signal(|| 0u32);
-    use_effect(move || {
-        let n = naddr_for_effect.clone();
-        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !client_initialized {
-            return;
-        }
-        if !auth_store::AUTH_STATE.read().is_authenticated {
-            return;
-        }
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
-        repo_result.set(None);
-        spawn(async move {
-            let result = fetch_repository(&n).await;
-            if *repo_gen.peek() == gen {
-                repo_result.set(Some(result));
-            }
-        });
-    });
+    let repo_result = repo.loaded;
     // Fetch existing labels from repo issues for suggestions
-    let mut labels_gen = use_signal(|| 0u32);
+    let labels_gen = use_stale_guard();
     use_effect(move || {
         let n = naddr_for_labels.clone();
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -55,12 +36,11 @@ pub fn CodeIssueNew(naddr: String) -> Element {
         if !auth_store::AUTH_STATE.read().is_authenticated {
             return;
         }
-        let gen = labels_gen.peek().wrapping_add(1);
-        labels_gen.set(gen);
+        let gen = labels_gen.bump();
         existing_labels.set(vec![]);
         spawn(async move {
             if let Ok(issues) = fetch_repo_issues(&n).await {
-                if *labels_gen.peek() != gen {
+                if labels_gen.current() != gen {
                     return;
                 }
                 let mut labels: Vec<String> =
@@ -73,7 +53,11 @@ pub fn CodeIssueNew(naddr: String) -> Element {
     });
     if !auth.is_authenticated {
         return rsx! {
-            NotAuthenticatedState { naddr: naddr.clone() }
+ApiAuthRequiredState {
+                description: Some("Connect with your Nostr identity to create issues.".to_string()),
+                back_to: Some(Route::AddressViewer { address: naddr.clone() }),
+                back_label: "Back to Repository".to_string(),
+            }
         };
     }
     let handle_submit = {
@@ -139,7 +123,7 @@ pub fn CodeIssueNew(naddr: String) -> Element {
                 {
                     Ok(event_id) => {
                         is_publishing.set(false);
-                        nav.push(Route::AddressViewer { address: crate::utils::nip19_urls::note_route_id(&event_id, None) });
+                        nav.push(Route::AddressViewer { address: crate::utils::nips::nip19_urls::note_route_id(&event_id, None) });
                     }
                     Err(e) => {
                         error_message.set(Some(e));
@@ -155,76 +139,18 @@ pub fn CodeIssueNew(naddr: String) -> Element {
     };
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center justify-between",
-                    div { class: "flex items-center gap-3",
-                        Link {
-                            to: Route::AddressViewer {
-                                address: naddr.clone(),
-                            },
-                            class: "text-muted-foreground hover:text-foreground",
-                            aria_label: "Back to repository",
-                            dangerous_inner_html: icons::ARROW_LEFT,
-                        }
-                        h1 { class: "text-xl font-bold flex items-center gap-2",
-                            svg {
-                                class: "w-5 h-5",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "10" }
-                                line {
-                                    x1: "12",
-                                    y1: "8",
-                                    x2: "12",
-                                    y2: "12",
-                                }
-                                line {
-                                    x1: "12",
-                                    y1: "16",
-                                    x2: "12.01",
-                                    y2: "16",
-                                }
-                            }
-                            "New Issue"
-                        }
-                    }
-                    button {
-                        class: "px-4 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2",
-                        disabled: *is_publishing.read(),
+            CodePageHeader {
+                back_to: Route::AddressViewer { address: naddr.clone() },
+                back_label: "Back to repository".to_string(),
+                title: "New Issue".to_string(),
+                icon: CodeIcon::Issue,
+                trailing: rsx! {
+                    PublishButton {
+                        busy: is_publishing,
+                        label: "New Issue",
                         onclick: handle_submit,
-                        if *is_publishing.read() {
-                            svg {
-                                class: "w-4 h-4 animate-spin",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                circle {
-                                    class: "opacity-25",
-                                    cx: "12",
-                                    cy: "12",
-                                    r: "10",
-                                    stroke: "currentColor",
-                                    stroke_width: "4",
-                                }
-                                path {
-                                    class: "opacity-75",
-                                    fill: "currentColor",
-                                    d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z",
-                                }
-                            }
-                            "Publishing..."
-                        } else {
-                            "Submit Issue"
-                        }
                     }
-                }
+                },
             }
             div { class: "p-4 space-y-6",
                 if let Some(error) = error_message.read().as_ref() {
@@ -241,21 +167,7 @@ pub fn CodeIssueNew(naddr: String) -> Element {
                 div { class: "p-4 bg-blue-500/10 rounded-lg border border-blue-500/20",
                     div { class: "flex items-start gap-3",
                         div { class: "w-8 h-8 rounded-lg bg-blue-500/20 flex items-center justify-center shrink-0",
-                            svg {
-                                class: "w-4 h-4 text-blue-500",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                circle { cx: "12", cy: "12", r: "10" }
-                                path { d: "M12 16v-4" }
-                                path { d: "M12 8h.01" }
-                            }
+                            crate::components::icons::InfoIcon { class: "w-4 h-4 text-blue-500".to_string() }
                         }
                         div {
                             p { class: "text-sm",
@@ -319,40 +231,6 @@ pub fn CodeIssueNew(naddr: String) -> Element {
                         oninput: move |e| assignees_input.set(e.value()),
                     }
                     p { class: "text-xs text-muted-foreground mt-1", "Comma-separated pubkeys (hex or npub) of people to assign" }
-                }
-            }
-        }
-    }
-}
-#[component]
-fn NotAuthenticatedState(naddr: String) -> Element {
-    rsx! {
-        div { class: "min-h-screen flex items-center justify-center p-4",
-            div { class: "text-center max-w-md",
-                div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                    svg {
-                        class: "w-10 h-10 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                        circle { cx: "12", cy: "7", r: "4" }
-                    }
-                }
-                h2 { class: "font-semibold text-xl mb-2", "Sign In Required" }
-                p { class: "text-muted-foreground mb-6",
-                    "Connect with your Nostr identity to create issues."
-                }
-                Link {
-                    to: Route::AddressViewer { address: naddr },
-                    class: "text-primary hover:underline",
-                    "Back to Repository"
                 }
             }
         }

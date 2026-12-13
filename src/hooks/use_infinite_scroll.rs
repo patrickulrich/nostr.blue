@@ -1,53 +1,29 @@
 use dioxus::prelude::*;
-#[cfg(not(feature = "web"))]
+#[cfg(all(not(feature = "web"), not(test)))]
 use dioxus_core::{use_drop, Task};
-#[cfg(feature = "web")]
+#[cfg(all(feature = "web", target_arch = "wasm32"))]
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
-/// Infinite scroll hook that automatically triggers loading when sentinel element enters viewport
-///
-/// Returns a unique ID that should be assigned to a sentinel element at the bottom of your scrollable content.
-/// When this element comes into view, the callback will be triggered to load more content.
-///
-/// # Arguments
-/// * `callback` - Function to call when more content should be loaded
-/// * `has_more` - Signal indicating whether there's more content to load
-/// * `loading` - Signal indicating whether content is currently loading
-///
-/// # Example
-/// ```
-/// let sentinel_id = use_infinite_scroll(
-///     move || load_more(),
-///     has_more,
-///     loading
-/// );
-///
-/// // In your rsx:
-/// div { id: "{sentinel_id}", class: "h-4" }
-/// ```
-pub fn use_infinite_scroll<F>(callback: F, has_more: Signal<bool>, loading: Signal<bool>) -> String
-where
-    F: FnMut() + 'static,
-{
-    // A private, never-bumped generation signal: behavior is identical to the
-    // pre-generation hook (observer attaches once per has_more cycle).
-    let list_generation = use_signal(|| 0u64);
-    use_infinite_scroll_with_generation(callback, has_more, loading, list_generation)
-}
+#[cfg(all(not(feature = "web"), not(test)))]
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_stale_guard::StaleGuard;
 
 /// Infinite scroll with list-generation tracking.
+///
+/// Returns a unique ID that should be assigned to a sentinel element at the
+/// bottom of your scrollable content. When this element comes into view,
+/// `callback` is triggered to load more content.
 ///
 /// On web, the IntersectionObserver is bound to whichever sentinel element exists
 /// when setup runs. If the consumer resets its list (unmounting the sentinel)
 /// without toggling `has_more` to `false` first, the observer would keep watching
 /// the detached node and infinite scroll would silently die.
 ///
-/// Consumers that reset their list (feed-type switch, refresh, filter change,
-/// tab switch, ...) should pass a generation signal here and bump it on every
-/// reset: the hook tears down the observer and re-attaches it to the new
-/// sentinel once it mounts. Consumers that never reset their list can keep
-/// using [`use_infinite_scroll`].
+/// Consumers pass a generation signal (`use_stale_guard()`) and bump it after
+/// every write that replaces the list (initial load, feed-type switch, refresh,
+/// filter change, tab switch, retry): the hook tears down the observer and
+/// re-attaches it to the new sentinel once it mounts.
 ///
 /// The web branch additionally re-triggers a load when a completed page leaves
 /// the sentinel inside the root margin (short-page stall): a page of photo
@@ -58,17 +34,19 @@ pub fn use_infinite_scroll_with_generation<F>(
     callback: F,
     has_more: Signal<bool>,
     loading: Signal<bool>,
-    #[cfg_attr(not(feature = "web"), allow(unused_variables))] list_generation: Signal<u64>,
+    #[allow(unused_variables)] list_generation: StaleGuard,
 ) -> String
 where
     F: FnMut() + 'static,
 {
     let sentinel_id = use_hook(|| format!("scroll-sentinel-{}", uuid::Uuid::new_v4()));
+    #[allow(unused_variables)]
     let last_check = use_signal(|| 0u64);
     let trigger = use_signal(|| 0u64);
     let cb = use_hook(|| Rc::new(RefCell::new(callback)));
+    #[allow(unused_variables)]
     let id_for_effect = sentinel_id.clone();
-    #[cfg_attr(not(feature = "web"), allow(unused_variables))]
+    #[allow(unused_variables)]
     let id_for_settle = sentinel_id.clone();
     use_effect(move || {
         let trigger_value = *trigger.read();
@@ -110,7 +88,7 @@ where
             log::warn!("[InfiniteScroll] Callback already executing, skipping this trigger");
         }
     });
-    #[cfg(feature = "web")]
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
     {
         let observer_handles = use_hook(|| {
             Rc::new(RefCell::new(
@@ -130,7 +108,7 @@ where
             use wasm_bindgen::prelude::*;
             use wasm_bindgen::JsCast;
             let has_more_value = *has_more.read();
-            let generation = *list_generation.read();
+            let generation = list_generation.track();
             let generation_changed = generation != setup_last_generation.get();
             setup_last_generation.set(generation);
             if generation_changed && has_more_value && *observer_setup_done.peek() {
@@ -302,7 +280,7 @@ where
         use_effect(move || {
             let is_loading = *loading.read();
             let has_more_items = *has_more.read();
-            let generation = *list_generation.read();
+            let generation = list_generation.track();
             if generation != settle_last_generation.get() {
                 settle_last_generation.set(generation);
                 auto_load_budget.set(AUTO_LOAD_BUDGET);
@@ -374,15 +352,16 @@ where
     // Non-web renderers (mobile WebView + desktop wry): poll the sentinel's
     // position via `document::eval` instead of an IntersectionObserver. The
     // eval API works in both webviews, so one branch covers both platforms.
-    #[cfg(not(feature = "web"))]
+    // Skipped under `#[cfg(test)]` where no webview exists.
+    #[cfg(all(not(feature = "web"), not(test)))]
     {
-        let mut polling_generation = use_signal(|| 0u64);
+        let polling_generation = use_stale_guard();
         let mut polling_task: Signal<Option<Task>> = use_signal(|| None);
 
         use_effect(move || {
             let has_more_value = *has_more.read();
 
-            polling_generation.with_mut(|generation| *generation = generation.wrapping_add(1));
+            polling_generation.bump();
             if let Some(task) = polling_task.write().take() {
                 task.cancel();
             }
@@ -392,7 +371,7 @@ where
                 return;
             }
 
-            let generation = *polling_generation.peek();
+            let generation = polling_generation.current();
             let id = id_for_effect.clone();
             let mut trigger_clone = trigger;
             let mut last_check_for_polling = last_check;
@@ -405,7 +384,7 @@ where
                 );
 
                 loop {
-                    if *polling_generation_for_task.peek() != generation {
+                    if polling_generation_for_task.current() != generation {
                         log::debug!(
                             "[InfiniteScroll] Stopping stale polling task for sentinel {}",
                             id
@@ -458,7 +437,7 @@ where
         });
 
         use_drop(move || {
-            polling_generation.with_mut(|generation| *generation = generation.wrapping_add(1));
+            polling_generation.bump();
             if let Some(task) = polling_task.write().take() {
                 task.cancel();
             }

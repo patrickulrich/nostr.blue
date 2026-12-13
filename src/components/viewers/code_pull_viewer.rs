@@ -27,6 +27,9 @@ use crate::utils::nip34::{
 use crate::utils::permissions;
 use dioxus::prelude::*;
 use std::collections::HashMap;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
 
 /// Richer approval status returned by the approval resource
 #[derive(Clone, PartialEq, Default)]
@@ -57,7 +60,7 @@ pub fn CodePullViewer(note_id: String) -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let mut pr_result = use_signal(|| None::<Result<PullRequest, String>>);
     let mut refresh_trigger = use_signal(|| 0u32);
-    let mut pr_gen = use_signal(|| 0u32);
+    let pr_gen = use_stale_guard();
     use_effect(use_reactive(
         (&note_id, &refresh_trigger),
         move |(note_id, _trigger)| {
@@ -65,12 +68,11 @@ pub fn CodePullViewer(note_id: String) -> Element {
             if !client_initialized {
                 return;
             }
-            let gen = pr_gen.peek().wrapping_add(1);
-            pr_gen.set(gen);
+            let gen = pr_gen.bump();
             pr_result.set(None);
             spawn(async move {
                 let result = fetch_pull_request(&note_id).await;
-                if *pr_gen.peek() == gen {
+                if pr_gen.current() == gen {
                     pr_result.set(Some(result));
                 }
             });
@@ -88,6 +90,7 @@ pub fn CodePullViewer(note_id: String) -> Element {
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-5 h-5",
                             xmlns: "http://www.w3.org/2000/svg",
                             width: "24",
@@ -149,6 +152,7 @@ fn PRContent(
     user_pubkey: String,
     on_pr_updated: EventHandler,
 ) -> Element {
+    let open = use_signal(|| true);
     let pr_id = pr.event_id.clone();
     let pr_pubkey = pr.pubkey.clone();
     let mut display_status = use_signal(|| pr.status);
@@ -163,18 +167,17 @@ fn PRContent(
 
     // Fetch repository for permission checks
     let mut repo = use_signal(|| None::<Repository>);
-    let mut repo_gen = use_signal(|| 0u32);
+    let repo_gen = use_stale_guard();
     let repo_naddr = pr.repository_naddr.clone();
     use_effect(use_reactive(&repo_naddr, move |naddr| {
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
+        let gen = repo_gen.bump();
         repo.set(None);
         if naddr.is_empty() {
             return;
         }
         spawn(async move {
             if let Ok(r) = fetch_repository(&naddr).await {
-                if *repo_gen.peek() == gen {
+                if repo_gen.current() == gen {
                     repo.set(Some(r));
                 }
             }
@@ -196,11 +199,11 @@ fn PRContent(
 
     // Fetch reviews to check approval count
     // Generation counter bumped when a new review is submitted, causing use_resource to refetch
-    let mut reviews_gen = use_signal(|| 0u32);
+    let reviews_gen = use_stale_guard();
     let pr_id_for_reviews = pr_id.clone();
     let pr_pubkey_for_reviews = pr_pubkey.clone();
     let approval_status = use_resource(move || {
-        let _ = reviews_gen.read();
+        let _ = reviews_gen.track();
         let id = pr_id_for_reviews.clone();
         let pr_author = pr_pubkey_for_reviews.clone();
         let maintainer_set: Vec<String> = repo
@@ -285,31 +288,30 @@ fn PRContent(
     let mut update_error = use_signal(|| None::<String>);
 
     let pr_id_for_comments = pr_id.clone();
-    let mut comments_gen = use_signal(|| 0u32);
+    let comments_gen = use_stale_guard();
     let comments = use_resource(move || {
         let id = pr_id_for_comments.clone();
-        let _gen = *comments_gen.read(); // auto-dependency: reading this triggers refetch on increment
+        let _gen = comments_gen.track(); // auto-dependency: reading this triggers refetch on increment
         async move { fetch_pr_comments_by_id(&id).await }
     });
 
     // Fetch line-level comments for the Files Changed tab
     let mut line_comments: Signal<Vec<LineComment>> = use_signal(Vec::new);
     let mut line_comment_error = use_signal(|| None::<String>);
-    let mut line_comments_gen = use_signal(|| 0u32);
+    let line_comments_gen = use_stale_guard();
     use_effect(use_reactive(&pr_id, move |id| {
-        let gen = line_comments_gen.peek().wrapping_add(1);
-        line_comments_gen.set(gen);
+        let gen = line_comments_gen.bump();
         line_comments.set(Vec::new());
         line_comment_error.set(None);
         spawn(async move {
             match fetch_line_comments_by_id(&id).await {
                 Ok(lcs) => {
-                    if *line_comments_gen.peek() == gen {
+                    if line_comments_gen.current() == gen {
                         line_comments.set(lcs);
                     }
                 }
                 Err(e) => {
-                    if *line_comments_gen.peek() == gen {
+                    if line_comments_gen.current() == gen {
                         line_comment_error.set(Some(e));
                     }
                 }
@@ -367,7 +369,7 @@ fn PRContent(
                 match publish_pr_comment_by_id(&id, &author, &content).await {
                     Ok(_) => {
                         new_comment.set(String::new());
-                        comments_gen.with_mut(|v| *v = v.wrapping_add(1));
+                        comments_gen.bump();
                     }
                     Err(e) => {
                         comment_error.set(Some(e));
@@ -488,7 +490,7 @@ fn PRContent(
                 div { class: "flex items-center gap-3",
                     Link {
                         to: Route::Profile {
-                            pubkey: crate::utils::nip19_urls::profile_route_id(&pr.pubkey),
+                            pubkey: crate::utils::nips::nip19_urls::profile_route_id(&pr.pubkey),
                         },
                         class: "flex items-center gap-2 hover:underline",
                         div { class: "w-6 h-6 rounded-full bg-muted flex items-center justify-center overflow-hidden",
@@ -561,20 +563,7 @@ fn PRContent(
                             class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50 flex items-center gap-2",
                             disabled: *is_updating_status.read(),
                             onclick: move |_| show_merge_confirm.set(true),
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                polyline { points: "16 18 22 12 16 6" }
-                                polyline { points: "8 6 2 12 8 18" }
-                            }
+                            crate::components::icons::CodeBracketIcon { class: "w-4 h-4".to_string() }
                             "Merge Pull Request"
                         }
                     }
@@ -653,6 +642,7 @@ fn PRContent(
                         class: "px-3 py-1.5 text-sm bg-accent text-foreground rounded-lg hover:bg-accent/80 transition flex items-center gap-1",
                         onclick: move |_| show_update_form.set(true),
                         svg {
+                            "aria-hidden": "true",
                             class: "w-4 h-4",
                             xmlns: "http://www.w3.org/2000/svg",
                             width: "24",
@@ -718,30 +708,26 @@ fn PRContent(
 
             // Merge confirmation modal
             if *show_merge_confirm.read() {
-                div {
-                    class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center",
-                    role: "dialog",
-                    aria_modal: "true",
-                    aria_labelledby: "merge-confirm-title",
-                    onclick: move |_| show_merge_confirm.set(false),
-                    div {
-                        class: "bg-background border border-border rounded-xl p-6 max-w-md mx-4 shadow-lg",
-                        onclick: move |e| e.stop_propagation(),
-                        h3 { id: "merge-confirm-title", class: "text-lg font-semibold mb-2", "Merge Pull Request" }
-                        p { class: "text-sm text-muted-foreground mb-4",
-                            "This will mark the pull request as merged (Applied). This action publishes a status event to Nostr relays."
+                Modal {
+                    open: open,
+                    class: "bg-background rounded-xl p-6 max-w-md mx-4 shadow-lg".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
+                        show_merge_confirm.set(false);
+                    })),
+                    DialogTitle { class: "text-lg font-semibold mb-2", "Merge Pull Request" }
+                    p { class: "text-sm text-muted-foreground mb-4",
+                        "This will mark the pull request as merged (Applied). This action publishes a status event to Nostr relays."
+                    }
+                    div { class: "flex justify-end gap-3",
+                        button {
+                            class: "px-4 py-2 text-sm text-muted-foreground hover:text-foreground transition",
+                            onclick: move |_| show_merge_confirm.set(false),
+                            "Cancel"
                         }
-                        div { class: "flex justify-end gap-3",
-                            button {
-                                class: "px-4 py-2 text-sm text-muted-foreground hover:text-foreground transition",
-                                onclick: move |_| show_merge_confirm.set(false),
-                                "Cancel"
-                            }
-                            button {
-                                class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                                onclick: handle_merge,
-                                "Confirm Merge"
-                            }
+                        button {
+                            class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                            onclick: handle_merge,
+                            "Confirm Merge"
                         }
                     }
                 }
@@ -762,19 +748,7 @@ fn PRContent(
                     tabindex: if current_tab == PrTab::Conversation { "0" } else { "-1" },
                     aria_controls: "pr-panel-conversation",
                     onclick: move |_| active_tab.set(PrTab::Conversation),
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }
-                    }
+                    crate::components::icons::CommentIcon { class: "w-4 h-4".to_string() }
                     "Conversation"
                     span { class: "ml-1 px-1.5 py-0.5 text-xs rounded-full bg-muted text-muted-foreground",
                         "{pr.comment_count}"
@@ -792,20 +766,7 @@ fn PRContent(
                     tabindex: if current_tab == PrTab::FilesChanged { "0" } else { "-1" },
                     aria_controls: "pr-panel-files-changed",
                     onclick: move |_| active_tab.set(PrTab::FilesChanged),
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }
-                        polyline { points: "14 2 14 8 20 8" }
-                    }
+                    crate::components::icons::FileSheetIcon { class: "w-4 h-4".to_string() }
                     "Files Changed"
                 }
             }
@@ -893,7 +854,7 @@ fn PRContent(
                                 user_pubkey: user_pubkey.clone(),
                                 is_authenticated: is_authenticated,
                                 on_review_submitted: move |_| {
-                                    reviews_gen.with_mut(|v| *v = v.wrapping_add(1));
+                                    reviews_gen.bump();
                                 },
                             }
 
@@ -909,21 +870,7 @@ fn PRContent(
                                                     note_id: issue_id.clone(),
                                                 },
                                                 class: "flex items-center gap-2 text-sm text-primary hover:underline",
-                                                svg {
-                                                    class: "w-3 h-3 shrink-0",
-                                                    xmlns: "http://www.w3.org/2000/svg",
-                                                    width: "24",
-                                                    height: "24",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "none",
-                                                    stroke: "currentColor",
-                                                    stroke_width: "2",
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    circle { cx: "12", cy: "12", r: "10" }
-                                                    line { x1: "12", y1: "8", x2: "12", y2: "12" }
-                                                    line { x1: "12", y1: "16", x2: "12.01", y2: "16" }
-                                                }
+                                                crate::components::icons::InfoCircleIcon { class: "w-3 h-3 shrink-0".to_string() }
                                                 span { class: "font-mono text-xs truncate",
                                                     "Closes #{issue_id.chars().take(8).collect::<String>()}"
                                                 }
@@ -977,20 +924,19 @@ fn PRContent(
                                     let id = pr_id_for_handler.clone();
                                     let author = pr_author_for_handler.clone();
                                     line_comment_error.set(None);
-                                    let gen = line_comments_gen.peek().wrapping_add(1);
-                                    line_comments_gen.set(gen);
+                                    let gen = line_comments_gen.bump();
                                     spawn(async move {
                                         match publish_line_comment_by_id(&id, &author, &text, &file, line_num).await {
                                             Ok(_) => {
                                                 // Refresh line comments after publishing
                                                 match fetch_line_comments_by_id(&id).await {
                                                     Ok(lcs) => {
-                                                        if *line_comments_gen.peek() == gen {
+                                                        if line_comments_gen.current() == gen {
                                                             line_comments.set(lcs);
                                                         }
                                                     }
                                                     Err(e) => {
-                                                        if *line_comments_gen.peek() == gen {
+                                                        if line_comments_gen.current() == gen {
                                                             log::warn!("Comment published but failed to refresh: {}", e);
                                                             line_comment_error.set(Some(format!("Comment published but failed to refresh: {}", e)));
                                                         }
@@ -998,7 +944,7 @@ fn PRContent(
                                                 }
                                             }
                                             Err(e) => {
-                                                if *line_comments_gen.peek() == gen {
+                                                if line_comments_gen.current() == gen {
                                                     line_comment_error.set(Some(format!("Failed to publish line comment: {}", e)));
                                                 }
                                             }
@@ -1039,7 +985,7 @@ fn CommentCard(comment: GitComment) -> Element {
             div { class: "flex items-center gap-2 mb-2",
                 Link {
                     to: Route::Profile {
-                        pubkey: crate::utils::nip19_urls::profile_route_id(&comment.pubkey),
+                        pubkey: crate::utils::nips::nip19_urls::profile_route_id(&comment.pubkey),
                     },
                     class: "flex items-center gap-2 hover:underline",
                     div { class: "w-5 h-5 rounded-full bg-muted flex items-center justify-center overflow-hidden",
@@ -1069,31 +1015,7 @@ fn ErrorState(message: String) -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-destructive",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    line {
-                        x1: "12",
-                        y1: "8",
-                        x2: "12",
-                        y2: "12",
-                    }
-                    line {
-                        x1: "12",
-                        y1: "16",
-                        x2: "12.01",
-                        y2: "16",
-                    }
-                }
+                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "Pull Request Not Found" }
             p { class: "text-muted-foreground text-sm mb-4", "{message}" }
@@ -1144,15 +1066,14 @@ fn ConflictDetectionBanner(
     let mut conflicts = use_signal(Vec::<ConflictInfo>::new);
     let mut checking = use_signal(|| false);
     let mut show_details = use_signal(|| false);
-    let mut detect_gen = use_signal(|| 0u32);
+    let detect_gen = use_stale_guard();
 
     // Run conflict detection when repo is available
     let repo_key = repo.as_ref().map(|r| r.name.clone()).unwrap_or_default();
     use_effect(use_reactive(
         (&diff_content, &parent_commit, &repo_key, &repo),
         move |(diff, parent, _repo_key, repo)| {
-            let gen = detect_gen.peek().wrapping_add(1);
-            detect_gen.set(gen);
+            let gen = detect_gen.bump();
             conflicts.set(Vec::new());
             checking.set(false);
             if diff.is_empty() {
@@ -1163,7 +1084,7 @@ fn ConflictDetectionBanner(
                 checking.set(true);
                 spawn(async move {
                     let results = detect_conflicts(&r, &diff, &parent).await;
-                    if *detect_gen.peek() != gen {
+                    if detect_gen.current() != gen {
                         return;
                     }
                     conflicts.set(results);
@@ -1189,21 +1110,7 @@ fn ConflictDetectionBanner(
     rsx! {
         div { class: "{banner_class}",
             div { class: "flex items-start gap-2",
-                svg {
-                    class: "{icon_class}",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    path { d: "M12 16v-4" }
-                    path { d: "M12 8h.01" }
-                }
+                crate::components::icons::InfoIcon { class: icon_class.to_string() }
                 div { class: "flex-1",
                     p { class: if conflict_count > 0 { "text-orange-400" } else { "text-blue-500" },
                         "Based on commit "

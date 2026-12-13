@@ -1,4 +1,4 @@
-use crate::components::{UnifiedTrackCard, UnifiedTrackCardSkeleton};
+use crate::components::{TrackCard, TrackCardSkeleton};
 use crate::services::wavlake::WavlakeAPI;
 use crate::stores::auth_store;
 use crate::stores::music_library::{self, MusicLibraryItem};
@@ -41,7 +41,7 @@ pub fn MusicLibrarySection() -> Element {
         return rsx! {
             div { class: "space-y-1",
                 for i in 0..6 {
-                    UnifiedTrackCardSkeleton { key: "{i}" }
+                    TrackCardSkeleton { key: "{i}" }
                 }
             }
         };
@@ -108,7 +108,7 @@ fn LibraryTrackRow(props: LibraryTrackRowProps) -> Element {
         Some(track) => {
             let playlist = Arc::new(vec![track.clone()]);
             rsx! {
-                UnifiedTrackCard {
+                TrackCard {
                     key: "{track.id}",
                     track: track.clone(),
                     show_album: true,
@@ -125,7 +125,7 @@ fn LibraryTrackRow(props: LibraryTrackRowProps) -> Element {
                 .clone()
                 .unwrap_or_else(|| "Saved track".to_string());
             rsx! {
-                UnifiedTrackCardSkeleton { }
+                TrackCardSkeleton { }
                 div { class: "sr-only", "{title}" }
             }
         }

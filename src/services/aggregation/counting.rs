@@ -2,13 +2,14 @@ use super::*;
 
 use crate::stores::nostr_client::{fetch_events_from_connected_relays_with_client, get_client};
 use crate::stores::signer::SIGNER_INFO;
-use crate::utils::bolt11::parse_bolt11_amount;
+use crate::services::payments::lnurl::{self, LnurlPubkeyLookup};
+use crate::utils::nips::nip57_verify::{self, VerifiedZap, ZapError, ZapExpectation};
+use futures::FutureExt;
 use dioxus::prelude::ReadableExt;
 use futures::join;
 use instant::{Duration, Instant};
 use nostr::nips::nip10::Nip10Tag;
 use nostr::prelude::SingleLetterTag;
-use nostr_sdk::relay::{SyncDirection, SyncOptions};
 use nostr_sdk::client::Client;
 use nostr::prelude::{Event, EventId, Filter, Kind, Timestamp};
 use std::collections::{HashMap, HashSet};
@@ -49,8 +50,8 @@ const ZAP_MAX_TOTAL: usize = 2_500;
 /// span stacking was gone (max 2 open count_fetch spans) but the one big
 /// coalesced round (66 anchors, ≤150 events) parsing beside a coincident
 /// micro batch still blocked the loop 2-3s at scroll pauses. Truncated
-/// counts converge via the live stream (Amethyst does not bulk-fetch
-/// counts at all — local DB + live stream).
+/// counts converge via the live stream (no bulk-fetch at all —
+/// local DB + live stream).
 const INTERACTION_PAGINATION_PAGE_LIMIT: usize = 50;
 const INTERACTION_PAGINATION_MAX_PAGES: usize = 2;
 const INTERACTION_PAGINATION_MAX_TOTAL: usize = 100;
@@ -83,7 +84,7 @@ pub(crate) fn interaction_pagination_limits() -> (usize, usize, usize) {
 }
 
 /// Phase 2 escalation switch — FLIPPED (v2 boot-stail plan, pre-authorized):
-/// the first-load bulk backfill is disabled entirely — the Amethyst model,
+/// the first-load bulk backfill is disabled entirely — the local-first model,
 /// where counts come from the local DB (`fetch_local_db_counts` counts each
 /// kind via db.count) plus the live since-now stream and nothing is
 /// bulk-fetched at paint time. The `98630372` smoke traced the boot burst to
@@ -93,7 +94,7 @@ pub(crate) fn interaction_pagination_limits() -> (usize, usize, usize) {
 pub const COUNTS_FIRST_LOAD_BACKFILL: bool = false;
 /// Full kind set (replies included) — pagination, polls and AI-tool
 /// callers. Kind 16 (NIP-18 generic repost) is included alongside kind 6
-/// and counted as a repost (Amethyst parity): reshares of non-text notes
+/// and counted as a repost: reshares of non-text notes
 /// only exist as kind 16, so excluding it under-counts reshares.
 const ALL_COUNT_KINDS: [Kind; 7] = [
     Kind::TextNote,
@@ -113,6 +114,18 @@ const FIRST_LOAD_COUNT_KINDS: [Kind; 5] = [
     Kind::Repost,
     Kind::GenericRepost,
     Kind::ZapReceipt,
+    Kind::Custom(1010),
+];
+/// Kind set excluding kind-9735 zap receipts: used by `/polls` for zap polls
+/// whose verified zap totals come from `fetch_zap_poll_votes_batch`, avoiding
+/// a duplicate kind-9735 fetch while still counting replies, reposts, and
+/// reactions.
+const NON_ZAP_COUNT_KINDS: [Kind; 6] = [
+    Kind::TextNote,
+    Kind::Comment,
+    Kind::Reaction,
+    Kind::Repost,
+    Kind::GenericRepost,
     Kind::Custom(1010),
 ];
 const INTERACTION_EVENT_BATCH_SIZE: usize = 100;
@@ -444,8 +457,8 @@ async fn fetch_paginated_interaction_events(
     .await
 }
 
-/// Quote-repost pass (Amethyst parity: `FilterRepliesAndReactionsToNotes`
-/// carries a dedicated `#q` filter arm): NIP-18 `q`-tag quotes of the
+/// Quote-repost pass (the engagement filter set carries a dedicated `#q`
+/// filter arm): NIP-18 `q`-tag quotes of the
 /// anchors, counted as reshares. Same pagination bounds as the e-tag pass.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_paginated_quote_events(
@@ -593,6 +606,7 @@ async fn fetch_zap_receipt_counts(
         None,
     )
     .await?;
+    prime_zap_recipient_keys(&events).await;
     let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
         .read()
         .as_ref()
@@ -600,15 +614,12 @@ async fn fetch_zap_receipt_counts(
     let mut counts = InteractionCounts::default();
 
     for event in events {
-        counts.zaps += 1;
-        if let Some(amount) = extract_zap_amount(&event) {
-            counts.zap_amount_sats += amount;
-        }
-        if let Some(sender) = extract_zap_sender(&event) {
-            if current_user_pk
-                .map(|pk| sender == pk.to_hex())
-                .unwrap_or(false)
-            {
+        // Only receipts whose zap request references this note count.
+        // Only receipts whose zap request references this note count.
+        if let Some(zap) = verified_zap(&event, Some(event_id)) {
+            counts.zaps += 1;
+            counts.zap_amount_sats += zap.amount_sats();
+            if current_user_pk == zap.sender {
                 counts.user_zapped = Some(true);
             }
         }
@@ -737,6 +748,30 @@ pub async fn fetch_interaction_counts_batch(
     timeout: Duration,
 ) -> Result<HashMap<String, InteractionCounts>, String> {
     let batch = fetch_interaction_counts_batch_partitioned(event_ids, timeout, None).await?;
+    Ok(batch.counts)
+}
+
+/// Fetch replies, reactions, reposts, and edits for `event_ids` while
+/// excluding kind-9735 zap receipts (used for zap polls whose verified zap
+/// totals are fetched via [`fetch_zap_poll_votes_batch`]).
+pub async fn fetch_interaction_counts_batch_without_zaps(
+    event_ids: Vec<EventId>,
+    timeout: Duration,
+) -> Result<HashMap<String, InteractionCounts>, String> {
+    let (page_limit, max_pages, per_chunk_total) = interaction_backfill_limits();
+    let n_chunks = event_ids.len().div_ceil(INTERACTION_EVENT_BATCH_SIZE).max(1);
+    let union_total = (per_chunk_total * n_chunks).min(INTERACTION_UNION_ABS_MAX);
+    let batch = fetch_interaction_counts_batch_with_limits(
+        event_ids,
+        timeout,
+        &NON_ZAP_COUNT_KINDS,
+        page_limit,
+        max_pages,
+        per_chunk_total,
+        union_total,
+        None,
+    )
+    .await?;
     Ok(batch.counts)
 }
 
@@ -917,7 +952,7 @@ async fn fetch_interaction_counts_batch_with_limits(
             event_map.insert(event.id, event);
         }
     }
-    // NIP-18 `#q` quote pass (Amethyst parity): quotes are reshares — the
+    // NIP-18 `#q` quote pass: quotes are reshares — the
     // e-tag dimensions above can never see them. Same chunking + bounds;
     // serialized behind the e-tag pages by the COUNT_FETCH_GATE.
     let quote_futures: Vec<_> = uncached_ids
@@ -983,6 +1018,9 @@ async fn fetch_interaction_counts_batch_with_limits(
         "Processing {} total interaction events (DB + relay, deduplicated)",
         events.len()
     );
+    // Zap receipts can only be verified once their recipients' LNURL
+    // provider keys are known: resolve them before counting.
+    prime_zap_recipient_keys(&events).await;
     let edit_events: Vec<Event> = events
         .iter()
         .filter(|e| e.kind.as_u16() == 1010)
@@ -1072,146 +1110,6 @@ async fn fetch_interaction_counts_batch_with_limits(
     })
 }
 
-/// Sync interaction counts using negentropy set reconciliation
-///
-/// This is more efficient than full fetch for subsequent refreshes:
-/// - Uses negentropy to determine which events are missing locally
-/// - Only fetches new events that appeared since last sync
-/// - Incrementally updates cached counts without refetching everything
-///
-/// # When to use
-/// - First load: Use `fetch_interaction_counts_batch` (no local data to reconcile)
-/// - Subsequent refreshes: Use `sync_interaction_counts` (incremental updates)
-///
-/// # Fallback
-/// If sync fails, silently falls back to full fetch behavior.
-///
-/// Retained for the `COUNTS_FIRST_LOAD_BACKFILL` re-enable path but
-/// currently unwired: its only caller (the home feed's settle pass) now
-/// enqueues into the idle-deferred count queue instead — a full
-/// negentropy counts sync here measured a ~12s main-thread ingest stall
-/// on wasm (every reconciled event parses + verifies inline).
-#[allow(dead_code)]
-pub async fn sync_interaction_counts(
-    event_ids: Vec<EventId>,
-    timeout: Duration,
-) -> Result<HashMap<String, InteractionCounts>, String> {
-    if event_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let client = get_client().ok_or("Client not initialized")?;
-    let filter = Filter::new()
-        .kinds(vec![
-            Kind::TextNote,
-            Kind::Comment,
-            Kind::Reaction,
-            Kind::Repost,
-            Kind::ZapReceipt,
-            Kind::Custom(1010),
-        ])
-        .events(event_ids.clone());
-    let sync_opts = SyncOptions::default()
-        .direction(SyncDirection::Down)
-        .initial_timeout(timeout);
-    // Phase 1 attribution: refresh-path negentropy reconcile over the pool.
-    let _span = crate::platform::perf::begin("counts_sync");
-    let sync_result = client.sync(filter.clone()).opts(sync_opts).await;
-    match sync_result {
-        Ok(output) => {
-            let reconciliation = output.value;
-            let new_event_count = reconciliation.received.len();
-            if new_event_count == 0 {
-                log::info!("Negentropy sync: no new interaction events found");
-                let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
-                    log::warn!("Counts cache mutex was poisoned, recovering");
-                    poisoned.into_inner()
-                });
-                return Ok(cache.get_batch(&event_ids));
-            }
-            log::info!(
-                "Negentropy sync: {} new interaction events to process",
-                new_event_count
-            );
-            let mut new_events = Vec::new();
-            for event_id in reconciliation.received.keys() {
-                if let Ok(Some(event)) = client.database().event_by_id(event_id).await {
-                    new_events.push(event);
-                }
-            }
-            new_events.sort_by_key(|right| std::cmp::Reverse(right.created_at));
-            let sync_edit_events: Vec<Event> = new_events
-                .iter()
-                .filter(|e| e.kind.as_u16() == 1010)
-                .cloned()
-                .collect();
-            let mut result = {
-                let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
-                    log::warn!("Counts cache mutex was poisoned, recovering");
-                    poisoned.into_inner()
-                });
-                cache.get_batch(&event_ids)
-            };
-            for event_id in &event_ids {
-                let hex = event_id.to_hex();
-                result.entry(hex).or_insert_with(InteractionCounts::default);
-            }
-            let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
-                .read()
-                .as_ref()
-                .and_then(|info| nostr::key::PublicKey::from_hex(&info.public_key).ok());
-            let requested_ids: std::collections::HashSet<String> =
-                event_ids.iter().map(|id| id.to_hex()).collect();
-            let mut user_reactions_seen: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            for event in new_events {
-                let refs = attribute_referenced_events(&event, &requested_ids);
-                if refs.is_empty() {
-                    continue;
-                }
-                for referenced in refs {
-                    let event_key = referenced.id.to_hex();
-                    let counts = result.entry(event_key.clone()).or_default();
-                    apply_count_for_reference(
-                        &event,
-                        referenced.quote,
-                        counts,
-                        &mut user_reactions_seen,
-                        &event_key,
-                        current_user_pk,
-                    );
-                }
-            }
-            {
-                if !sync_edit_events.is_empty() {
-                    let mut original_author_map: HashMap<nostr::event::EventId, nostr::key::PublicKey> = HashMap::new();
-                    for event_id in &event_ids {
-                        if let Ok(Some(orig_event)) = client.database().event_by_id(event_id).await {
-                            original_author_map.insert(*event_id, orig_event.pubkey);
-                        }
-                    }
-                    crate::stores::edit_cache::process_edit_events_batch(&sync_edit_events, &original_author_map);
-                }
-            }
-            {
-                let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
-                    log::warn!("Counts cache mutex was poisoned, recovering");
-                    poisoned.into_inner()
-                });
-                cache.insert_batch(result.clone());
-            }
-            log::info!(
-                "Negentropy sync complete: updated {} interaction counts",
-                result.len()
-            );
-            Ok(result)
-        }
-        Err(e) => {
-            log::debug!("Negentropy sync failed, falling back to full fetch: {}", e);
-            fetch_interaction_counts_batch(event_ids, timeout).await
-        }
-    }
-}
-
 /// Extract the event ID being referenced by an interaction event
 /// Only returns the event ID if it matches one of the requested IDs
 /// If requested_ids is empty, returns the first 'e' tag found (for trending/all events)
@@ -1238,15 +1136,14 @@ pub(super) fn extract_referenced_event(
 pub(crate) struct ReferencedEvent {
     pub id: EventId,
     /// The reference came from a NIP-18 `q` tag (a quote) — it counts as a
-    /// reshare, never a reply (Amethyst boost parity: `addQuoteBoosts`).
+    /// reshare, never a reply (the NIP-18 quote rule).
     pub quote: bool,
 }
 
 /// Marker-aware, multi-id attribution of an interaction event to a set of
 /// requested anchor ids — the counting twin of the thread-tree builder
 /// (`get_parent_id`), so count badges and rendered comments finally agree.
-/// Mirrors Amethyst's `computeReplyTo` + `tagsWithoutCitations` +
-/// `addQuoteBoosts` (quartz `BaseThreadedEvent`):
+/// The rule set (reply attribution, citation exclusion, quote-as-boost):
 ///
 /// * Reply attribution: every marked `root`/`reply` e tag (the "certain"
 ///   set) — or, when none are marked, the positional (unmarked) e tags
@@ -1265,9 +1162,8 @@ pub(crate) struct ReferencedEvent {
 ///   that parent as a CERTAIN reference (R5 review) — per the spec the
 ///   parent `e` MUST point at the parent, an explicit reference rather
 ///   than a positional guess, so it survives the certain-wins discard and
-///   is exempt from q-subtraction (mirrors quartz's
-///   `CommentEvent.markedReplyTos()` = root + parent ids with
-///   `unmarkedReplyTos()` = empty). `Nip10Tag` rejects the shape as an
+///   is exempt from q-subtraction (marked reply-tos are the root +
+///   parent ids, and there are no unmarked ones). `Nip10Tag` rejects the shape as an
 ///   invalid marker (see `thread_tree::nip22_parent_e_tag_id`), so without
 ///   this the parent would miss the reply count entirely.
 /// * `q`-tag citations attribute to every requested id they cite as
@@ -1322,7 +1218,7 @@ pub(super) fn attribute_referenced_events(
             // certain-wins discard, is exempt from q-subtraction, and only
             // a comment that q-cites its own parent still counts it once —
             // as a reply (the `seen` dedup below makes reply win over
-            // quote, matching quartz's never-subtract-the-certain-set).
+            // quote — the certain set is never subtracted).
             Some("e") if event.kind == Kind::Comment => {
                 if let Some(id) =
                     crate::utils::parsing::thread_tree::nip22_parent_e_tag_id(tag)
@@ -1397,8 +1293,8 @@ fn apply_count_for_reference(
 ) {
     let is_current_user = current_user_pk.is_some_and(|pk| event.pubkey == pk);
     if is_quote {
-        // NIP-18 q-tag quote: a reshare, never a reply (Amethyst boost
-        // parity). No user-state: undoing a quote means deleting the note.
+        // NIP-18 q-tag quote: a reshare, never a reply (the
+        // quote rule). No user-state: undoing a quote means deleting the note.
         counts.reposts += 1;
         return;
     }
@@ -1447,105 +1343,590 @@ fn apply_count_for_reference(
         }
         Kind::ZapReceipt => {
             counts.zaps += 1;
-            if let Some(amount) = extract_zap_amount(event) {
-                counts.zap_amount_sats += amount;
-            }
-            if extract_zap_sender(event).is_some_and(|sender| {
-                current_user_pk.is_some_and(|pk| sender == pk.to_hex())
-            }) {
-                counts.user_zapped = Some(true);
+            // The receipt's zap request must reference the note being counted.
+            let target = EventId::parse(event_key).ok();
+            if let Some(zap) = verified_zap(event, target.as_ref()) {
+                counts.zap_amount_sats += zap.amount_sats();
+                if zap.sender.is_some_and(|sender| current_user_pk == Some(sender)) {
+                    counts.user_zapped = Some(true);
+                }
+            } else {
+                // Still warm the recipient's provider key so the next
+                // evaluation can count this receipt.
+                if let Some(recipient) = nip57_verify::zap_receipt_recipient(event) {
+                    lnurl::request_lnurl_pubkey_resolution(&recipient);
+                }
             }
         }
         _ => {}
     }
 }
 
-/// Extract the zap sender's pubkey from a zap receipt event (kind 9735)
+/// Verify a kind-9735 zap receipt and return its bound data, or `None` when
+/// it does not verify (see `utils::nips::nip57_verify`).
 ///
-/// Checks uppercase `P` tag first (standard), then falls back to
-/// parsing the `description` tag JSON for the `pubkey` field.
-pub(super) fn extract_zap_sender(event: &Event) -> Option<String> {
-    // Try uppercase P tag first (zap sender)
-    if let Some(sender) = event.tags.iter().find_map(|tag| {
-        let slice = tag.as_slice();
-        if slice.len() >= 2 && slice.first()?.as_str() == "P" {
-            Some(slice.get(1)?.as_str().to_string())
-        } else {
+/// The shared entry point for every synchronous consumer of zap receipts
+/// (counting, notifications, zap goals, pin boards, search engagement):
+/// receipt data is remote input, and the amount and the zapper are only
+/// taken from a receipt whose invoice matches its zap request and which is
+/// signed by the recipient's LNURL provider. When `target` is given the
+/// request must reference that note.
+///
+/// A receipt whose recipient is not resolved yet is rejected and the
+/// provider key is looked up in the background so the next evaluation can
+/// accept it; reactive callers should read
+/// [`crate::services::payments::lnurl::LNURL_PUBKEY_VERSION`] to re-run when
+/// a key becomes known. A receipt is never accepted unverified.
+pub fn verified_zap(event: &Event, target: Option<&EventId>) -> Option<VerifiedZap> {
+    let expected = ZapExpectation {
+        target_event: target,
+        target_pubkey: None,
+    };
+    match nip57_verify::verify_zap_receipt(event, &expected) {
+        Ok(zap) => Some(zap),
+        Err(ZapError::UnboundSigner) => {
+            if let Some(recipient) = nip57_verify::zap_receipt_recipient(event) {
+                lnurl::request_lnurl_pubkey_resolution(&recipient);
+            }
             None
         }
-    }) {
-        return Some(sender);
+        Err(_) => None,
     }
-    // Fall back to description tag JSON pubkey
-    event.tags.iter().find_map(|tag| {
-        let slice = tag.as_slice();
-        if slice.first()?.as_str() == "description" {
-            let zap_request_json = slice.get(1)?.as_str();
-            if let Ok(zap_request) = serde_json::from_str::<serde_json::Value>(zap_request_json) {
-                return zap_request
-                    .get("pubkey")
-                    .and_then(|p| p.as_str())
-                    .map(|s| s.to_string());
-            }
+}
+
+/// Verify a kind-9735 zap receipt and pair it with the addressable event
+/// its zap request names — for receipts that credit an `a`-tagged event (a
+/// recipe, a track).
+///
+/// `None` when the receipt does not verify or its request names no
+/// coordinate. The coordinate is read from the *verified* request, never
+/// from the receipt's own `a` tag: anyone may write that.
+pub fn verified_zap_for_coordinate(receipt: &Event) -> Option<(VerifiedZap, String)> {
+    let verified = verified_zap(receipt, None)?;
+    let request = nip57_verify::zap_request_from_receipt(receipt).ok()?;
+    let coordinate = request
+        .tags
+        .iter()
+        .find(|tag| tag.kind() == "a")
+        .and_then(|tag| tag.content())?
+        .to_string();
+    Some((verified, coordinate))
+}
+
+/// The zap amount in whole satoshis from a verified kind-9735 receipt.
+///
+/// `None` when the receipt does not verify. The bolt11 invoice is the only
+/// source of the amount; the former fallback that read `amount` out of the
+/// receipt's `description` JSON let a forged receipt inflate any total.
+pub fn extract_zap_amount(event: &Event) -> Option<u64> {
+    verified_zap(event, None).map(|zap| zap.amount_sats())
+}
+
+/// Verify a kind-9735 zap receipt bound to BOTH `event_id` and `recipient`.
+///
+/// On `Err(ZapError::UnboundSigner)`, schedules background LNURL provider-key
+/// resolution for `recipient` and returns `Err(ZapError::UnboundSigner)` so
+/// callers (`zap_goals_store`, zap polls) can distinguish pending keys from
+/// rejected receipts.
+pub fn verified_zap_to(
+    receipt: &Event,
+    event_id: &EventId,
+    recipient: &nostr::key::PublicKey,
+) -> Result<VerifiedZap, ZapError> {
+    let expected = ZapExpectation {
+        target_event: Some(event_id),
+        target_pubkey: Some(recipient),
+    };
+    let result = nip57_verify::verify_zap_receipt(receipt, &expected);
+    if matches!(result, Err(ZapError::UnboundSigner)) {
+        lnurl::request_lnurl_pubkey_resolution(recipient);
+    }
+    result
+}
+
+/// Resolve the LNURL provider keys of every pubkey in `recipients`, pre-fetching
+/// missing kind-0 profiles first so `resolve_lnurl_pubkey` has the author's
+/// `lud16`/`lud06` address. Bounded by [`LNURL_KEY_PRIME_BUDGET`].
+pub async fn prime_zap_recipient_pubkeys(recipients: &[nostr::key::PublicKey]) {
+    let mut unique: Vec<nostr::key::PublicKey> = recipients.to_vec();
+    unique.sort();
+    unique.dedup();
+    let pending: Vec<nostr::key::PublicKey> = unique
+        .into_iter()
+        .filter(|recipient| {
+            !matches!(
+                lnurl::cached_lnurl_pubkey(recipient),
+                LnurlPubkeyLookup::Known(_)
+            )
+        })
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+
+    let work = async {
+        let missing_profiles: Vec<String> = pending
+            .iter()
+            .map(|pk| pk.to_hex())
+            .filter(|hex| crate::stores::profiles::get_profile(hex).is_none())
+            .collect();
+        if !missing_profiles.is_empty() {
+            let _ = futures::future::join_all(
+                missing_profiles
+                    .into_iter()
+                    .map(crate::stores::profiles::fetch_profile),
+            )
+            .await;
         }
-        None
+        let _ = futures::future::join_all(pending.iter().map(lnurl::resolve_lnurl_pubkey)).await;
+    }
+    .fuse();
+    tokio::pin!(work);
+    let budget = crate::platform::timer::sleep(LNURL_KEY_PRIME_BUDGET).fuse();
+    tokio::pin!(budget);
+    futures::future::select(work, budget).await;
+}
+
+/// Resolve the LNURL provider keys of every zap recipient in `events` before
+/// the receipts are counted, so they can be verified in this pass. Bounded:
+/// the wait ends after `LNURL_KEY_PRIME_BUDGET` regardless of how many
+/// recipients remain unresolved (their receipts then stay uncounted until
+/// the keys are cached, and the lookup continues in the background).
+pub async fn prime_zap_recipient_keys(events: &[Event]) {
+    let recipients: Vec<nostr::key::PublicKey> = events
+        .iter()
+        .filter(|event| event.kind == Kind::ZapReceipt)
+        .filter_map(nip57_verify::zap_receipt_recipient)
+        .collect();
+    prime_zap_recipient_pubkeys(&recipients).await;
+}
+
+/// How long a count fetch waits for provider-key lookups before counting.
+const LNURL_KEY_PRIME_BUDGET: Duration = Duration::from_secs(3);
+
+// ---------------------------------------------------------------------------
+// Zap-poll verified vote fetching, caching, and in-memory re-verification
+// ---------------------------------------------------------------------------
+
+const ZAP_POLL_TALLY_CACHE_SIZE: usize = 1_000;
+const ZAP_POLL_TALLY_CACHE_TTL: Duration = Duration::from_secs(300);
+const ZAP_POLL_ID_CHUNK_SIZE: usize = 20;
+const ZAP_POLL_BATCH_PAGE_LIMIT: usize = 200;
+const ZAP_POLL_BATCH_MAX_PAGES: usize = 2;
+const ZAP_POLL_BATCH_MAX_TOTAL: usize = 300;
+const ZAP_POLL_VERIFY_YIELD_EVERY: usize = 50;
+
+fn zap_poll_batch_limits() -> (usize, usize, usize) {
+    (
+        ZAP_POLL_BATCH_PAGE_LIMIT,
+        ZAP_POLL_BATCH_MAX_PAGES,
+        ZAP_POLL_BATCH_MAX_TOTAL,
+    )
+}
+
+struct CachedZapPollReport {
+    report: ZapPollVoteReport,
+    cached_at: Instant,
+}
+
+static ZAP_POLL_TALLY_CACHE: OnceLock<Mutex<LruCache<EventId, CachedZapPollReport>>> =
+    OnceLock::new();
+
+fn get_zap_poll_tally_cache() -> &'static Mutex<LruCache<EventId, CachedZapPollReport>> {
+    ZAP_POLL_TALLY_CACHE.get_or_init(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(ZAP_POLL_TALLY_CACHE_SIZE).unwrap(),
+        ))
     })
 }
 
-/// Extract zap amount in satoshis from a zap event (kind 9735)
-pub fn extract_zap_amount(event: &Event) -> Option<u64> {
-    if let Some(bolt11_tag) = event.tags.iter().find(|tag| {
-        tag.as_slice()
-            .first()
-            .map(|k| k.as_str() == "bolt11")
-            .unwrap_or(false)
-    }) {
-        if let Some(bolt11) = bolt11_tag.as_slice().get(1) {
-            if let Some(amount) = parse_bolt11_amount(bolt11.as_str()) {
-                return Some(amount);
-            }
-        }
+fn get_cached_zap_poll_report(poll_id: &EventId) -> Option<ZapPollVoteReport> {
+    let mut cache = get_zap_poll_tally_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let cached = cache.get(poll_id)?;
+    if cached.cached_at.elapsed() > ZAP_POLL_TALLY_CACHE_TTL {
+        cache.pop(poll_id);
+        return None;
     }
-    if let Some(description_tag) = event.tags.iter().find(|tag| {
-        tag.as_slice()
-            .first()
-            .map(|k| k.as_str() == "description")
-            .unwrap_or(false)
-    }) {
-        if let Some(desc) = description_tag.as_slice().get(1) {
-            return parse_amount_from_description(desc.as_str());
-        }
-    }
-    None
+    Some(cached.report.clone())
 }
 
-/// Parse amount from zap request description
-pub(super) fn parse_amount_from_description(description: &str) -> Option<u64> {
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(description) {
-        if let Some(tags) = json.get("tags").and_then(|t| t.as_array()) {
-            for tag in tags {
-                if let Some(tag_vals) = tag.as_array() {
-                    if tag_vals.first().and_then(|v| v.as_str()) == Some("amount") {
-                        if let Some(amount_str) = tag_vals.get(1).and_then(|v| v.as_str()) {
-                            if let Ok(millisats) = amount_str.parse::<u64>() {
-                                return Some(millisats / 1000);
+fn cache_zap_poll_report(poll_id: EventId, report: &ZapPollVoteReport) {
+    if report.pending > 0 {
+        return;
+    }
+    let mut cache = get_zap_poll_tally_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    cache.put(
+        poll_id,
+        CachedZapPollReport {
+            report: report.clone(),
+            cached_at: Instant::now(),
+        },
+    );
+}
+
+/// Opaque container of kind-9735 receipts whose poll-author LNURL provider key
+/// was not yet known (`ZapError::UnboundSigner`). Keeps receipt inspection
+/// inside `services::aggregation` while letting cards re-verify in memory once
+/// `LNURL_PUBKEY_VERSION` advances.
+#[derive(Clone, Default)]
+pub struct PendingZapPollReceipts {
+    receipts: Vec<Event>,
+}
+
+impl PendingZapPollReceipts {
+    /// Re-verify retained pending receipts against `poll` in memory and merge
+    /// any newly verified votes into `base`.
+    pub fn reverify(&self, poll: &Event, base: &ZapPollVoteReport) -> ZapPollVoteReport {
+        if self.receipts.is_empty() {
+            return base.clone();
+        }
+        let rerun = classify_zap_poll_receipts(poll, &self.receipts, base.truncated);
+        let mut seen: HashSet<EventId> = base.votes.iter().map(|v| v.receipt_id).collect();
+        let mut votes = base.votes.clone();
+        for vote in rerun.votes {
+            if seen.insert(vote.receipt_id) {
+                votes.push(vote);
+            }
+        }
+        let merged = ZapPollVoteReport {
+            votes,
+            rejected: base.rejected.saturating_add(rerun.rejected),
+            pending: rerun.pending,
+            truncated: base.truncated,
+            pending_receipts: rerun.pending_receipts,
+        };
+        if merged.pending == 0 {
+            cache_zap_poll_report(poll.id, &merged);
+        }
+        merged
+    }
+}
+
+/// Verified vote extraction report for one zap poll.
+#[derive(Clone, Default)]
+pub struct ZapPollVoteReport {
+    pub votes: Vec<crate::utils::nips::zap_poll::ZapPollVote>,
+    pub rejected: usize,
+    pub pending: usize,
+    pub truncated: bool,
+    pub pending_receipts: PendingZapPollReceipts,
+}
+
+impl PartialEq for ZapPollVoteReport {
+    fn eq(&self, other: &Self) -> bool {
+        self.votes == other.votes
+            && self.rejected == other.rejected
+            && self.pending == other.pending
+            && self.truncated == other.truncated
+            && self.pending_receipts.receipts.len() == other.pending_receipts.receipts.len()
+    }
+}
+
+fn classify_one_zap_poll_receipt(
+    poll: &Event,
+    receipt: &Event,
+    votes: &mut Vec<crate::utils::nips::zap_poll::ZapPollVote>,
+    rejected: &mut usize,
+    pending: &mut usize,
+    pending_receipts: &mut Vec<Event>,
+) {
+    match verified_zap_to(receipt, &poll.id, &poll.pubkey) {
+        Ok(verified) => {
+            let option = nip57_verify::zap_request_from_receipt(receipt)
+                .ok()
+                .and_then(|req| {
+                    crate::utils::event::tag_value(&req, "poll_option")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                });
+            match option {
+                Some(option) => votes.push(crate::utils::nips::zap_poll::ZapPollVote {
+                    receipt_id: receipt.id,
+                    amount_msats: verified.amount_msats,
+                    option,
+                }),
+                None => *rejected += 1,
+            }
+        }
+        Err(ZapError::UnboundSigner) => {
+            *pending += 1;
+            pending_receipts.push(receipt.clone());
+        }
+        Err(_) => {
+            *rejected += 1;
+        }
+    }
+}
+
+/// Classify a slice of kind-9735 receipts for `poll` into verified votes,
+/// pending receipts (`UnboundSigner`), and rejected receipts.
+pub(crate) fn classify_zap_poll_receipts(
+    poll: &Event,
+    receipts: &[Event],
+    truncated: bool,
+) -> ZapPollVoteReport {
+    let mut votes = Vec::new();
+    let mut rejected = 0usize;
+    let mut pending = 0usize;
+    let mut pending_receipts = Vec::new();
+    for receipt in receipts {
+        classify_one_zap_poll_receipt(
+            poll,
+            receipt,
+            &mut votes,
+            &mut rejected,
+            &mut pending,
+            &mut pending_receipts,
+        );
+    }
+    ZapPollVoteReport {
+        votes,
+        rejected,
+        pending,
+        truncated,
+        pending_receipts: PendingZapPollReceipts {
+            receipts: pending_receipts,
+        },
+    }
+}
+
+async fn classify_zap_poll_receipts_yielding(
+    poll: &Event,
+    receipts: &[Event],
+    truncated: bool,
+) -> ZapPollVoteReport {
+    let mut votes = Vec::new();
+    let mut rejected = 0usize;
+    let mut pending = 0usize;
+    let mut pending_receipts = Vec::new();
+    for (idx, receipt) in receipts.iter().enumerate() {
+        classify_one_zap_poll_receipt(
+            poll,
+            receipt,
+            &mut votes,
+            &mut rejected,
+            &mut pending,
+            &mut pending_receipts,
+        );
+        if (idx + 1) % ZAP_POLL_VERIFY_YIELD_EVERY == 0 {
+            crate::platform::timer::sleep_ms(0).await;
+        }
+    }
+    ZapPollVoteReport {
+        votes,
+        rejected,
+        pending,
+        truncated,
+        pending_receipts: PendingZapPollReceipts {
+            receipts: pending_receipts,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_paginated_zap_receipts_with_truncation(
+    client: &std::sync::Arc<Client>,
+    event_ids: &[EventId],
+    timeout: Duration,
+    page_limit: usize,
+    max_pages: usize,
+    max_total: usize,
+    authors: &[nostr::key::PublicKey],
+) -> Result<(Vec<Event>, bool), String> {
+    let mut all_events: HashMap<EventId, Event> = HashMap::new();
+    let mut until: Option<Timestamp> = None;
+    let mut previous_oldest_created_at = None;
+    let mut pages = 0usize;
+    let mut truncated = false;
+
+    loop {
+        if pages >= max_pages || all_events.len() >= max_total {
+            break;
+        }
+        pages += 1;
+        let mut filter = Filter::new()
+            .kind(Kind::ZapReceipt)
+            .events(event_ids.to_vec())
+            .limit(page_limit.min(MAX_RELAY_LIMIT));
+        if let Some(until_ts) = until {
+            filter = filter.until(until_ts);
+        }
+
+        let page = fetch_events_for_filter(client, filter, timeout, authors).await?;
+        if page.events.is_empty() {
+            break;
+        }
+
+        let previous_len = all_events.len();
+        for event in page.events {
+            all_events.insert(event.id, event);
+        }
+        if all_events.len() >= max_total {
+            if all_events.len() > max_total {
+                enforce_max_total(&mut all_events, max_total);
+            }
+            truncated = true;
+            break;
+        }
+
+        let Some(oldest_created_at) = page.relay_oldest_created_at else {
+            break;
+        };
+        if page.relay_page_len < page_limit
+            || oldest_created_at == 0
+            || previous_oldest_created_at == Some(oldest_created_at)
+            || all_events.len() == previous_len
+        {
+            break;
+        }
+
+        if pages >= max_pages {
+            // Exhausted max_pages with a full last page.
+            truncated = true;
+            break;
+        }
+
+        previous_oldest_created_at = Some(oldest_created_at);
+        until = Some(Timestamp::from(oldest_created_at.saturating_sub(1)));
+    }
+
+    Ok((all_events.into_values().collect(), truncated))
+}
+
+/// Fetch and verify zap-poll vote receipts for a single zap poll (used by
+/// `PollViewer` and capped-poll escalation from [`fetch_zap_poll_votes_batch`]).
+pub async fn fetch_zap_poll_votes(
+    poll: &Event,
+    timeout: Duration,
+) -> Result<ZapPollVoteReport, String> {
+    if let Some(cached) = get_cached_zap_poll_report(&poll.id) {
+        return Ok(cached);
+    }
+    let client = get_client().ok_or("Client not initialized")?;
+    let (page_limit, max_pages, max_total) = zap_backfill_limits();
+    let (receipts, truncated) = fetch_paginated_zap_receipts_with_truncation(
+        &client,
+        &[poll.id],
+        timeout,
+        page_limit,
+        max_pages,
+        max_total,
+        &[poll.pubkey],
+    )
+    .await?;
+    prime_zap_recipient_pubkeys(&[poll.pubkey]).await;
+    let report = classify_zap_poll_receipts_yielding(poll, &receipts, truncated).await;
+    cache_zap_poll_report(poll.id, &report);
+    Ok(report)
+}
+
+/// Page-batched zap-poll vote fetch and verification with a 5-minute TTL LRU
+/// cache, 20-poll chunking, poll-author LNURL key priming, WASM yields every
+/// 50 receipts, and single-poll escalation for capped chunks.
+pub async fn fetch_zap_poll_votes_batch(
+    polls: &[Event],
+    timeout: Duration,
+) -> Result<HashMap<EventId, ZapPollVoteReport>, String> {
+    if polls.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut results: HashMap<EventId, ZapPollVoteReport> = HashMap::new();
+    let mut uncached: Vec<Event> = Vec::new();
+    let mut seen_polls: HashSet<EventId> = HashSet::new();
+
+    for poll in polls {
+        if !seen_polls.insert(poll.id) {
+            continue;
+        }
+        if let Some(cached) = get_cached_zap_poll_report(&poll.id) {
+            results.insert(poll.id, cached);
+        } else {
+            uncached.push(poll.clone());
+        }
+    }
+
+    if uncached.is_empty() {
+        return Ok(results);
+    }
+
+    let client = get_client().ok_or("Client not initialized")?;
+    let unique_authors: Vec<nostr::key::PublicKey> = uncached.iter().map(|p| p.pubkey).collect();
+    prime_zap_recipient_pubkeys(&unique_authors).await;
+
+    let (page_limit, max_pages, max_total) = zap_poll_batch_limits();
+
+    for chunk in uncached.chunks(ZAP_POLL_ID_CHUNK_SIZE) {
+        let chunk_ids: Vec<EventId> = chunk.iter().map(|p| p.id).collect();
+        let chunk_id_set: HashSet<EventId> = chunk_ids.iter().copied().collect();
+        let chunk_authors: Vec<nostr::key::PublicKey> = chunk.iter().map(|p| p.pubkey).collect();
+
+        let (receipts, chunk_truncated) = fetch_paginated_zap_receipts_with_truncation(
+            &client,
+            &chunk_ids,
+            timeout,
+            page_limit,
+            max_pages,
+            max_total,
+            &chunk_authors,
+        )
+        .await?;
+
+        if chunk_truncated {
+            for poll in chunk {
+                match fetch_zap_poll_votes(poll, timeout).await {
+                    Ok(report) => {
+                        results.insert(poll.id, report);
+                    }
+                    Err(e) => {
+                        log::warn!("Escalated zap-poll tally fetch failed for {}: {e}", poll.id);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut grouped: HashMap<EventId, Vec<Event>> = HashMap::new();
+        for receipt in receipts {
+            let mut matched_ids: HashSet<EventId> = HashSet::new();
+            for tag in receipt.tags.iter() {
+                if tag.kind() == "e" {
+                    if let Some(id) = tag.content().and_then(|s| EventId::parse(s).ok()) {
+                        if chunk_id_set.contains(&id) {
+                            matched_ids.insert(id);
+                        }
+                    }
+                }
+            }
+            if matched_ids.is_empty() {
+                if let Ok(req) = nip57_verify::zap_request_from_receipt(&receipt) {
+                    for tag in req.tags.iter() {
+                        if tag.kind() == "e" {
+                            if let Some(id) = tag.content().and_then(|s| EventId::parse(s).ok()) {
+                                if chunk_id_set.contains(&id) {
+                                    matched_ids.insert(id);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        if let Some(amount) = json.get("amount") {
-            if let Some(amount_str) = amount.as_str() {
-                if let Ok(millisats) = amount_str.parse::<u64>() {
-                    return Some(millisats / 1000);
-                }
-            } else if let Some(amount_num) = amount.as_u64() {
-                return Some(amount_num / 1000);
+            for poll_id in matched_ids {
+                grouped.entry(poll_id).or_default().push(receipt.clone());
             }
         }
+
+        for poll in chunk {
+            let poll_receipts = grouped.remove(&poll.id).unwrap_or_default();
+            let report = classify_zap_poll_receipts_yielding(poll, &poll_receipts, false).await;
+            cache_zap_poll_report(poll.id, &report);
+            results.insert(poll.id, report);
+        }
     }
-    None
+
+    Ok(results)
 }
 
 /// Fetch interaction counts for a time range (useful for trending/popular feeds)
@@ -1633,6 +2014,7 @@ pub async fn fetch_local_db_counts(
     let quote_events: Vec<Event> = quotes
         .map(|e| e.into_iter().collect())
         .unwrap_or_default();
+    prime_zap_recipient_keys(&events).await;
 
     let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
         .read()
@@ -1729,6 +2111,7 @@ pub async fn fetch_trending_interactions(
     )
     .await
     .map_err(|e| format!("Failed to fetch trending interactions: {}", e))?;
+    prime_zap_recipient_keys(&events).await;
     let mut counts_map: HashMap<String, InteractionCounts> = HashMap::new();
     let empty_filter = std::collections::HashSet::new();
     for event in events {
@@ -1745,9 +2128,13 @@ pub async fn fetch_trending_interactions(
             }
             Kind::Repost | Kind::GenericRepost => counts.reposts += 1,
             Kind::ZapReceipt => {
-                counts.zaps += 1;
-                if let Some(amount) = extract_zap_amount(&event) {
-                    counts.zap_amount_sats += amount;
+                // Only receipts whose zap request references this note count.
+                match verified_zap(&event, Some(&referenced_event_id)) {
+                    Some(zap) => {
+                        counts.zaps += 1;
+                        counts.zap_amount_sats += zap.amount_sats();
+                    }
+                    None => continue,
                 }
             }
             _ => {}
@@ -1759,6 +2146,238 @@ pub async fn fetch_trending_interactions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The coordinate a verified zap is credited to is the one its zap
+    /// request names — never a tag on the receipt, which anyone may write.
+    #[test]
+    fn a_verified_zap_credits_the_coordinate_its_request_names() {
+        use crate::utils::nips::nip57_verify::fixtures::*;
+        use lightning_invoice::Currency;
+        use nostr::event::FinalizeEvent;
+        use nostr::key::Keys;
+        use nostr::nips::nip01::Coordinate;
+        use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
+
+        clear_seeded();
+        let provider = Keys::generate();
+        let recipient = Keys::generate();
+        let zapper = Keys::generate();
+        seed_provider_key(&recipient.public_key(), Some(provider.public_key()));
+
+        let track = Coordinate::new(Kind::Custom(30440), recipient.public_key())
+            .identifier("track-a".to_string());
+        let request = zap_request_for_coordinate(
+            &zapper,
+            &recipient.public_key(),
+            &track,
+            21_000,
+        );
+        let request_json = request.as_json();
+        let bolt11 = invoice(21_000, &request_json, Currency::Bitcoin);
+        let receipt = receipt(&provider, &request, Some(bolt11.clone()), Some(request_json.clone()));
+
+        let (verified, coordinate) = verified_zap_for_coordinate(&receipt).unwrap();
+        assert_eq!(coordinate, track.to_string());
+        assert_eq!(verified.amount_msats, 21_000);
+        assert_eq!(verified.sender, Some(zapper.public_key()));
+
+        // The same valid receipt, carrying an `a` tag for another track on
+        // its own: the credited coordinate does not follow it.
+        let other = Coordinate::new(Kind::Custom(30440), recipient.public_key())
+            .identifier("track-b".to_string());
+        let mislabeled = EventBuilder::new(Kind::ZapReceipt, "")
+            .tags(vec![
+                Tag::parse(["a", &other.to_string()]).unwrap(),
+                Tag::parse(["bolt11", &bolt11]).unwrap(),
+                Tag::parse(["description", &request_json]).unwrap(),
+            ])
+            .finalize(&provider)
+            .unwrap();
+        assert_eq!(
+            verified_zap_for_coordinate(&mislabeled).unwrap().1,
+            track.to_string()
+        );
+
+        // Not verified — signed by an impostor: nothing is credited.
+        let forged = EventBuilder::new(Kind::ZapReceipt, "")
+            .tags(vec![
+                Tag::parse(["bolt11", &bolt11]).unwrap(),
+                Tag::parse(["description", &request_json]).unwrap(),
+            ])
+            .finalize(&Keys::generate())
+            .unwrap();
+        assert!(verified_zap_for_coordinate(&forged).is_none());
+        clear_seeded();
+    }
+
+    /// T1: `verified_zap_to` accepts a receipt bound to both poll and poll
+    /// author and rejects one bound to a different author with `TargetMismatch`.
+    #[test]
+    fn t1_verified_zap_to_binds_event_and_author() {
+        use crate::utils::nips::nip57_verify::fixtures::*;
+        use lightning_invoice::Currency;
+
+        let poll_author = Keys::generate();
+        let other_author = Keys::generate();
+        let provider = Keys::generate();
+        let zapper = Keys::generate();
+        seed_provider_key(&poll_author.public_key(), Some(provider.public_key()));
+        seed_provider_key(&other_author.public_key(), Some(provider.public_key()));
+
+        let poll_event = EventBuilder::new(
+            Kind::Custom(crate::utils::nips::zap_poll::KIND_ZAP_POLL),
+            "Poll question",
+        )
+        .tag(Tag::custom("poll_option", ["0", "Yes"]))
+        .finalize(&poll_author)
+        .unwrap();
+
+        let req = zap_request_for_option(
+            &zapper,
+            &poll_author.public_key(),
+            poll_event.id,
+            0,
+            21_000,
+        );
+        let req_json = req.as_json();
+        let bolt11 = invoice(21_000, &req_json, Currency::Bitcoin);
+        let rcpt = receipt(&provider, &req, Some(bolt11), Some(req_json));
+
+        let ok = verified_zap_to(&rcpt, &poll_event.id, &poll_author.public_key())
+            .expect("bound to poll and author");
+        assert_eq!(ok.amount_msats, 21_000);
+
+        let mismatch = verified_zap_to(&rcpt, &poll_event.id, &other_author.public_key());
+        assert_eq!(mismatch, Err(ZapError::TargetMismatch));
+    }
+
+    /// T2: `classify_zap_poll_receipts` records unresolved provider keys in
+    /// `pending` and retains them in `PendingZapPollReceipts`; seeding the
+    /// provider key and calling `reverify` promotes them into `votes`.
+    #[test]
+    fn t2_pending_receipts_reverify_after_provider_key_resolves() {
+        use crate::utils::nips::nip57_verify::fixtures::*;
+        use dioxus::prelude::*;
+        use lightning_invoice::Currency;
+
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, || {
+            let poll_author = Keys::generate();
+            let provider = Keys::generate();
+            let zapper = Keys::generate();
+            // Deliberately do NOT seed poll_author's provider key yet.
+            let poll_event = EventBuilder::new(
+                Kind::Custom(crate::utils::nips::zap_poll::KIND_ZAP_POLL),
+                "Pending test",
+            )
+            .tag(Tag::custom("poll_option", ["1", "Option 1"]))
+            .finalize(&poll_author)
+            .unwrap();
+
+            let req = zap_request_for_option(
+                &zapper,
+                &poll_author.public_key(),
+                poll_event.id,
+                1,
+                50_000,
+            );
+            let req_json = req.as_json();
+            let bolt11 = invoice(50_000, &req_json, Currency::Bitcoin);
+            let rcpt = receipt(&provider, &req, Some(bolt11), Some(req_json));
+
+            let initial =
+                classify_zap_poll_receipts(&poll_event, std::slice::from_ref(&rcpt), false);
+            assert!(initial.votes.is_empty());
+            assert_eq!(initial.pending, 1);
+            assert_eq!(initial.rejected, 0);
+
+            // Now resolve provider key and reverify in memory.
+            seed_provider_key(&poll_author.public_key(), Some(provider.public_key()));
+            let reverified = initial.pending_receipts.reverify(&poll_event, &initial);
+            assert_eq!(reverified.pending, 0);
+            assert_eq!(reverified.rejected, 0);
+            assert_eq!(reverified.votes.len(), 1);
+            assert_eq!(reverified.votes[0].receipt_id, rcpt.id);
+            assert_eq!(reverified.votes[0].amount_msats, 50_000);
+            assert_eq!(reverified.votes[0].option, 1);
+        });
+    }
+
+    /// T3: `classify_zap_poll_receipts` accepts verified receipts with valid
+    /// `poll_option` and increments `rejected` for missing or non-u32 `poll_option`.
+    #[test]
+    fn t3_classify_zap_poll_receipts_option_tag_validation() {
+        use crate::utils::nips::nip57_verify::fixtures::*;
+        use lightning_invoice::Currency;
+
+        let poll_author = Keys::generate();
+        let provider = Keys::generate();
+        let zapper = Keys::generate();
+        seed_provider_key(&poll_author.public_key(), Some(provider.public_key()));
+
+        let poll_event = EventBuilder::new(
+            Kind::Custom(crate::utils::nips::zap_poll::KIND_ZAP_POLL),
+            "Option validation",
+        )
+        .tag(Tag::custom("poll_option", ["0", "Zero"]))
+        .finalize(&poll_author)
+        .unwrap();
+
+        // 1. Valid poll_option
+        let req_ok = zap_request_for_option(
+            &zapper,
+            &poll_author.public_key(),
+            poll_event.id,
+            0,
+            10_000,
+        );
+        let rcpt_ok = receipt(
+            &provider,
+            &req_ok,
+            Some(invoice(10_000, &req_ok.as_json(), Currency::Bitcoin)),
+            Some(req_ok.as_json()),
+        );
+
+        // 2. Missing poll_option
+        let req_missing = zap_request(&zapper, &poll_author.public_key(), Some(poll_event.id), 10_000);
+        let rcpt_missing = receipt(
+            &provider,
+            &req_missing,
+            Some(invoice(10_000, &req_missing.as_json(), Currency::Bitcoin)),
+            Some(req_missing.as_json()),
+        );
+
+        // 3. Non-u32 poll_option
+        use nostr::event::IntoEventBuilder;
+        let relay = nostr::types::url::RelayUrl::parse("wss://relay.example").unwrap();
+        let req_bad = nostr::nips::nip57::ZapRequestData::new(poll_author.public_key(), [relay])
+            .amount(10_000)
+            .event_id(poll_event.id)
+            .into_event_builder()
+            .tag(Tag::custom("poll_option", ["not-a-u32"]))
+            .finalize(&zapper)
+            .unwrap();
+        let rcpt_bad = receipt(
+            &provider,
+            &req_bad,
+            Some(invoice(10_000, &req_bad.as_json(), Currency::Bitcoin)),
+            Some(req_bad.as_json()),
+        );
+
+        let report = classify_zap_poll_receipts(
+            &poll_event,
+            &[rcpt_ok.clone(), rcpt_missing, rcpt_bad],
+            false,
+        );
+        assert_eq!(report.votes.len(), 1);
+        assert_eq!(report.votes[0].receipt_id, rcpt_ok.id);
+        assert_eq!(report.votes[0].option, 0);
+        assert_eq!(report.votes[0].amount_msats, 10_000);
+        assert_eq!(report.rejected, 2);
+        assert_eq!(report.pending, 0);
+    }
     use nostr::event::{EventBuilder, FinalizeEvent, Tag};
     use nostr::key::Keys;
 
@@ -1933,8 +2552,8 @@ mod tests {
     }
 
     /// When marked tags exist, positional tags are discarded entirely and
-    /// mention tags stay excluded (Amethyst `tagsWithoutCitations`: the
-    /// certain set wins).
+    /// mention tags stay excluded (citations are never subtracted
+    /// from the certain set).
     #[test]
     fn attribution_certain_set_wins() {
         let (_, root) = attribution::anchor();
@@ -1983,8 +2602,8 @@ mod tests {
         );
     }
 
-    /// Self-quotes never attribute (mirrors Amethyst's `quoted != note`
-    /// guard). A cryptographically valid self-quote is unconstructible (the
+    /// Self-quotes never attribute (the `quoted != note` guard).
+    /// A cryptographically valid self-quote is unconstructible (the
     /// id hashes the tags), so this exercises the guard by asserting a
     /// quote whose id merely differs attributes while the guard's equality
     /// path is covered by the empty-refs cases above.
@@ -2089,8 +2708,7 @@ mod tests {
     /// comment embedding its own parent as a nostr: link must still count
     /// the parent as a REPLY, never as a reshare. q-subtraction only
     /// applies to the positional fallback; certain references are trusted
-    /// (mirrors quartz's `tagsWithoutCitations`, which never subtracts
-    /// citations from the certain set).
+    /// (citations are never subtracted from the certain set).
     #[test]
     fn attribution_nip22_parent_q_cited_counts_once_as_reply() {
         let (parent_keys, parent) = attribution::anchor();

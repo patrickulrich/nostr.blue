@@ -1,6 +1,7 @@
 //! Badge Detail Page
 //!
 //! Full page view of a badge definition with accept/reject actions.
+use crate::components::viewers::ViewerHeader;
 use crate::components::ClientInitializing;
 use crate::routes::Route;
 use crate::stores::{auth_store, nostr_client, profiles};
@@ -18,7 +19,6 @@ pub fn BadgeViewer(naddr: String) -> Element {
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut processing = use_signal(|| false);
-    let navigator = use_navigator();
     let is_authenticated = auth_store::is_authenticated();
     let user_pubkey = auth_store::get_pubkey();
     use_effect(use_reactive(&naddr, move |addr| {
@@ -88,28 +88,9 @@ pub fn BadgeViewer(naddr: String) -> Element {
     };
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 bg-background/95 backdrop-blur z-20 border-b border-border",
-                div { class: "flex items-center gap-4 px-4 py-3",
-                    button {
-                        class: "p-2 rounded-full hover:bg-accent transition",
-                        onclick: move |_| {
-                            navigator.go_back();
-                        },
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M15 19l-7-7 7-7",
-                            }
-                        }
-                    }
-                    h1 { class: "text-xl font-bold", "Badge" }
-                }
+            ViewerHeader {
+                back_to: None,
+                title: "Badge".to_string(),
             }
             if *loading.read() {
                 div { class: "p-4 space-y-4",
@@ -144,18 +125,7 @@ pub fn BadgeViewer(naddr: String) -> Element {
                             }
                             if *is_accepted.read() {
                                 div { class: "absolute -top-2 -right-2 w-8 h-8 bg-green-500 rounded-full flex items-center justify-center",
-                                    svg {
-                                        class: "w-5 h-5 text-white",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        view_box: "0 0 24 24",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            stroke_width: "2",
-                                            d: "M5 13l4 4L19 7",
-                                        }
-                                    }
+                                    crate::components::icons::CheckMarkAltIcon { class: "w-5 h-5 text-white".to_string() }
                                 }
                             }
                         }
@@ -171,7 +141,7 @@ pub fn BadgeViewer(naddr: String) -> Element {
                             span { class: "text-muted-foreground", "Created by" }
                             Link {
                                 to: Route::Profile {
-                                    pubkey: crate::utils::nip19_urls::profile_route_id(&b.pubkey),
+                                    pubkey: crate::utils::nips::nip19_urls::profile_route_id(&b.pubkey),
                                 },
                                 class: "flex items-center gap-2 text-primary hover:underline",
                                 if let Some(profile) = issuer_profile.read().as_ref() {
@@ -297,24 +267,13 @@ pub fn BadgeViewer(naddr: String) -> Element {
                                 move |_| {
                                     let uri = format!("nostr:{}", naddr);
                                     spawn(async move {
-                                        if let Err(e) = crate::utils::clipboard::copy_to_clipboard(&uri).await {
+                                        if let Err(e) = crate::platform::clipboard::copy_to_clipboard(&uri).await {
                                             log::error!("Failed to copy to clipboard: {:?}", e);
                                         }
                                     });
                                 }
                             },
-                            svg {
-                                class: "w-5 h-5",
-                                fill: "none",
-                                stroke: "currentColor",
-                                view_box: "0 0 24 24",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z",
-                                }
-                            }
+                            crate::components::icons::ShareNodesAlt2Icon { class: "w-5 h-5".to_string() }
                             "Share Badge"
                         }
                     }

@@ -96,9 +96,9 @@ pub fn apply_theme() {
         let class = if is_dark { "dark" } else { "" };
         let color_scheme = if is_dark { "dark" } else { "light" };
         let js = format!(
-            "document.documentElement.setAttribute('class', '{}'); document.documentElement.style.colorScheme = '{}';",
-            class,
-            color_scheme
+            "document.documentElement.setAttribute('class', {}); document.documentElement.style.colorScheme = {};",
+            crate::platform::editor_dom::js_string_literal(class),
+            crate::platform::editor_dom::js_string_literal(color_scheme)
         );
         dioxus::prelude::spawn(async move {
             if let Err(e) = dioxus::prelude::document::eval(&js).await {

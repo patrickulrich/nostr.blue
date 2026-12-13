@@ -11,22 +11,14 @@ use crate::stores::topic_store::{
     fetch_topic_pins, fetch_votes_batch, TopicPost, TopicThread, VoteCounts,
 };
 use dioxus::prelude::*;
-use nostr::nips::nip19::Nip19;
 use nostr_sdk::prelude::*;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 fn decode_post_id(post_id: &str) -> String {
-    if post_id.starts_with("nevent1") || post_id.starts_with("note1") {
-        if let Ok(nip19) = Nip19::from_bech32(post_id) {
-            return match nip19 {
-                Nip19::Event(nevent) => nevent.event_id.to_hex(),
-                Nip19::EventId(event_id) => event_id.to_hex(),
-                _ => post_id.to_string(),
-            };
-        }
-    }
-    post_id.to_string()
+    crate::utils::nips::nip19::parse_event_id(post_id)
+        .map(|parsed| parsed.event_id.to_hex())
+        .unwrap_or_else(|| post_id.to_string())
 }
 
 #[component]

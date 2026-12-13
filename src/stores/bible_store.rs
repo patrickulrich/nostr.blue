@@ -10,6 +10,7 @@ pub use crate::services::bible_api::{
     Book, ChapterContent, ChapterResponse, Translation, VerseContent,
     RECOMMENDED_TRANSLATIONS,
 };
+use crate::services::scripture_offline::BibleOffline;
 pub use crate::utils::nip84::Highlight as BibleHighlight;
 use crate::utils::nip84::{self, Highlight, HighlightSource};
 use dioxus::prelude::*;
@@ -137,8 +138,15 @@ pub async fn initialize() -> StdResult<(), String> {
         *ALL_TRANSLATIONS.write() = sorted;
         *GROUPED_TRANSLATIONS.write() = grouped;
         *TRANSLATIONS.write() = translations;
-        let storage = crate::services::bible_offline::offline_storage();
-        *DOWNLOADED_TRANSLATIONS.write() = storage.list_downloaded().await;
+        // A store that cannot be opened is logged and reads as empty: it
+        // must not keep the reader from starting.
+        *DOWNLOADED_TRANSLATIONS.write() = match BibleOffline::open().await {
+            Ok(store) => store.downloaded().await.unwrap_or_default(),
+            Err(e) => {
+                log::warn!("The offline Bible is not available: {e}");
+                Vec::new()
+            }
+        };
         load_books(DEFAULT_TRANSLATION).await?;
         Ok(())
     }
@@ -186,8 +194,14 @@ pub async fn load_chapter(
         return Ok(cached.response);
     }
     if is_offline_available(translation) {
-        let storage = crate::services::bible_offline::offline_storage();
-        if let Some(data) = storage.load_chapter(translation, book, chapter).await {
+        let offline = match BibleOffline::open().await {
+            Ok(store) => store.load_chapter(translation, book, chapter).await,
+            Err(e) => {
+                log::warn!("The offline Bible is not available: {e}");
+                None
+            }
+        };
+        if let Some(data) = offline {
             cache_chapter(translation, book, chapter, data.clone());
             *LAST_POSITION.write() = Some((
                 translation.to_string(),
@@ -493,14 +507,18 @@ pub async fn download_translation(id: &str) -> StdResult<(), String> {
 }
 async fn download_translation_inner(id: &str) -> StdResult<(), String> {
     let complete = fetch_complete_translation(id).await?;
-    let storage = crate::services::bible_offline::offline_storage();
-    storage.save_complete_translation(id, &complete).await?;
+    BibleOffline::open()
+        .await?
+        .save_translation(id, &complete)
+        .await?;
     Ok(())
 }
 /// Remove an offline translation
 pub async fn remove_offline_translation(id: &str) -> StdResult<(), String> {
-    let storage = crate::services::bible_offline::offline_storage();
-    storage.delete_translation(id).await?;
+    BibleOffline::open()
+        .await?
+        .remove_translation(id)
+        .await?;
     DOWNLOADED_TRANSLATIONS.write().retain(|d| d != id);
     Ok(())
 }

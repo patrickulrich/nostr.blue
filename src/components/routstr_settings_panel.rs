@@ -2,17 +2,15 @@ use crate::platform;
 use crate::services::routstr::{
     self, RoutstrBalance, RoutstrLightningInvoice, RoutstrRefundResult,
 };
-use crate::stores::ai_provider_store::{self, AiProviderState, PROVIDER_STATE_SAVE_EVENT};
+use crate::hooks::ProviderStateSync;
 use dioxus::prelude::*;
-use qrcode::{render::svg, QrCode};
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_stale_guard::StaleGuard;
+use crate::components::LightningInvoicePanel;
 
 #[component]
-pub fn RoutstrSettingsPanel(
-    state: Signal<AiProviderState>,
-    is_saving: Signal<bool>,
-    save_error: Signal<Option<String>>,
-    provider_state_ready: bool,
-) -> Element {
+pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool) -> Element {
+    let ProviderStateSync { state, save, .. } = sync;
     let mut api_key_input = use_signal(String::new);
     let mut key_saving = use_signal(|| false);
     let mut key_error = use_signal(|| None::<String>);
@@ -31,9 +29,7 @@ pub fn RoutstrSettingsPanel(
     let mut refund_loading = use_signal(|| false);
     let mut refund_error = use_signal(|| None::<String>);
     let mut last_loaded_key = use_signal(|| None::<String>);
-    let mut request_generation = use_signal(|| 0u32);
-    let mut pending_save_snapshot = use_signal(|| None::<AiProviderState>);
-    let mut pending_save_min_event_id = use_signal(|| 0u64);
+    let request_generation = use_stale_guard();
 
     let current_api_key = state.read().routstr_api_key.clone();
 
@@ -49,8 +45,7 @@ pub fn RoutstrSettingsPanel(
         last_loaded_key.set(key.clone());
         balance.set(None);
         balance_error.set(None);
-        let generation = request_generation.peek().wrapping_add(1);
-        request_generation.set(generation);
+        let generation = request_generation.bump();
 
         let Some(key) = key else {
             return;
@@ -62,29 +57,6 @@ pub fn RoutstrSettingsPanel(
             key,
             Some((request_generation, generation)),
         );
-    });
-
-    // Save-completion listener (mirrors PPQ panel Effect B)
-    use_effect(move || {
-        let pending_snapshot = pending_save_snapshot.read().clone();
-        let Some(pending_snapshot) = pending_snapshot else {
-            return;
-        };
-        let Some(event) = PROVIDER_STATE_SAVE_EVENT.read().clone() else {
-            return;
-        };
-        if event.event_id <= *pending_save_min_event_id.read()
-            || event.snapshot != pending_snapshot
-        {
-            return;
-        }
-        pending_save_snapshot.set(None);
-        pending_save_min_event_id.set(event.event_id);
-        is_saving.set(false);
-        match event.result {
-            Ok(()) => save_error.set(None),
-            Err(err) => save_error.set(Some(err)),
-        }
     });
 
     // Invoice payment polling loop (auto-cancels on unmount)
@@ -144,11 +116,6 @@ pub fn RoutstrSettingsPanel(
         .unwrap_or(0);
 
     let topup_invoice_display = topup_invoice.read().clone();
-    let topup_qr_svg = topup_invoice_display
-        .as_ref()
-        .and_then(|inv| inv.bolt11.as_ref())
-        .map(|b| generate_invoice_qr_svg(b))
-        .unwrap_or_default();
     let refund_display = refund_result.read().clone();
 
     rsx! {
@@ -205,14 +172,7 @@ pub fn RoutstrSettingsPanel(
                                 };
                                 let mut next_state = state.read().clone();
                                 next_state.routstr_api_key = Some(final_key);
-                                persist_routstr_state(
-                                    next_state,
-                                    state,
-                                    is_saving,
-                                    save_error,
-                                    pending_save_snapshot,
-                                    pending_save_min_event_id,
-                                );
+                                save.call((next_state, None));
                                 api_key_input.set(String::new());
                                 key_saving.set(false);
                             });
@@ -222,6 +182,7 @@ pub fn RoutstrSettingsPanel(
                     a {
                         href: "https://api.routstr.com",
                         target: "_blank",
+                        rel: "noopener noreferrer",
                         class: "block text-xs text-primary hover:underline",
                         "Create a key at routstr.com →"
                     }
@@ -312,38 +273,11 @@ pub fn RoutstrSettingsPanel(
                             p { class: "text-xs text-red-600 dark:text-red-400", "{err}" }
                         }
                         if let Some(invoice) = topup_invoice_display.as_ref() {
-                            if invoice.bolt11.is_some() {
-                                div { class: "flex flex-col items-center gap-2 pt-2",
-                                    div {
-                                        class: "flex justify-center rounded-lg bg-white p-4",
-                                        dangerous_inner_html: "{topup_qr_svg}",
-                                    }
-                                    p { class: "text-xs text-muted-foreground", "Pay the invoice to add funds" }
-                                    div { class: "flex gap-2",
-                                        button {
-                                            r#type: "button",
-                                            class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent",
-                                            onclick: move |_| {
-                                                let bolt11 = topup_invoice.read().as_ref().and_then(|inv| inv.bolt11.clone()).unwrap_or_default();
-                                                spawn(async move {
-                                                    let _ = platform::clipboard::copy_to_clipboard(&bolt11).await;
-                                                });
-                                            },
-                                            "Copy"
-                                        }
-                                        button {
-                                            r#type: "button",
-                                            class: "rounded-lg border border-border px-3 py-1.5 text-xs transition hover:bg-accent",
-                                            onclick: move |_| {
-                                                let bolt11 = topup_invoice.read().as_ref().and_then(|inv| inv.bolt11.clone()).unwrap_or_default();
-                                                spawn(async move {
-                                                    let _ = platform::open_lightning_invoice(&bolt11).await;
-                                                });
-                                            },
-                                            "Open Wallet"
-                                        }
-                                    }
+                            if let Some(bolt11) = invoice.bolt11.as_deref() {
+                                LightningInvoicePanel {
+                                    invoice: bolt11.trim().to_uppercase(),
                                 }
+                                p { class: "text-xs text-muted-foreground", "Pay the invoice to add funds" }
                             }
                         }
                     }
@@ -481,14 +415,7 @@ pub fn RoutstrSettingsPanel(
                             onclick: move |_| {
                                 let mut next_state = state.read().clone();
                                 next_state.routstr_api_key = None;
-                                persist_routstr_state(
-                                    next_state,
-                                    state,
-                                    is_saving,
-                                    save_error,
-                                    pending_save_snapshot,
-                                    pending_save_min_event_id,
-                                );
+                                save.call((next_state, None));
                                 balance.set(None);
                                 balance_error.set(None);
                                 topup_invoice.set(None);
@@ -506,24 +433,12 @@ pub fn RoutstrSettingsPanel(
     }
 }
 
-fn generate_invoice_qr_svg(invoice: &str) -> String {
-    match QrCode::new(invoice.trim().to_uppercase()) {
-        Ok(code) => code
-            .render::<svg::Color>()
-            .min_dimensions(220, 220)
-            .dark_color(svg::Color("#000000"))
-            .light_color(svg::Color("#ffffff"))
-            .build(),
-        Err(_) => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"220\" height=\"220\" viewBox=\"0 0 220 220\"><rect width=\"220\" height=\"220\" fill=\"#ffffff\"/><text x=\"110\" y=\"110\" text-anchor=\"middle\" fill=\"#666666\" font-size=\"14\">QR Error</text></svg>".to_string(),
-    }
-}
-
 fn load_routstr_balance(
     mut balance: Signal<Option<RoutstrBalance>>,
     mut balance_loading: Signal<bool>,
     mut balance_error: Signal<Option<String>>,
     api_key: String,
-    request_generation: Option<(Signal<u32>, u32)>,
+    request_generation: Option<(StaleGuard, u64)>,
 ) {
     balance_loading.set(true);
     balance_error.set(None);
@@ -531,7 +446,7 @@ fn load_routstr_balance(
         let current = || {
             request_generation
                 .as_ref()
-                .is_none_or(|(signal, generation)| *signal.peek() == *generation)
+                .is_none_or(|(signal, generation)| signal.current() == *generation)
         };
         match routstr::get_balance(&api_key).await {
             Ok(result) => {
@@ -551,31 +466,3 @@ fn load_routstr_balance(
     });
 }
 
-fn persist_routstr_state(
-    next_state: AiProviderState,
-    mut state: Signal<AiProviderState>,
-    mut is_saving: Signal<bool>,
-    mut save_error: Signal<Option<String>>,
-    mut pending_save_snapshot: Signal<Option<AiProviderState>>,
-    mut pending_save_min_event_id: Signal<u64>,
-) {
-    is_saving.set(true);
-    save_error.set(None);
-    if let Err(err) = ai_provider_store::cache_provider_state(&next_state) {
-        save_error.set(Some(err));
-        is_saving.set(false);
-        return;
-    }
-    state.set(next_state.clone());
-    pending_save_snapshot.set(Some(next_state.clone()));
-    pending_save_min_event_id.set(
-        PROVIDER_STATE_SAVE_EVENT
-            .read()
-            .as_ref()
-            .map(|event| event.event_id)
-            .unwrap_or(0),
-    );
-    if let Some(snapshot) = ai_provider_store::queue_provider_state_save(next_state) {
-        ai_provider_store::process_queued_provider_state_saves(snapshot);
-    }
-}

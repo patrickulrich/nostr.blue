@@ -148,7 +148,7 @@ pub fn NestChat(props: NestChatProps) -> Element {
         let container_id = chat_id_for_scroll.clone();
         spawn(async move {
             if msg_count > 0 {
-                crate::stores::nostr_client::platform_sleep_ms(50).await;
+                crate::platform::timer::sleep_ms(50).await;
                 #[cfg(feature = "web")]
                 {
                     if let Some(window) = web_sys::window() {
@@ -359,7 +359,7 @@ fn NestChatMessage(event: nostr::event::Event) -> Element {
         div { class: "flex gap-3",
             Link {
                 to: Route::AddressViewer {
-                    address: crate::utils::nip19_urls::profile_route_id(
+                    address: crate::utils::nips::nip19_urls::profile_route_id(
                         &author_pk_for_display,
                     ),
                 },
@@ -390,7 +390,7 @@ fn NestChatMessage(event: nostr::event::Event) -> Element {
                 div { class: "flex items-baseline gap-2",
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nip19_urls::profile_route_id(
+                            address: crate::utils::nips::nip19_urls::profile_route_id(
                                 &author_pk_for_display,
                             ),
                         },

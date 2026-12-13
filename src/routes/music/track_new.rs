@@ -94,19 +94,7 @@ pub fn MusicTrackNew() -> Element {
                 Link {
                     to: Route::MusicHome {},
                     class: "p-2 hover:bg-muted rounded-full transition",
-                    svg {
-                        xmlns: "http://www.w3.org/2000/svg",
-                        class: "w-5 h-5",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            d: "M10 19l-7-7m0 0l7-7m-7 7h18",
-                        }
-                    }
+                    crate::components::icons::ArrowLeftLineIcon { class: "w-5 h-5".to_string() }
                 }
                 h1 { class: "text-2xl font-bold", "Publish Track" }
             }
@@ -129,7 +117,7 @@ pub fn MusicTrackNew() -> Element {
                 div {
                     label { class: "block text-sm font-medium mb-2", "Audio File *" }
                     MediaUploader {
-                        accept: "audio/*".to_string(),
+                        accept: "audio/*",
                         max_bytes: 100 * 1024 * 1024,
                         button_label: "Upload Audio".to_string(),
                         on_upload: move |url: String| audio_url.set(url),
@@ -147,7 +135,7 @@ pub fn MusicTrackNew() -> Element {
                 div {
                     label { class: "block text-sm font-medium mb-2", "Cover Image" }
                     MediaUploader {
-                        accept: "image/*".to_string(),
+                        accept: "image/*",
                         button_label: "Upload Cover".to_string(),
                         on_upload: move |url: String| image_url.set(url),
                     }

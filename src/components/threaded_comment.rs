@@ -1,5 +1,7 @@
+use crate::components::SensitiveGuard;
+use crate::components::UserAvatar;
 use crate::components::icons::{BookmarkIcon, MessageCircleIcon, Repeat2Icon, ZapIcon};
-use crate::components::{ReactionButton, ReplyComposer, RichContent, SensitiveContent, ZapModal};
+use crate::components::{ReactionButton, ReplyComposer, RichContent, ZapModal};
 use crate::hooks::{use_author_metadata, use_reaction};
 use crate::hooks::use_global_interaction::{get_global_interaction, UseGlobalInteraction};
 use crate::routes::Route;
@@ -24,9 +26,6 @@ use std::rc::Rc;
 use wasm_bindgen::JsCast;
 
 const MAX_DEPTH: usize = 8;
-#[cfg(feature = "web")]
-const INTERACTIVE_ELEMENT_SELECTOR: &str =
-    "a, button, input, textarea, select, summary, [role='button'], [role='link'], [contenteditable='true'], video, audio, iframe, [data-interactive], [data-interactive-media]";
 
 #[component]
 pub fn ThreadedComment(
@@ -168,21 +167,7 @@ pub fn ThreadedComment(
     let event_id_parsed = event.id;
 
     let imeta_duration: Option<f64> = if is_voice {
-        event
-            .tags
-            .iter()
-            .find(|tag| tag.as_slice().first().map(|s| s.as_str()) == Some("imeta"))
-            .and_then(|tag| {
-                for field in tag.as_slice().iter().skip(1) {
-                    let field_str = field.as_str();
-                    if let Some(val) = field_str.strip_prefix("duration ") {
-                        if let Ok(d) = val.parse::<f64>() {
-                            return Some(d);
-                        }
-                    }
-                }
-                None
-            })
+        crate::utils::event::imeta_duration(event)
     } else {
         None
     };
@@ -438,45 +423,36 @@ pub fn ThreadedComment(
                     move |_evt: MouseEvent| {
                         #[cfg(feature = "web")]
                         {
-                            if let Some(target) = _evt.data.as_web_event().target() {
-                                if let Some(element) = target.dyn_ref::<web_sys::Element>() {
-                                    if element.closest(INTERACTIVE_ELEMENT_SELECTOR).ok().flatten().is_some() {
-                                        return;
-                                    }
-                                }
+                            if crate::platform::dom::target_matches(
+                                _evt.data.as_web_event().as_ref(),
+                                crate::platform::dom::INTERACTIVE_ELEMENT_SELECTOR,
+                            ) {
+                                return;
                             }
                         }
                         navigator.push(Route::AddressViewer {
-                            address: crate::utils::nip19_urls::note_route_id_with_kind(&event_id_click, Some(&author_pk), Some(kind_click)),
+                            address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&event_id_click, Some(&author_pk), Some(kind_click)),
                         });
                     }
                 },
                 div { class: "flex items-start gap-2 mb-2",
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nip19_urls::profile_route_id(&author_pubkey.to_string()),
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey.to_string()),
                         },
                         onclick: move |e: MouseEvent| e.stop_propagation(),
                         if let Some(metadata) = author_metadata.read().as_ref() {
-                            if let Some(picture) = &metadata.picture {
-                                img {
-                                    class: "w-8 h-8 rounded-full shrink-0",
-                                    src: "{picture}",
-                                    alt: "Avatar",
-                                    loading: "lazy",
-                                }
-                            } else {
-                                div { class: "w-8 h-8 rounded-full bg-blue-500 flex items-center justify-center text-white text-xs font-bold shrink-0",
-                                    if let Some(name) = &metadata.name {
-                                        "{name.chars().next().unwrap_or('?').to_uppercase()}"
-                                    } else {
-                                        "?"
-                                    }
-                                }
+                            UserAvatar {
+                                picture: metadata.picture.clone(),
+                                name: metadata.name.clone().unwrap_or_default(),
+                                class: "w-8 h-8 rounded-full shrink-0".to_string(),
+                                disc_class: "bg-blue-500 text-white text-xs font-bold".to_string(),
                             }
                         } else {
-                            div { class: "w-8 h-8 rounded-full bg-gray-400 flex items-center justify-center text-white text-xs shrink-0",
-                                "?"
+                            UserAvatar {
+                                name: String::new(),
+                                class: "w-8 h-8 rounded-full shrink-0".to_string(),
+                                disc_class: "bg-gray-400 text-white text-xs".to_string(),
                             }
                         }
                     }
@@ -484,7 +460,7 @@ pub fn ThreadedComment(
                         div { class: "flex items-baseline gap-2 flex-wrap",
                             Link {
                                 to: Route::AddressViewer {
-                                    address: crate::utils::nip19_urls::profile_route_id(&author_pubkey.to_string()),
+                                    address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey.to_string()),
                                 },
                                 class: "font-semibold text-sm hover:underline truncate",
                                 onclick: move |e: MouseEvent| e.stop_propagation(),
@@ -532,30 +508,9 @@ pub fn ThreadedComment(
                                             if voice_messages_store::VOICE_PLAYBACK.read().currently_playing
                                                 == Some(event_id_parsed)
                                             {
-                                                svg {
-                                                    class: "w-4 h-4",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "currentColor",
-                                                    rect {
-                                                        x: "6",
-                                                        y: "4",
-                                                        width: "4",
-                                                        height: "16",
-                                                    }
-                                                    rect {
-                                                        x: "14",
-                                                        y: "4",
-                                                        width: "4",
-                                                        height: "16",
-                                                    }
-                                                }
+                                                crate::components::icons::PauseBarsIcon { class: "w-4 h-4".to_string() }
                                             } else {
-                                                svg {
-                                                    class: "w-4 h-4 ml-0.5",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "currentColor",
-                                                    polygon { points: "8,5 19,12 8,19" }
-                                                }
+                                                crate::components::icons::PlaySolidIcon { class: "w-4 h-4 ml-0.5".to_string() }
                                             }
                                         }
                                         div { class: "flex-1",
@@ -575,23 +530,16 @@ pub fn ThreadedComment(
                             } else {
                                 {
                                     let content_warning = nip36::get_content_warning(&event.tags);
-                                    if let Some(reason) = content_warning {
-                                        rsx! {
-                                            SensitiveContent { reason,
-                                                RichContent {
-                                                    content: event.content.clone(),
-                                                    tags: event.tags.clone().to_vec(),
-                                                    interactive_media: true,
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        rsx! {
+                                    rsx! {
+                                        SensitiveGuard {
+                                            reason: content_warning,
+
                                             RichContent {
                                                 content: event.content.clone(),
                                                 tags: event.tags.clone().to_vec(),
                                                 interactive_media: true,
                                             }
+
                                         }
                                     }
                                 }
@@ -743,7 +691,7 @@ pub fn ThreadedComment(
                 div { class: "ml-4 mt-2",
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nip19_urls::note_route_id(&event.id.to_hex(), Some(&author_pubkey_str)),
+                            address: crate::utils::nips::nip19_urls::note_route_id(&event.id.to_hex(), Some(&author_pubkey_str)),
                         },
                         class: "text-xs text-blue-500 hover:underline",
                         "→ Continue thread ({children.len()} more replies)"

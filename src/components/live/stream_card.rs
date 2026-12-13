@@ -175,7 +175,7 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
             div { class: "p-4 flex items-center gap-3",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                     },
                     class: "flex items-center gap-3 flex-1",
                     if let Some(pic_url) = author_picture {
@@ -197,17 +197,7 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
                                 span {
                                     class: "text-green-500",
                                     title: "Verified host",
-                                    svg {
-                                        class: "w-4 h-4",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "currentColor",
-                                        view_box: "0 0 20 20",
-                                        path {
-                                            fill_rule: "evenodd",
-                                            d: "M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z",
-                                            clip_rule: "evenodd",
-                                        }
-                                    }
+                                    crate::components::icons::CheckCircleSolidIcon { class: "w-4 h-4".to_string() }
                                 }
                             }
                         }
@@ -231,19 +221,7 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
                         }
                     } else {
                         div { class: "w-full aspect-video bg-gray-800 flex items-center justify-center",
-                            svg {
-                                class: "w-24 h-24 text-gray-600",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z",
-                                }
-                            }
+                            crate::components::icons::VideoCameraAlt2Icon { class: "w-24 h-24 text-gray-600".to_string() }
                         }
                     }
                     if stream_meta.status == StreamStatus::Live {
@@ -259,25 +237,7 @@ pub fn LiveStreamCard(event: NostrEvent) -> Element {
                     if stream_meta.status == StreamStatus::Live {
                         if let Some(viewers) = stream_meta.current_participants {
                             div { class: "absolute bottom-2 right-2 bg-black/75 text-white text-xs px-2 py-1 rounded flex items-center gap-1",
-                                svg {
-                                    class: "w-3 h-3",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        stroke_width: "2",
-                                        d: "M15 12a3 3 0 11-6 0 3 3 0 016 0z",
-                                    }
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        stroke_width: "2",
-                                        d: "M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z",
-                                    }
-                                }
+                                crate::components::icons::MiniStreamCardIcon { class: "w-3 h-3".to_string() }
                                 "{viewers}"
                             }
                         }

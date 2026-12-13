@@ -4,6 +4,7 @@ mod publish;
 pub use fetch::*;
 pub use publish::*;
 
+use crate::utils::event::{first_tag_value};
 use crate::utils::format::truncate_pubkey;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -59,6 +60,20 @@ pub struct Group {
     pub is_closed: bool,
     pub created_at: u64,
     pub event: Option<NostrEvent>,
+}
+
+
+/// The link that opens this group in a Nostr app: a NIP-19 coordinate of its
+/// kind-39000 create event, with the relay. `None` without the event or a
+/// parsable relay URL.
+pub fn share_uri(group: &Group) -> Option<String> {
+    let relay_pk = group.event.as_ref().map(|event| event.pubkey)?;
+    let coordinate = Coordinate::new(Kind::Custom(39000), relay_pk).identifier(&group.id);
+    let relay_url = RelayUrl::parse(&group.relay_url).ok()?;
+    let naddr = nostr::nips::nip19::Nip19Coordinate::new(coordinate, vec![relay_url])
+        .to_bech32()
+        .ok()?;
+    Some(format!("nostr:{naddr}"))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -211,6 +226,45 @@ const GROUP_PINNED_CACHE: GlobalSignal<HashMap<String, Vec<String>>> =
 
 const GROUP_NOTES_CACHE: GlobalSignal<LruCache<String, GroupNote>> =
     GlobalSignal::new(|| LruCache::new(NonZeroUsize::new(200).unwrap()));
+
+/// Reset the account-scoped group state (logout): the membership cache, the
+/// muted-groups list, the pinned-groups cache and the initialized flag, so the
+/// next account re-initializes instead of reading this account's lists. The
+/// group-content caches (admins, roles, notes, ...) are keyed by group and
+/// stay.
+pub fn reset_account_state() {
+    GROUP_MEMBERSHIP_CACHE.write().clear();
+    MUTED_GROUPS.write().clear();
+    GROUP_PINNED_CACHE.write().clear();
+    *GROUP_INITIALIZED.write() = false;
+}
+
+/// Hooks for the `account_reset` registry contract test: seed every signal
+/// the reset clears, and report whether all are back to their logged-out
+/// value.
+#[cfg(test)]
+pub(crate) mod account_reset_test_hooks {
+    use super::*;
+
+    pub(crate) fn seed() {
+        let group = "wss://groups.example'abc";
+        GROUP_MEMBERSHIP_CACHE
+            .write()
+            .insert(group.to_string(), GroupMembershipStatus::Member);
+        MUTED_GROUPS.write().insert(group.to_string());
+        GROUP_PINNED_CACHE
+            .write()
+            .insert(group.to_string(), vec!["note-id".to_string()]);
+        *GROUP_INITIALIZED.write() = true;
+    }
+
+    pub(crate) fn is_cleared() -> bool {
+        GROUP_MEMBERSHIP_CACHE.read().is_empty()
+            && MUTED_GROUPS.read().is_empty()
+            && GROUP_PINNED_CACHE.read().is_empty()
+            && !*GROUP_INITIALIZED.read()
+    }
+}
 
 pub fn encode_relay_url(url: &str) -> String {
     URL_SAFE_NO_PAD.encode(url.as_bytes())
@@ -383,9 +437,9 @@ pub fn parse_group_metadata(event: &NostrEvent, relay_url: &str) -> Option<Group
         })
         .and_then(|t| t.content())
         .map(|s| s.to_string())?;
-    let name = extract_tag_value(&event.tags, "name");
-    let about = extract_tag_value(&event.tags, "about");
-    let picture = extract_tag_value(&event.tags, "picture");
+    let name = first_tag_value(&event.tags, "name");
+    let about = first_tag_value(&event.tags, "about");
+    let picture = first_tag_value(&event.tags, "picture");
     let is_private = has_tag(&event.tags, "private");
     let is_restricted = has_tag(&event.tags, "restricted");
     let is_hidden = has_tag(&event.tags, "hidden");
@@ -441,6 +495,12 @@ pub fn parse_group_message(event: &NostrEvent) -> Option<GroupMessage> {
     })
 }
 
+/// Parse the group-admin list (kind 39001).
+///
+/// Current NIP-29 shape: `["p", <pubkey>, <role>, ...<permissions>]` — the
+/// same shape `publish::set_user_role` emits. The role sits at index 2 and
+/// permissions follow from index 3 (the reader previously skipped index 2,
+/// so a plain role was dropped and roles were misread as permissions).
 pub fn parse_group_admins(event: &NostrEvent) -> Vec<GroupAdmin> {
     if event.kind.as_u16() != KIND_GROUP_ADMINS {
         return Vec::new();
@@ -452,10 +512,10 @@ pub fn parse_group_admins(event: &NostrEvent) -> Vec<GroupAdmin> {
         .filter_map(|t| {
             let slice = t.as_slice();
             let pubkey = slice.get(1)?.to_string();
-            let role = slice.get(3).map(|s| s.to_string()).unwrap_or_default();
+            let role = slice.get(2).map(|s| s.to_string()).unwrap_or_default();
             let permissions: Vec<GroupAdminPermission> = slice
                 .iter()
-                .skip(4)
+                .skip(3)
                 .filter_map(|s| GroupAdminPermission::from_str(s))
                 .collect();
             Some(GroupAdmin {
@@ -637,15 +697,6 @@ pub fn parse_group_note(event: &NostrEvent) -> Option<GroupNote> {
     })
 }
 
-fn extract_tag_value(tags: &Tags, tag_name: &str) -> Option<String> {
-    tags.iter()
-        .find(|t| {
-            let slice = t.as_slice();
-            slice.first().map(|s| s.as_str()) == Some(tag_name)
-        })
-        .and_then(|t| t.as_slice().get(1).cloned())
-}
-
 fn has_tag(tags: &Tags, tag_name: &str) -> bool {
     tags.iter().any(|t| {
         let slice = t.as_slice();
@@ -717,4 +768,63 @@ pub fn membership_check_filter(group_id: &str, user_pubkey: &str) -> Filter {
         .custom_tag(SingleLetterTag::from_char('h').unwrap(), group_id)
         .custom_tag(SingleLetterTag::from_char('p').unwrap(), user_pubkey)
         .limit(2)
+}
+
+#[cfg(test)]
+mod parse_group_admins_tests {
+    use super::*;
+
+    fn admins_event(tags: &[&[&str]]) -> NostrEvent {
+        let keys = nostr::key::Keys::generate();
+        let tags: Vec<nostr::event::Tag> = tags
+            .iter()
+            .map(|t| nostr::event::Tag::parse(t.iter().copied()).unwrap())
+            .collect();
+        nostr::event::EventBuilder::new(Kind::Custom(KIND_GROUP_ADMINS), "")
+            .tags(tags)
+            .finalize(&keys)
+            .unwrap()
+    }
+
+    const PK: &str = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a";
+
+    #[test]
+    fn role_is_read_from_index_two() {
+        // `["p", pk, "ceo"]`: a bare role with no permissions.
+        let event = admins_event(&[&["p", PK, "ceo"]]);
+        let admins = parse_group_admins(&event);
+        assert_eq!(admins.len(), 1);
+        assert_eq!(admins[0].pubkey, PK);
+        assert_eq!(admins[0].role, "ceo");
+        assert!(admins[0].permissions.is_empty());
+    }
+
+    #[test]
+    fn permissions_follow_the_role_from_index_three() {
+        let event = admins_event(&[&["p", PK, "moderator", "put-user", "remove-user", "bogus"]]);
+        let admins = parse_group_admins(&event);
+        assert_eq!(admins[0].role, "moderator");
+        assert_eq!(
+            admins[0].permissions,
+            vec![
+                GroupAdminPermission::AddUser,
+                GroupAdminPermission::RemoveUser
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_pubkey_tag_and_other_kinds_are_handled() {
+        let event = admins_event(&[&["p", PK], &["d", "group-id"]]);
+        let admins = parse_group_admins(&event);
+        assert_eq!(admins.len(), 1);
+        assert_eq!(admins[0].role, "");
+        assert!(admins[0].permissions.is_empty());
+
+        let other = nostr::event::EventBuilder::new(Kind::Custom(KIND_GROUP_ADMINS + 1), "")
+            .tags(vec![nostr::event::Tag::parse(["p", PK, "admin"]).unwrap()])
+            .finalize(&nostr::key::Keys::generate())
+            .unwrap();
+        assert!(parse_group_admins(&other).is_empty());
+    }
 }

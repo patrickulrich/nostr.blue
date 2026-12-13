@@ -1,5 +1,5 @@
-use crate::components::{ClientInitializing, ZapGoalCard, ZapModal};
-use crate::hooks::use_infinite_scroll;
+use crate::components::{ClientInitializing, LoadMoreNotice, ZapGoalCard, ZapModal};
+use crate::hooks::{use_paginated_feed, FeedPage, Paint};
 use crate::routes::Route;
 use crate::stores::nostr_client::{self, get_client};
 use crate::stores::profiles;
@@ -13,6 +13,7 @@ use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr::key::PublicKey;
 use std::collections::HashSet;
 use url::Url;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 const PAGE_SIZE: usize = 20;
 const PROJECT_PIN_LIMIT: usize = 6;
@@ -31,22 +32,6 @@ fn sort_progress(items: &mut [ZapGoalProgress]) {
             })
             .then_with(|| right.goal.created_at.cmp(&left.goal.created_at))
     });
-}
-
-fn merge_progress(
-    existing: &[ZapGoalProgress],
-    incoming: Vec<ZapGoalProgress>,
-) -> Vec<ZapGoalProgress> {
-    let mut by_id = std::collections::HashMap::new();
-    for item in existing.iter().cloned() {
-        by_id.insert(item.goal.event_id.clone(), item);
-    }
-    for item in incoming {
-        by_id.insert(item.goal.event_id.clone(), item);
-    }
-    let mut merged: Vec<_> = by_id.into_values().collect();
-    sort_progress(&mut merged);
-    merged
 }
 
 async fn fetch_feed_page(
@@ -130,7 +115,6 @@ async fn enrich_progress(goals: Vec<ZapGoal>) -> Result<Vec<ZapGoalProgress>, St
 pub fn ZapGoalsHome() -> Element {
     let toast = consume_toast();
     let navigator = use_navigator();
-    let mut refresh_trigger = use_signal(|| 0u32);
     let default_feed = if crate::stores::auth_store::get_pubkey().is_some() {
         ZapGoalsFeedType::Following
     } else {
@@ -138,131 +122,62 @@ pub fn ZapGoalsHome() -> Element {
     };
     let mut feed_type = use_signal(|| default_feed);
     let mut search_query = use_signal(String::new);
-    let mut goals = use_signal(Vec::<ZapGoalProgress>::new);
-    let mut loading = use_signal(|| false);
-    let mut pagination_loading = use_signal(|| false);
-    let mut has_more = use_signal(|| false);
-    let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut empty_message = use_signal(|| None::<String>);
-    let mut error_message = use_signal(|| None::<String>);
+    let empty_message = use_signal(|| None::<String>);
     let mut selected_goal = use_signal(|| None::<ZapGoalProgress>);
     let mut open_goal_request = use_signal(|| 0u32);
-    let mut request_generation = use_signal(|| 0u32);
 
-    use_effect(move || {
-        let _ = refresh_trigger.read();
-        let current_feed_type = *feed_type.read();
-        let initialized = *nostr_client::CLIENT_INITIALIZED.read();
-        if !initialized {
-            return;
-        }
-        let generation = request_generation.peek().wrapping_add(1);
-        request_generation.set(generation);
-        loading.set(true);
-        pagination_loading.set(false);
-        goals.set(Vec::new());
-        error_message.set(None);
-        empty_message.set(None);
-        oldest_timestamp.set(None);
-        has_more.set(false);
-        spawn(async move {
-            let project_goals = fetch_project_goals(PROJECT_PIN_LIMIT)
-                .await
-                .unwrap_or_default();
-            if *request_generation.peek() != generation {
-                return;
-            }
-            match fetch_feed_page(current_feed_type, None).await {
-                Ok((feed_goals, message)) => {
-                    if *request_generation.peek() != generation {
-                        return;
-                    }
-                    empty_message.set(message);
-                    let has_more_results = feed_goals.len() >= PAGE_SIZE;
-                    oldest_timestamp.set(feed_goals.iter().map(|goal| goal.created_at).min());
-
-                    let mut combined = project_goals;
-                    combined.extend(feed_goals);
-                    zap_goals_store::dedupe_goals(&mut combined);
-
-                    match enrich_progress(combined).await {
-                        Ok(mut progress) => {
-                            if *request_generation.peek() != generation {
-                                return;
-                            }
-                            sort_progress(&mut progress);
-                            goals.set(progress);
-                            has_more.set(has_more_results);
-                        }
-                        Err(error) => {
-                            if *request_generation.peek() != generation {
-                                return;
-                            }
-                            error_message.set(Some(error));
-                        }
-                    }
+    // The goals of the chosen feed, their progress beside them. The first
+    // page leads with the pinned project goals; the next starts at the
+    // oldest goal of the page before it.
+    let current_feed = *feed_type.read();
+    let feed = use_paginated_feed(
+        current_feed,
+        || true,
+        move |current: ZapGoalsFeedType, until: Option<u64>, paint: Paint<ZapGoalProgress>| {
+            let mut empty_message = empty_message;
+            async move {
+                let first = until.is_none();
+                if first {
+                    paint.if_current(|| empty_message.set(None));
                 }
-                Err(error) => {
-                    if *request_generation.peek() != generation {
-                        return;
-                    }
-                    error_message.set(Some(error));
+                let mut goals = if first {
+                    fetch_project_goals(PROJECT_PIN_LIMIT)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let (page, message) = fetch_feed_page(current, until).await?;
+                let next = page.iter().map(|goal| goal.created_at).min();
+                let more = page.len() >= PAGE_SIZE;
+                goals.extend(page);
+                zap_goals_store::dedupe_goals(&mut goals);
+                let mut progress = enrich_progress(goals).await?;
+                sort_progress(&mut progress);
+                if first {
+                    paint.if_current(|| empty_message.set(message));
                 }
+                Ok(FeedPage::ending_at(progress, |_: &ZapGoalProgress| 0, Some(more)).with_next(next))
             }
-            if *request_generation.peek() == generation {
-                loading.set(false);
-            }
-        });
+        },
+        |progress: &ZapGoalProgress| progress.goal.event_id.clone(),
+    );
+    let refresh = feed.refresh;
+    let retry_load_more = feed.retry_load_more;
+    // The list as shown: project goals first, then the open ones, newest first.
+    let goals = use_memo(move || {
+        let mut shown = feed.items.read().clone();
+        sort_progress(&mut shown);
+        shown
     });
-
-    let load_more = move || {
-        if *loading.read() || *pagination_loading.read() || !*has_more.read() {
-            return;
-        }
-        let current_feed_type = *feed_type.read();
-        let until = *oldest_timestamp.read();
-        let generation = request_generation.peek().wrapping_add(1);
-        request_generation.set(generation);
-        pagination_loading.set(true);
-        error_message.set(None);
-        spawn(async move {
-            match fetch_feed_page(current_feed_type, until).await {
-                Ok((next_goals, _)) => {
-                    if *request_generation.peek() != generation {
-                        return;
-                    }
-                    oldest_timestamp.set(next_goals.iter().map(|goal| goal.created_at).min());
-                    has_more.set(next_goals.len() >= PAGE_SIZE);
-                    match enrich_progress(next_goals).await {
-                        Ok(progress) => {
-                            if *request_generation.peek() != generation {
-                                return;
-                            }
-                            error_message.set(None);
-                            let existing = goals.read().clone();
-                            goals.set(merge_progress(&existing, progress));
-                        }
-                        Err(error) => {
-                            if *request_generation.peek() != generation {
-                                return;
-                            }
-                            error_message.set(Some(error));
-                        }
-                    }
-                }
-                Err(error) => {
-                    if *request_generation.peek() != generation {
-                        return;
-                    }
-                    error_message.set(Some(error));
-                }
-            }
-            if *request_generation.peek() == generation {
-                pagination_loading.set(false);
-            }
-        });
-    };
-    let sentinel_id = use_infinite_scroll(load_more, has_more, pagination_loading);
+    let loading = feed.loading;
+    let pagination_loading = feed.loading_more;
+    let ready = feed.ready;
+    let settled = feed.settled;
+    let has_more = feed.has_more;
+    let error_message = feed.error;
+    let load_more_error = feed.load_more_error;
+    let sentinel_id = feed.sentinel_id.clone();
 
     let filtered_goals =
         zap_goals_store::filter_goals_by_query(&goals.read(), &search_query.read());
@@ -321,7 +236,7 @@ pub fn ZapGoalsHome() -> Element {
     };
 
     rsx! {
-        if !*nostr_client::CLIENT_INITIALIZED.read() {
+        if !*ready.read() {
             ClientInitializing {}
         } else {
             div { class: "min-h-screen",
@@ -341,8 +256,7 @@ pub fn ZapGoalsHome() -> Element {
                                 button {
                                     class: "rounded-lg border border-border px-3 py-2 text-sm transition hover:bg-accent",
                                     onclick: move |_| {
-                                        let next = refresh_trigger.read().wrapping_add(1);
-                                        refresh_trigger.set(next);
+                                        refresh.call(());
                                     },
                                     "Refresh"
                                 }
@@ -387,7 +301,7 @@ pub fn ZapGoalsHome() -> Element {
                         }
                     }
 
-                    if *loading.read() {
+                    if *loading.read() || (!*settled.read() && error_message.read().is_none() && filtered_goals.is_empty()) {
                         div { class: "space-y-4",
                             for idx in 0..3 {
                                 div { key: "goal-skeleton-{idx}", class: "rounded-2xl border border-border bg-card p-4 animate-pulse",
@@ -428,6 +342,12 @@ pub fn ZapGoalsHome() -> Element {
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    if load_more_error.read().is_some() {
+                        LoadMoreNotice {
+                            on_retry: move |_| retry_load_more.call(()),
                         }
                     }
 
@@ -480,8 +400,7 @@ pub fn ZapGoalsHome() -> Element {
                                 relay_hints: Some(goal.goal.relays.clone()),
                                 on_close: move |_| {
                                     selected_goal.set(None);
-                                    let next = refresh_trigger.read().wrapping_add(1);
-                                    refresh_trigger.set(next);
+                                    refresh.call(());
                                 },
                             }
                         }
@@ -506,7 +425,7 @@ pub fn ZapGoalsNew() -> Element {
     let mut closed_at = use_signal(String::new);
     let mut relays_text = use_signal(String::new);
     let mut relays_prefilled = use_signal(|| false);
-    let mut relays_prefill_generation = use_signal(|| 0u32);
+    let relays_prefill_generation = use_stale_guard();
     let mut publishing = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
 
@@ -515,8 +434,7 @@ pub fn ZapGoalsNew() -> Element {
         if !initialized || *relays_prefilled.read() {
             return;
         }
-        let generation = relays_prefill_generation.peek().wrapping_add(1);
-        relays_prefill_generation.set(generation);
+        let generation = relays_prefill_generation.bump();
         spawn(async move {
             let relay_lines = if let Some(client) = get_client() {
                 client
@@ -530,7 +448,7 @@ pub fn ZapGoalsNew() -> Element {
             } else {
                 String::new()
             };
-            if *relays_prefill_generation.peek() != generation
+            if relays_prefill_generation.current() != generation
                 || *relays_prefilled.peek()
                 || !relays_text.peek().is_empty()
                 || relay_lines.is_empty()

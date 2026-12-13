@@ -13,6 +13,7 @@ use dioxus::web::WebEventExt;
 use wasm_bindgen::JsCast;
 #[cfg(feature = "web")]
 use web_sys;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 pub use expanded_seek_bar::ExpandedSeekBar;
 pub use player_bar::PlayerBar;
@@ -69,6 +70,30 @@ pub(crate) async fn ensure_audio_hls_manager() -> Result<(), String> {
     Err("HLS manager did not become available".to_string())
 }
 
+/// Whether the MPRIS/media-session position poller should publish on this
+/// tick. The publish used to run unconditionally every 100 ms — including
+/// while paused with nothing loaded — for an unchanged position. Publish
+/// while playing, once more after a stop (so the shell's last-seen position
+/// is the final one), and whenever the position or duration moved (a seek
+/// or a track change while paused). NaN compares equal to itself so an
+/// uninitialised player stays quiet.
+///
+/// Compiled everywhere (and tested on every target); only the Linux
+/// desktop poller calls it.
+#[cfg_attr(not(all(target_os = "linux", feature = "desktop")), allow(dead_code))]
+fn should_publish_position(
+    is_playing: bool,
+    was_playing: bool,
+    pos: f64,
+    dur: f64,
+    published: (f64, f64),
+) -> bool {
+    fn same(a: f64, b: f64) -> bool {
+        a == b || (a.is_nan() && b.is_nan())
+    }
+    is_playing || was_playing || !(same(pos, published.0) && same(dur, published.1))
+}
+
 #[component]
 pub fn PersistentMusicPlayer() -> Element {
     let store = MUSIC_PLAYER.resolve();
@@ -78,14 +103,14 @@ pub fn PersistentMusicPlayer() -> Element {
     #[allow(unused_mut)]
     let mut is_seeking = use_signal(|| false);
     #[allow(unused_mut, unused_variables)]
-    let mut seek_gen = use_signal(|| 0u32);
+    let seek_gen = use_stale_guard();
     let _show_share_modal = use_signal(|| false);
     #[cfg(not(feature = "mobile_platform"))]
     #[allow(unused_mut)]
     let mut native_source_bound = use_signal(|| false);
     #[cfg(not(feature = "mobile_platform"))]
     #[allow(unused_mut)]
-    let mut native_bind_token = use_signal(|| 0u32);
+    let native_bind_token = use_stale_guard();
     #[cfg(not(feature = "mobile_platform"))]
     let mut last_synced_time = use_signal(|| 0.0f64);
     let audio_id: &'static str = "global-music-player-audio";
@@ -117,7 +142,7 @@ pub fn PersistentMusicPlayer() -> Element {
             move |(track, _is_playing)| {
                 if track.is_some() {
                     spawn(async move {
-                        crate::utils::media_session::setup_action_handlers(audio_id).await;
+                        crate::platform::media_session::setup_action_handlers(audio_id).await;
                     });
                 }
             },
@@ -127,30 +152,44 @@ pub fn PersistentMusicPlayer() -> Element {
     #[cfg(all(target_os = "linux", feature = "desktop"))]
     {
         use_future(move || async move {
+            // `true` while the previous tick published while playing, so a
+            // play → pause transition still sends the final position once.
+            let mut was_playing = false;
+            // Last (position, duration) published, for seek-while-paused.
+            let mut published = (f64::NAN, f64::NAN);
             loop {
                 if let Some(event) = crate::platform::mpris::poll_event() {
-                    match event {
-                        crate::platform::mpris::MediaEvent::Play => {
-                            music_player::toggle_play();
-                        }
-                        crate::platform::mpris::MediaEvent::Pause => {
-                            music_player::toggle_play();
-                        }
-                        crate::platform::mpris::MediaEvent::Toggle => {
-                            music_player::toggle_play();
-                        }
+                    use music_player::TransportCommand;
+                    let command = match event {
+                        crate::platform::mpris::MediaEvent::Play => Some(TransportCommand::Play),
+                        crate::platform::mpris::MediaEvent::Pause => Some(TransportCommand::Pause),
+                        crate::platform::mpris::MediaEvent::Toggle => Some(TransportCommand::Toggle),
                         crate::platform::mpris::MediaEvent::Next => {
                             music_player::next_track();
+                            None
                         }
                         crate::platform::mpris::MediaEvent::Prev => {
                             music_player::previous_track();
+                            None
                         }
+                    };
+                    // `Play`/`Pause` are idempotent — no longer a blind toggle.
+                    if let Some(command) = command {
+                        music_player::apply_transport_command(command);
                     }
                 }
-                let pos = *store.current_time().read();
-                let dur = *store.duration().read();
-                crate::platform::mpris::update_position(pos);
-                crate::utils::media_session::set_position_state(dur, pos, 1.0).await;
+                // Transport commands must be answered while paused too, so
+                // only the position publish is gated on `is_playing`
+                // (untracked peeks: a background loop subscribes to nothing).
+                let pos = *store.current_time().peek();
+                let dur = *store.duration().peek();
+                let is_playing = *store.is_playing().peek();
+                if should_publish_position(is_playing, was_playing, pos, dur, published) {
+                    crate::platform::mpris::update_position(pos);
+                    crate::platform::media_session::set_position_state(dur, pos, 1.0).await;
+                    published = (pos, dur);
+                }
+                was_playing = is_playing;
                 crate::platform::timer::sleep_ms(100).await;
             }
         });
@@ -175,10 +214,7 @@ pub fn PersistentMusicPlayer() -> Element {
             (&current_track_for_bind, &is_playing_for_bind),
             move |(current_track, is_playing)| {
             native_source_bound.set(false);
-            let bind_token = native_bind_token.with_mut(|token| {
-                *token = token.wrapping_add(1);
-                *token
-            });
+            let bind_token = native_bind_token.bump();
 
             let Some(track) = current_track.as_ref() else {
                 spawn(async move {
@@ -212,7 +248,7 @@ pub fn PersistentMusicPlayer() -> Element {
             spawn(async move {
                 if is_hls {
                     if let Err(e) = ensure_audio_hls_manager().await {
-                        if *native_bind_token.read() == bind_token {
+                        if native_bind_token.current() == bind_token {
                             native_source_bound.set(false);
                             if !music_player::try_next_stream() {
                                 music_player::set_playback_error(Some(format!(
@@ -328,7 +364,7 @@ pub fn PersistentMusicPlayer() -> Element {
                 match document::eval(&script).await {
                     Ok(val) => {
                         let result = parse_audio_bind_result(val);
-                        if *native_bind_token.read() == bind_token {
+                        if native_bind_token.current() == bind_token {
                             if result == format!("bound:{}", media_url) {
                                 native_source_bound.set(true);
                                 music_player::set_playback_error(None);
@@ -348,7 +384,7 @@ pub fn PersistentMusicPlayer() -> Element {
                         }
                     }
                     Err(e) => {
-                        if *native_bind_token.read() == bind_token {
+                        if native_bind_token.current() == bind_token {
                             native_source_bound.set(false);
                             if !music_player::try_next_stream() {
                                 let error_msg =
@@ -404,10 +440,7 @@ pub fn PersistentMusicPlayer() -> Element {
         let last_time = last_synced_time();
         if (current_time - last_time).abs() > 0.5 {
             last_synced_time.set(current_time);
-            let gen = seek_gen.with_mut(|g| {
-                *g = g.wrapping_add(1);
-                *g
-            });
+            let gen = seek_gen.bump();
             is_seeking.set(true);
             spawn(async move {
                 {
@@ -429,7 +462,7 @@ pub fn PersistentMusicPlayer() -> Element {
                     let _ = document::eval(&script).await;
                 }
                 crate::platform::timer::sleep_ms(500).await;
-                if *seek_gen.peek() == gen {
+                if seek_gen.current() == gen {
                     is_seeking.set(false);
                 }
             });
@@ -618,7 +651,7 @@ pub fn PersistentMusicPlayer() -> Element {
                                     let dur = audio.duration();
                                     if !dur.is_nan() && dur > 0.0 {
                                         spawn(async move {
-                                            crate::utils::media_session::set_position_state(dur, current_time, 1.0).await;
+                                            crate::platform::media_session::set_position_state(dur, current_time, 1.0).await;
                                         });
                                     }
                                 }
@@ -635,7 +668,7 @@ pub fn PersistentMusicPlayer() -> Element {
                                 music_player::set_duration(duration);
                                 let pos = audio.current_time();
                                 spawn(async move {
-                                    crate::utils::media_session::set_position_state(duration, pos, 1.0).await;
+                                    crate::platform::media_session::set_position_state(duration, pos, 1.0).await;
                                 });
                             }
                         }
@@ -674,7 +707,7 @@ pub fn PersistentMusicPlayer() -> Element {
                                     let dur = audio.duration();
                                     if !dur.is_nan() && dur > 0.0 {
                                         spawn(async move {
-                                            crate::utils::media_session::set_position_state(dur, current_time, 1.0).await;
+                                            crate::platform::media_session::set_position_state(dur, current_time, 1.0).await;
                                         });
                                     }
                                 }
@@ -691,7 +724,7 @@ pub fn PersistentMusicPlayer() -> Element {
                                 music_player::set_duration(duration);
                                 let pos = audio.current_time();
                                 spawn(async move {
-                                    crate::utils::media_session::set_position_state(duration, pos, 1.0).await;
+                                    crate::platform::media_session::set_position_state(duration, pos, 1.0).await;
                                 });
                             }
                         }
@@ -719,5 +752,50 @@ pub fn PersistentMusicPlayer() -> Element {
         if matches!(view_mode, PlayerViewMode::Floating) {
             PlayerFloating { }
         }
+    }
+}
+
+#[cfg(test)]
+mod position_publish_tests {
+    use super::should_publish_position;
+
+    const REST: (f64, f64) = (10.0, 200.0);
+
+    /// A paused player with an already-published position stays quiet: the
+    /// 100 ms poll used to publish this unchanged state ten times a second.
+    #[test]
+    fn paused_and_unchanged_publishes_nothing() {
+        assert!(!should_publish_position(false, false, 10.0, 200.0, REST));
+    }
+
+    /// While playing every tick publishes (the position is advancing).
+    #[test]
+    fn playing_always_publishes() {
+        assert!(should_publish_position(true, true, 10.0, 200.0, REST));
+        assert!(should_publish_position(true, false, 10.0, 200.0, REST));
+    }
+
+    /// The first tick after a stop sends the final position once; the next
+    /// one is quiet again.
+    #[test]
+    fn stop_publishes_one_trailing_position() {
+        assert!(should_publish_position(false, true, 10.0, 200.0, REST));
+        assert!(!should_publish_position(false, false, 10.0, 200.0, REST));
+    }
+
+    /// A seek or a duration change while paused must still reach the shell.
+    #[test]
+    fn paused_seek_or_duration_change_publishes() {
+        assert!(should_publish_position(false, false, 150.0, 200.0, REST));
+        assert!(should_publish_position(false, false, 10.0, 300.0, REST));
+    }
+
+    /// An uninitialised player (NaN position/duration against the NaN seed)
+    /// does not publish forever.
+    #[test]
+    fn nan_compares_equal_to_itself() {
+        let nan = (f64::NAN, f64::NAN);
+        assert!(!should_publish_position(false, false, f64::NAN, f64::NAN, nan));
+        assert!(should_publish_position(false, false, 0.0, f64::NAN, nan));
     }
 }

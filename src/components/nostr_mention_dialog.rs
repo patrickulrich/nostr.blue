@@ -286,6 +286,7 @@ pub fn NostrMentionDialog(props: NostrMentionDialogProps) -> Element {
                             if is_searching {
                                 div { class: "absolute right-3 top-1/2 -translate-y-1/2",
                                     svg {
+                                        "aria-hidden": "true",
                                         class: "w-4 h-4 animate-spin text-muted-foreground",
                                         fill: "none",
                                         view_box: "0 0 24 24",
@@ -450,6 +451,7 @@ fn UserResultRow(props: UserResultRowProps) -> Element {
                 } else {
                     div { class: "w-full h-full flex items-center justify-center text-muted-foreground",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-5 h-5",
                             fill: "none",
                             stroke: "currentColor",

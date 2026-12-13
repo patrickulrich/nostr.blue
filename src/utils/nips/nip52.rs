@@ -9,6 +9,7 @@
 //! - Kind 31927: Availability block (addressable)
 //!
 //! NIP-52 defines a standard for calendar events on Nostr.
+use crate::utils::event::{tag_value, tag_values, build_naddr};
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 /// Date-based calendar event (all-day events)
@@ -382,28 +383,28 @@ pub fn parse_calendar_event(event: &Event) -> Result<CalendarEvent, String> {
     let event_type = CalendarEventType::from_kind(kind)
         .ok_or_else(|| format!("Expected kind 31922 or 31923, got {}", kind))?;
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let coordinate = format!("{}:{}:{}", kind, pubkey, d_tag);
     let naddr = build_naddr(kind, &pubkey, &d_tag).unwrap_or_default();
-    let title = get_tag_value(event, "title")
-        .or_else(|| get_tag_value(event, "name"))
+    let title = tag_value(event, "title")
+        .or_else(|| tag_value(event, "name"))
         .ok_or("Missing required 'title' tag")?;
-    let start_str = get_tag_value(event, "start").ok_or("Missing required 'start' tag")?;
+    let start_str = tag_value(event, "start").ok_or("Missing required 'start' tag")?;
     let start = EventTime::parse(&start_str, event_type)
         .ok_or_else(|| format!("Invalid start time format: {}", start_str))?;
-    let end = get_tag_value(event, "end").and_then(|s| EventTime::parse(&s, event_type));
+    let end = tag_value(event, "end").and_then(|s| EventTime::parse(&s, event_type));
     let start_tzid =
-        get_tag_value(event, "start_tzid").or_else(|| get_tag_value(event, "timezone"));
-    let end_tzid = get_tag_value(event, "end_tzid");
-    let summary = get_tag_value(event, "summary");
+        tag_value(event, "start_tzid").or_else(|| tag_value(event, "timezone"));
+    let end_tzid = tag_value(event, "end_tzid");
+    let summary = tag_value(event, "summary");
     let content = event.content.clone();
-    let image = get_tag_value(event, "image");
-    let locations = get_all_tag_values(event, "location");
-    let geohash = get_tag_value(event, "g");
+    let image = tag_value(event, "image");
+    let locations = tag_values(event, "location");
+    let geohash = tag_value(event, "g");
     let participants = parse_participants(event);
-    let hashtags = get_all_tag_values(event, "t");
-    let references = get_all_tag_values(event, "r");
-    let calendar_refs = get_coordinate_tags(event)
+    let hashtags = tag_values(event, "t");
+    let references = tag_values(event, "r");
+    let calendar_refs = tag_values(event, "a")
         .into_iter()
         .filter(|c| c.starts_with("31924:"))
         .collect();
@@ -444,19 +445,19 @@ pub fn parse_calendar_rsvp(event: &Event) -> Result<CalendarRsvp, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let coordinate = format!("{}:{}:{}", KIND_CALENDAR_RSVP, pubkey, d_tag);
-    let status = get_tag_value(event, "status")
+    let status = tag_value(event, "status")
         .and_then(|s| RsvpStatus::from_str(&s))
         .ok_or("Missing or invalid 'status' tag")?;
-    let free_busy = get_tag_value(event, "fb")
+    let free_busy = tag_value(event, "fb")
         .and_then(|s| FreeBusy::from_str(&s))
         .unwrap_or_else(|| FreeBusy::from_rsvp_status(status));
-    let event_coordinate = get_coordinate_tags(event)
+    let event_coordinate = tag_values(event, "a")
         .into_iter()
         .next()
         .ok_or("Missing required 'a' tag (event coordinate)")?;
-    let event_author = get_tag_value(event, "p");
+    let event_author = tag_value(event, "p");
     Ok(CalendarRsvp {
         d_tag,
         event_id: event.id.to_hex(),
@@ -480,13 +481,13 @@ pub fn parse_calendar(event: &Event) -> Result<Calendar, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let coordinate = format!("{}:{}:{}", KIND_CALENDAR, pubkey, d_tag);
     let naddr = build_naddr(KIND_CALENDAR, &pubkey, &d_tag).unwrap_or_default();
-    let title = get_tag_value(event, "title")
-        .or_else(|| get_tag_value(event, "name"))
+    let title = tag_value(event, "title")
+        .or_else(|| tag_value(event, "name"))
         .ok_or("Missing required 'title' tag")?;
-    let event_refs = get_coordinate_tags(event)
+    let event_refs = tag_values(event, "a")
         .into_iter()
         .filter(|c| c.starts_with("31922:") || c.starts_with("31923:"))
         .collect();
@@ -512,25 +513,25 @@ pub fn parse_availability_template(event: &Event) -> Result<AvailabilityTemplate
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let coordinate = format!("{}:{}:{}", KIND_AVAILABILITY_TEMPLATE, pubkey, d_tag);
     let naddr = build_naddr(KIND_AVAILABILITY_TEMPLATE, &pubkey, &d_tag).unwrap_or_default();
-    let title = get_tag_value(event, "title").unwrap_or_default();
-    let duration_minutes = get_tag_value(event, "duration")
+    let title = tag_value(event, "title").unwrap_or_default();
+    let duration_minutes = tag_value(event, "duration")
         .and_then(|s| parse_iso_duration_minutes(&s))
         .ok_or("Missing or invalid 'duration' tag")?;
     let interval_minutes =
-        get_tag_value(event, "interval").and_then(|s| parse_iso_duration_minutes(&s));
+        tag_value(event, "interval").and_then(|s| parse_iso_duration_minutes(&s));
     let buffer_before =
-        get_tag_value(event, "buffer_before").and_then(|s| parse_iso_duration_minutes(&s));
+        tag_value(event, "buffer_before").and_then(|s| parse_iso_duration_minutes(&s));
     let buffer_after =
-        get_tag_value(event, "buffer_after").and_then(|s| parse_iso_duration_minutes(&s));
-    let timezone = get_tag_value(event, "tzid");
+        tag_value(event, "buffer_after").and_then(|s| parse_iso_duration_minutes(&s));
+    let timezone = tag_value(event, "tzid");
     let min_notice_days =
-        get_tag_value(event, "min_notice").and_then(|s| parse_iso_duration_days(&s));
+        tag_value(event, "min_notice").and_then(|s| parse_iso_duration_days(&s));
     let max_advance_days =
-        get_tag_value(event, "max_advance").and_then(|s| parse_iso_duration_days(&s));
-    let amount_sats = get_tag_value(event, "amount").and_then(|s| s.parse::<u64>().ok());
+        tag_value(event, "max_advance").and_then(|s| parse_iso_duration_days(&s));
+    let amount_sats = tag_value(event, "amount").and_then(|s| s.parse::<u64>().ok());
     let schedule = parse_schedule_entries(event);
     Ok(AvailabilityTemplate {
         d_tag,
@@ -561,18 +562,18 @@ pub fn parse_availability_block(event: &Event) -> Result<AvailabilityBlock, Stri
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let coordinate = format!("{}:{}:{}", KIND_AVAILABILITY_BLOCK, pubkey, d_tag);
-    let start = get_tag_value(event, "start")
+    let start = tag_value(event, "start")
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or("Missing or invalid 'start' tag")?;
-    let end = get_tag_value(event, "end")
+    let end = tag_value(event, "end")
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or("Missing or invalid 'end' tag")?;
     if start >= end {
         return Err("Start time must be before end time".to_string());
     }
-    let title = get_tag_value(event, "title");
+    let title = tag_value(event, "title");
     Ok(AvailabilityBlock {
         d_tag,
         event_id: event.id.to_hex(),
@@ -583,32 +584,6 @@ pub fn parse_availability_block(event: &Event) -> Result<AvailabilityBlock, Stri
         end,
         title,
     })
-}
-/// Get a tag value by name (first parameter after tag name)
-fn get_tag_value(event: &Event, tag_name: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-}
-/// Get all values for tags with given name
-fn get_all_tag_values(event: &Event, tag_name: &str) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .filter_map(|t| t.as_slice().get(1).map(|s| s.to_string()))
-        .collect()
-}
-/// Get all coordinate (a-tag) values
-fn get_coordinate_tags(event: &Event) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some("a"))
-        .filter_map(|t| t.as_slice().get(1).map(|s| s.to_string()))
-        .collect()
 }
 /// Parse participants from p-tags: ["p", pubkey, relay_hint?, role?]
 fn parse_participants(event: &Event) -> Vec<EventParticipant> {
@@ -672,53 +647,20 @@ fn parse_iso_duration_days(s: &str) -> Option<u32> {
         None
     }
 }
-/// Build naddr from kind, pubkey, and d-tag
-fn build_naddr(kind: u16, pubkey: &str, d_tag: &str) -> Option<String> {
-    let pk = PublicKey::from_hex(pubkey).ok()?;
-    let coordinate = Coordinate::new(Kind::Custom(kind), pk).identifier(d_tag);
-    let nip19 = Nip19Coordinate::new(coordinate, vec![]);
-    nip19.to_bech32().ok()
-}
 /// Calculate days since Unix epoch (simple implementation)
 fn days_since_epoch(year: i32, month: u32, day: u32) -> Option<i64> {
-    if year < 1970 {
+    if year < 1970 || !(1..=12).contains(&month) {
         return None;
     }
-    if !(1..=12).contains(&month) {
+    let max_day = crate::utils::date_helpers::days_in_month(year, month as i32);
+    if day == 0 || day > max_day as u32 {
         return None;
     }
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return None,
-    };
-    if day == 0 || day > max_day {
-        return None;
-    }
-    let mut days: i64 = 0;
-    for y in 1970..year {
-        days += if is_leap_year(y) { 366 } else { 365 };
-    }
-    for y in year..1970 {
-        days -= if is_leap_year(y) { 366 } else { 365 };
-    }
-    let days_in_months = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    for m in 1..month {
-        let mut d = days_in_months[(m - 1) as usize];
-        if m == 2 && is_leap_year(year) {
-            d = 29;
-        }
-        days += d as i64;
-    }
-    days += (day - 1) as i64;
-    Some(days)
+    Some(i64::from(crate::utils::date_helpers::unix_days_from_civil(
+        year,
+        month as i32,
+        day as i32,
+    )))
 }
 fn is_leap_year(year: i32) -> bool {
     crate::utils::date_helpers::is_leap_year(year)

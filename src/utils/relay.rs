@@ -4,7 +4,7 @@ use crate::stores::relay::signals::{RelayPoolStoreStoreExt, RELAY_POOL};
 use dioxus::prelude::ReadableExt;
 use nostr::types::url::RelayUrl;
 use std::collections::HashSet;
-use url::{Host, Url};
+use url::Url;
 
 pub fn default_relay_urls() -> Vec<RelayUrl> {
     DEFAULT_RELAYS
@@ -13,66 +13,11 @@ pub fn default_relay_urls() -> Vec<RelayUrl> {
         .collect()
 }
 
+/// A relay URL whose host is a public internet host. The rules are the
+/// canonical ones in [`crate::utils::validation::is_public_host`] (the union
+/// of the two blocklists that used to live here and there).
 pub fn is_public_relay_url(url: &str) -> bool {
-    let Ok(parsed) = Url::parse(url) else {
-        return false;
-    };
-
-    match parsed.host() {
-        Some(Host::Ipv4(ip)) => {
-            if ip.is_unspecified() {
-                return false;
-            }
-            let octets = ip.octets();
-            if octets[0] == 127 || octets[0] == 10 {
-                return false;
-            }
-            if octets[0] == 172 && (16..=31).contains(&octets[1]) {
-                return false;
-            }
-            if octets[0] == 192 && octets[1] == 168 {
-                return false;
-            }
-            if octets[0] == 169 && octets[1] == 254 {
-                return false;
-            }
-            if octets[0] == 100 && (64..=127).contains(&octets[1]) {
-                return false;
-            }
-            if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
-                return false;
-            }
-            if octets[0] == 192 && octets[1] == 0 && octets[2] == 2 {
-                return false;
-            }
-            if octets[0] == 198 && octets[1] == 51 && octets[2] == 100 {
-                return false;
-            }
-            if octets[0] == 203 && octets[1] == 0 && octets[2] == 113 {
-                return false;
-            }
-            if octets[0] >= 224 {
-                return false;
-            }
-            if octets == [255, 255, 255, 255] {
-                return false;
-            }
-            true
-        }
-        Some(Host::Ipv6(ip)) => {
-            if ip.is_loopback() || ip.is_unspecified() {
-                return false;
-            }
-            let segments = ip.segments();
-            let first = segments[0];
-            (first & 0xfe00) != 0xfc00 && (first & 0xffc0) != 0xfe80 && (first & 0xff00) != 0xff00
-        }
-        Some(Host::Domain(domain)) => {
-            let domain = domain.to_ascii_lowercase();
-            domain != "localhost" && !domain.ends_with(".localhost") && !domain.ends_with(".local")
-        }
-        None => false,
-    }
+    Url::parse(url).is_ok_and(|parsed| crate::utils::validation::is_public_host(&parsed))
 }
 
 pub fn configured_write_relay_urls() -> Vec<RelayUrl> {
@@ -443,6 +388,30 @@ mod tests {
     fn relay_route_id_rejects_invalid_url() {
         let encoded = encode_relay_route_id("not-a-relay-url");
         assert!(decode_relay_route_id(&encoded).is_err());
+    }
+
+    #[test]
+    fn relay_urls_use_the_canonical_public_host_rules() {
+        assert!(is_public_relay_url("wss://relay.example.com"));
+        assert!(is_public_relay_url("ws://93.184.216.34:8080"));
+        // Private, special-purpose and local names are refused.
+        for url in [
+            "ws://127.0.0.1",
+            "ws://10.0.0.1",
+            "ws://192.168.1.1",
+            "ws://[::1]",
+            "ws://printer.local",
+            "ws://db.localhost",
+            "ws://192.0.2.1",
+            "ws://198.18.0.1",
+            "ws://[ff02::1]",
+            // The rule the former relay blocklist lacked.
+            "ws://[::ffff:127.0.0.1]",
+            "ws://[::ffff:10.0.0.1]",
+        ] {
+            assert!(!is_public_relay_url(url), "{url} must be refused");
+        }
+        assert!(!is_public_relay_url("not a relay url"));
     }
 
     #[test]

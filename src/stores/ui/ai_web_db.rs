@@ -1,37 +1,18 @@
-#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-use indexed_db_futures::prelude::*;
-#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-use std::future::IntoFuture;
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+//! The AI stores' database on the web: the provider state and the chat
+//! history, each under its own object store, in one IndexedDB.
+
+use crate::platform::indexeddb::IdbKvDb;
+
 pub const DB_NAME: &str = "nostr_blue_ai_providers";
-#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 pub const DB_VERSION: u32 = 2;
-#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 pub const STORE_SETTINGS: &str = "settings";
-#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 pub const STORE_CHAT_HISTORY: &str = "chat_history";
 
-#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-pub async fn open_ai_db_with_schema(context: &str) -> Result<IdbDatabase, String> {
-    let mut db_req: OpenDbRequest = IdbDatabase::open_u32(DB_NAME, DB_VERSION)
-        .map_err(|e| format!("Failed to open {} database: {:?}", context, e))?;
-    db_req.set_on_upgrade_needed(Some(|evt: &IdbVersionChangeEvent| {
-        let db = evt.db();
-        if !db.object_store_names().any(|name| name == STORE_SETTINGS) {
-            db.create_object_store(STORE_SETTINGS)?;
-        }
-        if !db
-            .object_store_names()
-            .any(|name| name == STORE_CHAT_HISTORY)
-        {
-            db.create_object_store(STORE_CHAT_HISTORY)?;
-        }
-        Ok(())
-    }));
-
-    db_req
-        .into_future()
+/// Open the database, creating its stores where they are missing.
+pub async fn open(context: &str) -> Result<IdbKvDb, String> {
+    IdbKvDb::open(DB_NAME, DB_VERSION, &[STORE_SETTINGS, STORE_CHAT_HISTORY], &[])
         .await
-        .map_err(|e| format!("Failed to open {} database: {:?}", context, e))
+        .map_err(|e| format!("Failed to open {context} database: {e}"))
 }

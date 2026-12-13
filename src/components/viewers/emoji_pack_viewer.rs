@@ -5,6 +5,7 @@
 //! author, the full emoji grid, and an install/uninstall toggle that writes the
 //! pack's coordinate into the viewer's kind 10030 emoji list.
 
+use crate::components::viewers::ViewerHeader;
 use std::time::Duration;
 
 use dioxus::prelude::*;
@@ -16,9 +17,10 @@ use crate::stores::emoji_store::{
     fetch_emoji_set_by_naddr, is_pack_installed, toggle_emoji_pack, EmojiSet,
 };
 use crate::stores::{auth_store, nostr_client, profiles};
-use crate::utils::nip19_urls::profile_route_id;
+use crate::utils::nips::nip19_urls::profile_route_id;
 use crate::utils::truncate_pubkey;
 use crate::utils::validation::is_valid_http_url;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Full-page viewer for a single NIP-51 emoji set (kind 30030).
 #[component]
@@ -28,9 +30,8 @@ pub fn EmojiPackViewer(naddr: String) -> Element {
     let mut error = use_signal(|| None::<String>);
     let mut toggling = use_signal(|| false);
     let mut toggle_error = use_signal(|| None::<String>);
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
 
-    let navigator = use_navigator();
     let is_authenticated = auth_store::is_authenticated();
 
     let client_init = *nostr_client::CLIENT_INITIALIZED.read();
@@ -40,14 +41,13 @@ pub fn EmojiPackViewer(naddr: String) -> Element {
             if !client_initialized {
                 return;
             }
-            let current_id = request_id.peek().wrapping_add(1);
-            request_id.set(current_id);
+            let current_id = request_id.bump();
             loading.set(true);
             error.set(None);
             pack.set(None);
             spawn(async move {
                 let fetched = fetch_emoji_set_by_naddr(&addr).await;
-                if *request_id.peek() != current_id {
+                if request_id.current() != current_id {
                     return;
                 }
                 match fetched {
@@ -59,7 +59,7 @@ pub fn EmojiPackViewer(naddr: String) -> Element {
                         // Retry once after a delay — the first relay may have
                         // returned empty before the event propagated.
                         sleep(Duration::from_secs(8)).await;
-                        if *request_id.peek() != current_id {
+                        if request_id.current() != current_id {
                             return;
                         }
                         match fetch_emoji_set_by_naddr(&addr).await {
@@ -99,26 +99,9 @@ pub fn EmojiPackViewer(naddr: String) -> Element {
     rsx! {
         div { class: "min-h-screen",
             // Sticky header
-            div { class: "sticky top-0 bg-background/95 backdrop-blur z-20 border-b border-border",
-                div { class: "flex items-center gap-4 px-4 py-3",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-lg transition",
-                        onclick: move |_| navigator.go_back(),
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M15 19l-7-7 7-7",
-                            }
-                        }
-                    }
-                    h1 { class: "text-xl font-bold", "Emoji Pack" }
-                }
+            ViewerHeader {
+                back_to: None,
+                title: "Emoji Pack".to_string(),
             }
 
             if loading_val {

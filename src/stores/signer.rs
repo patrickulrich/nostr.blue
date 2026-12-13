@@ -78,6 +78,18 @@ where
 /// the upstream `UnwrappedGift::from_gift_wrap` logic: check the event kind,
 /// verify the outer event, decrypt + verify the seal, decrypt the rumor and
 /// ensure the rumor author matches the seal author.
+///
+/// TODO(N8/S4): this unwrap path mirrors the pinned nostr 0.45.5
+/// `UnwrappedGift::from_gift_wrap` semantics exactly (kind check, outer
+/// `verify`, seal `verify`, rumor `pubkey == seal.pubkey`). Upstream master
+/// has since hardened the same path with checks that are MISSING here:
+/// (1) the decrypted seal must be `Kind::Seal` and carry NO tags (NIP-59
+/// requires an untagged seal; a tagged seal lets a relay-indexed event be
+/// smuggled through as the "sender"), and (2) `rumor.verify_id()` — the
+/// rumor's embedded `id` must match its recomputed id, so a tampered rumor
+/// body cannot ride inside an otherwise valid seal. Mirror both at the next
+/// nostr bump (or now, if the bump slips) and add negative tests: a seal
+/// with tags, and a rumor whose `id` does not match its content.
 pub async fn unwrap_gift_wrap(
     signer: &dyn BlueSigner,
     gift_wrap: &Event,
@@ -101,6 +113,56 @@ pub async fn unwrap_gift_wrap(
         sender: seal.pubkey,
         rumor,
     })
+}
+
+/// Wrap a rumor (NIP-59) for `receiver` using the unified [`BlueSigner`].
+///
+/// The same steps as the SDK's `GiftWrapBuilder::finalize_async`, which is
+/// off limits here: it wants the `Async*` traits, and `dyn BlueSigner`
+/// cannot implement them without colliding with its own blanket impl. The
+/// seal — the rumor JSON, encrypted to the receiver and signed by the
+/// sender's main key at a randomized past timestamp — is wrapped in an
+/// event signed by a fresh one-time key, so relays see neither the sender
+/// nor the content. Replaces the per-backend matches the DM and shop paths
+/// each carried.
+pub async fn gift_wrap(
+    signer: &dyn BlueSigner,
+    receiver: PublicKey,
+    mut rumor: UnsignedEvent,
+) -> Result<Event, String> {
+    use nostr::event::{EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind};
+    use nostr::nips::nip44;
+    // Exactly what the receiver will parse: the JSON, with its event id.
+    rumor.ensure_id();
+    let seal_content = signer.nip44_encrypt(&receiver, &rumor.as_json()).await?;
+    let seal_unsigned = EventBuilder::new(Kind::Seal, seal_content)
+        .custom_created_at(tweaked_timestamp())
+        .finalize_unsigned(signer.get_public_key().await?);
+    let seal = signer.sign_event(seal_unsigned).await?;
+
+    let one_time = Keys::generate();
+    let wrap_content = nip44::encrypt(
+        one_time.secret_key(),
+        &receiver,
+        seal.as_json(),
+        nip44::Version::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    EventBuilder::new(Kind::GiftWrap, wrap_content)
+        .tags(vec![nostr::event::Tag::public_key(receiver)])
+        .custom_created_at(tweaked_timestamp())
+        .finalize(&one_time)
+        .map_err(|e| e.to_string())
+}
+
+/// A timestamp randomized into the last two days, to thwart time-analysis
+/// of wraps (the SDK's own `tweaked_timestamp`, which is private).
+fn tweaked_timestamp() -> nostr::types::Timestamp {
+    use rand::Rng;
+    let backoff: u64 = rand::thread_rng().gen_range(0..172_800);
+    nostr::types::Timestamp::from_secs(
+        nostr::types::Timestamp::now().as_secs().saturating_sub(backoff),
+    )
 }
 
 /// NIP-42 authenticator adapter over [`BlueSigner`].
@@ -272,7 +334,6 @@ pub async fn set_signer(signer: SignerType) -> Result<(), String> {
     set_signer_with_pubkey(signer, public_key).await
 }
 /// Clear the current signer and remove persisted session
-#[allow(dead_code)]
 pub fn clear_signer() {
     let _ = crate::platform::storage::delete("signer_info");
     *SIGNER_INFO.write() = None;

@@ -36,6 +36,11 @@ pub struct AppSettings {
     pub cashu_wallet_auto_load: bool,
     #[serde(default)]
     pub show_sensitive_content: bool,
+    /// Send a view receipt to each story's author when watching their
+    /// stories. Off by default: publishing viewing activity is an explicit
+    /// choice.
+    #[serde(default)]
+    pub story_view_receipts: bool,
     /// Workout distance/elevation/weight units: "auto", "metric", or
     /// "imperial". Auto resolves from the viewer's locale.
     #[serde(default)]
@@ -71,6 +76,7 @@ impl Default for AppSettings {
             negentropy_sync_interval_minutes: default_negentropy_sync_interval_minutes(),
             cashu_wallet_auto_load: false,
             show_sensitive_content: false,
+            story_view_receipts: false,
             workout_units: String::new(),
             version: 7,
         }
@@ -150,18 +156,17 @@ pub fn init_settings_from_cache() {
         }
     }
 }
-/// Load settings from Nostr relays (NIP-78)
+/// Load settings from the legacy `nostr.blue/settings` event (NIP-78).
 ///
-/// **Phase 4 sunset candidate**: once `nostr.blue/prefs` unified blob is
-/// populated for all users (one release cycle after Phase 2), this legacy
-/// loader will be removed and reads will come exclusively from
-/// `user_prefs::load::load_user_prefs()`. Until then, it serves as the
-/// fallback in the Phase 1 dual-read pattern.
+/// A migration fallback, not a second source: `user_prefs::migration`
+/// calls it only when the unified `nostr.blue/prefs` blob was not applied,
+/// so it never runs alongside the blob it would otherwise race.
 pub async fn load_settings() -> Result<(), String> {
     log::info!("Loading settings from Nostr (NIP-78)...");
     SETTINGS_LOADING.write().clone_from(&true);
     SETTINGS_ERROR.write().clone_from(&None);
     *SETTINGS_STATE.write() = Nip78LoadState::Loading;
+    let generation = auth_store::session_generation();
     if !auth_store::is_authenticated() {
         log::info!("Not authenticated, using local settings");
         SETTINGS_LOADING.write().clone_from(&false);
@@ -194,13 +199,20 @@ pub async fn load_settings() -> Result<(), String> {
     )
     .await;
     nostr_client::ensure_relays_ready(&client).await;
-    match crate::stores::user_prefs::fetch::fetch_newest_with_quorum(
+    let fetched = crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,
         Duration::from_secs(6),
     )
-    .await
-    {
+    .await;
+    // A load that outlived its session must not apply the previous
+    // account's data under the next one.
+    if !auth_store::session_current(generation) {
+        log::info!("Settings load: session changed during fetch, not applying");
+        SETTINGS_LOADING.write().clone_from(&false);
+        return Ok(());
+    }
+    match fetched {
         Ok(Some(event)) => {
             log::info!("Found settings event: {}", event.id);
             match serde_json::from_str::<AppSettings>(&event.content) {
@@ -272,54 +284,67 @@ pub async fn save_settings(settings: &AppSettings) -> Result<(), String> {
         .map_err(|e| format!("Failed to serialize settings: {}", e))?;
     let builder =
         EventBuilder::new(Kind::from(APP_DATA_KIND), content).tag(Tag::identifier(SETTINGS_D_TAG));
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("settings".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     cache_settings(&settings_to_save);
-    // Sidecar: also enqueue a unified blob save (Phase 2 write migration).
-    crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
+    // Write the signal FIRST, then enqueue the unified-blob sidecar
+    // (Phase 2 write migration): `UserPrefsBlob::snapshot` reads `SETTINGS`, so
+    // enqueueing before the write let the debounced snapshot pick up the
+    // previous settings.
     SETTINGS.write().clone_from(&settings_to_save);
+    crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
     Ok(())
 }
+/// Apply one change to the settings and save them.
+///
+/// The signal is written before `save_settings`, which hands the new value
+/// to both stores (the legacy event and the unified blob's snapshot).
+/// `label` names the change in the error log.
+pub async fn update_and_publish(label: &str, change: impl FnOnce(&mut AppSettings)) {
+    let settings = {
+        let mut w = SETTINGS.write();
+        change(&mut w);
+        w.clone()
+    };
+    if let Err(e) = save_settings(&settings).await {
+        log::error!("Failed to save {label}: {e}");
+    }
+}
+
 /// Update theme and save to Nostr
 #[allow(dead_code)]
 pub async fn update_theme(theme: theme_store::Theme) {
     theme_store::set_theme_internal(theme);
-    let mut settings = SETTINGS.read().clone();
-    settings.theme = match theme {
-        theme_store::Theme::Light => "light".to_string(),
-        theme_store::Theme::Dark => "dark".to_string(),
-        theme_store::Theme::System => "system".to_string(),
-    };
-    if let Err(e) = save_settings(&settings).await {
-        log::error!("Failed to save theme setting: {}", e);
-    }
+    update_and_publish("the theme setting", |settings| {
+        settings.theme = match theme {
+            theme_store::Theme::Light => "light".to_string(),
+            theme_store::Theme::Dark => "dark".to_string(),
+            theme_store::Theme::System => "system".to_string(),
+        };
+    })
+    .await;
 }
+
 /// Update notification sync setting and save to Nostr
 pub async fn update_notification_sync(enabled: bool) {
-    let mut settings = SETTINGS.read().clone();
-    settings.sync_notifications = enabled;
-    if let Err(e) = save_settings(&settings).await {
-        log::error!("Failed to save notification sync setting: {}", e);
-    }
+    update_and_publish("the notification sync setting", |settings| {
+        settings.sync_notifications = enabled;
+    })
+    .await;
 }
+
 /// Update payment method preference and save to Nostr
 pub async fn update_payment_method_preference(preference: String) {
-    let settings = {
-        let mut w = SETTINGS.write();
-        w.payment_method_preference = preference;
-        w.clone()
-    };
-    if let Err(e) = save_settings(&settings).await {
-        log::error!("Failed to save payment method preference: {}", e);
-    }
+    update_and_publish("the payment method preference", |settings| {
+        settings.payment_method_preference = preference;
+    })
+    .await;
 }
+
 /// Update client tag publishing setting and save to Nostr
 pub async fn update_publish_client_tag(enabled: bool) {
     let settings = {
@@ -337,26 +362,18 @@ pub async fn update_publish_client_tag(enabled: bool) {
 
 /// Update negentropy sync enabled setting and save to Nostr
 pub async fn update_negentropy_sync_enabled(enabled: bool) {
-    let settings = {
-        let mut w = SETTINGS.write();
-        w.enable_negentropy_sync = enabled;
-        w.clone()
-    };
-    if let Err(e) = save_settings(&settings).await {
-        log::error!("Failed to save negentropy sync enabled setting: {}", e);
-    }
+    update_and_publish("the negentropy sync setting", |settings| {
+        settings.enable_negentropy_sync = enabled;
+    })
+    .await;
 }
 
 /// Update negentropy sync interval setting and save to Nostr
 pub async fn update_negentropy_sync_interval_minutes(interval_minutes: u32) {
-    let settings = {
-        let mut w = SETTINGS.write();
-        w.negentropy_sync_interval_minutes = interval_minutes.clamp(1, 1440);
-        w.clone()
-    };
-    if let Err(e) = save_settings(&settings).await {
-        log::error!("Failed to save negentropy sync interval setting: {}", e);
-    }
+    update_and_publish("the negentropy sync interval setting", |settings| {
+        settings.negentropy_sync_interval_minutes = interval_minutes.clamp(1, 1440);
+    })
+    .await;
 }
 
 /// Update workout units setting ("auto" | "metric" | "imperial") and save
@@ -366,14 +383,10 @@ pub async fn update_workout_units(units: String) {
         "imperial" => "imperial".to_string(),
         _ => "auto".to_string(),
     };
-    let settings = {
-        let mut w = SETTINGS.write();
-        w.workout_units = units.clone();
-        w.clone()
-    };
-    if let Err(e) = save_settings(&settings).await {
-        log::error!("Failed to save workout units setting: {}", e);
-    }
+    update_and_publish("the workout units setting", move |settings| {
+        settings.workout_units = units;
+    })
+    .await;
 }
 
 /// Get current mempool endpoint (returns default if empty)
@@ -402,15 +415,14 @@ pub fn get_canonical_external_origin() -> String {
 }
 /// Update mempool endpoint and save to Nostr
 pub async fn update_mempool_endpoint(endpoint: String) {
-    let mut settings = SETTINGS.read().clone();
-    settings.mempool_endpoint = if endpoint.is_empty() {
-        default_mempool_endpoint()
-    } else {
-        endpoint.trim_end_matches('/').to_string()
-    };
-    if let Err(e) = save_settings(&settings).await {
-        log::error!("Failed to save mempool endpoint: {}", e);
-    }
+    update_and_publish("the mempool endpoint", |settings| {
+        settings.mempool_endpoint = if endpoint.is_empty() {
+            default_mempool_endpoint()
+        } else {
+            endpoint.trim_end_matches('/').to_string()
+        };
+    })
+    .await;
 }
 /// Reset mempool endpoint to default
 pub async fn reset_mempool_endpoint() {
@@ -434,14 +446,17 @@ pub async fn update_cashu_wallet_auto_load(enabled: bool) {
 }
 
 pub async fn update_show_sensitive_content(enabled: bool) {
-    let settings = {
-        let mut w = SETTINGS.write();
-        w.show_sensitive_content = enabled;
-        w.clone()
-    };
-    if let Err(e) = save_settings(&settings).await {
-        log::error!("Failed to save show_sensitive_content setting: {}", e);
-    }
+    update_and_publish("the sensitive-content setting", |settings| {
+        settings.show_sensitive_content = enabled;
+    })
+    .await;
+}
+
+pub async fn update_story_view_receipts(enabled: bool) {
+    update_and_publish("the story view-receipt setting", |settings| {
+        settings.story_view_receipts = enabled;
+    })
+    .await;
 }
 
 #[cfg(test)]

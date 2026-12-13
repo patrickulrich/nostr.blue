@@ -35,20 +35,7 @@ pub fn CodeSnippetCard(
             class: "block border border-border rounded-lg overflow-hidden hover:border-accent transition",
             div { class: "flex items-center justify-between px-4 py-2 bg-muted/50 border-b border-border",
                 div { class: "flex items-center gap-2 min-w-0",
-                    svg {
-                        class: "w-4 h-4 text-muted-foreground shrink-0",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" }
-                        polyline { points: "14 2 14 8 20 8" }
-                    }
+                    crate::components::icons::FileIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
                     span { class: "font-medium truncate", "{display_name}" }
                 }
                 span { class: "px-2 py-0.5 text-xs font-medium rounded bg-accent text-accent-foreground",
@@ -99,20 +86,7 @@ pub fn CodeSnippetEmbed(snippet: DisplaySnippet) -> Element {
         div { class: "my-2 border border-border rounded-lg overflow-hidden",
             div { class: "flex items-center justify-between px-3 py-1.5 bg-muted/50 border-b border-border",
                 div { class: "flex items-center gap-2",
-                    svg {
-                        class: "w-4 h-4 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        polyline { points: "16 18 22 12 16 6" }
-                        polyline { points: "8 6 2 12 8 18" }
-                    }
+                    crate::components::icons::CodeBracketIcon { class: "w-4 h-4 text-muted-foreground".to_string() }
                     if let Some(name) = display_name {
                         span { class: "text-sm font-medium", "{name}" }
                     }
@@ -145,20 +119,7 @@ pub fn CodeSnippetRef(event_id: String) -> Element {
                 note_id: event_id.clone(),
             },
             class: "inline-flex items-center gap-1 px-2 py-0.5 rounded bg-accent/50 hover:bg-accent text-sm transition",
-            svg {
-                class: "w-3.5 h-3.5",
-                xmlns: "http://www.w3.org/2000/svg",
-                width: "24",
-                height: "24",
-                view_box: "0 0 24 24",
-                fill: "none",
-                stroke: "currentColor",
-                stroke_width: "2",
-                stroke_linecap: "round",
-                stroke_linejoin: "round",
-                polyline { points: "16 18 22 12 16 6" }
-                polyline { points: "8 6 2 12 8 18" }
-            }
+            crate::components::icons::CodeBracketIcon { class: "w-3.5 h-3.5".to_string() }
             span { "code snippet" }
         }
     }

@@ -426,10 +426,7 @@ fn get_cursor_position(textarea_id: &str, current_text: &str) -> Option<usize> {
 /// Get cursor position from textarea via async JS eval (non-web WebView)
 #[cfg(not(feature = "web"))]
 async fn get_cursor_position_eval(textarea_id: &str) -> Option<usize> {
-    let script = format!(
-        "return document.getElementById('{}')?.selectionStart ?? -1",
-        editor_dom::js_string_literal(textarea_id),
-    );
+    let script = editor_dom::caret_position_script(textarea_id);
     let result = document::eval(&script).await;
     result
         .ok()

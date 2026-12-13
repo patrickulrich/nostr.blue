@@ -63,7 +63,6 @@ fn platform_icon(platform: &str) -> Element {
 
 #[component]
 fn IdentityBadge(identity: ExternalIdentityInfo) -> Element {
-    let proof_url = identity.proof_url();
     let display = identity.display_name();
     let platform = identity.platform.clone();
     let platform_label = match platform.as_str() {
@@ -73,17 +72,20 @@ fn IdentityBadge(identity: ExternalIdentityInfo) -> Element {
         "telegram" => "Telegram",
         _ => "External",
     };
-
-    if proof_url.is_empty() {
+    // No proof verification runs behind these badges, so the copy says
+    // "Linked", never "Verified". Only an absolute http(s) URL becomes a link.
+    let Some(proof_url) =
+        crate::utils::validation::safe_external_href(&identity.proof_url())
+    else {
         return rsx! {
             span {
                 class: "inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-full bg-muted text-muted-foreground",
-                title: "Verified on {platform_label}",
+                title: "Linked on {platform_label}",
                 {platform_icon(&platform)}
                 span { "{display}" }
             }
         };
-    }
+    };
 
     rsx! {
         a {
@@ -91,7 +93,7 @@ fn IdentityBadge(identity: ExternalIdentityInfo) -> Element {
             target: "_blank",
             rel: "noopener noreferrer",
             class: "inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-full bg-muted hover:bg-accent text-muted-foreground hover:text-foreground transition-colors",
-            title: "Verified on {platform_label}",
+            title: "Linked on {platform_label}",
             onclick: move |e: MouseEvent| e.stop_propagation(),
             {platform_icon(&platform)}
             span { "{display}" }

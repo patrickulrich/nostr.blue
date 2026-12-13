@@ -2,23 +2,24 @@
 //!
 //! View a single NIP-34 Git repository with README, issues, and PRs.
 //! Styled to match gittr's layout-client.tsx pattern.
+use crate::components::viewers::ViewerHeader;
 use crate::components::code::{
     CloneHelpModal, ContributorsList, ReadmeViewer, RelayDisplay, RepoActionBar, RepoHeader,
     RepoTabNav,
 };
-use crate::components::icons;
 use crate::routes::Route;
 use crate::services::git_hosting::{fetch_readme, fetch_repository};
 use crate::stores::nostr_client;
 use crate::utils::format_relative_time_or;
 use crate::utils::nip34::Repository;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Repository detail page component
 #[component]
 pub fn CodeRepoViewer(naddr: String) -> Element {
     let mut repo_result = use_signal(|| None::<Result<Repository, String>>);
     let mut loading = use_signal(|| true);
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
     let naddr_for_render = naddr.clone();
     use_effect(use_reactive(&naddr, move |naddr_val| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
@@ -26,13 +27,12 @@ pub fn CodeRepoViewer(naddr: String) -> Element {
             log::info!("CodeRepo: Waiting for client initialization...");
             return;
         }
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
+        let gen = request_gen.bump();
         repo_result.set(None);
         spawn(async move {
             loading.set(true);
             let result = fetch_repository(&naddr_val).await;
-            if *request_gen.peek() != gen {
+            if request_gen.current() != gen {
                 return;
             }
             repo_result.set(Some(result));
@@ -41,31 +41,12 @@ pub fn CodeRepoViewer(naddr: String) -> Element {
     }));
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-3",
-                    Link {
-                        to: Route::CodeHome {},
-                        class: "text-muted-foreground hover:text-foreground",
-                        dangerous_inner_html: icons::ARROW_LEFT,
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.28 1.15-.28 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" }
-                            path { d: "M9 18c-4.51 2-5-2-7-2" }
-                        }
-                        "Repository"
-                    }
-                }
+            ViewerHeader {
+                back_to: Some(Route::CodeHome {}),
+                title: "Repository".to_string(),
+                title_icon: rsx! {
+                    crate::components::icons::GithubIcon { class: "w-5 h-5".to_string() }
+                },
             }
             div { class: "p-4",
                 if !*nostr_client::CLIENT_INITIALIZED.read()
@@ -103,6 +84,7 @@ fn RepoContent(repo: Repository, naddr: String) -> Element {
             if let Some(fork_ref) = &repo.fork_of {
                 div { class: "flex items-center gap-2 text-sm text-muted-foreground",
                     svg {
+                        "aria-hidden": "true",
                         class: "w-4 h-4",
                         xmlns: "http://www.w3.org/2000/svg",
                         width: "24",
@@ -170,6 +152,7 @@ fn OverviewTab(repo: Repository, naddr: String) -> Element {
                                 },
                                 class: "flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition font-medium",
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-4 h-4",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     width: "24",
@@ -243,6 +226,7 @@ fn OverviewTab(repo: Repository, naddr: String) -> Element {
                                     class: "text-sm text-primary hover:underline flex items-center gap-1 max-w-[14rem] truncate",
                                     title: "{url}",
                                     svg {
+                                        "aria-hidden": "true",
                                         class: "w-3 h-3",
                                         xmlns: "http://www.w3.org/2000/svg",
                                         width: "24",
@@ -323,31 +307,7 @@ fn ErrorState(message: String) -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-destructive",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    line {
-                        x1: "12",
-                        y1: "8",
-                        x2: "12",
-                        y2: "12",
-                    }
-                    line {
-                        x1: "12",
-                        y1: "16",
-                        x2: "12.01",
-                        y2: "16",
-                    }
-                }
+                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "Repository Not Found" }
             p { class: "text-muted-foreground text-sm mb-4", "{message}" }

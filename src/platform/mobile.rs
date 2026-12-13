@@ -1,179 +1,94 @@
 //! Mobile-specific platform utilities (Android).
+//!
+//! The JNI mechanics every call needs — the cached VM, the local-reference
+//! frame, exception clearing, the null-checked string read, the application
+//! context and the `MainActivity` lookup — live in
+//! [`super::android_jni`]. This module is the list of Android features the
+//! rest of the crate calls.
 
 use base64::Engine;
-use std::sync::OnceLock;
 
-static JNI_VM: OnceLock<Result<jni::JavaVM, jni::errors::Error>> = OnceLock::new();
+use crate::platform::android_jni::{
+    app_context, call_static_string_method, call_static_string_method_with_string_arg,
+    call_static_void_method, jni_err, main_activity_class, read_optional_java_string,
+    require_java_string, with_attached_env, LOCAL_FRAME_CAPACITY, MAIN_ACTIVITY_CLASS,
+};
 
-pub fn get_jvm() -> Option<&'static jni::JavaVM> {
-    JNI_VM
-        .get_or_init(|| unsafe {
-            let ctx = ndk_context::android_context();
-            jni::JavaVM::from_raw(ctx.vm().cast() as *mut _)
-        })
-        .as_ref()
-        .ok()
+/// Still reached through this module by the code that predates the bridge.
+pub use crate::platform::android_jni::{clear_pending_exception, find_app_class, get_jvm};
+
+/// Pure: what one `pollFileResult` answer means for the pick loop.
+#[derive(Debug, PartialEq)]
+enum PickPoll {
+    /// `"none"` / `"picking"` — nothing yet.
+    Waiting,
+    /// `"error:…"`: the whole status string.
+    Failed(String),
+    /// `"mime|base64"`, decoded.
+    Picked { mime_type: String, bytes: Vec<u8> },
 }
 
-pub fn find_app_class<'a>(
-    env: &mut jni::JNIEnv<'a>,
-    context: &jni::objects::JObject<'a>,
-    class_name: &str,
-) -> Option<jni::objects::JClass<'a>> {
-    use jni::objects::JValue;
-
-    let context_class = env.get_object_class(context).ok()?;
-    let class_loader = env
-        .call_method(
-            &context_class,
-            "getClassLoader",
-            "()Ljava/lang/ClassLoader;",
-            &[],
-        )
-        .ok()?
-        .l()
-        .ok()?;
-
-    let j_name = env.new_string(class_name).ok()?;
-    let loaded = env
-        .call_method(
-            &class_loader,
-            "loadClass",
-            "(Ljava/lang/String;)Ljava/lang/Class;",
-            &[JValue::Object(&j_name)],
-        )
-        .ok()?
-        .l()
-        .ok()?;
-
-    Some(loaded.into())
+fn interpret_pick_poll(poll_result: &str) -> Result<PickPoll, String> {
+    if poll_result == "none" || poll_result == "picking" {
+        return Ok(PickPoll::Waiting);
+    }
+    if poll_result.starts_with("error:") {
+        return Ok(PickPoll::Failed(poll_result.to_string()));
+    }
+    match poll_result.split_once('|') {
+        Some((mime_type, base64_content)) => {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(base64_content)
+                .map_err(|e| format!("Failed to decode base64: {}", e))?;
+            Ok(PickPoll::Picked {
+                mime_type: mime_type.to_string(),
+                bytes,
+            })
+        }
+        None => Err(format!("Unexpected poll result: {}", poll_result)),
+    }
 }
 
 pub fn download_file(filename: &str, content: &[u8], mime_type: &str) -> Result<(), String> {
     use jni::objects::JValue;
 
-    let vm = get_jvm().ok_or("Failed to get JavaVM")?;
-    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-
-    // SAFETY: The pointer returned by ndk_context::android_context().context() is valid
-    // for the entire lifetime of the Android application. This JObject is used immediately
-    // to call Java methods and is not stored beyond this function's scope, so there are
-    // no thread-safety or ownership issues.
-    let ctx = ndk_context::android_context();
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-
-    let class = find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")
-        .ok_or("Failed to find MainActivity class")?;
-
     let content_base64 = base64::engine::general_purpose::STANDARD.encode(content);
 
-    let j_filename = env.new_string(filename).map_err(|e| e.to_string())?;
-    let j_content_base64 = env.new_string(&content_base64).map_err(|e| e.to_string())?;
-    let j_mime_type = env.new_string(mime_type).map_err(|e| e.to_string())?;
+    with_attached_env(|env, context| {
+        let class = main_activity_class(env, context)?;
+        let j_filename = env.new_string(filename).map_err(|e| jni_err(env, e))?;
+        let j_content_base64 = env
+            .new_string(&content_base64)
+            .map_err(|e| jni_err(env, e))?;
+        let j_mime_type = env
+            .new_string(mime_type)
+            .map_err(|e| jni_err(env, e))?;
 
-    let result = env
-        .call_static_method(
-            class,
-            "downloadFile",
-            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            &[
-                JValue::Object(&context),
-                JValue::Object(&j_filename),
-                JValue::Object(&j_content_base64),
-                JValue::Object(&j_mime_type),
-            ],
-        )
-        .map_err(|e| e.to_string())?
-        .l()
-        .map_err(|e| e.to_string())?;
+        let result = env
+            .call_static_method(
+                class,
+                "downloadFile",
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                &[
+                    JValue::Object(context),
+                    JValue::Object(&j_filename),
+                    JValue::Object(&j_content_base64),
+                    JValue::Object(&j_mime_type),
+                ],
+            )
+            .map_err(|e| jni_err(env, e))?
+            .l()
+            .map_err(|e| jni_err(env, e))?;
 
-    let result_str = env
-        .get_string((&result).into())
-        .map_err(|e| e.to_string())?;
-    let result_str = result_str.to_string_lossy();
+        let result_str = read_optional_java_string(env, &result)
+            .and_then(|value| require_java_string("downloadFile", value))?;
 
-    if result_str.starts_with("error:") {
-        return Err(result_str.into_owned());
-    }
+        if result_str.starts_with("error:") {
+            return Err(result_str);
+        }
 
-    Ok(())
-}
-
-fn call_static_string_method(
-    env: &mut jni::JNIEnv,
-    class: &jni::objects::JClass,
-    method_name: &str,
-) -> Result<String, String> {
-    use jni::objects::JValue;
-
-    let context =
-        unsafe { jni::objects::JObject::from_raw(ndk_context::android_context().context().cast()) };
-
-    let result = env
-        .call_static_method(
-            class,
-            method_name,
-            "(Landroid/content/Context;)Ljava/lang/String;",
-            &[JValue::Object(&context)],
-        )
-        .map_err(|e| e.to_string())?
-        .l()
-        .map_err(|e| e.to_string())?;
-
-    let result_str = env
-        .get_string((&result).into())
-        .map_err(|e| e.to_string())?;
-    Ok(result_str.to_string_lossy().into_owned())
-}
-
-fn call_static_string_method_with_string_arg(
-    env: &mut jni::JNIEnv,
-    class: &jni::objects::JClass,
-    method_name: &str,
-    arg: &str,
-) -> Result<String, String> {
-    use jni::objects::JValue;
-
-    let context =
-        unsafe { jni::objects::JObject::from_raw(ndk_context::android_context().context().cast()) };
-    let j_arg = env.new_string(arg).map_err(|e| e.to_string())?;
-
-    let result = env
-        .call_static_method(
-            class,
-            method_name,
-            "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
-            &[JValue::Object(&context), JValue::Object(&j_arg)],
-        )
-        .map_err(|e| e.to_string())?
-        .l()
-        .map_err(|e| e.to_string())?;
-
-    let result_str = env
-        .get_string((&result).into())
-        .map_err(|e| e.to_string())?;
-    Ok(result_str.to_string_lossy().into_owned())
-}
-
-fn call_static_void_method(
-    env: &mut jni::JNIEnv,
-    class: &jni::objects::JClass,
-    method_name: &str,
-) -> Result<(), String> {
-    use jni::objects::JValue;
-
-    let context =
-        unsafe { jni::objects::JObject::from_raw(ndk_context::android_context().context().cast()) };
-
-    env.call_static_method(
-        class,
-        method_name,
-        "(Landroid/content/Context;)V",
-        &[JValue::Object(&context)],
-    )
-    .map_err(|e| e.to_string())?;
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Whether the current Android network is metered (e.g. cellular).
@@ -181,140 +96,112 @@ fn call_static_void_method(
 pub fn is_network_metered() -> bool {
     use jni::objects::JValue;
 
-    let Some(vm) = get_jvm() else {
-        return false;
-    };
-    let Ok(mut env) = vm.attach_current_thread() else {
-        return false;
-    };
-    let ctx = ndk_context::android_context();
-    // SAFETY: the context pointer from ndk-context is valid for the
-    // process lifetime and only used for the duration of this call.
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-    let service_name = match env.new_string("connectivity") {
-        Ok(name) => name,
-        Err(_) => return false,
-    };
-    let connectivity = match env.call_method(
-        &context,
-        "getSystemService",
-        "(Ljava/lang/String;)Ljava/lang/Object;",
-        &[JValue::Object(&service_name)],
-    ) {
-        Ok(service) => match service.l() {
-            Ok(obj) if !obj.is_null() => obj,
-            _ => return false,
-        },
-        Err(_) => return false,
-    };
-    matches!(
-        env.call_method(&connectivity, "isActiveNetworkMetered", "()Z", &[]),
-        Ok(jni::objects::JValueGen::Bool(metered)) if metered != 0
-    )
+    with_attached_env(|env, context| {
+        let service_name = env
+            .new_string("connectivity")
+            .map_err(|e| jni_err(env, e))?;
+        let connectivity = env
+            .call_method(
+                context,
+                "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[JValue::Object(&service_name)],
+            )
+            .map_err(|e| {
+                log::error!("JNI: getSystemService call failed: {}", jni_err(env, e));
+                "getSystemService failed".to_string()
+            })?
+            .l()
+            .map_err(|e| {
+                log::error!("JNI: getSystemService .l() failed: {}", jni_err(env, e));
+                "getSystemService result".to_string()
+            })?;
+        if connectivity.is_null() {
+            return Ok(false);
+        }
+        Ok(match env.call_method(&connectivity, "isActiveNetworkMetered", "()Z", &[]) {
+            Ok(jni::objects::JValueGen::Bool(metered)) => metered != 0,
+            Ok(_) => false,
+            Err(e) => {
+                log::error!("JNI: isActiveNetworkMetered failed: {}", jni_err(env, e));
+                false
+            }
+        })
+    })
+    .unwrap_or(false)
 }
 
 pub fn finish_app() -> Result<(), String> {
-    let vm = get_jvm().ok_or("Failed to get JavaVM")?;
-    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-
-    let ctx = ndk_context::android_context();
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-
-    let class = find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")
-        .ok_or("Failed to find MainActivity class")?;
-
-    call_static_void_method(&mut env, &class, "finishApp")
+    with_attached_env(|env, context| {
+        let class = main_activity_class(env, context)?;
+        call_static_void_method(env, &class, "finishApp")
+    })
 }
 
 pub fn open_uri(uri: &str) -> Result<(), String> {
-    let vm = get_jvm().ok_or("Failed to get JavaVM")?;
-    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    with_attached_env(|env, context| {
+        let class = main_activity_class(env, context)?;
+        let result = call_static_string_method_with_string_arg(env, &class, "openUri", uri)?;
 
-    let ctx = ndk_context::android_context();
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
+        if result.starts_with("error:") {
+            return Err(result);
+        }
 
-    let class = find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")
-        .ok_or("Failed to find MainActivity class")?;
+        if result != "launched" {
+            return Err(format!("Unexpected payment open result: {result}"));
+        }
 
-    let result =
-        call_static_string_method_with_string_arg(&mut env, &class, "openUri", uri)?;
-
-    if result.starts_with("error:") {
-        return Err(result);
-    }
-
-    if result != "launched" {
-        return Err(format!("Unexpected payment open result: {result}"));
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn open_lightning_uri(uri: &str) -> Result<(), String> {
-    let vm = get_jvm().ok_or("Failed to get JavaVM")?;
-    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    with_attached_env(|env, context| {
+        let class = main_activity_class(env, context)?;
+        let result =
+            call_static_string_method_with_string_arg(env, &class, "openLightningUri", uri)?;
 
-    let ctx = ndk_context::android_context();
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
+        if result.starts_with("error:") {
+            return Err(result);
+        }
 
-    let class = find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")
-        .ok_or("Failed to find MainActivity class")?;
+        if result != "launched" {
+            return Err(format!("Unexpected lightning open result: {result}"));
+        }
 
-    let result =
-        call_static_string_method_with_string_arg(&mut env, &class, "openLightningUri", uri)?;
-
-    if result.starts_with("error:") {
-        return Err(result);
-    }
-
-    if result != "launched" {
-        return Err(format!("Unexpected lightning open result: {result}"));
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn copy_to_clipboard_native(text: &str) -> Result<(), String> {
-    let vm = get_jvm().ok_or("Failed to get JavaVM")?;
-    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    with_attached_env(|env, context| {
+        let class = main_activity_class(env, context)?;
+        let result =
+            call_static_string_method_with_string_arg(env, &class, "copyToClipboard", text)?;
 
-    let ctx = ndk_context::android_context();
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-
-    let class = find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")
-        .ok_or("Failed to find MainActivity class")?;
-
-    let result =
-        call_static_string_method_with_string_arg(&mut env, &class, "copyToClipboard", text)?;
-
-    if result == "success" {
-        Ok(())
-    } else if result.starts_with("error:") {
-        Err(result)
-    } else {
-        Err(format!("Unexpected clipboard result: {result}"))
-    }
+        if result == "success" {
+            Ok(())
+        } else if result.starts_with("error:") {
+            Err(result)
+        } else {
+            Err(format!("Unexpected clipboard result: {result}"))
+        }
+    })
 }
 
 pub fn read_text_from_clipboard_native() -> Result<String, String> {
-    let vm = get_jvm().ok_or("Failed to get JavaVM")?;
-    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    with_attached_env(|env, context| {
+        let class = main_activity_class(env, context)?;
+        let result = call_static_string_method(env, &class, "readFromClipboard")?;
 
-    let ctx = ndk_context::android_context();
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-
-    let class = find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")
-        .ok_or("Failed to find MainActivity class")?;
-
-    let result = call_static_string_method(&mut env, &class, "readFromClipboard")?;
-
-    if result == "empty" {
-        Err("No text in clipboard".to_string())
-    } else if result.starts_with("error:") {
-        Err(result)
-    } else {
-        Ok(result)
-    }
+        if result == "empty" {
+            Err("No text in clipboard".to_string())
+        } else if result.starts_with("error:") {
+            Err(result)
+        } else {
+            Ok(result)
+        }
+    })
 }
 
 pub async fn pick_file() -> Result<(Vec<u8>, String), String> {
@@ -330,12 +217,13 @@ async fn pick_from_android(
     poll_method: &str,
 ) -> Result<(Vec<u8>, String), String> {
     let vm = get_jvm().ok_or("Failed to get JavaVM")?;
-    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-
-    let ctx = ndk_context::android_context();
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-
-    let class = find_app_class(&mut env, &context, "dev.dioxus.main.MainActivity")
+    let mut env = vm
+        .attach_current_thread()
+        .map_err(|e| format!("JNI attach failed: {}", e))?;
+    let context = app_context();
+    // The class reference lives in the attach scope's frame and is reused by
+    // every poll below; each poll opens its own frame for what it creates.
+    let class = find_app_class(&mut env, &context, MAIN_ACTIVITY_CLASS)
         .ok_or("Failed to find MainActivity class")?;
 
     // Launch the picker
@@ -354,28 +242,59 @@ async fn pick_from_android(
     for _ in 0..max_attempts {
         crate::platform::timer::sleep_ms(100).await;
 
-        let poll_result = call_static_string_method(&mut env, &class, poll_method)?;
+        // One local-reference frame per poll: this loop runs on a single
+        // attached thread and every JNI call leaves references behind;
+        // without a frame a slow pick overflows the thread's local
+        // reference table, which aborts the process.
+        let polled: Result<Result<String, String>, jni::errors::Error> = env
+            .with_local_frame(LOCAL_FRAME_CAPACITY, |env| {
+                Ok(call_static_string_method(env, &class, poll_method))
+            });
+        let poll_result = match polled {
+            Ok(inner) => inner?,
+            Err(e) => return Err(jni_err(&env, e)),
+        };
 
-        if poll_result == "none" {
-            continue;
+        match interpret_pick_poll(&poll_result)? {
+            PickPoll::Waiting => continue,
+            PickPoll::Failed(err) => return Err(err),
+            PickPoll::Picked { mime_type, bytes } => return Ok((bytes, mime_type)),
         }
-        if poll_result == "picking" {
-            continue;
-        }
-        if poll_result.starts_with("error:") {
-            return Err(poll_result);
-        }
-
-        // Parse "mime|base64"
-        if let Some((mime_type, base64_content)) = poll_result.split_once('|') {
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(base64_content)
-                .map_err(|e| format!("Failed to decode base64: {}", e))?;
-            return Ok((bytes, mime_type.to_string()));
-        }
-
-        return Err(format!("Unexpected poll result: {}", poll_result));
     }
 
     Err("File pick timed out".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_poll_waits_on_pending_states() {
+        assert_eq!(interpret_pick_poll("none"), Ok(PickPoll::Waiting));
+        assert_eq!(interpret_pick_poll("picking"), Ok(PickPoll::Waiting));
+    }
+
+    #[test]
+    fn pick_poll_surfaces_errors_and_the_unexpected() {
+        assert_eq!(
+            interpret_pick_poll("error:cancelled"),
+            Ok(PickPoll::Failed("error:cancelled".to_string()))
+        );
+        let err = interpret_pick_poll("gibberish").expect_err("no mime separator");
+        assert!(err.contains("Unexpected poll result"), "{err}");
+        assert!(interpret_pick_poll("text/plain|not base64!").is_err());
+    }
+
+    #[test]
+    fn pick_poll_decodes_mime_and_content() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3]);
+        assert_eq!(
+            interpret_pick_poll(&format!("image/png|{encoded}")),
+            Ok(PickPoll::Picked {
+                mime_type: "image/png".to_string(),
+                bytes: vec![1, 2, 3],
+            })
+        );
+    }
 }

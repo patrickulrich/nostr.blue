@@ -1,19 +1,20 @@
-# NKBIP-06
-## Nostr MIME Types
+<!-- NKBIP-06: current text of event fe7f18017cf4ac001b6e8b51ff268b7eef67e2e304dbcda58f37987eb31de536 (kind 30818, d=nkbip-06); fetched from relays 2026-12-01. Reference in registry.rs `event`. -->
+== Nostr MIME Types
 
-`draft` `optional` `author:liminal` `depends: NIP-94`
+[[NKBIP-06]], a NEP based upon [[NIP-94]]
 
 This NEP defines the MIME types for Nostr events, so that they can be quickly found or recognized by content type, rather than by kind number.
 
 In addition to the existing `m` tag, as defined in the referenced NIP, we are adding a `M` tag, for this new use case.
 
-The `m` tag contains the standard *type/subtype* information, as listed in the [MIME documentation](https://developer.mozilla.org/en-US/docs/Web/HTTP/MIME_types).
+The `m` tag contains the standard _type/subtype_ information, as listed in the https://developer.mozilla.org/en-US/docs/Web/HTTP/MIME_types[MIME documentation].
 
 The `M` tag contains the Nostr-specific categorization of the event, in the format category/use-case/replaceability.
 
 Examples:
 
-```json
+[source, json]
+----
 {
   "id": "<event id>",
   "kind": 1,
@@ -21,14 +22,15 @@ Examples:
   "created_at": 1234567890,
   "tags": [
     ["m", "text/plain"],
-    ["M", "note/microblog/nonreplaceable"]
+    ["M", "note/microblog/nonreplaceable"],   
   ],
   "content": "This is a typical kind 01 note with a short message.",
   "sig": "<signature matching user pubkey>"
 }
-```
+----
 
-```json
+[source, json]
+----
 {
   "id": "<event id>",
   "kind": 1111,
@@ -47,9 +49,10 @@ Examples:
   "content": "This is a typical generic-reply note with a short message.",
   "sig": "<signature matching user pubkey>"
 }
-```
+----
 
-```json
+[source, json]
+----
 {
   "id": "<event id>",
   "kind": 30040,
@@ -78,9 +81,10 @@ Examples:
   "content": "",
   "sig": "<signature matching user pubkey>"
 }
-```
+----
 
-```json
+[source, json]
+----
 {
   "id": "<event id>",
   "kind": 30041,
@@ -96,4 +100,4 @@ Examples:
   "content": "The Farmer and The Snake\nA link:wikilink:fable[fable], by Aesop.\nONE WINTER a Farmer found a Snake stiff and frozen with cold. He had compassion on it, and taking it up, placed it in his bosom. The Snake was quickly revived by the warmth, and resuming its natural instincts, bit its benefactor, inflicting on him a mortal wound. 'Oh,' cried the Farmer with his last breath, 'I am rightly served for pitying a scoundrel.'\nThe greatest kindness will not bind the ungrateful.",
   "sig": "<signature matching user pubkey>"
 }
-```
+----

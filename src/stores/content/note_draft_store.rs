@@ -1,3 +1,7 @@
+//! The note composer's draft: one per account and composer context, kept
+//! for seven days.
+
+use super::local_draft_store::{Draft, LocalDraftStore};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -10,21 +14,22 @@ pub struct NoteDraft {
     pub mentions: Vec<crate::utils::mention_ranges::MentionRange>,
 }
 
-fn storage_key(pubkey: &str, context: &str) -> String {
-    format!("note_draft_{}_{}", pubkey, context)
+impl Draft for NoteDraft {
+    fn saved_at(&self) -> u64 {
+        self.saved_at
+    }
 }
 
+static DRAFTS: LocalDraftStore<NoteDraft> = LocalDraftStore::new("note_draft");
+
 pub fn save_note_draft(pubkey: &str, context: &str, draft: &NoteDraft) {
-    let key = storage_key(pubkey, context);
-    let _ = crate::platform::storage::set(&key, draft);
+    DRAFTS.save(&[pubkey, context], draft);
 }
 
 pub fn read_note_draft(pubkey: &str, context: &str) -> Option<NoteDraft> {
-    let key = storage_key(pubkey, context);
-    crate::platform::storage::get::<NoteDraft>(&key).ok()
+    DRAFTS.read(&[pubkey, context])
 }
 
 pub fn clear_note_draft(pubkey: &str, context: &str) {
-    let key = storage_key(pubkey, context);
-    let _ = crate::platform::storage::delete(&key);
+    DRAFTS.clear(&[pubkey, context]);
 }

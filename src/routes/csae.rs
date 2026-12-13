@@ -28,7 +28,7 @@ pub fn Csae() -> Element {
         send_feedback.set(None);
 
         spawn(async move {
-            let recipient = match crate::utils::nip19::normalize_pubkey(CSAE_CONTACT_NPUB) {
+            let recipient = match crate::utils::nips::nip19::normalize_pubkey(CSAE_CONTACT_NPUB) {
                 Ok(pubkey) => pubkey,
                 Err(e) => {
                     sending.set(false);

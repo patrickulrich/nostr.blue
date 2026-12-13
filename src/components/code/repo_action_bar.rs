@@ -3,7 +3,6 @@
 //! Displays action buttons for a repository: Watch, Star, Fork, Zap, Share.
 //! Desktop: horizontal button row. Mobile: dropdown menu.
 //! Styled to match gittr's layout-client.tsx action bar pattern.
-use crate::components::code::qr_share_modal::QrShareModal;
 use crate::components::code::zap_distribution::ZapDistribution;
 use crate::components::icons;
 use crate::components::ZapModal;
@@ -17,6 +16,11 @@ use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
+use crate::components::{ShareModal, ShareTarget};
 
 fn fork_error_message(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
@@ -62,13 +66,14 @@ fn generate_fork_id(name: &str, fallback_id: &str) -> String {
 #[allow(clippy::clone_on_copy)]
 #[component]
 pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
+    let open = use_signal(|| true);
     let toast = consume_toast();
     let mut show_zap_modal = use_signal(|| false);
     let mut is_starred = use_signal(|| false);
     let mut star_count = use_signal(|| repo.star_count);
     let mut is_watching = use_signal(|| false);
     let mut star_loading = use_signal(|| false);
-    let mut star_gen = use_signal(|| 0u32);
+    let star_gen = use_stale_guard();
     let mut show_actions_menu = use_signal(|| false);
     let mut repo_pubkey_signal = use_signal(|| repo.pubkey.clone());
     let mut repo_id_signal = use_signal(|| repo.id.clone());
@@ -96,8 +101,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
     });
     use_effect(move || {
         is_starred.set(false);
-        let gen = star_gen.peek().wrapping_add(1);
-        star_gen.set(gen);
+        let gen = star_gen.bump();
         let coord = coordinate.read().clone();
         if let Some(coord) = coord {
             let coord_str = format!(
@@ -112,7 +116,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                 spawn(async move {
                     match check_user_star(&coord).await {
                         Ok(starred) => {
-                            if *star_gen.peek() != gen {
+                            if star_gen.current() != gen {
                                 return;
                             }
                             is_starred.set(starred);
@@ -127,30 +131,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
         let pubkey = repo_pubkey_signal.read().clone();
         let id = repo_id_signal.read().clone();
         let coord_str = format!("{}:{}", pubkey, id);
-        #[cfg(feature = "web")]
-        {
-            if let Some(window) = web_sys::window() {
-                if let Ok(Some(storage)) = window.local_storage() {
-                    if let Ok(Some(watched_json)) = storage.get_item("nostr_blue_watched_repos") {
-                        if let Ok(watched) = serde_json::from_str::<Vec<String>>(&watched_json) {
-                            is_watching.set(watched.contains(&coord_str));
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-        #[cfg(not(feature = "web"))]
-        {
-            match crate::platform::storage::get::<Vec<String>>("nostr_blue_watched_repos") {
-                Ok(watched) => {
-                    is_watching.set(watched.contains(&coord_str));
-                    return;
-                }
-                Err(e) => log::debug!("Failed to restore watched repos: {}", e),
-            }
-        }
-        is_watching.set(false);
+        is_watching.set(crate::stores::code_store::is_repo_watched(&coord_str));
     });
     let handle_star = {
         move |_| {
@@ -158,8 +139,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                 return;
             }
             star_loading.set(true);
-            let current_gen = star_gen.peek().wrapping_add(1);
-            star_gen.set(current_gen);
+            let current_gen = star_gen.bump();
             if !*HAS_SIGNER.read() {
                 star_loading.set(false);
                 toast.warning(
@@ -183,7 +163,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                     publish_star(&coord).await.map(|_| ())
                 };
                 // Stale guard: skip state update if a newer star action started
-                if *star_gen.peek() != current_gen {
+                if star_gen.current() != current_gen {
                     star_loading.set(false);
                     return;
                 }
@@ -209,28 +189,11 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
     let handle_watch = {
         move |_| {
             let currently_watching = *is_watching.read();
-            #[cfg(feature = "web")]
-            {
-                let repo_coord =
-                    format!("{}:{}", repo_pubkey_signal.read(), repo_id_signal.read(),);
-                if let Some(window) = web_sys::window() {
-                    if let Ok(Some(storage)) = window.local_storage() {
-                        let mut watched: Vec<String> = storage
-                            .get_item("nostr_blue_watched_repos")
-                            .ok()
-                            .flatten()
-                            .and_then(|s| serde_json::from_str(&s).ok())
-                            .unwrap_or_default();
-                        if currently_watching {
-                            watched.retain(|x| x != &repo_coord);
-                        } else if !watched.contains(&repo_coord) {
-                            watched.push(repo_coord.clone());
-                        }
-                        if let Ok(json) = serde_json::to_string(&watched) {
-                            let _ = storage.set_item("nostr_blue_watched_repos", &json);
-                        }
-                    }
-                }
+            let coord_str = format!("{}:{}", repo_pubkey_signal.read(), repo_id_signal.read());
+            if currently_watching {
+                crate::stores::code_store::unwatch_repo(&coord_str);
+            } else {
+                crate::stores::code_store::watch_repo(&coord_str);
             }
             is_watching.set(!currently_watching);
             if !currently_watching {
@@ -497,19 +460,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                         show_actions_menu.set(!current);
                     },
                     "Actions"
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        polyline { points: "6 9 12 15 18 9" }
-                    }
+                    crate::components::icons::ChevronDownIcon { class: "w-4 h-4".to_string() }
                 }
                 if *show_actions_menu.read() {
                     div {
@@ -577,122 +528,93 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                 }
             }
             if *show_fork_modal.read() {
-                div {
-                    class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm",
-                    onclick: move |_| {
+                Modal {
+                    open: open,
+                    size: ModalSize::Md,
+                    class: "bg-background p-6 shadow-lg max-h-[90vh] overflow-y-auto".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
                         if !*fork_loading.peek() {
-                            show_fork_modal.set(false);
+                        show_fork_modal.set(false);
                         }
-                    },
-                }
-                div {
-                    class: "fixed inset-0 z-50 flex items-center justify-center p-4",
-                    onclick: move |_| {
-                        if !*fork_loading.peek() {
-                            show_fork_modal.set(false);
+                    })),
+                    // Header
+                    div { class: "flex justify-between items-center mb-6",
+                        DialogTitle { class: "text-xl font-bold", "Fork Repository" }
+                        button {
+                            r#type: "button",
+                            class: "p-1 hover:bg-accent rounded transition text-muted-foreground hover:text-foreground disabled:opacity-50",
+                            disabled: *fork_loading.read(),
+                            onclick: move |_| {
+                                if !*fork_loading.peek() {
+                                    show_fork_modal.set(false);
+                                }
+                            },
+                            "✕"
                         }
-                    },
-                    div {
-                        role: "dialog",
-                        aria_modal: "true",
-                        aria_labelledby: "fork_modal_title",
-                        class: "bg-background border border-border rounded-lg p-6 w-full max-w-md shadow-lg max-h-[90vh] overflow-y-auto",
-                        onclick: move |evt| evt.stop_propagation(),
-                        // Header
-                        div { class: "flex justify-between items-center mb-6",
-                            h2 { id: "fork_modal_title", class: "text-xl font-bold", "Fork Repository" }
+                    }
+                    // Form
+                    div { class: "space-y-4",
+                        // Fork name
+                        div {
+                            label { class: "block text-sm font-medium mb-2", "Fork Name" }
+                            input {
+                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                                r#type: "text",
+                                placeholder: "my-project-fork",
+                                maxlength: "200",
+                                value: "{fork_form_name}",
+                                oninput: move |e| fork_form_name.set(e.value().clone()),
+                            }
+                        }
+                        // Description
+                        div {
+                            label { class: "block text-sm font-medium mb-2", "Description (optional)" }
+                            textarea {
+                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
+                                rows: "3",
+                                placeholder: "A brief description of this fork",
+                                maxlength: "500",
+                                value: "{fork_form_desc}",
+                                oninput: move |e| fork_form_desc.set(e.value().clone()),
+                            }
+                        }
+                        // Clone URLs
+                        div {
+                            label { class: "block text-sm font-medium mb-2", "Clone URLs (one per line)" }
+                            textarea {
+                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none font-mono text-sm",
+                                rows: "3",
+                                placeholder: "https://example.com/repo.git",
+                                value: "{fork_form_clone_urls}",
+                                oninput: move |e| fork_form_clone_urls.set(e.value().clone()),
+                            }
+                            p { class: "text-xs text-muted-foreground mt-1",
+                                "Enter the clone URLs for your fork, one per line."
+                            }
+                        }
+                        // Actions
+                        div { class: "flex gap-3 justify-end pt-2",
                             button {
                                 r#type: "button",
-                                class: "p-1 hover:bg-accent rounded transition text-muted-foreground hover:text-foreground disabled:opacity-50",
+                                class: "px-4 py-2 text-muted-foreground hover:text-foreground",
                                 disabled: *fork_loading.read(),
                                 onclick: move |_| {
                                     if !*fork_loading.peek() {
                                         show_fork_modal.set(false);
                                     }
                                 },
-                                "✕"
+                                "Cancel"
                             }
-                        }
-                        // Form
-                        div { class: "space-y-4",
-                            // Fork name
-                            div {
-                                label { class: "block text-sm font-medium mb-2", "Fork Name" }
-                                input {
-                                    class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                    r#type: "text",
-                                    placeholder: "my-project-fork",
-                                    maxlength: "200",
-                                    value: "{fork_form_name}",
-                                    oninput: move |e| fork_form_name.set(e.value().clone()),
-                                }
-                            }
-                            // Description
-                            div {
-                                label { class: "block text-sm font-medium mb-2", "Description (optional)" }
-                                textarea {
-                                    class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
-                                    rows: "3",
-                                    placeholder: "A brief description of this fork",
-                                    maxlength: "500",
-                                    value: "{fork_form_desc}",
-                                    oninput: move |e| fork_form_desc.set(e.value().clone()),
-                                }
-                            }
-                            // Clone URLs
-                            div {
-                                label { class: "block text-sm font-medium mb-2", "Clone URLs (one per line)" }
-                                textarea {
-                                    class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none font-mono text-sm",
-                                    rows: "3",
-                                    placeholder: "https://example.com/repo.git",
-                                    value: "{fork_form_clone_urls}",
-                                    oninput: move |e| fork_form_clone_urls.set(e.value().clone()),
-                                }
-                                p { class: "text-xs text-muted-foreground mt-1",
-                                    "Enter the clone URLs for your fork, one per line."
-                                }
-                            }
-                            // Actions
-                            div { class: "flex gap-3 justify-end pt-2",
-                                button {
-                                    r#type: "button",
-                                    class: "px-4 py-2 text-muted-foreground hover:text-foreground",
-                                    disabled: *fork_loading.read(),
-                                    onclick: move |_| {
-                                        if !*fork_loading.peek() {
-                                            show_fork_modal.set(false);
-                                        }
-                                    },
-                                    "Cancel"
-                                }
-                                button {
-                                    class: "px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50 flex items-center gap-2",
-                                    disabled: *fork_loading.read(),
-                                    onclick: handle_fork_submit,
-                                    if *fork_loading.read() {
-                                        svg {
-                                            class: "w-4 h-4 animate-spin",
-                                            xmlns: "http://www.w3.org/2000/svg",
-                                            width: "24",
-                                            height: "24",
-                                            view_box: "0 0 24 24",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            circle {
-                                                cx: "12",
-                                                cy: "12",
-                                                r: "10",
-                                                stroke_opacity: "0.25",
-                                            }
-                                            path { d: "M12 2a10 10 0 0 1 10 10", stroke_opacity: "1" }
-                                        }
-                                        "Forking..."
-                                    } else {
-                                        span { class: "w-4 h-4", dangerous_inner_html: "{icons::GIT_FORK}" }
-                                        "Fork Repository"
-                                    }
+                            button {
+                                class: "px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 disabled:opacity-50 flex items-center gap-2",
+                                disabled: *fork_loading.read(),
+                                onclick: handle_fork_submit,
+                                if *fork_loading.read() {
+                                    crate::components::icons::RepoActionBarIcon { class: "w-4 h-4 animate-spin".to_string() }
+                                    "Forking..."
+                                } else {
+                                    span { class: "w-4 h-4", dangerous_inner_html: "{icons::GIT_FORK}" }
+                                    "Fork Repository"
                                 }
                             }
                         }
@@ -700,9 +622,12 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                 }
             }
             if *show_share_modal.read() {
-                QrShareModal {
-                    naddr: naddr.clone(),
-                    repo_name: repo.name.clone().unwrap_or_else(|| repo.id.clone()),
+                ShareModal {
+                    target: ShareTarget::repository(
+                        repo.name.clone().unwrap_or_else(|| repo.id.clone()),
+                        naddr.clone(),
+                    ),
+                    show_qr: true,
                     on_close: move |_| show_share_modal.set(false),
                 }
             }
@@ -737,23 +662,7 @@ fn ActionButton(
                 }
             },
             if loading {
-                svg {
-                    class: "w-4 h-4 animate-spin",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    circle {
-                        cx: "12",
-                        cy: "12",
-                        r: "10",
-                        stroke_opacity: "0.25",
-                    }
-                    path { d: "M12 2a10 10 0 0 1 10 10", stroke_opacity: "1" }
-                }
+                crate::components::icons::RepoActionBarIcon { class: "w-4 h-4 animate-spin".to_string() }
             } else {
                 span { class: "w-4 h-4", dangerous_inner_html: "{icon}" }
             }
@@ -791,23 +700,7 @@ fn MobileMenuItem(
                 }
             },
             if loading {
-                svg {
-                    class: "w-4 h-4 animate-spin",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    circle {
-                        cx: "12",
-                        cy: "12",
-                        r: "10",
-                        stroke_opacity: "0.25",
-                    }
-                    path { d: "M12 2a10 10 0 0 1 10 10", stroke_opacity: "1" }
-                }
+                crate::components::icons::RepoActionBarIcon { class: "w-4 h-4 animate-spin".to_string() }
             } else {
                 span { class: "w-4 h-4", dangerous_inner_html: "{icon}" }
             }

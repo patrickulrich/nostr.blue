@@ -28,16 +28,13 @@ pub async fn publish_star(coordinate: &Coordinate) -> Result<EventId, NostrBlueE
     }
     let builder =
         EventBuilder::new(Kind::Reaction, "+").tag(Tag::coordinate(coordinate.clone(), None));
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id;
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::GitHosting,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id;
     star_repo(&coord_str);
     Ok(event_id)
 }
@@ -72,15 +69,12 @@ pub async fn remove_star(coordinate: &Coordinate) -> Result<(), NostrBlueError> 
         use nostr::nips::nip09::EventDeletionRequest;
         let request = EventDeletionRequest::new().id(star_event.id);
         let builder = request.into_event_builder();
-        let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-            .await
-            .map_err(|e| format!("Failed to sign: {}", e))?;
-        crate::stores::publish_queue::enqueue(
-            event,
+        crate::stores::publish_queue::enqueue_builder(
+            builder,
             crate::stores::publish_queue::types::QueueEventType::GitHosting,
-            None,
-            std::collections::HashMap::new(),
-        ).await;
+        )
+        .await
+        .map_err(|e| format!("Failed to sign: {}", e))?;
     }
     unstar_repo(&coord_str);
     Ok(())

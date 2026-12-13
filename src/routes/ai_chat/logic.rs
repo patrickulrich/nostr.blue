@@ -759,9 +759,7 @@ pub fn persist_selected_model(
     );
     pending_provider_save_action.set(PendingProviderSaveAction::None);
 
-    if let Some(snapshot) = ai_provider_store::queue_provider_state_save(next_state) {
-        ai_provider_store::process_queued_provider_state_saves(snapshot);
-    }
+    ai_provider_store::schedule_provider_state_save(next_state);
 }
 
 pub fn resolve_selected_model(

@@ -1,55 +1,97 @@
+//! Pinned notes (NIP-51 kind 10001).
+//!
+//! The list is one replaceable event of `e` tags. Every change is published
+//! as a tag delta on the newest version of that event through
+//! [`crate::stores::replaceable_publish::publish_verified_replaceable`]: the
+//! base is resolved and verified first, and every tag the delta does not
+//! name is carried over, so relay hints and another device's changes survive
+//! an edit. The local signal is updated optimistically and reverted exactly
+//! for the change whose publish failed.
+use crate::stores::publish_queue::types::QueueEventType;
+use crate::stores::replaceable_publish::{
+    ListChange, ListMutation, ListSyncCell, ListSyncStatus, OptimisticList, OptimisticListSync,
+};
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
 use dioxus_stores::Store;
-#[cfg(feature = "web")]
-use gloo_timers::callback::Timeout;
-use nostr_sdk::prelude::{Event, EventId, Filter, IntoEventBuilder, Kind, PinnedNotes, PublicKey};
-
-#[cfg(feature = "web")]
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "web")]
-use wasm_bindgen_futures::spawn_local;
-
-static GENERATION_COUNTER: AtomicU64 = AtomicU64::new(0);
+use nostr_sdk::prelude::{Event, EventId, Filter, Kind, PublicKey, Tag};
+use std::future::Future;
 
 /// Store for pinned event IDs with fine-grained reactivity
 #[derive(Clone, Debug, Default, Store)]
 pub struct PinnedEventsStore {
     pub data: Vec<String>,
 }
-/// Store for pinned notes rollback state with fine-grained reactivity
-#[derive(Clone, Debug, Default, Store)]
-pub struct PinnedRollbackStore {
-    pub data: Option<Vec<String>>,
-}
 /// Global signal to track pinned event IDs (current user's pins)
 pub static PINNED_EVENTS: GlobalSignal<Store<PinnedEventsStore>> =
     Signal::global(|| Store::new(PinnedEventsStore::default()));
-/// Sync status for pinned notes publishing
-#[derive(Clone, Debug, PartialEq)]
-pub enum PinnedSyncStatus {
-    /// No pending operations
-    Idle,
-    /// Publishing to relays in progress
-    Syncing,
-    /// Publish failed with error message
-    Failed { error: String },
-}
 /// Global signal to track pinned notes sync status
-pub static PINNED_SYNC_STATUS: GlobalSignal<PinnedSyncStatus> =
-    Signal::global(|| PinnedSyncStatus::Idle);
-/// Previous pinned notes state for rollback on failure
-pub static PINNED_ROLLBACK_STATE: GlobalSignal<Store<PinnedRollbackStore>> =
-    Signal::global(|| Store::new(PinnedRollbackStore::default()));
-#[cfg(feature = "web")]
-thread_local! {
-    /// Pending pinned notes publish timeout (for debouncing)
-    static PINNED_PUBLISH_TIMEOUT: RefCell<Option<Timeout>> = const {
-        RefCell::new(None)
-    };
+pub static PINNED_SYNC_STATUS: GlobalSignal<ListSyncStatus> =
+    Signal::global(|| ListSyncStatus::Idle);
+
+/// An event ID as kept in [`PINNED_EVENTS`]; anything else is refused, so a
+/// malformed reference never reaches the wire.
+fn parse_pin_reference(event_id: &str) -> Result<String, String> {
+    EventId::from_hex(event_id)
+        .map(|_| event_id.to_string())
+        .map_err(|e| format!("Invalid event ID '{}': {}", event_id, e))
 }
+
+/// Whether `tag` pins `event_id`, whatever else it carries (relay hint).
+fn is_pin_tag_for(event_id: &str, tag: &Tag) -> bool {
+    tag.kind() == "e" && tag.content() == Some(event_id)
+}
+
+/// The remove predicate for `event_id`.
+fn names_pin(event_id: &str) -> impl Fn(&Tag) -> bool + Send + Sync + 'static {
+    let event_id = event_id.to_string();
+    move |tag| is_pin_tag_for(&event_id, tag)
+}
+
+/// The pin list as [`OptimisticListSync`] drives it.
+struct PinList;
+
+/// The list's bookkeeping for the shared sync.
+static SYNC: ListSyncCell<String> = ListSyncCell::new();
+
+type ListSync = OptimisticListSync<PinList>;
+
+impl OptimisticList for PinList {
+    type Entry = String;
+    const KIND: Kind = Kind::PinList;
+    const EVENT_TYPE: QueueEventType = QueueEventType::Bookmark;
+    const NAME: &'static str = "pin list";
+
+    fn read() -> Vec<String> {
+        PINNED_EVENTS.peek().data().peek().clone()
+    }
+    fn write(pins: Vec<String>) {
+        *PINNED_EVENTS.peek().data().write() = pins;
+    }
+    fn set_status(status: ListSyncStatus) {
+        *PINNED_SYNC_STATUS.write() = status;
+    }
+    fn reload() -> impl Future<Output = Result<(), String>> {
+        init_pinned_notes()
+    }
+
+    /// A pin removes nothing: a tag already naming the event is left exactly
+    /// as it is, relay hint included. An unpin drops only the tags naming the
+    /// event.
+    fn mutation(change: &ListChange<String>) -> ListMutation {
+        match change {
+            ListChange::Add(event_id) => ListMutation::add(Tag::event(
+                EventId::from_hex(event_id).expect("validated event ID"),
+            )),
+            ListChange::Remove(event_id) => ListMutation::remove_where(names_pin(event_id)),
+        }
+    }
+    fn cell() -> &'static ListSyncCell<String> {
+        &SYNC
+    }
+}
+
 /// Initialize pinned notes by fetching from relays for the current user
 pub async fn init_pinned_notes() -> Result<(), String> {
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
@@ -70,16 +112,15 @@ pub async fn init_pinned_notes() -> Result<(), String> {
     .await
     {
         Ok(events) => {
-            if let Some(event) = events.into_iter().next() {
-                let pinned: Vec<String> = event.tags.event_ids().map(|id| id.to_hex()).collect();
-                log::info!("Loaded {} pinned notes", pinned.len());
-                *PINNED_EVENTS.read().data().write() = pinned;
-                Ok(())
-            } else {
-                log::info!("No pinned notes found");
-                *PINNED_EVENTS.read().data().write() = Vec::new();
-                Ok(())
-            }
+            // A replaceable event: when relays disagree, the newest version wins.
+            let pinned: Vec<String> = events
+                .into_iter()
+                .max_by_key(|event| event.created_at)
+                .map(|event| event.tags.event_ids().map(|id| id.to_hex()).collect())
+                .unwrap_or_default();
+            log::info!("Loaded {} pinned notes", pinned.len());
+            *PINNED_EVENTS.peek().data().write() = pinned;
+            Ok(())
         }
         Err(e) => {
             log::error!("Failed to fetch pinned notes: {}", e);
@@ -87,6 +128,7 @@ pub async fn init_pinned_notes() -> Result<(), String> {
         }
     }
 }
+
 /// Fetch pinned notes for any user (returns pin IDs and the actual events)
 pub async fn fetch_pinned_notes_for_user(
     pubkey_str: &str,
@@ -106,7 +148,7 @@ pub async fn fetch_pinned_notes_for_user(
     )
     .await
     .map_err(|e| format!("Failed to fetch pinned notes list: {}", e))?;
-    let pin_list = events.into_iter().next();
+    let pin_list = events.into_iter().max_by_key(|event| event.created_at);
     if let Some(list_event) = pin_list {
         let pin_ids: Vec<String> = list_event.tags.event_ids().map(|id| id.to_hex()).collect();
         if pin_ids.is_empty() {
@@ -129,6 +171,7 @@ pub async fn fetch_pinned_notes_for_user(
         Ok((Vec::new(), Vec::new()))
     }
 }
+
 /// Check if an event is pinned by the current user
 pub fn is_pinned(event_id: &str) -> bool {
     PINNED_EVENTS
@@ -137,142 +180,142 @@ pub fn is_pinned(event_id: &str) -> bool {
         .read()
         .contains(&event_id.to_string())
 }
-async fn publish_and_update(pins: Vec<String>, captured_gen: u64) {
-    if captured_gen != GENERATION_COUNTER.load(Ordering::SeqCst) {
-        log::debug!("Skipping stale pinned notes publish");
-        return;
-    }
-    *PINNED_SYNC_STATUS.write() = PinnedSyncStatus::Syncing;
-    match publish_pinned_notes(pins).await {
-        Ok(_) => {
-            if captured_gen != GENERATION_COUNTER.load(Ordering::SeqCst) {
-                return;
-            }
-            *PINNED_ROLLBACK_STATE.read().data().write() = None;
-            *PINNED_SYNC_STATUS.write() = PinnedSyncStatus::Idle;
-        }
-        Err(e) => {
-            log::error!("Failed to publish pinned notes: {}", e);
-            if let Some(previous_state) = PINNED_ROLLBACK_STATE.read().data().read().clone() {
-                *PINNED_EVENTS.read().data().write() = previous_state;
-            }
-            *PINNED_ROLLBACK_STATE.read().data().write() = None;
-            *PINNED_SYNC_STATUS.write() = PinnedSyncStatus::Failed { error: e };
-        }
-    }
-}
+
 /// Add event to pinned notes
+///
+/// # Arguments
+/// * `event_id` - The event ID to pin
 pub async fn pin_event(event_id: String) -> Result<(), String> {
-    EventId::from_hex(&event_id).map_err(|e| format!("Invalid event ID '{}': {}", event_id, e))?;
-    let mut pins = PINNED_EVENTS.read().data().read().clone();
-    if pins.contains(&event_id) {
+    let event_id = parse_pin_reference(&event_id)?;
+    if is_pinned(&event_id) {
         return Ok(());
     }
-    if PINNED_ROLLBACK_STATE.read().data().read().is_none() {
-        *PINNED_ROLLBACK_STATE.read().data().write() = Some(pins.clone());
-    }
-    pins.push(event_id);
-    *PINNED_EVENTS.read().data().write() = pins.clone();
-    let captured_gen = GENERATION_COUNTER
-        .fetch_add(1, Ordering::SeqCst)
-        .wrapping_add(1);
-    #[cfg(feature = "web")]
-    {
-        PINNED_PUBLISH_TIMEOUT.with(|timeout| {
-            *timeout.borrow_mut() = None;
-            let timeout_handle = Timeout::new(1000, move || {
-                spawn_local(async move {
-                    publish_and_update(pins, captured_gen).await;
-                });
-            });
-            *timeout.borrow_mut() = Some(timeout_handle);
-        });
-    }
-    #[cfg(feature = "native")]
-    {
-        publish_and_update(pins, captured_gen).await;
-    }
-    Ok(())
+    ListSync::apply(ListChange::Add(event_id)).await
 }
 /// Remove event from pinned notes
+///
+/// # Arguments
+/// * `event_id` - The event ID to unpin
 pub async fn unpin_event(event_id: String) -> Result<(), String> {
-    let mut pins = PINNED_EVENTS.read().data().read().clone();
-    if PINNED_ROLLBACK_STATE.read().data().read().is_none() {
-        *PINNED_ROLLBACK_STATE.read().data().write() = Some(pins.clone());
-    }
-    pins.retain(|id| id != &event_id);
-    *PINNED_EVENTS.read().data().write() = pins.clone();
-    let captured_gen = GENERATION_COUNTER
-        .fetch_add(1, Ordering::SeqCst)
-        .wrapping_add(1);
-    #[cfg(feature = "web")]
-    {
-        let pins_for_timeout = pins.clone();
-        PINNED_PUBLISH_TIMEOUT.with(|timeout| {
-            *timeout.borrow_mut() = None;
-            let timeout_handle = Timeout::new(1000, move || {
-                spawn_local(async move {
-                    publish_and_update(pins_for_timeout, captured_gen).await;
-                });
-            });
-            *timeout.borrow_mut() = Some(timeout_handle);
-        });
-    }
-    #[cfg(feature = "native")]
-    {
-        publish_and_update(pins, captured_gen).await;
-    }
-    Ok(())
+    let event_id = parse_pin_reference(&event_id)?;
+    ListSync::apply(ListChange::Remove(event_id)).await
 }
-/// Publish pinned notes list to relays (NIP-51 kind 10001)
-async fn publish_pinned_notes(pins: Vec<String>) -> Result<(), String> {
-    log::info!("Publishing {} pinned notes", pins.len());
-    let event_ids: Result<Vec<EventId>, _> = pins.iter().map(|id| EventId::from_hex(id)).collect();
-    let event_ids = event_ids.map_err(|e| format!("Invalid event ID: {}", e))?;
-    let builder = PinnedNotes::new(event_ids).into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign pinned notes: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Bookmark,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
-    log::info!("Pinned notes published");
-    Ok(())
-}
-/// Rollback pinned notes to previous state after failed publish
+
+/// Undo, in the signal, every change whose publish failed (they were undone
+/// as they failed) and clear the failure.
 #[allow(dead_code)]
 pub fn rollback_pinned_notes() {
-    if let Some(previous_state) = PINNED_ROLLBACK_STATE.read().data().read().clone() {
-        log::info!("Rolling back pinned notes to previous state");
-        *PINNED_EVENTS.read().data().write() = previous_state;
-        *PINNED_ROLLBACK_STATE.read().data().write() = None;
-        *PINNED_SYNC_STATUS.write() = PinnedSyncStatus::Idle;
-    } else {
-        log::warn!("No rollback state available");
-    }
+    ListSync::rollback()
 }
-/// Manually retry failed pinned notes publish
+
+/// Retry the changes whose publish failed, in order. Each is applied
+/// optimistically again and undone again if it still fails; the changes
+/// after a failing one stay queued for the next retry.
 #[allow(dead_code)]
 pub async fn retry_pinned_publish() {
-    let current_pins = PINNED_EVENTS.read().data().read().clone();
-    let captured_gen = GENERATION_COUNTER
-        .fetch_add(1, Ordering::SeqCst)
-        .wrapping_add(1);
-    log::info!("Retrying pinned notes publish");
-    publish_and_update(current_pins, captured_gen).await;
+    ListSync::retry().await
 }
-/// Dismiss failed status and keep local changes
+
+/// Dismiss the failure: the failed changes stay undone and are forgotten.
 #[allow(dead_code)]
 pub fn dismiss_pinned_error() {
-    log::info!("Dismissing pinned notes sync error, keeping local changes");
-    *PINNED_ROLLBACK_STATE.read().data().write() = None;
-    *PINNED_SYNC_STATUS.write() = PinnedSyncStatus::Idle;
+    ListSync::dismiss()
+}
+
+/// Reset the in-memory list for the logout registry
+/// (`stores::account_reset`): the list, the sync status and the failed
+/// changes — a change that failed for the account being logged out must not
+/// be retried, and so published, under the next account's key. The
+/// kind-10001 event on the relays is untouched; the next login reloads it.
+pub fn reset_pinned_notes() {
+    *PINNED_EVENTS.peek().data().write() = Vec::new();
+    ListSync::dismiss()
 }
 /// Get the total number of pinned notes
 #[allow(dead_code)]
 pub fn get_pinned_count() -> usize {
-    PINNED_EVENTS.read().data().read().len()
+    PINNED_EVENTS.peek().data().peek().len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stores::replaceable_publish::preview_mutation;
+    use nostr::event::{EventBuilder, FinalizeEvent};
+
+    fn id(byte: u8) -> String {
+        EventId::from_slice(&[byte; 32]).unwrap().to_hex()
+    }
+
+    fn tag(parts: &[&str]) -> Tag {
+        Tag::parse(parts.iter().copied()).unwrap()
+    }
+
+    #[test]
+    fn an_unpin_matches_every_variant_of_the_id_and_nothing_else() {
+        let pinned = id(1);
+        let names_pinned = names_pin(&pinned);
+        assert!(names_pinned(&tag(&["e", &pinned])));
+        assert!(names_pinned(&tag(&["e", &pinned, "wss://relay.example"])));
+        assert!(!names_pinned(&tag(&["e", &id(2)])));
+        assert!(!names_pinned(&tag(&["a", &pinned])));
+        assert!(!names_pinned(&tag(&["p", &pinned])));
+        assert!(!names_pinned(&tag(&["e"])));
+    }
+
+    #[test]
+    fn a_pin_writes_the_tag_an_unpin_then_matches() {
+        let event_id = id(3);
+        let pinned_tag = Tag::event(EventId::from_hex(&event_id).unwrap());
+        assert_eq!(pinned_tag.as_slice(), vec!["e", event_id.as_str()]);
+        assert!(names_pin(&event_id)(&pinned_tag));
+    }
+
+    /// What reaches the wire: the change, on the whole list — a relay hint
+    /// on a kept pin and a tag this client does not read stay.
+    #[test]
+    fn a_change_reaches_the_wire_as_a_delta_on_the_whole_list() {
+        let (note, other) = (id(1), id(2));
+        let base = EventBuilder::new(Kind::PinList, "")
+            .tags(vec![
+                tag(&["alt", "Pinned notes"]),
+                tag(&["e", &note, "wss://relay.example"]),
+                tag(&["x", "not-read-by-this-client"]),
+            ])
+            .finalize(&nostr::key::Keys::generate())
+            .unwrap();
+        let added = preview_mutation(
+            Some(&base),
+            &PinList::mutation(&ListChange::Add(other.clone())),
+            None,
+        );
+        assert_eq!(
+            added,
+            vec![
+                tag(&["alt", "Pinned notes"]),
+                tag(&["e", &note, "wss://relay.example"]),
+                tag(&["x", "not-read-by-this-client"]),
+                tag(&["e", &other]),
+            ]
+        );
+        let removed = preview_mutation(
+            Some(&base),
+            &PinList::mutation(&ListChange::Remove(note.clone())),
+            None,
+        );
+        assert_eq!(
+            removed,
+            vec![tag(&["alt", "Pinned notes"]), tag(&["x", "not-read-by-this-client"])]
+        );
+    }
+
+    #[test]
+    fn malformed_event_ids_are_refused_before_any_publish() {
+        assert_eq!(parse_pin_reference(&id(1)).unwrap(), id(1));
+        let coordinate =
+            "34550:63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a:we";
+        for bad in ["", "hello", coordinate] {
+            assert!(parse_pin_reference(bad).is_err(), "{bad}");
+        }
+    }
 }

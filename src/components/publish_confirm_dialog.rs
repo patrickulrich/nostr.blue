@@ -2,7 +2,7 @@
 //!
 //! A dialog for confirming article publication with preview
 //! and optional "promote to feed" functionality.
-use super::dialog::{DialogContent, DialogDescription, DialogRoot, DialogTitle};
+use super::modal::{DialogDescription, DialogTitle, Modal};
 use crate::utils::markdown::render_markdown;
 use dioxus::prelude::*;
 /// Configuration for what to publish
@@ -71,27 +71,142 @@ pub fn PublishConfirmDialog(props: PublishConfirmDialogProps) -> Element {
             on_cancel.call(());
         }
     };
+    let dismiss = props.on_cancel;
     rsx! {
-        DialogRoot {
-            open: *open.read(),
-            on_open_change: move |is_open: bool| {
-                open.set(is_open);
-                if !is_open {
-                    props.on_cancel.call(());
+        Modal {
+            open,
+            on_close: Some(EventHandler::new(move |_| dismiss.call(()))),
+            class: "w-full max-w-2xl p-0 overflow-hidden".to_string(),
+            div { class: "w-full max-h-[80vh] flex flex-col",
+                div { class: "flex items-center justify-between p-4 border-b border-border",
+                    DialogTitle {
+                        class: "text-xl font-bold",
+                        "Publish Article"
+                    }
+                    button {
+                        class: "p-2 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition",
+                        onclick: handle_cancel,
+                        disabled: props.is_publishing,
+                        crate::components::icons::XMarkAlt3Icon { class: "w-5 h-5".to_string() }
+                    }
                 }
-            },
-            DialogContent {
-                div { class: "w-full max-w-2xl max-h-[80vh] flex flex-col",
-                    div { class: "flex items-center justify-between p-4 border-b border-border",
-                        DialogTitle {
-                            h2 { class: "text-xl font-bold", "Publish Article" }
+                DialogDescription {
+                    class: "sr-only",
+                    "A preview of the article, as it will be published."
+                }
+                div { class: "flex-1 overflow-y-auto p-4",
+                        div { class: "border border-border rounded-lg overflow-hidden bg-card",
+                            if !props.cover_image.is_empty() {
+                                img {
+                                    src: "{props.cover_image}",
+                                    class: "w-full h-40 object-cover",
+                                    alt: "Cover image",
+                                }
+                            }
+                            div { class: "p-4 space-y-3",
+                                h3 { class: "text-lg font-bold line-clamp-2", "{props.title}" }
+                                if !props.summary.is_empty() {
+                                    p { class: "text-muted-foreground text-sm line-clamp-3",
+                                        "{props.summary}"
+                                    }
+                                } else {
+                                    div {
+                                        class: "text-sm text-muted-foreground prose prose-sm dark:prose-invert max-w-none line-clamp-4",
+                                        dangerous_inner_html: "{content_preview}",
+                                    }
+                                }
+                                div { class: "flex items-center gap-4 text-xs text-muted-foreground",
+                                    span { class: "flex items-center gap-1",
+                                        svg {
+                                            "aria-hidden": "true",
+                                            class: "w-3.5 h-3.5",
+                                            fill: "none",
+                                            stroke: "currentColor",
+                                            stroke_width: "2",
+                                            view_box: "0 0 24 24",
+                                            path {
+                                                stroke_linecap: "round",
+                                                stroke_linejoin: "round",
+                                                d: "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z",
+                                            }
+                                        }
+                                        "{read_time} min read"
+                                    }
+                                    span { class: "flex items-center gap-1",
+                                        svg {
+                                            "aria-hidden": "true",
+                                            class: "w-3.5 h-3.5",
+                                            fill: "none",
+                                            stroke: "currentColor",
+                                            stroke_width: "2",
+                                            view_box: "0 0 24 24",
+                                            path {
+                                                stroke_linecap: "round",
+                                                stroke_linejoin: "round",
+                                                d: "M7 8h10M7 12h4m1 8l-4-4H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-3l-4 4z",
+                                            }
+                                        }
+                                        "{word_count} words"
+                                    }
+                                }
+                            }
                         }
-                        button {
-                            class: "p-2 rounded-full hover:bg-accent text-muted-foreground hover:text-foreground transition",
-                            onclick: handle_cancel,
-                            disabled: props.is_publishing,
+                        div { class: "mt-6 p-4 border border-border rounded-lg bg-muted/30",
+                            label { class: "flex items-start gap-3 cursor-pointer",
+                                input {
+                                    class: "mt-1 w-4 h-4 rounded border-border text-primary focus:ring-primary focus:ring-offset-0",
+                                    r#type: "checkbox",
+                                    checked: *promote_to_feed.read(),
+                                    disabled: props.is_publishing,
+                                    onchange: move |e| promote_to_feed.set(e.checked()),
+                                }
+                                div { class: "flex-1",
+                                    span { class: "font-medium text-sm", "Share to your feed" }
+                                    p { class: "text-xs text-muted-foreground mt-0.5",
+                                        "Post a note linking to this article so your followers see it"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "flex items-center justify-end gap-3 p-4 border-t border-border",
+                    button {
+                        class: "px-4 py-2 text-sm font-medium rounded-lg hover:bg-accent text-muted-foreground hover:text-foreground transition",
+                        onclick: handle_cancel,
+                        disabled: props.is_publishing,
+                        "Cancel"
+                    }
+                    button {
+                        class: "px-6 py-2 text-sm font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2",
+                        onclick: handle_confirm,
+                        disabled: props.is_publishing,
+                        if props.is_publishing {
                             svg {
-                                class: "w-5 h-5",
+                                "aria-hidden": "true",
+                                class: "w-4 h-4 animate-spin",
+                                fill: "none",
+                                stroke: "currentColor",
+                                view_box: "0 0 24 24",
+                                circle {
+                                    class: "opacity-25",
+                                    cx: "12",
+                                    cy: "12",
+                                    r: "10",
+                                    stroke: "currentColor",
+                                    stroke_width: "4",
+                                }
+                                path {
+                                    class: "opacity-75",
+                                    fill: "currentColor",
+                                    d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z",
+                                }
+                            }
+                            "Publishing..."
+                        } else {
+                            svg {
+                                "aria-hidden": "true",
+                                class: "w-4 h-4",
                                 fill: "none",
                                 stroke: "currentColor",
                                 stroke_width: "2",
@@ -99,137 +214,13 @@ pub fn PublishConfirmDialog(props: PublishConfirmDialogProps) -> Element {
                                 path {
                                     stroke_linecap: "round",
                                     stroke_linejoin: "round",
-                                    d: "M6 18L18 6M6 6l12 12",
+                                    d: "M12 19l9 2-9-18-9 18 9-2zm0 0v-8",
                                 }
                             }
-                        }
-                    }
-                    DialogDescription {
-                        div { class: "flex-1 overflow-y-auto p-4",
-                            div { class: "border border-border rounded-lg overflow-hidden bg-card",
-                                if !props.cover_image.is_empty() {
-                                    img {
-                                        src: "{props.cover_image}",
-                                        class: "w-full h-40 object-cover",
-                                        alt: "Cover image",
-                                    }
-                                }
-                                div { class: "p-4 space-y-3",
-                                    h3 { class: "text-lg font-bold line-clamp-2", "{props.title}" }
-                                    if !props.summary.is_empty() {
-                                        p { class: "text-muted-foreground text-sm line-clamp-3",
-                                            "{props.summary}"
-                                        }
-                                    } else {
-                                        div {
-                                            class: "text-sm text-muted-foreground prose prose-sm dark:prose-invert max-w-none line-clamp-4",
-                                            dangerous_inner_html: "{content_preview}",
-                                        }
-                                    }
-                                    div { class: "flex items-center gap-4 text-xs text-muted-foreground",
-                                        span { class: "flex items-center gap-1",
-                                            svg {
-                                                class: "w-3.5 h-3.5",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                view_box: "0 0 24 24",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z",
-                                                }
-                                            }
-                                            "{read_time} min read"
-                                        }
-                                        span { class: "flex items-center gap-1",
-                                            svg {
-                                                class: "w-3.5 h-3.5",
-                                                fill: "none",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                view_box: "0 0 24 24",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M7 8h10M7 12h4m1 8l-4-4H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-3l-4 4z",
-                                                }
-                                            }
-                                            "{word_count} words"
-                                        }
-                                    }
-                                }
-                            }
-                            div { class: "mt-6 p-4 border border-border rounded-lg bg-muted/30",
-                                label { class: "flex items-start gap-3 cursor-pointer",
-                                    input {
-                                        class: "mt-1 w-4 h-4 rounded border-border text-primary focus:ring-primary focus:ring-offset-0",
-                                        r#type: "checkbox",
-                                        checked: *promote_to_feed.read(),
-                                        disabled: props.is_publishing,
-                                        onchange: move |e| promote_to_feed.set(e.checked()),
-                                    }
-                                    div { class: "flex-1",
-                                        span { class: "font-medium text-sm", "Share to your feed" }
-                                        p { class: "text-xs text-muted-foreground mt-0.5",
-                                            "Post a note linking to this article so your followers see it"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    div { class: "flex items-center justify-end gap-3 p-4 border-t border-border",
-                        button {
-                            class: "px-4 py-2 text-sm font-medium rounded-lg hover:bg-accent text-muted-foreground hover:text-foreground transition",
-                            onclick: handle_cancel,
-                            disabled: props.is_publishing,
-                            "Cancel"
-                        }
-                        button {
-                            class: "px-6 py-2 text-sm font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2",
-                            onclick: handle_confirm,
-                            disabled: props.is_publishing,
-                            if props.is_publishing {
-                                svg {
-                                    class: "w-4 h-4 animate-spin",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    view_box: "0 0 24 24",
-                                    circle {
-                                        class: "opacity-25",
-                                        cx: "12",
-                                        cy: "12",
-                                        r: "10",
-                                        stroke: "currentColor",
-                                        stroke_width: "4",
-                                    }
-                                    path {
-                                        class: "opacity-75",
-                                        fill: "currentColor",
-                                        d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z",
-                                    }
-                                }
-                                "Publishing..."
-                            } else {
-                                svg {
-                                    class: "w-4 h-4",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    view_box: "0 0 24 24",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M12 19l9 2-9-18-9 18 9-2zm0 0v-8",
-                                    }
-                                }
-                                "Publish Now"
-                            }
+                            "Publish Now"
                         }
                     }
                 }
-            }
         }
     }
 }

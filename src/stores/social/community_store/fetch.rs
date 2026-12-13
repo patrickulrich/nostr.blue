@@ -148,6 +148,51 @@ pub async fn fetch_pending_posts(
         .collect())
 }
 
+/// Whether a members-list event (kinds 34551/34553/34554) may be trusted for
+/// the community named by `coordinate` (`34550:<pubkey-hex>:<d>`): the list
+/// must be signed by the community owner named in the coordinate. Anyone can
+/// publish such a list tagging arbitrary users at an arbitrary community, so
+/// a list signed by anyone else grants nothing. Pure function.
+pub fn member_list_is_authentic(event: &NostrEvent, coordinate: &str) -> bool {
+    let mut parts = coordinate.splitn(3, ':');
+    // `kind`, owner pubkey, then the identifier (which may itself contain ':').
+    let (kind, pubkey) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(kind), Some(pubkey), Some(_identifier)) => (kind, pubkey),
+        _ => return false,
+    };
+    if kind.parse::<u16>().ok() != Some(KIND_COMMUNITY_DEFINITION) {
+        return false;
+    }
+    // A well-formed hex pubkey, compared case-insensitively.
+    PublicKey::from_hex(pubkey).is_ok() && event.pubkey.to_hex().eq_ignore_ascii_case(pubkey)
+}
+
+/// Cache `event`'s `p` tags as the approved-member set of the community named
+/// by `coordinate` — but only when the list is authentic
+/// ([`member_list_is_authentic`]); anything else is logged and skipped.
+/// Returns the coordinate when the set was cached.
+fn cache_member_list_if_authentic(event: &NostrEvent, coordinate: String) -> Option<String> {
+    if !member_list_is_authentic(event, &coordinate) {
+        log::warn!(
+            "Ignoring approved member list {} for {}: author {} is not the community owner named in the coordinate",
+            event.id.to_hex(),
+            coordinate,
+            truncate_pubkey(&event.pubkey.to_hex())
+        );
+        return None;
+    }
+    let members: HashSet<String> = member_list_pubkeys(event).into_iter().collect();
+    log::debug!(
+        "Caching {} approved members for community {}",
+        members.len(),
+        coordinate
+    );
+    APPROVED_MEMBERS_CACHE
+        .write()
+        .insert(coordinate.clone(), members);
+    Some(coordinate)
+}
+
 /// Fetch communities where user is owner, moderator, or approved member
 /// Used to show "Your Communities" at top of /communities page
 pub async fn fetch_user_communities(
@@ -244,6 +289,8 @@ pub async fn fetch_user_communities(
             event.id.to_hex(),
             event.kind.as_u16()
         );
+        // Only a list signed by the owner named in the coordinate is cached;
+        // forged lists grant neither membership nor a "Your Communities" entry.
         if let Some(a_tag) = event
             .tags
             .iter()
@@ -255,25 +302,15 @@ pub async fn fetch_user_communities(
                 "Found community a_tag in approved member list: {}",
                 a_tag_str
             );
-            if a_tag_str.starts_with(&format!("{}:", KIND_COMMUNITY_DEFINITION)) {
-                member_community_a_tags.insert(a_tag_str.clone());
-                let members: HashSet<String> = event
-                    .tags
-                    .iter()
-                    .filter(|t| t.kind() == "p")
-                    .filter_map(|t| t.content().map(|s| s.to_lowercase()))
-                    .collect();
-                log::debug!(
-                    "Caching {} approved members for community {}",
-                    members.len(),
-                    a_tag_str
-                );
-                APPROVED_MEMBERS_CACHE.write().insert(a_tag_str, members);
-            } else {
+            if !a_tag_str.starts_with(&format!("{}:", KIND_COMMUNITY_DEFINITION)) {
                 log::warn!(
                     "Approved member list has non-community a_tag: {}",
                     a_tag_str
                 );
+                continue;
+            }
+            if let Some(a_tag) = cache_member_list_if_authentic(&event, a_tag_str) {
+                member_community_a_tags.insert(a_tag);
             }
         } else if let Some(d_tag) = event
             .tags
@@ -288,21 +325,9 @@ pub async fn fetch_user_communities(
                 log::warn!("  d_tag '{}' doesn't look like a community a_tag", d_tag);
                 continue;
             };
-            member_community_a_tags.insert(potential_a_tag.clone());
-            let members: HashSet<String> = event
-                .tags
-                .iter()
-                .filter(|t| t.kind() == "p")
-                .filter_map(|t| t.content().map(|s| s.to_lowercase()))
-                .collect();
-            log::debug!(
-                "Caching {} approved members from d_tag for {}",
-                members.len(),
-                potential_a_tag
-            );
-            APPROVED_MEMBERS_CACHE
-                .write()
-                .insert(potential_a_tag, members);
+            if let Some(a_tag) = cache_member_list_if_authentic(&event, potential_a_tag) {
+                member_community_a_tags.insert(a_tag);
+            }
         } else {
             log::warn!(
                 "Approved member list event {} has no 'a' or 'd' tag",
@@ -512,6 +537,10 @@ pub async fn fetch_communities_page(
 }
 
 /// Fetch approved members list (kind 34551) for a community
+///
+/// Only a list actually returned by the relays updates the cache. On a miss
+/// the cached set (if any) is kept and returned, so a flaky relay can no
+/// longer evict known members with an empty set.
 pub async fn fetch_approved_members(
     community: &Community,
 ) -> std::result::Result<HashSet<String>, String> {
@@ -529,17 +558,21 @@ pub async fn fetch_approved_members(
         crate::stores::nostr_client::FetchProfile::Ui,
     )
     .await
-        .map_err(|e| format!("Failed to fetch approved members: {}", e))?;
-    let mut members = HashSet::new();
-    if let Some(event) = events.into_iter().next() {
-        for tag in event.tags.iter() {
-            if tag.kind() == "p" {
-                if let Some(pubkey) = tag.content() {
-                    members.insert(pubkey.to_string());
-                }
-            }
-        }
-    }
+    .map_err(|e| format!("Failed to fetch approved members: {}", e))?;
+    let Some(event) = newest_members_list_event(events, owner_pubkey) else {
+        let cached = APPROVED_MEMBERS_CACHE
+            .read()
+            .get(&community.a_tag)
+            .cloned()
+            .unwrap_or_default();
+        log::warn!(
+            "No approved members list found for {}; keeping {} cached members",
+            community.a_tag,
+            cached.len()
+        );
+        return Ok(cached);
+    };
+    let members: HashSet<String> = member_list_pubkeys(&event).into_iter().collect();
     APPROVED_MEMBERS_CACHE
         .write()
         .insert(community.a_tag.clone(), members.clone());
@@ -633,6 +666,9 @@ pub async fn fetch_community_join_requests(
 }
 
 /// Fetch declined members list for a community
+///
+/// As with [`fetch_approved_members`]: only a list actually returned by the
+/// relays updates the cache; a miss keeps (and returns) the cached set.
 pub async fn fetch_declined_members(
     community: &Community,
 ) -> std::result::Result<HashSet<String>, String> {
@@ -650,17 +686,21 @@ pub async fn fetch_declined_members(
         crate::stores::nostr_client::FetchProfile::Ui,
     )
     .await
-        .map_err(|e| format!("Failed to fetch declined members: {}", e))?;
-    let mut members = HashSet::new();
-    if let Some(event) = events.into_iter().next() {
-        for tag in event.tags.iter() {
-            if tag.kind() == "p" {
-                if let Some(pubkey) = tag.content() {
-                    members.insert(pubkey.to_string());
-                }
-            }
-        }
-    }
+    .map_err(|e| format!("Failed to fetch declined members: {}", e))?;
+    let Some(event) = newest_members_list_event(events, owner_pubkey) else {
+        let cached = DECLINED_MEMBERS_CACHE
+            .read()
+            .get(&community.a_tag)
+            .cloned()
+            .unwrap_or_default();
+        log::warn!(
+            "No declined members list found for {}; keeping {} cached members",
+            community.a_tag,
+            cached.len()
+        );
+        return Ok(cached);
+    };
+    let members: HashSet<String> = member_list_pubkeys(&event).into_iter().collect();
     DECLINED_MEMBERS_CACHE
         .write()
         .insert(community.a_tag.clone(), members.clone());
@@ -673,6 +713,9 @@ pub async fn fetch_declined_members(
 }
 
 /// Fetch banned members list for a community
+///
+/// As with [`fetch_approved_members`]: only a list actually returned by the
+/// relays updates the cache; a miss keeps (and returns) the cached set.
 pub async fn fetch_banned_members(
     community: &Community,
 ) -> std::result::Result<HashSet<String>, String> {
@@ -691,16 +734,20 @@ pub async fn fetch_banned_members(
     )
     .await
         .map_err(|e| format!("Failed to fetch banned members: {}", e))?;
-    let mut members = HashSet::new();
-    if let Some(event) = events.into_iter().next() {
-        for tag in event.tags.iter() {
-            if tag.kind() == "p" {
-                if let Some(pubkey) = tag.content() {
-                    members.insert(pubkey.to_string());
-                }
-            }
-        }
-    }
+    let Some(event) = newest_members_list_event(events, owner_pubkey) else {
+        let cached = BANNED_MEMBERS_CACHE
+            .read()
+            .get(&community.a_tag)
+            .cloned()
+            .unwrap_or_default();
+        log::warn!(
+            "No banned members list found for {}; keeping {} cached members",
+            community.a_tag,
+            cached.len()
+        );
+        return Ok(cached);
+    };
+    let members: HashSet<String> = member_list_pubkeys(&event).into_iter().collect();
     BANNED_MEMBERS_CACHE
         .write()
         .insert(community.a_tag.clone(), members.clone());
@@ -710,4 +757,67 @@ pub async fn fetch_banned_members(
         community.a_tag
     );
     Ok(members)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    fn member_list(keys: &nostr::key::Keys, coordinate: &str) -> NostrEvent {
+        let member = nostr::key::Keys::generate().public_key().to_hex();
+        EventBuilder::new(Kind::Custom(KIND_APPROVED_MEMBERS), "")
+            .tags(vec![
+                Tag::parse(["d", "test-community"]).unwrap(),
+                Tag::parse(["a", coordinate]).unwrap(),
+                Tag::parse(["p", member.as_str()]).unwrap(),
+            ])
+            .finalize(keys)
+            .unwrap()
+    }
+
+    #[test]
+    fn member_list_is_authentic_requires_the_owner_named_in_the_coordinate() {
+        let owner = nostr::key::Keys::generate();
+        let coordinate = format!("34550:{}:test-community", owner.public_key().to_hex());
+        let list = member_list(&owner, &coordinate);
+        assert!(member_list_is_authentic(&list, &coordinate));
+        // Hex case must not matter.
+        let upper = format!(
+            "34550:{}:test-community",
+            owner.public_key().to_hex().to_uppercase()
+        );
+        assert!(member_list_is_authentic(&list, &upper));
+        // A list signed by anyone else grants nothing.
+        let stranger = nostr::key::Keys::generate();
+        let forged = member_list(&stranger, &coordinate);
+        assert!(!member_list_is_authentic(&forged, &coordinate));
+    }
+
+    #[test]
+    fn member_list_is_authentic_rejects_malformed_coordinates() {
+        let owner = nostr::key::Keys::generate();
+        let list = member_list(&owner, "34550:irrelevant:test-community");
+        let owner_hex = owner.public_key().to_hex();
+        let no_identifier = format!("34550:{owner_hex}");
+        let bad_kind = format!("not-a-kind:{owner_hex}:test-community");
+        // A coordinate that names some other kind of event is not a community.
+        let other_kind = format!("{KIND_APPROVED_MEMBERS}:{owner_hex}:test-community");
+        let bad_pubkey = format!("34550:{}:test-community", "zz".repeat(32));
+        for malformed in [
+            "",
+            "34550",
+            "34550:",
+            no_identifier.as_str(),
+            "not-a-coordinate",
+            bad_kind.as_str(),
+            other_kind.as_str(),
+            bad_pubkey.as_str(),
+        ] {
+            assert!(
+                !member_list_is_authentic(&list, malformed),
+                "expected `{malformed}` to be rejected"
+            );
+        }
+    }
 }

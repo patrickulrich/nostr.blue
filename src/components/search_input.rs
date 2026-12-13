@@ -8,13 +8,15 @@ use crate::stores::ui::search_history;
 use dioxus::prelude::Event as DioxusEvent;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::use_stale_guard::StaleGuard;
 
 #[component]
 pub fn SearchInput() -> Element {
     let mut query = use_signal(String::new);
     let mut show_dropdown = use_signal(|| false);
     let mut selected_index = use_signal(|| 0usize);
-    let history_version = use_signal(|| 0u64);
+    let history_version = use_stale_guard();
     let enabled = use_signal(|| true);
     let participants = use_signal(Vec::<PublicKey>::new);
     let typeahead =
@@ -72,7 +74,7 @@ pub fn SearchInput() -> Element {
                                 profile.get_display_name(),
                             );
                             navigator.push(Route::AddressViewer {
-                                address: crate::utils::nip19_urls::profile_route_id(&pubkey_hex),
+                                address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey_hex),
                             });
                             query.set(String::new());
                             show_dropdown.set(false);
@@ -170,11 +172,11 @@ fn render_dropdown(
     is_searching: bool,
     mut query: Signal<String>,
     mut show_dropdown: Signal<bool>,
-    mut history_version: Signal<u64>,
+    history_version: StaleGuard,
 ) -> Element {
     let navigator = navigator();
     let q = query.read().clone();
-    let _history_version = *history_version.read(); // subscribe: removals re-render
+    let _history_version = history_version.track(); // subscribe: removals re-render
     let is_empty = q.is_empty();
     let history_items = search_history::get_items();
     let has_history = !history_items.is_empty();
@@ -190,8 +192,7 @@ fn render_dropdown(
                                 class: "text-xs text-gray-400 hover:text-gray-600 dark:hover:text-gray-300",
                                 onclick: move |_| {
                                     search_history::clear_all();
-                                    let next = history_version.peek().wrapping_add(1);
-                                    history_version.set(next);
+                                    history_version.bump();
                                 },
                                 "Clear all"
                             }
@@ -213,7 +214,7 @@ fn render_dropdown(
                                                     }
                                                     search_history::RecentSearchItem::Profile { pubkey, .. } => {
                                                         navigator.push(Route::AddressViewer {
-                                                            address: crate::utils::nip19_urls::profile_route_id(pubkey),
+                                                            address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
                                                         });
                                                     }
                                                 }
@@ -240,8 +241,7 @@ fn render_dropdown(
                                             onclick: move |evt: dioxus::prelude::Event<MouseData>| {
                                                 evt.stop_propagation();
                                                 search_history::remove_item(i);
-                                                let next = history_version.peek().wrapping_add(1);
-                                                history_version.set(next);
+                                                history_version.bump();
                                             },
                                             "✕"
                                         }
@@ -320,7 +320,7 @@ fn render_dropdown(
                                         );
                                         navigator
                                             .push(Route::AddressViewer {
-                                                address: crate::utils::nip19_urls::profile_route_id(&pubkey_hex),
+                                                address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey_hex),
                                             });
                                         query.set(String::new());
                                         show_dropdown.set(false);

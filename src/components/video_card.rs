@@ -1,6 +1,9 @@
+use crate::components::SensitiveGuard;
+use crate::components::UserAvatar;
+use crate::utils::event::{imeta_fields, imeta_tags, parse_dimensions};
 use crate::components::icons::{BookmarkIcon, MessageCircleIcon, PlayIcon, ZapIcon};
-use crate::components::{ReactionButton, SensitiveContent, ZapModal};
-use crate::hooks::use_reaction;
+use crate::components::{ReactionButton, ZapModal};
+use crate::hooks::{use_author_metadata, use_reaction};
 use crate::routes::Route;
 use crate::stores::bookmarks;
 use crate::stores::nostr_client::{get_client, HAS_SIGNER};
@@ -49,10 +52,8 @@ pub struct VideoMeta {
 }
 /// Parse imeta tags from NIP-71 video events
 pub fn parse_video_imeta_tags(event: &Event) -> Vec<VideoMeta> {
-    let mut videos = Vec::new();
-    for tag in event.tags.iter() {
-        let tag_vec = tag.clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("imeta") {
+    imeta_tags(event)
+        .filter_map(|tag| {
             let mut video = VideoMeta {
                 url: String::new(),
                 mime_type: None,
@@ -62,45 +63,33 @@ pub fn parse_video_imeta_tags(event: &Event) -> Vec<VideoMeta> {
                 blurhash: None,
                 fallback_urls: Vec::new(),
             };
-            for field in tag_vec.iter().skip(1) {
-                if let Some((key, value)) = field.split_once(' ') {
-                    match key {
-                        "url" => video.url = value.to_string(),
-                        "m" => video.mime_type = Some(value.to_string()),
-                        "duration" => {
-                            if let Ok(dur) = value.parse::<f64>() {
-                                video.duration = Some(dur);
-                            }
-                        }
-                        "dim" => {
-                            if let Some((w, h)) = value.split_once('x') {
-                                if let (Ok(width), Ok(height)) = (w.parse(), h.parse()) {
-                                    video.dim = Some((width, height));
-                                }
-                            }
-                        }
-                        "image" if video.thumbnail.is_none() => {
-                            video.thumbnail = Some(value.to_string());
-                        }
-                        "blurhash" => {
-                            video.blurhash = Some(value.to_string());
-                        }
-                        "fallback" => {
-                            video.fallback_urls.push(value.to_string());
-                        }
-                        _ => {}
+            for (key, value) in imeta_fields(tag) {
+                match key {
+                    "url" => video.url = value.to_string(),
+                    "m" => video.mime_type = Some(value.to_string()),
+                    "duration" => video.duration = value.parse().ok(),
+                    "dim" => video.dim = parse_dimensions(value).and_then(|(w, h)| u32::try_from(w).ok().zip(u32::try_from(h).ok())),
+                    "image" if video.thumbnail.is_none() => {
+                        video.thumbnail = Some(value.to_string());
                     }
+                    "blurhash" => {
+                        video.blurhash = Some(value.to_string());
+                    }
+                    "fallback" => {
+                        video.fallback_urls.push(value.to_string());
+                    }
+                    _ => {}
                 }
             }
-            if !video.url.is_empty() {
-                videos.push(video);
-            }
-        }
-    }
-    videos
+            (!video.url.is_empty()).then_some(video)
+        })
+        .collect()
 }
 
 fn blurhash_js(hash: &str, width: u32, height: u32) -> String {
+    // The hash comes from the event's imeta tags (remote input): encode it as
+    // a JS string literal so it cannot break out of the script.
+    let hash = crate::platform::editor_dom::js_string_literal(hash);
     format!(
         r#"
         return (function() {{
@@ -120,18 +109,18 @@ fn blurhash_js(hash: &str, width: u32, height: u32) -> String {
             function sRGBToLinear(value) {{ var v = Math.max(0, Math.min(1, value)); return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }}
             function tosRGB(value) {{ var v = Math.max(0, Math.min(1, value)); return v <= 0.0031308 ? Math.round(v * 12.92 * 255 + 0.5) : Math.round((1.055 * Math.pow(v, 1.0 / 2.4) - 0.055) * 255 + 0.5); }}
             try {{
-                var size_flag = Base83.decode("{hash}"[0]);
+                var size_flag = Base83.decode({hash}[0]);
                 var num_y = Math.floor(size_flag / 9) + 1;
                 var num_x = (size_flag % 9) + 1;
-                var quant_max_value = Base83.decode("{hash}"[1]);
+                var quant_max_value = Base83.decode({hash}[1]);
                 var max_value = (quant_max_value + 1) / 166.0;
                 var colors = [];
                 for (var i = 0; i < num_x * num_y; i++) {{
                     if (i === 0) {{
-                        var value = Base83.decode("{hash}".substring(2, 6));
+                        var value = Base83.decode({hash}.substring(2, 6));
                         colors.push([sRGBToLinear((value >> 16) / 255.0), sRGBToLinear(((value >> 8) & 255) / 255.0), sRGBToLinear((value & 255) / 255.0)]);
                     }} else {{
-                        var value = Base83.decode("{hash}".substring(4 + i * 2, 6 + i * 2));
+                        var value = Base83.decode({hash}.substring(4 + i * 2, 6 + i * 2));
                         colors.push([
                             signPow((Math.floor(value / (19 * 19)) - 9.0) / 9.0, 2.0) * max_value,
                             signPow(((Math.floor(value / 19) % 19) - 9.0) / 9.0, 2.0) * max_value,
@@ -180,25 +169,8 @@ async fn eval_blurhash(hash: &str, width: u32, height: u32) -> Option<String> {
         .and_then(|v| v.as_str().map(|s| s.to_string()))
 }
 
-fn capture_frame_js(element_id: &str) -> String {
-    format!(
-        r#"
-        return (function() {{
-            var v = document.getElementById("{element_id}");
-            if (!v || !v.videoWidth) return null;
-            try {{
-                var c = document.createElement('canvas');
-                c.width = v.videoWidth; c.height = v.videoHeight;
-                c.getContext('2d').drawImage(v, 0, 0);
-                return c.toDataURL('image/jpeg', 0.7);
-            }} catch(e) {{ return null; }}
-        }})()
-        "#
-    )
-}
-
 async fn eval_capture_frame(element_id: &str) -> Option<String> {
-    let js = capture_frame_js(element_id);
+    let js = crate::platform::dom::video_poster_frame_script(element_id);
     document::eval(&js)
         .await
         .ok()
@@ -222,7 +194,6 @@ pub fn VideoCard(event: Event) -> Element {
     let title = get_video_title(&event);
     let description = &event.content;
     let author_pubkey = event.pubkey.to_string();
-    let author_pubkey_for_fetch = author_pubkey.clone();
     let author_pubkey_for_like = author_pubkey.clone();
     let author_pubkey_display = author_pubkey.clone();
     let created_at = event.created_at;
@@ -238,7 +209,7 @@ pub fn VideoCard(event: Event) -> Element {
     let reaction = use_reaction(event_id_like.clone(), author_pubkey_for_like.clone(), None);
     let mut reply_count = use_signal(|| 0usize);
     let mut zap_amount_sats = use_signal(|| 0u64);
-    let mut author_metadata = use_signal(|| None::<nostr::nips::nip01::Metadata>);
+    let author_metadata = use_author_metadata(author_pubkey.clone());
     let mut show_zap_modal = use_signal(|| false);
     let content_warning = nip36::get_content_warning(&event.tags);
     if videos.is_empty() {
@@ -295,6 +266,12 @@ pub fn VideoCard(event: Event) -> Element {
             )
             .await
             {
+                // Receipts are remote input: the amount and the zapper are
+                // only taken from a receipt that verifies (invoice matches
+                // its zap request, signed by the recipient's LNURL provider
+                // — see `utils::nips::nip57_verify`). Resolve the recipients'
+                // provider keys first so they verify in this pass.
+                crate::services::aggregation::prime_zap_recipient_keys(&zaps).await;
                 let current_user_pubkey = SIGNER_INFO
                     .read()
                     .as_ref()
@@ -303,72 +280,18 @@ pub fn VideoCard(event: Event) -> Element {
                 let total_sats: u64 = zaps
                     .iter()
                     .filter_map(|zap_event| {
-                        if let Some(ref user_pk) = current_user_pubkey {
-                            let mut zap_sender_pubkey = zap_event.tags.iter().find_map(|tag| {
-                                let tag_vec = tag.clone().to_vec();
-                                if tag_vec.len() >= 2 && tag_vec.first()?.as_str() == "P" {
-                                    Some(tag_vec.get(1)?.as_str().to_string())
-                                } else {
-                                    None
-                                }
-                            });
-                            if zap_sender_pubkey.is_none() {
-                                zap_sender_pubkey = zap_event.tags.iter().find_map(|tag| {
-                                    let tag_vec = tag.clone().to_vec();
-                                    if tag_vec.first()?.as_str() == "description" {
-                                        let zap_request_json = tag_vec.get(1)?.as_str();
-                                        if let Ok(zap_request) =
-                                            serde_json::from_str::<serde_json::Value>(
-                                                zap_request_json,
-                                            )
-                                        {
-                                            return zap_request
-                                                .get("pubkey")
-                                                .and_then(|p| p.as_str())
-                                                .map(|s| s.to_string());
-                                        }
-                                    }
-                                    None
-                                });
-                            }
-                            if let Some(zap_sender) = zap_sender_pubkey {
-                                if zap_sender == *user_pk {
-                                    user_has_zapped = true;
-                                }
-                            }
+                        crate::services::aggregation::verified_zap(
+                            zap_event,
+                            Some(&event_id_parsed),
+                        )
+                    })
+                    .map(|zap| {
+                        if zap.sender.is_some_and(|sender| {
+                            current_user_pubkey.as_deref() == Some(sender.to_string().as_str())
+                        }) {
+                            user_has_zapped = true;
                         }
-                        zap_event.tags.iter().find_map(|tag| {
-                            let tag_vec = tag.clone().to_vec();
-                            if tag_vec.first()?.as_str() == "description" {
-                                let zap_request_json = tag_vec.get(1)?.as_str();
-                                if let Ok(zap_request) =
-                                    serde_json::from_str::<serde_json::Value>(zap_request_json)
-                                {
-                                    if let Some(tags) =
-                                        zap_request.get("tags").and_then(|t| t.as_array())
-                                    {
-                                        for tag_array in tags {
-                                            if let Some(tag_vals) = tag_array.as_array() {
-                                                if tag_vals.first().and_then(|v| v.as_str())
-                                                    == Some("amount")
-                                                {
-                                                    if let Some(amount_str) =
-                                                        tag_vals.get(1).and_then(|v| v.as_str())
-                                                    {
-                                                        if let Ok(millisats) =
-                                                            amount_str.parse::<u64>()
-                                                        {
-                                                            return Some(millisats / 1000);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            None
-                        })
+                        zap.amount_sats()
                     })
                     .sum();
                 zap_amount_sats.set(total_sats);
@@ -376,25 +299,6 @@ pub fn VideoCard(event: Event) -> Element {
             }
         });
     }));
-    // Author metadata: derived from PROFILE_CACHE, re-evaluated on either a
-    // cache version bump or a pubkey change. If the profile is missing,
-    // enqueue it for the app-shell batch drain (single REQ for the whole
-    // batch instead of N per-card REQs). The version is read into a local
-    // *before* `use_memo` so the `ReadRef` is dropped at the end of the
-    // `let` line — otherwise it would still be alive when the memo polls
-    // the closure synchronously, and the inner `queue_profile_request` ->
-    // `bump_cache_version` -> `with_mut` would panic with `AlreadyBorrowed`.
-    let author_version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
-    let _ = use_memo(use_reactive(
-        (&author_version, &author_pubkey_for_fetch),
-        move |(_v, pk): (u64, String)| {
-            if let Some(p) = crate::stores::profiles::get_profile(&pk) {
-                author_metadata.set(Some(p));
-            } else {
-                crate::stores::profiles::queue_profile_request(pk);
-            }
-        },
-    ));
     let handle_bookmark = move |_| {
         if *is_bookmarking.read() || !has_signer {
             return;
@@ -441,7 +345,7 @@ pub fn VideoCard(event: Event) -> Element {
         first_video.url.clone()
     };
     let has_thumbnail = first_video.thumbnail.is_some();
-    let video_element_id = format!("vc-{}", &event_id[..8]);
+    let video_element_id = format!("vc-{}", crate::utils::format::safe_slice(&event_id, 8));
     let blurhash_str = first_video.blurhash.clone();
     let mut captured_poster: Signal<Option<String>> = use_signal(|| None);
     let video_element_id_for_capture = video_element_id.clone();
@@ -478,20 +382,14 @@ pub fn VideoCard(event: Event) -> Element {
             div { class: "p-4 flex items-center gap-3",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                     },
                     class: "flex items-center gap-3 flex-1",
-                    if let Some(pic_url) = author_picture {
-                        img {
-                            src: "{pic_url}",
-                            class: "w-12 h-12 rounded-full object-cover",
-                            alt: "Avatar",
-                            loading: "lazy",
-                        }
-                    } else {
-                        div { class: "w-12 h-12 rounded-full bg-blue-600 flex items-center justify-center text-white font-bold",
-                            "{author_name.chars().next().unwrap_or('?').to_uppercase()}"
-                        }
+                    UserAvatar {
+                        picture: author_picture.clone(),
+                        name: author_name.clone(),
+                        class: "w-12 h-12 rounded-full".to_string(),
+                        disc_class: "bg-blue-600 text-white font-bold".to_string(),
                     }
                     div { class: "flex-1",
                         div { class: "font-semibold", "{author_name}" }
@@ -502,48 +400,10 @@ pub fn VideoCard(event: Event) -> Element {
                 }
             }
             {
-                if let Some(reason) = content_warning.clone() {
-                    rsx! {
-                        SensitiveContent { reason,
-                            div { class: "relative bg-black",
-                                if let Some(ref bg) = *captured_poster.read() {
-                                    img {
-                                        src: "{bg}",
-                                        class: "absolute inset-0 w-full h-full object-contain",
-                                    }
-                                }
-                                video {
-                                    id: "{video_element_id}",
-                                    class: "w-full max-h-[600px] object-contain relative z-10",
-                                    controls: true,
-                                    preload: "metadata",
-                                    poster: effective_poster.as_deref(),
-                                    source {
-                                        src: "{video_src}",
-                                        r#type: first_video.mime_type.as_deref().unwrap_or("video/mp4"),
-                                    }
-                                    for fallback_url in &first_video.fallback_urls {
-                                        source { src: "{fallback_url}" }
-                                    }
-                                    "Your browser does not support the video tag."
-                                }
-                                if let Some(dur) = &formatted_duration {
-                                    div { class: "absolute bottom-2 right-2 bg-black/75 text-white text-xs px-2 py-1 rounded z-20",
-                                        "{dur}"
-                                    }
-                                }
-                                if show_play_overlay {
-                                    div { class: "absolute inset-0 flex items-center justify-center pointer-events-none z-20",
-                                        div { class: "w-16 h-16 rounded-full bg-white/20 backdrop-blur-sm flex items-center justify-center",
-                                            PlayIcon { class: "w-8 h-8 text-white ml-1" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    rsx! {
+                rsx! {
+                    SensitiveGuard {
+                        reason: content_warning.clone(),
+
                         div { class: "relative bg-black",
                             if let Some(ref bg) = *captured_poster.read() {
                                 img {
@@ -579,25 +439,15 @@ pub fn VideoCard(event: Event) -> Element {
                                 }
                             }
                         }
+
                     }
                 }
             }
             {
-                if let Some(reason) = content_warning.clone() {
-                    rsx! {
-                        SensitiveContent { reason,
-                            div { class: "p-4",
-                                if let Some(title_text) = &title {
-                                    h3 { class: "font-bold text-lg mb-2", "{title_text}" }
-                                }
-                                if !description.is_empty() {
-                                    p { class: "text-sm whitespace-pre-wrap", "{description}" }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    rsx! {
+                rsx! {
+                    SensitiveGuard {
+                        reason: content_warning.clone(),
+
                         div { class: "p-4",
                             if let Some(title_text) = &title {
                                 h3 { class: "font-bold text-lg mb-2", "{title_text}" }
@@ -606,13 +456,14 @@ pub fn VideoCard(event: Event) -> Element {
                                 p { class: "text-sm whitespace-pre-wrap", "{description}" }
                             }
                         }
+
                     }
                 }
             }
             div { class: "px-4 pb-4 flex items-center gap-6 text-muted-foreground",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::note_route_id_with_kind(&event_id, Some(&author_pubkey), Some(event.kind)),
+                        address: crate::utils::nips::nip19_urls::note_route_id_with_kind(&event_id, Some(&author_pubkey), Some(event.kind)),
                     },
                     class: "flex items-center gap-2 hover:text-blue-500 transition",
                     MessageCircleIcon { class: "w-5 h-5" }

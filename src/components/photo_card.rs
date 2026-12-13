@@ -1,7 +1,10 @@
+use crate::components::SensitiveGuard;
+use crate::components::AuthorHeader;
+use crate::utils::event::{imeta_fields, imeta_tags, parse_dimensions, tag_value};
 use crate::components::icons::{BookmarkIcon, MessageCircleIcon, Repeat2Icon, ZapIcon};
 use crate::components::text_with_links::TextWithLinks;
-use crate::components::{ReactionButton, SensitiveContent, ZapModal};
-use crate::hooks::use_reaction;
+use crate::components::{ReactionButton, ZapModal};
+use crate::hooks::{use_author_metadata, use_reaction};
 use crate::routes::Route;
 use crate::services::aggregation::InteractionCounts;
 use crate::stores::bookmarks;
@@ -13,6 +16,7 @@ use crate::utils::nip36;
 use crate::utils::{format_relative_time_or, format_sats_compact, truncate_pubkey};
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, Filter, Kind};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Skeleton loader for PhotoCard - prevents layout shift during loading
 #[component]
@@ -51,49 +55,30 @@ pub struct ImageMeta {
 }
 /// Parse imeta tags from NIP-68 picture events
 pub fn parse_imeta_tags(event: &Event) -> Vec<ImageMeta> {
-    let mut images = Vec::new();
-    for tag in event.tags.iter() {
-        let tag_vec = tag.clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("imeta") {
+    imeta_tags(event)
+        .filter_map(|tag| {
             let mut image = ImageMeta {
                 url: String::new(),
                 alt: None,
                 blurhash: None,
                 dim: None,
             };
-            for field in tag_vec.iter().skip(1) {
-                if let Some((key, value)) = field.split_once(' ') {
-                    match key {
-                        "url" => image.url = value.to_string(),
-                        "alt" => image.alt = Some(value.to_string()),
-                        "blurhash" => image.blurhash = Some(value.to_string()),
-                        "dim" => {
-                            if let Some((w, h)) = value.split_once('x') {
-                                if let (Ok(width), Ok(height)) = (w.parse(), h.parse()) {
-                                    image.dim = Some((width, height));
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+            for (key, value) in imeta_fields(tag) {
+                match key {
+                    "url" => image.url = value.to_string(),
+                    "alt" => image.alt = Some(value.to_string()),
+                    "blurhash" => image.blurhash = Some(value.to_string()),
+                    "dim" => image.dim = parse_dimensions(value).and_then(|(w, h)| u32::try_from(w).ok().zip(u32::try_from(h).ok())),
+                    _ => {}
                 }
             }
-            if !image.url.is_empty() {
-                images.push(image);
-            }
-        }
-    }
-    images
+            (!image.url.is_empty()).then_some(image)
+        })
+        .collect()
 }
 /// Get the title from NIP-68 picture events
 pub fn get_title(event: &Event) -> Option<String> {
-    for tag in event.tags.iter() {
-        let tag_vec = tag.clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("title") {
-            return tag_vec.get(1).map(|s| s.to_string());
-        }
-    }
-    None
+    tag_value(event, "title")
 }
 #[component]
 pub fn PhotoCard(
@@ -104,7 +89,6 @@ pub fn PhotoCard(
     let title = get_title(&event);
     let description = &event.content;
     let author_pubkey = event.pubkey.to_string();
-    let author_pubkey_for_fetch = author_pubkey.clone();
     let author_pubkey_like = author_pubkey.clone();
     let author_pubkey_comment = author_pubkey.clone();
     let author_pubkey_comment_btn = author_pubkey.clone();
@@ -135,11 +119,11 @@ pub fn PhotoCard(
     let mut zap_amount_sats = use_signal(|| 0u64);
     let mut is_reposting = use_signal(|| false);
     let mut is_reposted = use_signal(|| false);
-    let mut author_metadata = use_signal(|| None::<nostr::nips::nip01::Metadata>);
+    let author_metadata = use_author_metadata(author_pubkey.clone());
     let mut comment_text = use_signal(String::new);
     let mut is_posting_comment = use_signal(|| false);
     let mut show_zap_modal = use_signal(|| false);
-    let mut counts_fetch_gen = use_signal(|| 0u32);
+    let counts_fetch_gen = use_stale_guard();
     if images.is_empty() {
         return rsx! {
             div { class: "hidden" }
@@ -162,10 +146,7 @@ pub fn PhotoCard(
             if has_precomputed || !client_ready {
                 return;
             }
-            let fetch_gen = counts_fetch_gen.with_mut(|gen| {
-                *gen = gen.wrapping_add(1);
-                *gen
-            });
+            let fetch_gen = counts_fetch_gen.bump();
             spawn(async move {
                 let client = match get_client() {
                     Some(c) => c,
@@ -219,7 +200,7 @@ pub fn PhotoCard(
                         _ => {}
                     }
                 }
-                if *counts_fetch_gen.peek() != fetch_gen {
+                if counts_fetch_gen.current() != fetch_gen {
                     return;
                 }
                 reply_count.set(replies);
@@ -236,6 +217,12 @@ pub fn PhotoCard(
                 )
                 .await
                 {
+                    // Receipts are remote input: the amount and the zapper are
+                    // only taken from a receipt that verifies (invoice matches
+                    // its zap request, signed by the recipient's LNURL provider
+                    // — see `utils::nips::nip57_verify`). Resolve the recipients'
+                    // provider keys first so they verify in this pass.
+                    crate::services::aggregation::prime_zap_recipient_keys(&zaps).await;
                     let current_user_pubkey = SIGNER_INFO
                         .read()
                         .as_ref()
@@ -244,100 +231,27 @@ pub fn PhotoCard(
                     let total_sats: u64 = zaps
                         .iter()
                         .filter_map(|zap_event| {
-                            if let Some(ref user_pk) = current_user_pubkey {
-                                let mut zap_sender_pubkey = zap_event.tags.iter().find_map(|tag| {
-                                    let tag_vec = tag.clone().to_vec();
-                                    if tag_vec.len() >= 2 && tag_vec.first()?.as_str() == "P" {
-                                        Some(tag_vec.get(1)?.as_str().to_string())
-                                    } else {
-                                        None
-                                    }
-                                });
-                                if zap_sender_pubkey.is_none() {
-                                    zap_sender_pubkey = zap_event.tags.iter().find_map(|tag| {
-                                        let tag_vec = tag.clone().to_vec();
-                                        if tag_vec.first()?.as_str() == "description" {
-                                            let zap_request_json = tag_vec.get(1)?.as_str();
-                                            if let Ok(zap_request) =
-                                                serde_json::from_str::<serde_json::Value>(
-                                                    zap_request_json,
-                                                )
-                                            {
-                                                return zap_request
-                                                    .get("pubkey")
-                                                    .and_then(|p| p.as_str())
-                                                    .map(|s| s.to_string());
-                                            }
-                                        }
-                                        None
-                                    });
-                                }
-                                if let Some(zap_sender) = zap_sender_pubkey {
-                                    if zap_sender == *user_pk {
-                                        user_has_zapped = true;
-                                    }
-                                }
+                            crate::services::aggregation::verified_zap(
+                                zap_event,
+                                Some(&event_id_parsed),
+                            )
+                        })
+                        .map(|zap| {
+                            if zap.sender.is_some_and(|sender| {
+                                current_user_pubkey.as_deref() == Some(sender.to_string().as_str())
+                            }) {
+                                user_has_zapped = true;
                             }
-                            zap_event.tags.iter().find_map(|tag| {
-                                let tag_vec = tag.clone().to_vec();
-                                if tag_vec.first()?.as_str() == "description" {
-                                    let zap_request_json = tag_vec.get(1)?.as_str();
-                                    if let Ok(zap_request) =
-                                        serde_json::from_str::<serde_json::Value>(zap_request_json)
-                                    {
-                                        if let Some(tags) =
-                                            zap_request.get("tags").and_then(|t| t.as_array())
-                                        {
-                                            for tag_array in tags {
-                                                if let Some(tag_vals) = tag_array.as_array() {
-                                                    if tag_vals.first().and_then(|v| v.as_str())
-                                                        == Some("amount")
-                                                    {
-                                                        if let Some(amount_str) =
-                                                            tag_vals.get(1).and_then(|v| v.as_str())
-                                                        {
-                                                            if let Ok(millisats) =
-                                                                amount_str.parse::<u64>()
-                                                            {
-                                                                return Some(millisats / 1000);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                None
-                            })
+                            zap.amount_sats()
                         })
                         .sum();
-                    if *counts_fetch_gen.peek() != fetch_gen {
+                    if counts_fetch_gen.current() != fetch_gen {
                         return;
                     }
                     zap_amount_sats.set(total_sats);
                     is_zapped.set(user_has_zapped);
                 }
             });
-        },
-    ));
-    // Author metadata: derived from PROFILE_CACHE, re-evaluated on either a
-    // cache version bump or a pubkey change. If the profile is missing,
-    // enqueue it for the app-shell batch drain (single REQ for the whole
-    // batch instead of N per-card REQs). The version is read into a local
-    // *before* `use_memo` so the `ReadRef` is dropped at the end of the
-    // `let` line — otherwise it would still be alive when the memo polls
-    // the closure synchronously, and the inner `queue_profile_request` ->
-    // `bump_cache_version` -> `with_mut` would panic with `AlreadyBorrowed`.
-    let author_version = *crate::stores::profiles::PROFILE_CACHE_VERSION.read();
-    let _ = use_memo(use_reactive(
-        (&author_version, &author_pubkey_for_fetch),
-        move |(_v, pk): (u64, String)| {
-            if let Some(p) = crate::stores::profiles::get_profile(&pk) {
-                author_metadata.set(Some(p));
-            } else {
-                crate::stores::profiles::queue_profile_request(pk);
-            }
         },
     ));
     let timestamp = format_relative_time_or(created_at.as_secs(), "just now");
@@ -357,91 +271,25 @@ pub fn PhotoCard(
             class: "border-b border-border bg-background mb-4 cursor-pointer hover:bg-accent/5 transition",
             onclick: move |_| {
                 nav.push(Route::AddressViewer {
-                    address: crate::utils::nip19_urls::note_route_id(&event_id_nav, None),
+                    address: crate::utils::nips::nip19_urls::note_route_id(&event_id_nav, None),
                 });
             },
-            div { class: "p-3 flex items-center gap-3",
-                Link {
-                    to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
-                    },
-                    class: "shrink-0",
-                    onclick: move |e: MouseEvent| e.stop_propagation(),
-                    if let Some(pic) = picture_url {
-                        img {
-                            class: "w-8 h-8 rounded-full object-cover",
-                            src: "{pic}",
-                            alt: "Profile",
-                            loading: "lazy",
-                        }
-                    } else {
-                        div { class: "w-8 h-8 rounded-full bg-gradient-to-br from-blue-400 to-purple-500 flex items-center justify-center text-white font-bold text-sm",
-                            "{display_name.chars().next().unwrap_or('?').to_ascii_uppercase()}"
-                        }
-                    }
+            div { class: "p-3",
+                AuthorHeader {
+                    pubkey: author_pubkey.clone(),
+                    name: display_name.clone(),
+                    picture: picture_url.clone(),
+                    avatar_class: "w-8 h-8 rounded-full".to_string(),
+                    disc_class: "bg-gradient-to-br from-blue-400 to-purple-500 text-white font-bold text-sm".to_string(),
+                    alt: "Profile".to_string(),
+                    span { class: "text-xs text-muted-foreground", "{timestamp}" }
                 }
-                div { class: "flex-1 min-w-0",
-                    Link {
-                        to: Route::AddressViewer {
-                            address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
-                        },
-                        class: "font-semibold hover:underline text-sm",
-                        onclick: move |e: MouseEvent| e.stop_propagation(),
-                        "{display_name}"
-                    }
-                }
-                span { class: "text-xs text-muted-foreground", "{timestamp}" }
             }
             {
-                if let Some(reason) = content_warning.clone() {
-                    rsx! {
-                        SensitiveContent { reason,
-                            div { class: "relative bg-black",
-                                img {
-                                    class: "w-full max-h-[600px] object-contain",
-                                    src: "{images[*current_image_index.read()].url}",
-                                    alt: "{images[*current_image_index.read()].alt.as_deref().unwrap_or(\"Photo\")}",
-                                    loading: "lazy",
-                                }
-                                if images.len() > 1 {
-                                    div { class: "absolute bottom-3 left-1/2 -translate-x-1/2 flex gap-1.5",
-                                        for (idx , _) in images.iter().enumerate() {
-                                            button {
-                                                class: if idx == *current_image_index.read() { "w-2 h-2 rounded-full bg-white" } else { "w-2 h-2 rounded-full bg-white/50" },
-                                                onclick: move |_| current_image_index.set(idx),
-                                            }
-                                        }
-                                    }
-                                    if *current_image_index.read() > 0 {
-                                        button {
-                                            class: "absolute left-2 top-1/2 -translate-y-1/2 bg-black/50 text-white rounded-full p-2 hover:bg-black/70 transition",
-                                            onclick: move |_| {
-                                                let current = *current_image_index.read();
-                                                if current > 0 {
-                                                    current_image_index.set(current - 1);
-                                                }
-                                            },
-                                            "‹"
-                                        }
-                                    }
-                                    if *current_image_index.read() < images_carousel.len() - 1 {
-                                        button {
-                                            class: "absolute right-2 top-1/2 -translate-y-1/2 bg-black/50 text-white rounded-full p-2 hover:bg-black/70 transition",
-                                            onclick: move |_| {
-                                                let current = *current_image_index.read();
-                                                if current < images_carousel.len() - 1 {
-                                                    current_image_index.set(current + 1);
-                                                }
-                                            },
-                                            "›"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    rsx! {
+                rsx! {
+                    SensitiveGuard {
+                        reason: content_warning.clone(),
+
                         div { class: "relative bg-black",
                             img {
                                 class: "w-full max-h-[600px] object-contain",
@@ -484,6 +332,7 @@ pub fn PhotoCard(
                                 }
                             }
                         }
+
                     }
                 }
             }
@@ -496,7 +345,7 @@ pub fn PhotoCard(
                 }
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::note_route_id(&event_id_link, None),
+                        address: crate::utils::nips::nip19_urls::note_route_id(&event_id_link, None),
                     },
                     class: "flex items-center gap-1 hover:text-blue-500 transition",
                     onclick: move |e: MouseEvent| e.stop_propagation(),
@@ -612,31 +461,10 @@ pub fn PhotoCard(
                 }
             }
             {
-                if let Some(reason) = content_warning.clone() {
-                    rsx! {
-                        SensitiveContent { reason,
-                            div { class: "px-3 pb-2",
-                                if let Some(title_text) = &title {
-                                    div { class: "mb-1 break-all",
-                                        span { class: "font-semibold text-sm mr-2", "{display_name}" }
-                                        span { class: "font-bold", "{title_text}" }
-                                    }
-                                }
-                                if !description.is_empty() {
-                                    div { class: "text-sm break-words",
-                                        if title.is_none() {
-                                            span { class: "font-semibold text-sm mr-2", "{display_name}" }
-                                        }
-                                        TextWithLinks {
-                                            content: event.content.clone(),
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    rsx! {
+                rsx! {
+                    SensitiveGuard {
+                        reason: content_warning.clone(),
+
                         div { class: "px-3 pb-2",
                             if let Some(title_text) = &title {
                                 div { class: "mb-1 break-all",
@@ -655,13 +483,14 @@ pub fn PhotoCard(
                                 }
                             }
                         }
+
                     }
                 }
             }
             if *reply_count.read() > 0 {
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::note_route_id(&event_id_link, None),
+                        address: crate::utils::nips::nip19_urls::note_route_id(&event_id_link, None),
                     },
                     class: "px-3 pb-2 block text-sm text-muted-foreground hover:underline",
                     onclick: move |e: MouseEvent| e.stop_propagation(),

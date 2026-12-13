@@ -1,5 +1,4 @@
 use crate::hooks::UserList;
-use crate::stores::auth_store;
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum FeedType {
@@ -64,22 +63,4 @@ pub enum Nip55State {
     Idle,
     Checking,
     Error(String),
-}
-
-pub fn login_method_requires_signer(login_method: Option<&auth_store::LoginMethod>) -> bool {
-    matches!(
-        login_method,
-        Some(auth_store::LoginMethod::BrowserExtension)
-            | Some(auth_store::LoginMethod::PrivateKey)
-            | Some(auth_store::LoginMethod::RemoteSigner)
-    ) || {
-        #[cfg(feature = "mobile_platform")]
-        {
-            matches!(login_method, Some(auth_store::LoginMethod::AndroidSigner))
-        }
-        #[cfg(not(feature = "mobile_platform"))]
-        {
-            false
-        }
-    }
 }

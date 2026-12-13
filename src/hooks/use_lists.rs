@@ -96,24 +96,10 @@ pub fn use_user_lists() -> (
         }
         // Wait for signer before fetching lists (needed for private list decryption)
         // ReadOnly (npub) users don't need a signer - they can still see public list info
-        let requires_signer = matches!(
-            auth.login_method,
-            Some(auth_store::LoginMethod::BrowserExtension)
-                | Some(auth_store::LoginMethod::PrivateKey)
-                | Some(auth_store::LoginMethod::RemoteSigner)
-        ) || {
-            #[cfg(feature = "mobile_platform")]
-            {
-                matches!(
-                    auth.login_method,
-                    Some(auth_store::LoginMethod::AndroidSigner)
-                )
-            }
-            #[cfg(not(feature = "mobile_platform"))]
-            {
-                false
-            }
-        };
+        let requires_signer = auth
+            .login_method
+            .as_ref()
+            .is_some_and(auth_store::LoginMethod::requires_signer);
         if requires_signer && !has_signer {
             log::debug!("Waiting for signer before fetching lists...");
             return;
@@ -232,14 +218,11 @@ pub async fn delete_list(event: &Event) -> Result<(), String> {
         Tag::custom("k", vec![event.kind.as_u16().to_string()]),
     ];
     let builder = EventBuilder::new(Kind::EventDeletion, "Deleted list").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("list".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     Ok(())
 }

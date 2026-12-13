@@ -133,7 +133,7 @@ pub fn PinCard(
                     naddr: naddr.clone(),
                 }),
                 PinContentType::Profile => parse_coordinate(address).map(|coord| Route::AddressViewer {
-                    address: crate::utils::nip19_urls::profile_route_id(&coord.public_key.to_hex()),
+                    address: crate::utils::nips::nip19_urls::profile_route_id(&coord.public_key.to_hex()),
                 }),
                 _ => None,
             };
@@ -203,30 +203,7 @@ fn RemoveButton(pin: Pin, on_remove: EventHandler<Pin>) -> Element {
                 evt.stop_propagation();
                 on_remove.call(pin.clone());
             },
-            svg {
-                class: "w-3 h-3",
-                xmlns: "http://www.w3.org/2000/svg",
-                width: "24",
-                height: "24",
-                view_box: "0 0 24 24",
-                fill: "none",
-                stroke: "currentColor",
-                stroke_width: "2",
-                stroke_linecap: "round",
-                stroke_linejoin: "round",
-                line {
-                    x1: "18",
-                    y1: "6",
-                    x2: "6",
-                    y2: "18",
-                }
-                line {
-                    x1: "6",
-                    y1: "6",
-                    x2: "18",
-                    y2: "18",
-                }
-            }
+            crate::components::icons::CloseIcon { class: "w-3 h-3".to_string() }
         }
     }
 }
@@ -295,20 +272,7 @@ fn PinContent(
                 }
                 if is_external {
                     p { class: "text-xs text-muted-foreground mt-2 flex items-center gap-1",
-                        svg {
-                            class: "w-3 h-3",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }
-                            path { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }
-                        }
+                        crate::components::icons::LinkIcon { class: "w-3 h-3".to_string() }
                         span { class: "truncate", {extract_domain(&reference)} }
                     }
                 }
@@ -493,7 +457,7 @@ pub fn PinCardMosaic(
                     naddr: naddr.clone(),
                 }),
                 PinContentType::Profile => parse_coordinate(address).map(|coord| Route::AddressViewer {
-                    address: crate::utils::nip19_urls::profile_route_id(&coord.public_key.to_hex()),
+                    address: crate::utils::nips::nip19_urls::profile_route_id(&coord.public_key.to_hex()),
                 }),
                 _ => None,
             };
@@ -624,20 +588,7 @@ fn PinMosaicContent(
                 }
                 if is_external {
                     p { class: "text-xs text-muted-foreground mt-2 flex items-center gap-1",
-                        svg {
-                            class: "w-3 h-3",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }
-                            path { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }
-                        }
+                        crate::components::icons::LinkIcon { class: "w-3 h-3".to_string() }
                         span { class: "truncate", {extract_domain(&reference)} }
                     }
                 }

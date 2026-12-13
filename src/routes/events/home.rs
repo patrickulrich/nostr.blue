@@ -12,6 +12,7 @@ use crate::stores::calendar_store;
 use crate::utils::pagination::is_likely_future_secs;
 use dioxus::prelude::*;
 use std::collections::HashSet;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Debounce delay for NIP-50 search (milliseconds)
 const SEARCH_DEBOUNCE_MS: u32 = 300;
 /// View mode for events display
@@ -36,7 +37,7 @@ pub fn Events() -> Element {
     let mut has_more = use_signal(|| true);
     let mut pagination_loading = use_signal(|| false);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     // The sentinel only renders in the Grid view outside search mode with a
     // non-empty filtered list. Toggling any of those unmounts it while
     // `has_more` stays true; bump the generation to re-attach the observer.
@@ -44,7 +45,7 @@ pub fn Events() -> Element {
         let _ = *view_mode.read();
         let _ = *search_mode_active.read();
         let _ = filters.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
     let is_logged_in = auth_store::get_pubkey().is_some();
     let mut resource = use_nostr_resource_public(move || {
@@ -132,15 +133,7 @@ pub fn Events() -> Element {
         search_debounce_id.set(current_id);
         searching.set(true);
         spawn(async move {
-            #[cfg(feature = "web")]
-            {
-                crate::platform::timer::sleep_ms(SEARCH_DEBOUNCE_MS).await;
-            }
-            #[cfg(not(feature = "web"))]
-            {
-                use std::time::Duration;
-                tokio::time::sleep(Duration::from_millis(SEARCH_DEBOUNCE_MS as u64)).await;
-            }
+            crate::platform::timer::sleep_ms(SEARCH_DEBOUNCE_MS).await;
             if *search_debounce_id.peek() != current_id {
                 return;
             }
@@ -262,37 +255,13 @@ pub fn Events() -> Element {
                                 Link {
                                     to: Route::CalendarEventNew { edit_naddr: None },
                                     class: "hidden sm:flex items-center gap-2 px-3 py-1.5 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                                    svg {
-                                        class: "w-4 h-4",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M12 4.5v15m7.5-7.5h-15",
-                                        }
-                                    }
+                                    crate::components::icons::PlusSignAltIcon { class: "w-4 h-4".to_string() }
                                     "Create Event"
                                 }
                                 Link {
                                     to: Route::CalendarEventNew { edit_naddr: None },
                                     class: "sm:hidden p-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                                    svg {
-                                        class: "w-5 h-5",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        fill: "none",
-                                        view_box: "0 0 24 24",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        path {
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            d: "M12 4.5v15m7.5-7.5h-15",
-                                        }
-                                    }
+                                    crate::components::icons::PlusSignAltIcon { class: "w-5 h-5".to_string() }
                                 }
                             }
                             div { class: "flex items-center bg-muted rounded-lg p-1",
@@ -335,6 +304,7 @@ pub fn Events() -> Element {
                     div { class: "relative mb-3",
                         if *searching.read() {
                             svg {
+                                "aria-hidden": "true",
                                 class: "absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground animate-spin",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",
@@ -354,19 +324,7 @@ pub fn Events() -> Element {
                                 }
                             }
                         } else {
-                            svg {
-                                class: "absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z",
-                                }
-                            }
+                            crate::components::icons::SearchCircleIcon { class: "absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground".to_string() }
                         }
                         input {
                             r#type: "text",
@@ -425,6 +383,7 @@ pub fn Events() -> Element {
                             },
                             "More"
                             svg {
+                                "aria-hidden": "true",
                                 class: if *show_more_filters.read() { "w-3 h-3 rotate-180 transition-transform duration-200" } else { "w-3 h-3 transition-transform duration-200" },
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",
@@ -445,19 +404,7 @@ pub fn Events() -> Element {
                                     filters.write().clear();
                                     selected_hashtag.set(None);
                                 },
-                                svg {
-                                    class: "w-4 h-4",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M6 18L18 6M6 6l12 12",
-                                    }
-                                }
+                                crate::components::icons::XMarkAlt2Icon { class: "w-4 h-4".to_string() }
                                 "Clear"
                             }
                         }
@@ -494,19 +441,7 @@ pub fn Events() -> Element {
                                         filters.write().hide_ended = !current;
                                     },
                                     if !filters.read().hide_ended {
-                                        svg {
-                                            class: "w-4 h-4",
-                                            xmlns: "http://www.w3.org/2000/svg",
-                                            fill: "none",
-                                            view_box: "0 0 24 24",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            path {
-                                                stroke_linecap: "round",
-                                                stroke_linejoin: "round",
-                                                d: "M5 13l4 4L19 7",
-                                            }
-                                        }
+                                        crate::components::icons::CheckMarkAlt3Icon { class: "w-4 h-4".to_string() }
                                     }
                                     "Show ended events"
                                 }
@@ -519,6 +454,7 @@ pub fn Events() -> Element {
                     if matches!(&*resource_state.read(), NostrResourceState::Initializing | NostrResourceState::Loading) {
                         span { class: "flex items-center gap-1",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4 animate-spin",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",
@@ -568,19 +504,7 @@ pub fn Events() -> Element {
                 NostrResourceState::Loaded(_) if filtered_events.read().is_empty() => rsx! {
                     div { class: "p-8 text-center",
                         div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                            svg {
-                                class: "w-8 h-8 text-muted-foreground",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "1.5",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M6.75 3v2.25M17.25 3v2.25M3 18.75V7.5a2.25 2.25 0 012.25-2.25h13.5A2.25 2.25 0 0121 7.5v11.25m-18 0A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75m-18 0v-7.5A2.25 2.25 0 015.25 9h13.5A2.25 2.25 0 0121 11.25v7.5",
-                                }
-                            }
+                            crate::components::icons::CalendarDaysIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
                         }
                         h3 { class: "text-lg font-medium mb-2", "No events found" }
                         p { class: "text-muted-foreground mb-4",
@@ -634,6 +558,7 @@ pub fn Events() -> Element {
                     if *pagination_loading.read() {
                         div { class: "flex items-center gap-2 text-muted-foreground",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-5 h-5 animate-spin",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 fill: "none",

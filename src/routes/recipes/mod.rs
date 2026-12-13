@@ -1,6 +1,5 @@
 pub mod home;
 pub mod recipe_chef;
-pub mod recipe_detail;
 pub mod recipe_fork;
 pub mod recipe_new;
 pub mod recipes_all;
@@ -8,7 +7,6 @@ pub mod recipes_by_tag;
 
 pub use home::RecipesHome;
 pub use recipe_chef::RecipeChef;
-pub use recipe_detail::RecipeDetail;
 pub use recipe_fork::RecipeFork;
 pub use recipe_new::RecipeNew;
 pub use recipes_all::RecipesAll;

@@ -1,9 +1,10 @@
 use super::search_relays::get_connected_search_relays;
 use crate::stores::nostr_client::NOSTR_CLIENT;
+use crate::stores::subscription_manager::{ReqWatcher, SubTarget};
 use crate::stores::profiles::{
     cache_profile, cache_profile_search_result, get_cached_profile, PROFILE_CACHE,
 };
-use crate::utils::nip19_urls::parse_profile_id;
+use crate::utils::nips::nip19::parse_pubkey;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use std::collections::HashSet;
@@ -270,8 +271,8 @@ fn ingest_metadata_event(
 /// Subscribes with auto-close (exit after `limit` events or 1200ms idle,
 /// 3s hard cap) and fans each matching kind 0 event into `PROFILE_CACHE`
 /// (so `use_memo`-based typeahead lists live-fill) plus the `on_event`
-/// callback. Receiver is acquired *before* subscribing so no early hit is
-/// missed (tokio broadcast only delivers to live receivers).
+/// callback. The listener is attached *before* the REQ goes out so no early
+/// hit is missed (tokio broadcast only delivers to live receivers).
 /// Returns the number of events received.
 pub async fn stream_profile_search(
     query: &str,
@@ -295,57 +296,43 @@ pub async fn stream_profile_search(
         .idle_timeout(Some(Duration::from_millis(1200)))
         .timeout(Some(Duration::from_secs(3)));
 
-    let mut receiver = client.notifications();
-    let targets: Vec<_> = search_urls
-        .into_iter()
-        .map(|u| (u, vec![filter.clone()]))
+    let targets: Vec<(RelayUrl, Vec<Filter>)> = search_urls
+        .iter()
+        .filter_map(|url| RelayUrl::parse(url).ok())
+        .map(|url| (url, vec![filter.clone()]))
         .collect();
-    let output = client
-        .subscribe(targets)
-        .close_on(opts)
-        .await
-        .map_err(|e| format!("Search subscribe failed: {e}"))?;
-    for (url, err) in &output.failed {
-        log::debug!("Search relay {url} failed to accept subscription: {err}");
-    }
-    let sub_id = output.value;
-
-    let deadline = crate::platform::timer::sleep(Duration::from_millis(3500));
-    tokio::pin!(deadline);
+    // The REQ for the search, its listener attached before the REQ goes out
+    // (a search relay can answer within the same tick as the subscribe).
+    let mut search_watch = ReqWatcher::open(
+        client,
+        SubTarget::Targeted(targets),
+        Some(opts),
+        "profile search",
+    )
+    .await?;
     let mut received = 0usize;
-    loop {
-        tokio::select! {
-            _ = &mut deadline => break,
-            recv_result = receiver.next() => {
-                match recv_result {
-                    Some(ClientNotification::Event { subscription_id, event, .. }) if subscription_id == sub_id => {
-                        received += 1;
-                        let event = *event;
-                        if let Some(mut result) = ingest_metadata_event(&event, &contact_set) {
-                            // Keep NIP-50 server-side matches (the relay may match
-                            // fields like `about` that we do not index locally).
-                            result.relevance = 10 + received as u32;
-                            on_event(result);
-                        }
-                    }
-                    Some(ClientNotification::Shutdown) => break,
-                    // Stream ended (client shut down / dropped).
-                    None => break,
-                    Some(_) => {}
-                }
+    // Collect until the hard deadline; the callback work is synchronous, so
+    // the predicate's future is always ready and answers nothing.
+    let (_, _) = search_watch
+        .wait(Duration::from_millis(3500), move |event: nostr::event::Event| {
+            received += 1;
+            if let Some(mut result) = ingest_metadata_event(&event, &contact_set) {
+                // Keep NIP-50 server-side matches (the relay may match
+                // fields like `about` that we do not index locally).
+                result.relevance = 10 + received as u32;
+                on_event(result);
             }
-        }
-    }
-    // Auto-close tears the subscription down (CLOSE + map removal); a late
-    // unsubscribe here is a designed no-op.
-    let _ = client.unsubscribe(&sub_id).await;
+            async { None::<()> }
+        })
+        .await;
+    search_watch.close().await;
     Ok(received)
 }
 
 /// Search profiles by query string (async, includes relay queries)
 ///
 /// Tracks, in order:
-/// 1. Identifier short-circuit: npub/nprofile/hex via `parse_profile_id`
+/// 1. Identifier short-circuit: npub/nprofile/hex via `parse_pubkey`
 /// 2. Cached profiles from `PROFILE_CACHE`
 /// 3. NIP-50 relay search on the search relays (results are written back
 ///    into `PROFILE_CACHE`)
@@ -360,7 +347,7 @@ pub async fn search_profiles(
         return Ok(Vec::new());
     }
 
-    if let Some(pk) = parse_profile_id(query) {
+    if let Some(pk) = parse_pubkey(query) {
         // Sanctioned profile pipeline (cache → DB → indexers); the old
         // sdk_compat::fetch_metadata path could not reach indexers.
         if let Ok(profile) = crate::stores::profiles::fetch_profile(pk.to_hex()).await {

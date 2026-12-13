@@ -16,25 +16,25 @@ use crate::utils::format_relative_time_or;
 use crate::utils::nip34::{Discussion, GitComment, Repository};
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Discussion detail page component
 #[component]
 pub fn CodeDiscussionViewer(note_id: String) -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let mut discussion_result = use_signal(|| None::<Result<Discussion, String>>);
     let mut loading = use_signal(|| true);
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
     use_effect(use_reactive(&note_id, move |note_id| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
+        let gen = request_gen.bump();
         discussion_result.set(None);
         spawn(async move {
             loading.set(true);
             let result = fetch_discussion(&note_id).await;
-            if *request_gen.peek() != gen {
+            if request_gen.current() != gen {
                 return;
             }
             discussion_result.set(Some(result));
@@ -56,19 +56,7 @@ pub fn CodeDiscussionViewer(note_id: String) -> Element {
                         dangerous_inner_html: icons::ARROW_LEFT,
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }
-                        }
+                        crate::components::icons::CommentIcon { class: "w-5 h-5".to_string() }
                         "Discussion"
                     }
                 }
@@ -110,17 +98,16 @@ fn DiscussionContent(discussion: Discussion, is_authenticated: bool) -> Element 
         .unwrap_or_else(|| discussion.pubkey_display());
     // Fetch repository for role badges
     let mut repo_data = use_signal(|| None::<Repository>);
-    let mut repo_gen = use_signal(|| 0u32);
+    let repo_gen = use_stale_guard();
     use_effect(use_reactive(&repo_naddr, move |naddr| {
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
+        let gen = repo_gen.bump();
         repo_data.set(None);
         if naddr.is_empty() {
             return;
         }
         spawn(async move {
             if let Ok(repo) = fetch_repository(&naddr).await {
-                if *repo_gen.peek() != gen {
+                if repo_gen.current() != gen {
                     return;
                 }
                 repo_data.set(Some(repo));
@@ -191,7 +178,7 @@ fn DiscussionContent(discussion: Discussion, is_authenticated: bool) -> Element 
                 div { class: "flex items-center gap-3",
                     Link {
                         to: Route::Profile {
-                            pubkey: crate::utils::nip19_urls::profile_route_id(&discussion.pubkey),
+                            pubkey: crate::utils::nips::nip19_urls::profile_route_id(&discussion.pubkey),
                         },
                         class: "flex items-center gap-2 hover:underline",
                         div { class: "w-6 h-6 rounded-full bg-muted flex items-center justify-center overflow-hidden",
@@ -334,7 +321,7 @@ fn CommentCard(comment: GitComment, #[props(default = None)] repo: Option<Reposi
             div { class: "flex items-center gap-2 mb-2",
                 Link {
                     to: Route::Profile {
-                        pubkey: crate::utils::nip19_urls::profile_route_id(&comment.pubkey),
+                        pubkey: crate::utils::nips::nip19_urls::profile_route_id(&comment.pubkey),
                     },
                     class: "flex items-center gap-2 hover:underline",
                     div { class: "w-5 h-5 rounded-full bg-muted flex items-center justify-center overflow-hidden",
@@ -371,21 +358,7 @@ fn ErrorState(message: String) -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-destructive",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    line { x1: "12", y1: "8", x2: "12", y2: "12" }
-                    line { x1: "12", y1: "16", x2: "12.01", y2: "16" }
-                }
+                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "Discussion Not Found" }
             p { class: "text-muted-foreground text-sm mb-4", "{message}" }

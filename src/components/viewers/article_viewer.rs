@@ -1,6 +1,5 @@
-use crate::components::{
-    icons::*, ArticleContent, ClientInitializing, ReplyComposer, ShareModal, ThreadedComment,
-};
+use crate::components::viewers::ViewerHeader;
+use crate::components::{icons::*, ArticleContent, ClientInitializing, ReplyComposer, ThreadedComment};
 use crate::hooks::{use_mute_block_cache, use_relay_subscription};
 use crate::routes::Route;
 use crate::stores::bookmarks;
@@ -13,6 +12,8 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::{ShareModal, ShareTarget};
 #[component]
 pub fn ArticleViewer(naddr: String) -> Element {
     let mut article = use_signal(|| None::<NostrEvent>);
@@ -26,14 +27,13 @@ pub fn ArticleViewer(naddr: String) -> Element {
     let mut is_liking = use_signal(|| false);
     let mut is_liked = use_signal(|| false);
     let mut like_count = use_signal(|| 0usize);
-    let mut load_generation = use_signal(|| 0u32);
+    let load_generation = use_stale_guard();
     let has_signer = *nostr_client::HAS_SIGNER.read();
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
 
     use_effect(use_reactive!(|naddr| {
         let naddr_str = naddr.clone();
-        let gen = load_generation.peek().wrapping_add(1);
-        load_generation.set(gen);
+        let gen = load_generation.bump();
 
         article.set(None);
         loading.set(true);
@@ -52,7 +52,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
 
         let lg = load_generation;
         spawn(async move {
-            match crate::utils::nip19::parse_naddr(&naddr_str) {
+            match crate::utils::nips::nip19::parse_naddr(&naddr_str) {
                 Ok(parsed) => {
                     let author_pubkey_for_meta = parsed.pubkey.clone();
                     match nostr_client::fetch_event_by_coordinate_with_relays(
@@ -64,7 +64,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                     .await
                     {
                         Ok(Some(event)) => {
-                            if *lg.peek() != gen {
+                            if lg.current() != gen {
                                 return;
                             }
                             article.set(Some(event.clone()));
@@ -77,7 +77,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                             spawn(async move {
                                 use crate::utils::profile_prefetch;
                                 profile_prefetch::prefetch_event_authors(&[event_for_meta]).await;
-                                if *lg2.peek() != gen2 {
+                                if lg2.current() != gen2 {
                                     return;
                                 }
                                 if let Some(profile) =
@@ -116,7 +116,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                 .await
                                 {
                                     Ok(mut comment_events) => {
-                                        if *lg3.peek() != gen3 {
+                                        if lg3.current() != gen3 {
                                             return;
                                         }
                                         comment_events.sort_by_key(|a| a.created_at);
@@ -130,7 +130,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                         log::error!("Failed to fetch comments: {}", e);
                                     }
                                 }
-                                if *lg3.peek() != gen3 {
+                                if lg3.current() != gen3 {
                                     return;
                                 }
                                 loading_comments.set(false);
@@ -155,7 +155,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                 .await
                                 {
                                     Ok(reaction_events) => {
-                                        if *lg4.peek() != gen4 {
+                                        if lg4.current() != gen4 {
                                             return;
                                         }
                                         let mut likes = 0;
@@ -187,14 +187,14 @@ pub fn ArticleViewer(naddr: String) -> Element {
                             });
                         }
                         Ok(None) => {
-                            if *lg.peek() != gen {
+                            if lg.current() != gen {
                                 return;
                             }
                             error.set(Some("Article not found".to_string()));
                             loading.set(false);
                         }
                         Err(e) => {
-                            if *lg.peek() != gen {
+                            if lg.current() != gen {
                                 return;
                             }
                             error.set(Some(e));
@@ -203,7 +203,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                     }
                 }
                 Err(e) => {
-                    if *lg.peek() != gen {
+                    if lg.current() != gen {
                         return;
                     }
                     error.set(Some(e));
@@ -235,15 +235,9 @@ pub fn ArticleViewer(naddr: String) -> Element {
 
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3",
-                    Link {
-                        to: Route::Articles {},
-                        class: "inline-flex items-center gap-2 text-sm hover:text-primary transition",
-                        span { "←" }
-                        span { "Back to Articles" }
-                    }
-                }
+            ViewerHeader {
+                back_to: Some(Route::Articles {}),
+                back_label: "Back to Articles".to_string(),
             }
             div { class: "max-w-4xl mx-auto px-4 py-8",
                 if !*nostr_client::CLIENT_INITIALIZED.read()
@@ -298,7 +292,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                 div { class: "flex items-center justify-between py-4 border-y border-border",
                                     Link {
                                         to: Route::Profile {
-                                            pubkey: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                                            pubkey: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                                         },
                                         class: "flex items-center gap-3 hover:opacity-80 transition",
                                         div { class: "w-12 h-12 rounded-full overflow-hidden bg-muted flex items-center justify-center",
@@ -490,7 +484,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                 }
                                 if *show_share_modal.read() {
                                     ShareModal {
-                                        event: event.clone(),
+                                        target: ShareTarget::event(&event.clone(), None),
                                         on_close: move |_| show_share_modal.set(false),
                                     }
                                 }

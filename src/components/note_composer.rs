@@ -5,6 +5,11 @@ use crate::stores::{auth_store, feed_cache, nostr_client::publish_note_tracked};
 use crate::utils::repost::FeedItem;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::consume_toast;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::Modal;
+use crate::components::modal::DialogTitle;
+use crate::components::modal::ModalAnchor;
+use crate::components::modal::ModalSize;
 
 #[derive(Clone, PartialEq)]
 pub enum NoteMode {
@@ -14,11 +19,12 @@ pub enum NoteMode {
 
 #[component]
 pub fn NoteComposer(mode: NoteMode) -> Element {
+    let open = use_signal(|| true);
     let navigator = navigator();
     let toast = consume_toast();
     let mut is_focused = use_signal(|| false);
     let mut publish_feedback = use_signal(|| Option::<(bool, String)>::None);
-    let mut feedback_version = use_signal(|| 0u32);
+    let feedback_version = use_stale_guard();
     let mut show_discard = use_signal(|| false);
     let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
 
@@ -86,27 +92,27 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                 show_media_uploader.set(false);
                                 is_publishing.set(false);
                             } else {
-                                feedback_version.set(feedback_version() + 1);
-                                let current_version = feedback_version();
+                                feedback_version.bump();
+                                let current_version = feedback_version.current();
                                 publish_feedback.set(Some((
                                     false,
                                     "Failed to publish".to_string(),
                                 )));
                                 is_publishing.set(false);
                                 crate::platform::timer::sleep_ms(3000).await;
-                                if feedback_version() == current_version {
+                                if feedback_version.current() == current_version {
                                     publish_feedback.set(None);
                                 }
                             }
                         }
                         Err(e) => {
                             log::error!("Failed to publish note: {}", e);
-                            feedback_version.set(feedback_version() + 1);
-                            let current_version = feedback_version();
+                            feedback_version.bump();
+                            let current_version = feedback_version.current();
                             publish_feedback.set(Some((false, format!("Error: {}", e))));
                             is_publishing.set(false);
                             crate::platform::timer::sleep_ms(5000).await;
-                            if feedback_version() == current_version {
+                            if feedback_version.current() == current_version {
                                 publish_feedback.set(None);
                             }
                         }
@@ -235,44 +241,33 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                 }
             };
             rsx! {
-                div {
-                    class: "fixed inset-0 bg-black/50 z-50 flex items-start justify-center overflow-y-auto",
-                    onclick: move |_| try_close(),
-                    div {
-                        class: "bg-background border border-border rounded-lg shadow-xl w-full max-w-2xl m-4 mt-20",
-                        onclick: move |e| e.stop_propagation(),
-                        div { class: "flex items-center justify-between p-4 border-b border-border",
-                            h2 { class: "text-xl font-bold",
-                                if quote.is_some() { "Quote Note" } else { "Create Note" }
-                            }
-                            button {
-                                class: "text-muted-foreground hover:text-foreground transition",
-                                onclick: move |_| try_close(),
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    class: "w-6 h-6",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M6 18L18 6M6 6l12 12",
-                                    }
-                                }
-                            }
+                Modal {
+                    open: open,
+                    anchor: ModalAnchor::Top,
+                            size: ModalSize::Xl,
+                    class: "bg-background".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
+                        try_close();
+                    })),
+                    div { class: "flex items-center justify-between p-4 border-b border-border",
+                        DialogTitle { class: "text-xl font-bold",
+                            if quote.is_some() { "Quote Note" } else { "Create Note" }
                         }
-                        div { class: "p-4",
-                            ComposerBody {
-                                editor,
-                                placeholder: "What's on your mind?".to_string(),
-                                textarea_rows,
-                                textarea_class: Some("w-full min-h-[200px] p-3 bg-background border border-border rounded-lg resize-y focus:outline-hidden focus:ring-2 focus:ring-blue-500".to_string()),
-                                publish_label: "Post".to_string(),
-                                on_publish: handle_publish,
-                                thread_participants: None,
-                            }
+                        button {
+                            class: "text-muted-foreground hover:text-foreground transition",
+                            onclick: move |_| try_close(),
+                            crate::components::icons::XMarkAlt2Icon { class: "w-6 h-6".to_string() }
+                        }
+                    }
+                    div { class: "p-4",
+                        ComposerBody {
+                            editor,
+                            placeholder: "What's on your mind?".to_string(),
+                            textarea_rows,
+                            textarea_class: Some("w-full min-h-[200px] p-3 bg-background border border-border rounded-lg resize-y focus:outline-hidden focus:ring-2 focus:ring-blue-500".to_string()),
+                            publish_label: "Post".to_string(),
+                            on_publish: handle_publish,
+                            thread_participants: None,
                         }
                     }
                 }

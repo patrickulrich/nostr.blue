@@ -3,6 +3,7 @@
 //! Reusable label selection component with color-coded chips.
 //! Pre-populates from existing labels and allows adding new labels inline.
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Default label suggestions for new repositories
 const DEFAULT_LABELS: &[&str] = &[
@@ -39,7 +40,7 @@ pub fn LabelPicker(
 ) -> Element {
     let mut new_label_input = use_signal(String::new);
     let mut show_suggestions = use_signal(|| false);
-    let mut focus_gen = use_signal(|| 0u32);
+    let focus_gen = use_stale_guard();
 
     // Build suggestion list: existing labels + defaults, excluding already selected
     let suggestions: Vec<String> = {
@@ -89,20 +90,7 @@ pub fn LabelPicker(
                                         on_change.call(updated);
                                     },
                                     "{label}"
-                                    svg {
-                                        class: "w-3 h-3",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        width: "24",
-                                        height: "24",
-                                        view_box: "0 0 24 24",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        line { x1: "18", y1: "6", x2: "6", y2: "18" }
-                                        line { x1: "6", y1: "6", x2: "18", y2: "18" }
-                                    }
+                                    crate::components::icons::CloseIcon { class: "w-3 h-3".to_string() }
                                 }
                             }
                         }
@@ -122,16 +110,15 @@ pub fn LabelPicker(
                         show_suggestions.set(true);
                     },
                     onfocusin: move |_| {
-                        let next = focus_gen.peek().wrapping_add(1);
-                        focus_gen.set(next);
+                        focus_gen.bump();
                         show_suggestions.set(true);
                     },
                     onfocusout: move |_| {
                         // Delay hiding to check if focus moved within the component
-                        let gen = *focus_gen.peek();
+                        let gen = focus_gen.current();
                         spawn(async move {
                             crate::platform::timer::sleep_ms(200).await;
-                            if *focus_gen.peek() == gen {
+                            if focus_gen.current() == gen {
                                 show_suggestions.set(false);
                             }
                         });
@@ -166,14 +153,13 @@ pub fn LabelPicker(
                                         r#type: "button",
                                         class: "w-full text-left px-3 py-1.5 text-sm hover:bg-accent transition flex items-center gap-2",
                                         onfocusin: move |_| {
-                                            let next = focus_gen.peek().wrapping_add(1);
-                                            focus_gen.set(next);
+                                            focus_gen.bump();
                                         },
                                         onfocusout: move |_| {
-                                            let gen = *focus_gen.peek();
+                                            let gen = focus_gen.current();
                                             spawn(async move {
                                                 crate::platform::timer::sleep_ms(200).await;
-                                                if *focus_gen.peek() == gen {
+                                                if focus_gen.current() == gen {
                                                     show_suggestions.set(false);
                                                 }
                                             });

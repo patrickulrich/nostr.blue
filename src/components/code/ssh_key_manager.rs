@@ -7,6 +7,7 @@ use crate::stores::auth_store;
 use crate::utils::format_time_ago;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Maximum allowed length for an SSH public key string
 const MAX_KEY_LEN: usize = 4096;
@@ -26,7 +27,7 @@ pub fn SshKeyManager() -> Element {
     let mut adding = use_signal(|| false);
     let mut deleting_id = use_signal(|| None::<String>);
     let mut confirm_delete = use_signal(|| None::<String>);
-    let mut fetch_gen = use_signal(|| 0u32);
+    let fetch_gen = use_stale_guard();
 
     // Fetch keys on mount and when auth changes
     use_effect(move || {
@@ -41,13 +42,12 @@ pub fn SshKeyManager() -> Element {
             confirm_delete.set(None);
             deleting_id.set(None);
             adding.set(false);
-            let current_gen = fetch_gen.peek().wrapping_add(1);
-            fetch_gen.set(current_gen);
+            let current_gen = fetch_gen.bump();
             spawn(async move {
                 match PublicKey::from_hex(&pubkey_hex) {
                     Ok(pk) => match ssh_keys::fetch_ssh_keys(&pk).await {
                         Ok(k) => {
-                            if *fetch_gen.peek() != current_gen {
+                            if fetch_gen.current() != current_gen {
                                 return;
                             }
                             if auth_store::get_pubkey() != Some(pubkey_hex.clone()) {
@@ -57,7 +57,7 @@ pub fn SshKeyManager() -> Element {
                             loading.set(false);
                         }
                         Err(e) => {
-                            if *fetch_gen.peek() != current_gen {
+                            if fetch_gen.current() != current_gen {
                                 return;
                             }
                             if auth_store::get_pubkey() != Some(pubkey_hex.clone()) {
@@ -68,7 +68,7 @@ pub fn SshKeyManager() -> Element {
                         }
                     },
                     Err(e) => {
-                        if *fetch_gen.peek() != current_gen {
+                        if fetch_gen.current() != current_gen {
                             return;
                         }
                         error.set(Some(format!("Invalid public key: {}", e)));
@@ -129,15 +129,12 @@ pub fn SshKeyManager() -> Element {
         adding.set(true);
         error.set(None);
         let captured_pubkey = auth_store::get_pubkey();
-        let current_gen = fetch_gen.with_mut(|gen| {
-            *gen = gen.wrapping_add(1);
-            *gen
-        });
+        let current_gen = fetch_gen.bump();
         spawn(async move {
             match ssh_keys::publish_ssh_key(title.trim(), &trimmed).await {
                 Ok(_) => {
                     if auth_store::get_pubkey() != captured_pubkey
-                        || *fetch_gen.peek() != current_gen
+                        || fetch_gen.current() != current_gen
                     {
                         adding.set(false);
                         return;
@@ -148,7 +145,7 @@ pub fn SshKeyManager() -> Element {
                             match ssh_keys::fetch_ssh_keys(&pk).await {
                                 Ok(k) => {
                                     if auth_store::get_pubkey() != captured_pubkey
-                                        || *fetch_gen.peek() != current_gen
+                                        || fetch_gen.current() != current_gen
                                     {
                                         adding.set(false);
                                         return;
@@ -165,7 +162,7 @@ pub fn SshKeyManager() -> Element {
                 }
                 Err(e) => {
                     if auth_store::get_pubkey() != captured_pubkey
-                        || *fetch_gen.peek() != current_gen
+                        || fetch_gen.current() != current_gen
                     {
                         adding.set(false);
                         return;
@@ -173,7 +170,7 @@ pub fn SshKeyManager() -> Element {
                     error.set(Some(e));
                 }
             }
-            if *fetch_gen.peek() == current_gen {
+            if fetch_gen.current() == current_gen {
                 adding.set(false);
             }
         });
@@ -186,16 +183,13 @@ pub fn SshKeyManager() -> Element {
         deleting_id.set(Some(eid_hex.clone()));
         error.set(None);
         let captured_pubkey = auth_store::get_pubkey();
-        let current_gen = fetch_gen.with_mut(|gen| {
-            *gen = gen.wrapping_add(1);
-            *gen
-        });
+        let current_gen = fetch_gen.bump();
         spawn(async move {
             match EventId::from_hex(&eid_hex) {
                 Ok(eid) => match ssh_keys::delete_ssh_key(eid).await {
                     Ok(()) => {
                         if auth_store::get_pubkey() != captured_pubkey
-                            || *fetch_gen.peek() != current_gen
+                            || fetch_gen.current() != current_gen
                         {
                             deleting_id.set(None);
                             return;
@@ -205,7 +199,7 @@ pub fn SshKeyManager() -> Element {
                     }
                     Err(e) => {
                         if auth_store::get_pubkey() != captured_pubkey
-                            || *fetch_gen.peek() != current_gen
+                            || fetch_gen.current() != current_gen
                         {
                             deleting_id.set(None);
                             return;
@@ -214,12 +208,12 @@ pub fn SshKeyManager() -> Element {
                     }
                 },
                 Err(e) => {
-                    if *fetch_gen.peek() == current_gen {
+                    if fetch_gen.current() == current_gen {
                         error.set(Some(format!("Invalid event ID: {}", e)));
                     }
                 }
             }
-            if *fetch_gen.peek() == current_gen {
+            if fetch_gen.current() == current_gen {
                 deleting_id.set(None);
             }
         });
@@ -230,19 +224,7 @@ pub fn SshKeyManager() -> Element {
             // Header
             div { class: "flex items-center justify-between",
                 div { class: "flex items-center gap-2",
-                    svg {
-                        class: "w-5 h-5 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" }
-                    }
+                    crate::components::icons::KeyIcon { class: "w-5 h-5 text-muted-foreground".to_string() }
                     h2 { class: "text-lg font-semibold text-foreground", "SSH Keys" }
                 }
                 if !*show_add_form.read() {
@@ -324,19 +306,7 @@ pub fn SshKeyManager() -> Element {
                 }
             } else if keys.read().is_empty() {
                 div { class: "bg-card border border-border rounded-lg p-8 text-center",
-                    svg {
-                        class: "w-10 h-10 text-muted-foreground mx-auto mb-3",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" }
-                    }
+                    crate::components::icons::KeyIcon { class: "w-10 h-10 text-muted-foreground mx-auto mb-3".to_string() }
                     p { class: "text-sm text-muted-foreground",
                         "No SSH keys found. Add one to get started with git operations."
                     }
@@ -359,19 +329,7 @@ pub fn SshKeyManager() -> Element {
                                     div { class: "flex items-start justify-between gap-3",
                                         div { class: "flex-1 min-w-0",
                                             div { class: "flex items-center gap-2",
-                                                svg {
-                                                    class: "w-4 h-4 text-muted-foreground shrink-0",
-                                                    xmlns: "http://www.w3.org/2000/svg",
-                                                    width: "24",
-                                                    height: "24",
-                                                    view_box: "0 0 24 24",
-                                                    fill: "none",
-                                                    stroke: "currentColor",
-                                                    stroke_width: "2",
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    path { d: "M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" }
-                                                }
+                                                crate::components::icons::KeyIcon { class: "w-4 h-4 text-muted-foreground shrink-0".to_string() }
                                                 h3 { class: "font-medium text-foreground truncate", "{key.title}" }
                                             }
                                             p { class: "text-xs text-muted-foreground font-mono mt-1 truncate",
@@ -415,6 +373,7 @@ pub fn SshKeyManager() -> Element {
                                                     aria_label: "Delete SSH key",
                                                     onclick: move |_| confirm_delete.set(Some(eid_for_confirm.clone())),
                                                     svg {
+                                                        "aria-hidden": "true",
                                                         class: "w-4 h-4",
                                                         xmlns: "http://www.w3.org/2000/svg",
                                                         width: "24",

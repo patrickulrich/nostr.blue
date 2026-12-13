@@ -13,7 +13,7 @@ use dioxus_primitives::toast::{consume_toast, ToastOptions};
 pub fn TopicDiscover() -> Element {
     let mut topics = use_signal(Vec::<DiscoverTopic>::new);
     let mut loading = use_signal(|| true);
-    let mut stale = use_stale_guard();
+    let stale = use_stale_guard();
 
     use_effect(move || {
         let client_initialized = *CLIENT_INITIALIZED.read();

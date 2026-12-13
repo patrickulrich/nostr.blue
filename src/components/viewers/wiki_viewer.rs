@@ -4,10 +4,7 @@ use crate::components::icons::{
     ArrowLeftIcon, BookOpenIcon, CheckIcon, ChevronDownIcon, GitMergeIcon, Link2Icon,
     PenSquareIcon, ShareIcon, UserIcon, XIcon,
 };
-use crate::components::{
-    ShareModal, WikiBacklinks, WikiDownloadMenu, WikiForwardLinks, WikiMetadataCard, WikiOutline,
-    WikiPageContent, WikiPageNotFound, WikiPageSkeleton,
-};
+use crate::components::{WikiBacklinks, WikiDownloadMenu, WikiForwardLinks, WikiMetadataCard, WikiOutline, WikiPageContent, WikiPageNotFound, WikiPageSkeleton};
 use crate::routes::Route;
 use crate::stores::wiki_store::{self, CachedWikiPage, WikiMetadata};
 use crate::stores::{auth_store, nostr_client, profiles};
@@ -16,6 +13,7 @@ use crate::utils::time::format_relative_time_ex;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use nostr::nips::nip19::ToBech32;
+use crate::components::{ShareModal, ShareTarget};
 /// Wiki page detail view
 #[component]
 pub fn WikiViewer(npub: String, identifier: String) -> Element {
@@ -99,7 +97,7 @@ pub fn WikiViewer(npub: String, identifier: String) -> Element {
             if *show_share_modal.read() {
                 if let Some(ref wiki_page) = *page.read() {
                     ShareModal {
-                        event: wiki_page.event.clone(),
+                        target: ShareTarget::event(&wiki_page.event.clone(), None),
                         on_close: move |_| show_share_modal.set(false),
                     }
                 }
@@ -144,7 +142,7 @@ pub fn WikiViewer(npub: String, identifier: String) -> Element {
                                     div { class: "flex items-start gap-4",
                                         Link {
                                             to: Route::Profile {
-                                                pubkey: crate::utils::nip19_urls::profile_route_id(&author_hex),
+                                                pubkey: crate::utils::nips::nip19_urls::profile_route_id(&author_hex),
                                             },
                                             class: "shrink-0",
                                             if let Some(ref picture) = author_picture {
@@ -163,7 +161,7 @@ pub fn WikiViewer(npub: String, identifier: String) -> Element {
                                             div { class: "flex items-center gap-2",
                                                 Link {
                                                     to: Route::Profile {
-                                                        pubkey: crate::utils::nip19_urls::profile_route_id(&author_hex),
+                                                        pubkey: crate::utils::nips::nip19_urls::profile_route_id(&author_hex),
                                                     },
                                                     class: "font-medium text-foreground hover:underline",
                                                     "{author_name}"
@@ -173,7 +171,7 @@ pub fn WikiViewer(npub: String, identifier: String) -> Element {
                                             div { class: "flex items-center gap-4 mt-2 text-sm",
                                                 Link {
                                                     to: Route::Profile {
-                                                        pubkey: crate::utils::nip19_urls::profile_route_id(&author_hex),
+                                                        pubkey: crate::utils::nips::nip19_urls::profile_route_id(&author_hex),
                                                     },
                                                     class: "flex items-center gap-1 text-muted-foreground hover:text-foreground transition-colors",
                                                     UserIcon { class: "w-4 h-4" }
@@ -373,7 +371,7 @@ fn MergeRequestCard(request: WikiMergeRequest) -> Element {
             div { class: "flex items-start gap-3",
                 Link {
                     to: Route::Profile {
-                        pubkey: crate::utils::nip19_urls::profile_route_id(&request.pubkey),
+                        pubkey: crate::utils::nips::nip19_urls::profile_route_id(&request.pubkey),
                     },
                     class: "shrink-0",
                     if let Some(ref picture) = requester_picture {
@@ -392,7 +390,7 @@ fn MergeRequestCard(request: WikiMergeRequest) -> Element {
                     div { class: "flex items-center gap-2",
                         Link {
                             to: Route::Profile {
-                                pubkey: crate::utils::nip19_urls::profile_route_id(&request.pubkey),
+                                pubkey: crate::utils::nips::nip19_urls::profile_route_id(&request.pubkey),
                             },
                             class: "font-medium text-foreground hover:underline truncate",
                             "{requester_name}"

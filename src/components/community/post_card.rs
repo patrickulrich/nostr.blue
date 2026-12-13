@@ -1,9 +1,10 @@
 //! Community Post Card Component
 //! Displays a community post with approval status badges, moderation actions,
 //! reactions, zaps, and threading support
-use crate::components::{CommunityPostComposer, RichContent, SensitiveContent, ZapModal};
+use crate::components::SensitiveGuard;
+use crate::components::AuthorHeader;
+use crate::components::{CommunityPostComposer, RichContent, ZapModal};
 use crate::hooks::{use_reaction, ReactionState};
-use crate::routes::Route;
 use crate::services::aggregation::InteractionCounts;
 use crate::stores::auth_store;
 use crate::stores::community_store::{
@@ -13,9 +14,11 @@ use crate::stores::community_store::{
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::profiles::get_cached_profile;
 use crate::utils::format::{format_relative_time_or, format_sats_human};
-use crate::utils::validation::is_valid_http_url;
 use crate::utils::nip36;
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Maximum depth for visual indentation
 const MAX_VISUAL_DEPTH: usize = 4;
 /// Post card for community feeds with approval status, moderation, reactions, and zaps
@@ -32,6 +35,7 @@ pub fn CommunityPostCard(
     #[props(default)]
     on_moderation_complete: Option<EventHandler<()>>,
 ) -> Element {
+    let open = use_signal(|| true);
     let mut approving = use_signal(|| false);
     let mut removing = use_signal(|| false);
     let mut show_remove_dialog = use_signal(|| false);
@@ -136,57 +140,33 @@ pub fn CommunityPostCard(
             if depth > MAX_VISUAL_DEPTH {
                 div { class: "text-xs text-muted-foreground mb-2", "Nested {depth} levels deep" }
             }
-            div { class: "flex items-center justify-between mb-2",
-                div { class: "flex items-center gap-2",
-                    Link {
-                        to: Route::AddressViewer {
-                            address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
-                        },
-                        if let Some(ref pic) = author_picture.as_ref().filter(|u| is_valid_http_url(u)) {
-                            img {
-                                class: "w-10 h-10 rounded-full object-cover",
-                                src: "{pic}",
-                                alt: "Profile",
-                            }
-                        } else {
-                            div { class: "w-10 h-10 rounded-full bg-gradient-to-br from-blue-400 to-purple-500 flex items-center justify-center text-white font-bold",
-                                "{author_name.chars().next().unwrap_or('?').to_uppercase()}"
-                            }
-                        }
-                    }
-                    div {
-                        Link {
-                             to: Route::AddressViewer {
-                                 address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
-                             },
-                             class: "font-medium hover:underline",
-                            "{author_name}"
-                        }
+            div { class: "mb-2",
+                AuthorHeader {
+                    pubkey: author_pubkey.clone(),
+                    name: author_name.clone(),
+                    picture: author_picture.clone(),
+                    avatar_class: "w-10 h-10 rounded-full".to_string(),
+                    alt: "Profile".to_string(),
+                    name_class: "font-medium hover:underline".to_string(),
+                    subtitle: rsx! {
                         p { class: "text-xs text-muted-foreground", "{time_ago}" }
-                    }
+                    },
+                    ApprovalBadge { status: post.approval_status.clone() }
                 }
-                ApprovalBadge { status: post.approval_status.clone() }
             }
             div { class: "mb-3",
                 {
                     let content_warning = nip36::get_content_warning(&post.event.tags);
-                    if let Some(reason) = content_warning {
-                        rsx! {
-                            SensitiveContent { reason,
-                                RichContent {
-                                    content: post.content.clone(),
-                                    tags: post.event.tags.iter().cloned().collect(),
-                                    interactive_media: true,
-                                }
-                            }
-                        }
-                    } else {
-                        rsx! {
+                    rsx! {
+                        SensitiveGuard {
+                            reason: content_warning,
+
                             RichContent {
                                 content: post.content.clone(),
                                 tags: post.event.tags.iter().cloned().collect(),
                                 interactive_media: true,
                             }
+
                         }
                     }
                 }
@@ -197,19 +177,7 @@ pub fn CommunityPostCard(
                         button {
                             class: "flex items-center gap-1 hover:text-blue-500 transition",
                             onclick: move |_| show_reply_composer.set(true),
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }
-                            }
+                            crate::components::icons::CommentIcon { class: "w-4 h-4".to_string() }
                             if reply_count > 0 {
                                 "{reply_count}"
                             } else {
@@ -218,19 +186,7 @@ pub fn CommunityPostCard(
                         }
                     } else if reply_count > 0 {
                         span { class: "flex items-center gap-1",
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                width: "24",
-                                height: "24",
-                                view_box: "0 0 24 24",
-                                fill: "none",
-                                stroke: "currentColor",
-                                stroke_width: "2",
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                path { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }
-                            }
+                            crate::components::icons::CommentIcon { class: "w-4 h-4".to_string() }
                             "{reply_count}"
                         }
                     }
@@ -240,6 +196,7 @@ pub fn CommunityPostCard(
                             disabled: matches!(*reaction.state.read(), ReactionState::Pending),
                             onclick: move |_| reaction.toggle_like.call(()),
                             svg {
+                                "aria-hidden": "true",
                                 class: if *reaction.is_liked.read() { "w-4 h-4 fill-current" } else { "w-4 h-4" },
                                 xmlns: "http://www.w3.org/2000/svg",
                                 width: "24",
@@ -259,6 +216,7 @@ pub fn CommunityPostCard(
                     } else {
                         span { class: "flex items-center gap-1",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 width: "24",
@@ -281,6 +239,7 @@ pub fn CommunityPostCard(
                             class: if zap_amount > 0 { "flex items-center gap-1 hover:text-yellow-500 transition text-yellow-500" } else { "flex items-center gap-1 hover:text-yellow-500 transition" },
                             onclick: move |_| show_zap_modal.set(true),
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 width: "24",
@@ -300,6 +259,7 @@ pub fn CommunityPostCard(
                     } else if zap_amount > 0 {
                         span { class: "flex items-center gap-1 text-yellow-500",
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 xmlns: "http://www.w3.org/2000/svg",
                                 width: "24",
@@ -330,19 +290,7 @@ pub fn CommunityPostCard(
                                     }
                                 } else {
                                     span { class: "flex items-center gap-1",
-                                        svg {
-                                            class: "w-4 h-4",
-                                            xmlns: "http://www.w3.org/2000/svg",
-                                            width: "24",
-                                            height: "24",
-                                            view_box: "0 0 24 24",
-                                            fill: "none",
-                                            stroke: "currentColor",
-                                            stroke_width: "2",
-                                            stroke_linecap: "round",
-                                            stroke_linejoin: "round",
-                                            polyline { points: "20 6 9 17 4 12" }
-                                        }
+                                        crate::components::icons::CheckIcon { class: "w-4 h-4".to_string() }
                                         "Approve"
                                     }
                                 }
@@ -353,21 +301,7 @@ pub fn CommunityPostCard(
                                 class: "px-3 py-1 bg-red-500 hover:bg-red-600 text-white rounded text-sm font-medium transition",
                                 onclick: move |_| show_remove_dialog.set(true),
                                 span { class: "flex items-center gap-1",
-                                    svg {
-                                        class: "w-4 h-4",
-                                        xmlns: "http://www.w3.org/2000/svg",
-                                        width: "24",
-                                        height: "24",
-                                        view_box: "0 0 24 24",
-                                        fill: "none",
-                                        stroke: "currentColor",
-                                        stroke_width: "2",
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        path { d: "M3 6h18" }
-                                        path { d: "M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" }
-                                        path { d: "M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" }
-                                    }
+                                    crate::components::icons::TrashOutlineIcon { class: "w-4 h-4".to_string() }
                                     "Remove"
                                 }
                             }
@@ -376,57 +310,41 @@ pub fn CommunityPostCard(
                 }
             }
             if *show_remove_dialog.read() {
-                div {
-                    class: "fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4",
-                    onclick: move |_| show_remove_dialog.set(false),
-                    div {
-                        class: "bg-background rounded-lg p-6 max-w-md w-full shadow-xl",
-                        role: "dialog",
-                        "aria-modal": "true",
-                        tabindex: "-1",
-                        onclick: move |e| e.stop_propagation(),
-                        onmounted: move |_evt| {
-                            #[cfg(feature = "web")]
-                            {
-                                if let Some(el) = _evt.data().downcast::<web_sys::HtmlElement>() {
-                                    let _ = el.focus();
-                                }
-                            }
-                        },
-                        onkeydown: move |evt: KeyboardEvent| {
-                            if evt.key() == Key::Escape {
-                                show_remove_dialog.set(false);
-                            }
-                        },
-                        h3 { class: "text-lg font-bold mb-4", "Remove Post" }
-                        p { class: "text-sm text-muted-foreground mb-4",
-                            "Are you sure you want to remove this post? Optionally provide a reason."
+                Modal {
+                    open: open,
+                    size: ModalSize::Md,
+                    class: "bg-background p-6".to_string(),
+                    on_close: Some(EventHandler::new(move |_| {
+                        show_remove_dialog.set(false);
+                    })),
+                    DialogTitle { class: "text-lg font-bold mb-4", "Remove Post" }
+                    p { class: "text-sm text-muted-foreground mb-4",
+                        "Are you sure you want to remove this post? Optionally provide a reason."
+                    }
+                    textarea {
+                        class: "w-full p-3 border border-border rounded-lg mb-4 bg-background",
+                        placeholder: "Reason (optional)...",
+                        rows: 3,
+                        value: "{remove_reason}",
+                        oninput: move |evt| remove_reason.set(evt.value()),
+                    }
+                    div { class: "flex gap-2 justify-end",
+                        button {
+                            class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition",
+                            onclick: move |_| show_remove_dialog.set(false),
+                            "Cancel"
                         }
-                        textarea {
-                            class: "w-full p-3 border border-border rounded-lg mb-4 bg-background",
-                            placeholder: "Reason (optional)...",
-                            rows: 3,
-                            value: "{remove_reason}",
-                            oninput: move |evt| remove_reason.set(evt.value()),
-                        }
-                        div { class: "flex gap-2 justify-end",
-                            button {
-                                class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition",
-                                onclick: move |_| show_remove_dialog.set(false),
-                                "Cancel"
-                            }
-                            button {
-                                class: "px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg transition disabled:opacity-50",
-                                disabled: *removing.read(),
-                                onclick: handle_remove,
-                                if *removing.read() {
-                                    span { class: "flex items-center gap-2",
-                                        span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
-                                        "Removing..."
-                                    }
-                                } else {
-                                    "Remove Post"
+                        button {
+                            class: "px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg transition disabled:opacity-50",
+                            disabled: *removing.read(),
+                            onclick: handle_remove,
+                            if *removing.read() {
+                                span { class: "flex items-center gap-2",
+                                    span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
+                                    "Removing..."
                                 }
+                            } else {
+                                "Remove Post"
                             }
                         }
                     }
@@ -483,48 +401,11 @@ pub fn ApprovalBadge(status: ApprovalStatus) -> Element {
             rsx! {
                 span { class: "px-2 py-0.5 bg-green-100 dark:bg-green-900 text-green-800 dark:text-green-200 rounded text-xs font-medium flex items-center gap-1",
                     if icon == "crown" {
-                        svg {
-                            class: "w-3 h-3",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "m2 4 3 12h14l3-12-6 7-4-7-4 7-6-7z" }
-                            path { d: "M3 22h18" }
-                        }
+                        crate::components::icons::CrownIcon { class: "w-3 h-3".to_string() }
                     } else if icon == "shield" {
-                        svg {
-                            class: "w-3 h-3",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" }
-                        }
+                        crate::components::icons::ShieldIcon { class: "w-3 h-3".to_string() }
                     } else {
-                        svg {
-                            class: "w-3 h-3",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            polygon { points: "12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" }
-                        }
+                        crate::components::icons::StarIcon { class: "w-3 h-3".to_string() }
                     }
                     "{label}"
                 }
@@ -533,19 +414,7 @@ pub fn ApprovalBadge(status: ApprovalStatus) -> Element {
         ApprovalStatus::Approved(_) => {
             rsx! {
                 span { class: "px-2 py-0.5 bg-blue-100 dark:bg-blue-900 text-blue-800 dark:text-blue-200 rounded text-xs font-medium flex items-center gap-1",
-                    svg {
-                        class: "w-3 h-3",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        polyline { points: "20 6 9 17 4 12" }
-                    }
+                    crate::components::icons::CheckIcon { class: "w-3 h-3".to_string() }
                     "Approved"
                 }
             }
@@ -553,20 +422,7 @@ pub fn ApprovalBadge(status: ApprovalStatus) -> Element {
         ApprovalStatus::Pending => {
             rsx! {
                 span { class: "px-2 py-0.5 bg-yellow-100 dark:bg-yellow-900 text-yellow-800 dark:text-yellow-200 rounded text-xs font-medium flex items-center gap-1",
-                    svg {
-                        class: "w-3 h-3",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "12", cy: "12", r: "10" }
-                        polyline { points: "12 6 12 12 16 14" }
-                    }
+                    crate::components::icons::ClockIcon { class: "w-3 h-3".to_string() }
                     "Pending"
                 }
             }
@@ -576,21 +432,7 @@ pub fn ApprovalBadge(status: ApprovalStatus) -> Element {
                 span {
                     class: "px-2 py-0.5 bg-red-100 dark:bg-red-900 text-red-800 dark:text-red-200 rounded text-xs font-medium flex items-center gap-1",
                     title: "{removal.reason.as_deref().unwrap_or(\"No reason provided\")}",
-                    svg {
-                        class: "w-3 h-3",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M3 6h18" }
-                        path { d: "M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" }
-                        path { d: "M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" }
-                    }
+                    crate::components::icons::TrashOutlineIcon { class: "w-3 h-3".to_string() }
                     "Removed"
                 }
             }
@@ -604,20 +446,7 @@ pub fn UserRoleBadge(role: UserRole) -> Element {
         UserRole::Owner => {
             rsx! {
                 span { class: "px-2 py-0.5 bg-purple-100 dark:bg-purple-900 text-purple-800 dark:text-purple-200 rounded text-xs font-medium flex items-center gap-1",
-                    svg {
-                        class: "w-3 h-3",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "m2 4 3 12h14l3-12-6 7-4-7-4 7-6-7z" }
-                        path { d: "M3 22h18" }
-                    }
+                    crate::components::icons::CrownIcon { class: "w-3 h-3".to_string() }
                     "Owner"
                 }
             }
@@ -625,19 +454,7 @@ pub fn UserRoleBadge(role: UserRole) -> Element {
         UserRole::Moderator => {
             rsx! {
                 span { class: "px-2 py-0.5 bg-blue-100 dark:bg-blue-900 text-blue-800 dark:text-blue-200 rounded text-xs font-medium flex items-center gap-1",
-                    svg {
-                        class: "w-3 h-3",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" }
-                    }
+                    crate::components::icons::ShieldIcon { class: "w-3 h-3".to_string() }
                     "Moderator"
                 }
             }
@@ -645,19 +462,7 @@ pub fn UserRoleBadge(role: UserRole) -> Element {
         UserRole::ApprovedMember => {
             rsx! {
                 span { class: "px-2 py-0.5 bg-green-100 dark:bg-green-900 text-green-800 dark:text-green-200 rounded text-xs font-medium flex items-center gap-1",
-                    svg {
-                        class: "w-3 h-3",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        polygon { points: "12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" }
-                    }
+                    crate::components::icons::StarIcon { class: "w-3 h-3".to_string() }
                     "Member"
                 }
             }
@@ -665,20 +470,7 @@ pub fn UserRoleBadge(role: UserRole) -> Element {
         UserRole::Pending => {
             rsx! {
                 span { class: "px-2 py-0.5 bg-orange-100 dark:bg-orange-900 text-orange-800 dark:text-orange-200 rounded text-xs font-medium flex items-center gap-1",
-                    svg {
-                        class: "w-3 h-3",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "12", cy: "12", r: "10" }
-                        polyline { points: "12 6 12 12 16 14" }
-                    }
+                    crate::components::icons::ClockIcon { class: "w-3 h-3".to_string() }
                     "Pending"
                 }
             }
@@ -686,31 +478,7 @@ pub fn UserRoleBadge(role: UserRole) -> Element {
         UserRole::Declined => {
             rsx! {
                 span { class: "px-2 py-0.5 bg-red-100 dark:bg-red-900 text-red-800 dark:text-red-200 rounded text-xs font-medium flex items-center gap-1",
-                    svg {
-                        class: "w-3 h-3",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        circle { cx: "12", cy: "12", r: "10" }
-                        line {
-                            x1: "15",
-                            y1: "9",
-                            x2: "9",
-                            y2: "15",
-                        }
-                        line {
-                            x1: "9",
-                            y1: "9",
-                            x2: "15",
-                            y2: "15",
-                        }
-                    }
+                    crate::components::icons::XCircleIcon { class: "w-3 h-3".to_string() }
                     "Declined"
                 }
             }

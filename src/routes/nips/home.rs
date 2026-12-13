@@ -7,6 +7,7 @@ use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use nostr::event::Event;
 use std::collections::HashSet;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Tab selection for the Protocol Docs page.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -63,13 +64,13 @@ pub fn NipsHome() -> Element {
     let mut has_more = use_signal(|| true);
     let mut oldest_timestamp = use_signal(|| None::<u64>);
     let mut error = use_signal(|| None::<String>);
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     // The Custom-tab sentinel unmounts on tab switches and when search mode
     // toggles, while `has_more` stays true. Bump the generation so the
     // infinite-scroll observer re-attaches to the re-mounted sentinel.
     use_effect(move || {
         let _ = *is_searching.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
     // Render-time read subscribes this component so the rsx branch below
     // re-evaluates when the client comes online. The load effect reads the
@@ -83,7 +84,7 @@ pub fn NipsHome() -> Element {
         oldest_timestamp.set(None);
         has_more.set(true);
         loading_more.set(false);
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
         if tab != DocsTab::Custom {
             return;
         }
@@ -161,7 +162,7 @@ pub fn NipsHome() -> Element {
     // A request-id guard prevents out-of-order overwrites: a slow query for
     // 'abc' could otherwise land after a newer 'abcdef' query and clobber the
     // fresh results. A short debounce coalesces rapid keystrokes.
-    let mut search_request_id = use_signal(|| 0u32);
+    let search_request_id = use_stale_guard();
     use_effect(move || {
         let query = search_input.read().clone();
         if *active_tab.read() != DocsTab::Custom {
@@ -178,28 +179,27 @@ pub fn NipsHome() -> Element {
         }
         is_searching.set(true);
         search_loading.set(true);
-        let my_id = search_request_id.peek().wrapping_add(1);
-        search_request_id.set(my_id);
+        let my_id = search_request_id.bump();
         spawn(async move {
             // Debounce: wait for the user to pause typing before firing.
             crate::platform::timer::sleep(std::time::Duration::from_millis(300)).await;
-            if *search_request_id.peek() != my_id {
+            if search_request_id.current() != my_id {
                 return;
             }
             match nostr_client::search_custom_nips(&query, 50).await {
                 Ok(events) => {
-                    if *search_request_id.peek() == my_id {
+                    if search_request_id.current() == my_id {
                         search_results.set(events);
                     }
                 }
                 Err(e) => {
                     log::error!("Failed to search custom NIPs: {}", e);
-                    if *search_request_id.peek() == my_id {
+                    if search_request_id.current() == my_id {
                         search_results.set(Vec::new());
                     }
                 }
             }
-            if *search_request_id.peek() == my_id {
+            if search_request_id.current() == my_id {
                 search_loading.set(false);
                 is_searching.set(false);
             }
@@ -309,6 +309,7 @@ pub fn NipsHome() -> Element {
                             },
                         }
                         svg {
+                            "aria-hidden": "true",
                             class: "absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground",
                             xmlns: "http://www.w3.org/2000/svg",
                             fill: "none",
@@ -325,15 +326,7 @@ pub fn NipsHome() -> Element {
                                     search_query.set(String::new());
                                     search_input.set(String::new());
                                 },
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    class: "w-4 h-4",
-                                    path { d: "M6 18L18 6M6 6l12 12" }
-                                }
+                                crate::components::icons::XMarkAlt4Icon { class: "w-4 h-4".to_string() }
                             }
                         }
                     }

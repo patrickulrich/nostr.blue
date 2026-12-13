@@ -77,16 +77,13 @@ pub async fn publish_edit(
     if let Some(ref notify) = notify_pubkey {
         builder = builder.tag(nostr::event::Tag::public_key(*notify));
     }
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign edit: {}", e))?;
-    let event_id = event.id.to_hex();
-    let queue_id = crate::stores::publish_queue::enqueue(
-        event.clone(),
+    let (queue_id, event) = crate::stores::publish_queue::enqueue_builder_tracked(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Edit,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign edit: {}", e))?;
+    let event_id = event.id.to_hex();
     let publish = PublishResult::queued(queue_id, event_id);
     log::info!("Edit queued: {}", publish.event_id);
     Ok(EditPublishResult { event, publish })

@@ -715,12 +715,7 @@ pub(super) fn YouTubeRenderer(video_id: String) -> Element {
                     }
                     div { class: "absolute inset-0 flex items-center justify-center bg-black/30 group-hover:bg-black/40 transition",
                         div { class: "w-16 h-16 bg-red-600 rounded-full flex items-center justify-center shadow-lg group-hover:scale-110 transition",
-                            svg {
-                                class: "w-8 h-8 text-white ml-1",
-                                fill: "currentColor",
-                                view_box: "0 0 24 24",
-                                path { d: "M8 5v14l11-7z" }
-                            }
+                            crate::components::icons::PlayTriangleAlt2Icon { class: "w-8 h-8 text-white ml-1".to_string() }
                         }
                     }
                     div { class: "absolute bottom-2 right-2 px-2 py-1 bg-black/70 rounded text-white text-xs font-medium",
@@ -772,6 +767,7 @@ pub(super) fn SpotifyRenderer(content_type: String, content_id: String) -> Eleme
                     },
                     div { class: "w-12 h-12 bg-[#1DB954] rounded-full flex items-center justify-center shrink-0",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-7 h-7 text-black",
                             fill: "currentColor",
                             view_box: "0 0 24 24",
@@ -830,6 +826,7 @@ pub(super) fn SoundCloudRenderer(url: String) -> Element {
                     },
                     div { class: "w-12 h-12 bg-[#ff5500] rounded-full flex items-center justify-center shrink-0",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-7 h-7 text-white",
                             fill: "currentColor",
                             view_box: "0 0 24 24",
@@ -892,6 +889,7 @@ pub(super) fn AppleMusicRenderer(embed_url: String, is_song: bool) -> Element {
                     },
                     div { class: "w-12 h-12 bg-gradient-to-br from-[#fc3c44] to-[#fa57c1] rounded-xl flex items-center justify-center shrink-0",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-7 h-7 text-white",
                             fill: "currentColor",
                             view_box: "0 0 24 24",
@@ -953,6 +951,7 @@ pub(super) fn MixCloudRenderer(username: String, mix_name: String) -> Element {
                     },
                     div { class: "w-12 h-12 bg-[#5000ff] rounded-full flex items-center justify-center shrink-0",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-7 h-7 text-white",
                             fill: "currentColor",
                             view_box: "0 0 24 24",
@@ -1021,12 +1020,7 @@ pub(super) fn RumbleRenderer(embed_url: String) -> Element {
                     },
                     div { class: "absolute inset-0 flex flex-col items-center justify-center gap-4",
                         div { class: "w-20 h-20 bg-[#85c742] rounded-full flex items-center justify-center shadow-lg group-hover:scale-110 transition",
-                            svg {
-                                class: "w-10 h-10 text-white ml-1",
-                                fill: "currentColor",
-                                view_box: "0 0 24 24",
-                                path { d: "M8 5v14l11-7z" }
-                            }
+                            crate::components::icons::PlayTriangleAlt2Icon { class: "w-10 h-10 text-white ml-1".to_string() }
                         }
                         div { class: "px-3 py-1.5 bg-[#85c742] rounded text-white text-sm font-bold",
                             "Rumble"
@@ -1083,6 +1077,7 @@ pub(super) fn TidalRenderer(embed_url: String) -> Element {
                     },
                     div { class: "w-12 h-12 bg-black dark:bg-white rounded-full flex items-center justify-center shrink-0",
                         svg {
+                            "aria-hidden": "true",
                             class: "w-6 h-6 text-white dark:text-black",
                             fill: "currentColor",
                             view_box: "0 0 24 24",

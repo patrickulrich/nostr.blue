@@ -5,8 +5,13 @@ use dioxus::prelude::*;
 use nostr::nips::nip19::Nip19Event;
 use nostr::nips::nip88::{PollOption, PollType};
 use nostr_sdk::prelude::{EventId, ToBech32};
+use crate::components::Modal;
+use crate::components::modal::DialogTitle;
+use crate::components::modal::ModalAnchor;
+use crate::components::modal::ModalSize;
 #[component]
 pub fn PollCreatorModal(show: Signal<bool>, on_poll_created: EventHandler<String>) -> Element {
+    let open = use_signal(|| true);
     let mut poll_question = use_signal(String::new);
     let mut poll_type = use_signal(|| PollType::SingleChoice);
     let mut options = use_signal(|| {
@@ -145,187 +150,179 @@ pub fn PollCreatorModal(show: Signal<bool>, on_poll_created: EventHandler<String
         return rsx! {};
     }
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-[80] flex items-start justify-center overflow-y-auto",
-            onclick: handle_close,
-            div {
-                class: "bg-background border border-border rounded-lg shadow-xl w-full max-w-lg m-4 mt-8 sm:mt-20",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex items-center justify-between p-4 border-b border-border",
-                    h2 { class: "text-xl font-bold flex items-center gap-2", "📊 Create Poll" }
-                    button {
-                        class: "text-muted-foreground hover:text-foreground transition",
-                        onclick: handle_close,
+        Modal {
+            open: open,
+            anchor: ModalAnchor::Top,
+            size: ModalSize::Lg,
+            class: "bg-background".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                reset_form();
+                show.set(false);
+            })),
+            div { class: "flex items-center justify-between p-4 border-b border-border",
+                DialogTitle { class: "text-xl font-bold flex items-center gap-2", "📊 Create Poll" }
+                button {
+                    class: "text-muted-foreground hover:text-foreground transition",
+                    onclick: handle_close,
+                    crate::components::icons::XMarkAlt2Icon { class: "w-6 h-6".to_string() }
+                }
+            }
+            div { class: "p-4 space-y-4 max-h-[60vh] overflow-y-auto",
+                if let Some(err) = error_message.read().as_ref() {
+                    div { class: "p-3 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm",
+                        "{err}"
+                    }
+                }
+                div {
+                    label { class: "block text-sm font-medium mb-2", "Question" }
+                    textarea {
+                        class: "w-full px-3 py-2 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
+                        placeholder: "What's your question?",
+                        rows: "2",
+                        value: "{poll_question}",
+                        oninput: move |evt| {
+                            poll_question.set(evt.value());
+                        },
+                    }
+                }
+                div {
+                    label { class: "block text-sm font-medium mb-2", "Options" }
+                    PollOptionList { options, on_change: handle_options_change }
+                }
+                div {
+                    label { class: "block text-sm font-medium mb-2", "Duration" }
+                    div { class: "flex gap-2 flex-wrap",
+                        for preset in ["1hour", "1day", "1week"] {
+                            button {
+                                key: "{preset}",
+                                class: if *end_time_preset.read() == preset { "px-3 py-1.5 rounded-lg border-2 border-primary bg-primary/10 text-primary text-sm font-medium" } else { "px-3 py-1.5 rounded-lg border border-border hover:border-primary transition text-sm" },
+                                onclick: move |_| end_time_preset.set(preset.to_string()),
+                                {
+                                    match preset {
+                                        "1hour" => "1 Hour",
+                                        "1day" => "1 Day",
+                                        "1week" => "1 Week",
+                                        _ => preset,
+                                    }
+                                }
+                            }
+                        }
+                        if *show_advanced.read() {
+                            button {
+                                class: if *end_time_preset.read() == "custom" { "px-3 py-1.5 rounded-lg border-2 border-primary bg-primary/10 text-primary text-sm font-medium" } else { "px-3 py-1.5 rounded-lg border border-border hover:border-primary transition text-sm" },
+                                onclick: move |_| end_time_preset.set("custom".to_string()),
+                                "Custom"
+                            }
+                        }
+                    }
+                    if *show_advanced.read() && *end_time_preset.read() == "custom" {
+                        div { class: "mt-2",
+                            input {
+                                r#type: "datetime-local",
+                                class: "px-3 py-1.5 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
+                                value: "{custom_end_time}",
+                                oninput: move |evt| custom_end_time.set(evt.value()),
+                            }
+                        }
+                    }
+                }
+                button {
+                    class: "text-sm text-primary hover:underline flex items-center gap-1",
+                    onclick: move |_| {
+                        let current = *show_advanced.read();
+                        show_advanced.set(!current);
+                    },
+                    if *show_advanced.read() {
                         svg {
+                            "aria-hidden": "true",
+                            class: "w-4 h-4",
                             xmlns: "http://www.w3.org/2000/svg",
-                            class: "w-6 h-6",
                             fill: "none",
                             view_box: "0 0 24 24",
                             stroke: "currentColor",
-                            stroke_width: "2",
                             path {
                                 stroke_linecap: "round",
                                 stroke_linejoin: "round",
-                                d: "M6 18L18 6M6 6l12 12",
+                                stroke_width: "2",
+                                d: "M5 15l7-7 7 7",
+                            }
+                        }
+                        "Less options"
+                    } else {
+                        svg {
+                            "aria-hidden": "true",
+                            class: "w-4 h-4",
+                            xmlns: "http://www.w3.org/2000/svg",
+                            fill: "none",
+                            view_box: "0 0 24 24",
+                            stroke: "currentColor",
+                            path {
+                                stroke_linecap: "round",
+                                stroke_linejoin: "round",
+                                stroke_width: "2",
+                                d: "M19 9l-7 7-7-7",
+                            }
+                        }
+                        "More options"
+                    }
+                }
+                if *show_advanced.read() {
+                    div { class: "space-y-4 pt-2 border-t border-border",
+                        div {
+                            label { class: "block text-sm font-medium mb-2", "Poll Type" }
+                            div { class: "flex gap-4",
+                                label { class: "flex items-center gap-2 cursor-pointer",
+                                    input {
+                                        r#type: "radio",
+                                        name: "poll-type-modal",
+                                        class: "w-4 h-4 text-primary",
+                                        checked: *poll_type.read() == PollType::SingleChoice,
+                                        onchange: move |_| poll_type.set(PollType::SingleChoice),
+                                    }
+                                    span { class: "text-sm", "Single Choice" }
+                                }
+                                label { class: "flex items-center gap-2 cursor-pointer",
+                                    input {
+                                        r#type: "radio",
+                                        name: "poll-type-modal",
+                                        class: "w-4 h-4 text-primary",
+                                        checked: *poll_type.read() == PollType::MultipleChoice,
+                                        onchange: move |_| poll_type.set(PollType::MultipleChoice),
+                                    }
+                                    span { class: "text-sm", "Multiple Choice" }
+                                }
+                            }
+                        }
+                        div {
+                            label { class: "block text-sm font-medium mb-2", "Additional Hashtags" }
+                            input {
+                                r#type: "text",
+                                class: "w-full px-3 py-2 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
+                                placeholder: "bitcoin, nostr (comma separated)",
+                                value: "{hashtags_input}",
+                                oninput: move |evt| hashtags_input.set(evt.value()),
                             }
                         }
                     }
                 }
-                div { class: "p-4 space-y-4 max-h-[60vh] overflow-y-auto",
-                    if let Some(err) = error_message.read().as_ref() {
-                        div { class: "p-3 bg-destructive/10 border border-destructive/20 rounded-lg text-destructive text-sm",
-                            "{err}"
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Question" }
-                        textarea {
-                            class: "w-full px-3 py-2 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
-                            placeholder: "What's your question?",
-                            rows: "2",
-                            value: "{poll_question}",
-                            oninput: move |evt| {
-                                poll_question.set(evt.value());
-                            },
-                        }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Options" }
-                        PollOptionList { options, on_change: handle_options_change }
-                    }
-                    div {
-                        label { class: "block text-sm font-medium mb-2", "Duration" }
-                        div { class: "flex gap-2 flex-wrap",
-                            for preset in ["1hour", "1day", "1week"] {
-                                button {
-                                    key: "{preset}",
-                                    class: if *end_time_preset.read() == preset { "px-3 py-1.5 rounded-lg border-2 border-primary bg-primary/10 text-primary text-sm font-medium" } else { "px-3 py-1.5 rounded-lg border border-border hover:border-primary transition text-sm" },
-                                    onclick: move |_| end_time_preset.set(preset.to_string()),
-                                    {
-                                        match preset {
-                                            "1hour" => "1 Hour",
-                                            "1day" => "1 Day",
-                                            "1week" => "1 Week",
-                                            _ => preset,
-                                        }
-                                    }
-                                }
-                            }
-                            if *show_advanced.read() {
-                                button {
-                                    class: if *end_time_preset.read() == "custom" { "px-3 py-1.5 rounded-lg border-2 border-primary bg-primary/10 text-primary text-sm font-medium" } else { "px-3 py-1.5 rounded-lg border border-border hover:border-primary transition text-sm" },
-                                    onclick: move |_| end_time_preset.set("custom".to_string()),
-                                    "Custom"
-                                }
-                            }
-                        }
-                        if *show_advanced.read() && *end_time_preset.read() == "custom" {
-                            div { class: "mt-2",
-                                input {
-                                    r#type: "datetime-local",
-                                    class: "px-3 py-1.5 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
-                                    value: "{custom_end_time}",
-                                    oninput: move |evt| custom_end_time.set(evt.value()),
-                                }
-                            }
-                        }
-                    }
-                    button {
-                        class: "text-sm text-primary hover:underline flex items-center gap-1",
-                        onclick: move |_| {
-                            let current = *show_advanced.read();
-                            show_advanced.set(!current);
-                        },
-                        if *show_advanced.read() {
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M5 15l7-7 7 7",
-                                }
-                            }
-                            "Less options"
-                        } else {
-                            svg {
-                                class: "w-4 h-4",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M19 9l-7 7-7-7",
-                                }
-                            }
-                            "More options"
-                        }
-                    }
-                    if *show_advanced.read() {
-                        div { class: "space-y-4 pt-2 border-t border-border",
-                            div {
-                                label { class: "block text-sm font-medium mb-2", "Poll Type" }
-                                div { class: "flex gap-4",
-                                    label { class: "flex items-center gap-2 cursor-pointer",
-                                        input {
-                                            r#type: "radio",
-                                            name: "poll-type-modal",
-                                            class: "w-4 h-4 text-primary",
-                                            checked: *poll_type.read() == PollType::SingleChoice,
-                                            onchange: move |_| poll_type.set(PollType::SingleChoice),
-                                        }
-                                        span { class: "text-sm", "Single Choice" }
-                                    }
-                                    label { class: "flex items-center gap-2 cursor-pointer",
-                                        input {
-                                            r#type: "radio",
-                                            name: "poll-type-modal",
-                                            class: "w-4 h-4 text-primary",
-                                            checked: *poll_type.read() == PollType::MultipleChoice,
-                                            onchange: move |_| poll_type.set(PollType::MultipleChoice),
-                                        }
-                                        span { class: "text-sm", "Multiple Choice" }
-                                    }
-                                }
-                            }
-                            div {
-                                label { class: "block text-sm font-medium mb-2", "Additional Hashtags" }
-                                input {
-                                    r#type: "text",
-                                    class: "w-full px-3 py-2 rounded-lg border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary text-sm",
-                                    placeholder: "bitcoin, nostr (comma separated)",
-                                    value: "{hashtags_input}",
-                                    oninput: move |evt| hashtags_input.set(evt.value()),
-                                }
-                            }
-                        }
-                    }
+            }
+            div { class: "flex items-center justify-end gap-2 p-4 border-t border-border",
+                button {
+                    class: "px-4 py-2 text-sm font-medium hover:bg-accent rounded-lg transition",
+                    onclick: handle_close,
+                    "Cancel"
                 }
-                div { class: "flex items-center justify-end gap-2 p-4 border-t border-border",
-                    button {
-                        class: "px-4 py-2 text-sm font-medium hover:bg-accent rounded-lg transition",
-                        onclick: handle_close,
-                        "Cancel"
-                    }
-                    button {
-                        class: if *can_publish.read() { "px-6 py-2 bg-primary text-primary-foreground font-semibold rounded-lg hover:bg-primary/90 transition" } else { "px-6 py-2 bg-muted text-muted-foreground font-semibold rounded-lg cursor-not-allowed" },
-                        disabled: !*can_publish.read(),
-                        onclick: handle_publish,
-                        if *is_publishing.read() {
-                            span { class: "flex items-center gap-2",
-                                span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
-                                "Creating..."
-                            }
-                        } else {
-                            "Create Poll"
+                button {
+                    class: if *can_publish.read() { "px-6 py-2 bg-primary text-primary-foreground font-semibold rounded-lg hover:bg-primary/90 transition" } else { "px-6 py-2 bg-muted text-muted-foreground font-semibold rounded-lg cursor-not-allowed" },
+                    disabled: !*can_publish.read(),
+                    onclick: handle_publish,
+                    if *is_publishing.read() {
+                        span { class: "flex items-center gap-2",
+                            span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" }
+                            "Creating..."
                         }
+                    } else {
+                        "Create Poll"
                     }
                 }
             }

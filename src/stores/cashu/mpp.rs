@@ -8,18 +8,16 @@
 //! - MPP quote creation with `MeltOptions::new_mpp(amount_msat)` per mint
 //! - MPP melt execution (sequential per-mint, no cross-mint atomicity)
 //! - Mint MPP support detection with caching
-use super::events::queue_event_for_retry;
 use super::lightning::create_history_event_with_type;
 use super::proofs::cdk_proof_to_proof_data;
 use super::signals::WALLET_TOKENS;
 use super::types::{
-    ExtendedCashuProof, ExtendedTokenEvent, PendingEventType, ProofData, TokenData,
-    WalletTokensStoreStoreExt,
+    ProofData, TokenData, WalletTokensStoreStoreExt,
 };
 use crate::stores::cashu_cdk_bridge::{sync_wallet_state, MULTI_WALLET};
-use crate::stores::{auth_store, nostr_client};
+use crate::stores::nostr_client;
 use dioxus::prelude::*;
-use nostr::prelude::{EventId, Kind, PublicKey};
+use nostr::prelude::EventId;
 use std::collections::HashMap;
 /// Cache for mint MPP support: mint_url -> (timestamp_ms, supports_mpp)
 /// TTL is 5 minutes (300,000 ms)
@@ -271,11 +269,7 @@ pub async fn execute_mpp_melt(
             .list_proofs()
             .await
             .map_err(|e| format!("Failed to get remaining proofs: {}", e))?;
-        let signer = crate::stores::signer::get_signer()
-            .ok_or("No signer available")?
-            .as_nostr_signer();
-        let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-        let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
+        super::events::wallet_signer().await?;
         let _client = nostr_client::NOSTR_CLIENT
             .read()
             .as_ref()
@@ -297,78 +291,41 @@ pub async fn execute_mpp_melt(
                 if !proofs.is_empty() {
                     let proof_data: Vec<ProofData> =
                         proofs.iter().map(cdk_proof_to_proof_data).collect();
-                    let extended_proofs: Vec<ExtendedCashuProof> = proof_data
-                        .iter()
-                        .map(|p| ExtendedCashuProof::from(p.clone()))
-                        .collect();
                     let event_ids_for_mint =
                         event_ids_by_mint.get(mint_url).cloned().unwrap_or_default();
                     let filtered_del: Vec<String> = event_ids_for_mint
                         .into_iter()
                         .filter(|id| nostr::event::EventId::from_hex(id).is_ok())
                         .collect();
-                    let token_event_data = ExtendedTokenEvent {
-                        mint: mint_url.clone(),
-                        unit: "sat".to_string(),
-                        proofs: extended_proofs,
-                        del: filtered_del,
-                    };
-                    let json_content = serde_json::to_string(&token_event_data)
-                        .map_err(|e| format!("Failed to serialize token event: {}", e))?;
-                    let encrypted = signer
-                        .nip44_encrypt(&pubkey, &json_content)
-                        .await
-                        .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
-                    let builder =
-                        nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
-                    match crate::stores::publish_queue::signing::sign_event_builder(builder.clone()).await {
-                        Ok(signed_event) => {
-                            let real_id = signed_event.id.to_hex();
+                    match super::events::publish_token_event(
+                        mint_url,
+                        "sat",
+                        &proof_data,
+                        filtered_del,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(real_id) => {
                             log::info!("Queued MPP token event for {}: {}", mint_url, real_id);
-                            let mut metadata = std::collections::HashMap::new();
-                            metadata.insert("pending_token_id".to_string(), real_id.clone());
-                            metadata.insert("mint_url".to_string(), mint_url.clone());
-                            crate::stores::publish_queue::enqueue(
-                                signed_event,
-                                crate::stores::publish_queue::types::QueueEventType::Cashu,
-                                None,
-                                metadata,
-                            ).await;
                             new_event_ids.push(real_id.clone());
                             new_tokens.push(TokenData {
                                 event_id: real_id,
                                 mint: mint_url.clone(),
                                 unit: "sat".to_string(),
                                 proofs: proof_data,
-                                created_at: super::proofs::now_secs(),
+                                created_at: crate::platform::timestamp::now_secs(),
                             });
                         }
                         Err(e) => {
-                            log::warn!(
-                                "Failed to sign MPP token event for {}, queuing unsigned: {}",
-                                mint_url,
-                                e
-                            );
+                            log::warn!("Cannot publish MPP token event for {}: {}", mint_url, e);
                             let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-                            if let Err(queue_err) = queue_event_for_retry(
-                                builder,
-                                PendingEventType::TokenEvent,
-                                Some(pending_id.clone()),
-                                Some(mint_url.clone()),
-                            )
-                            .await
-                            {
-                                log::error!(
-                                    "Failed to queue MPP token event for retry: {}",
-                                    queue_err
-                                );
-                            }
                             new_tokens.push(TokenData {
                                 event_id: pending_id,
                                 mint: mint_url.clone(),
                                 unit: "sat".to_string(),
                                 proofs: proof_data,
-                                created_at: super::proofs::now_secs(),
+                                created_at: crate::platform::timestamp::now_secs(),
                             });
                             publish_failures += 1;
                         }
@@ -400,52 +357,13 @@ pub async fn execute_mpp_melt(
                 );
             }
         }
-        if !all_event_ids_to_delete.is_empty() {
-        let valid_event_ids: Vec<EventId> = all_event_ids_to_delete
-            .iter()
-            .filter_map(|id| EventId::from_hex(id).ok())
-            .collect();
-        if !valid_event_ids.is_empty() {
-            let mut tags: Vec<nostr::event::Tag> = valid_event_ids
-                .iter()
-                .map(|id| nostr::event::Tag::event(*id))
-                .collect();
-                tags.push(nostr::event::Tag::custom("k",
-                    ["7375"],
-                ));
-                let deletion_builder =
-                    nostr::event::EventBuilder::new(Kind::from(5), "MPP melted tokens").tags(tags);
-                match crate::stores::publish_queue::signing::sign_event_builder(deletion_builder.clone()).await {
-                    Ok(signed_event) => {
-                        crate::stores::publish_queue::enqueue(
-                            signed_event,
-                            crate::stores::publish_queue::types::QueueEventType::Cashu,
-                            None,
-                            std::collections::HashMap::new(),
-                            ).await;
-                        log::info!(
-                            "Queued MPP deletion events for {} token events",
-                            valid_event_ids.len()
-                        );
-                    }
-                    Err(e) => {
-                        log::warn!("Failed to sign MPP deletion event, queuing unsigned: {}", e);
-                        if let Err(queue_err) = queue_event_for_retry(
-                            deletion_builder,
-                            PendingEventType::DeletionEvent,
-                            None,
-                            None,
-                        )
-                        .await
-                        {
-                            log::error!(
-                                "Failed to queue MPP deletion event for retry: {}",
-                                queue_err
-                            );
-                        }
-                    }
-                }
-            }
+        if let Err(e) = super::events::publish_token_deletion(
+            &all_event_ids_to_delete,
+            "MPP melted tokens",
+        )
+        .await
+        {
+            log::error!("Cannot queue MPP deletion event: {}", e);
         }
         let valid_destroyed: Vec<String> = all_event_ids_to_delete
             .iter()

@@ -9,15 +9,13 @@ use crate::stores::bookmarks;
 use crate::stores::profiles;
 use crate::stores::nostr_client::{self, delete_repost, publish_repost, HAS_SIGNER};
 use crate::stores::relay;
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use crate::utils::format::{format_relative_time_or, format_sats_compact};
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 #[cfg(feature = "web")]
 use dioxus::web::WebEventExt;
-#[cfg(feature = "web")]
-use wasm_bindgen::JsCast;
 use nostr::nips::nip19::Nip19Event;
 use nostr::nips::nip88::{Nip88Tag, Poll, PollResponse, PollType};
 use nostr::prelude::{
@@ -27,9 +25,6 @@ use nostr::prelude::{
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-#[cfg(feature = "web")]
-const INTERACTIVE_ELEMENT_SELECTOR: &str =
-    "a, button, input, textarea, select, summary, [role='button'], [role='link'], [contenteditable='true'], video, audio, iframe, [data-interactive]";
 
 #[component]
 pub fn PollCard(
@@ -275,16 +270,15 @@ pub fn PollCard(
             onclick: move |_evt: MouseEvent| {
                 #[cfg(feature = "web")]
                 {
-                    if let Some(target) = _evt.data.as_web_event().target() {
-                        if let Some(element) = target.dyn_ref::<web_sys::Element>() {
-                            if element.closest(INTERACTIVE_ELEMENT_SELECTOR).ok().flatten().is_some() {
-                                return;
-                            }
-                        }
+                    if crate::platform::dom::target_matches(
+                        _evt.data.as_web_event().as_ref(),
+                        crate::platform::dom::INTERACTIVE_ELEMENT_SELECTOR,
+                    ) {
+                        return;
                     }
                 }
                 nav.push(Route::AddressViewer {
-                    address: crate::utils::nip19_urls::note_route_id(
+                    address: crate::utils::nips::nip19_urls::note_route_id(
                         &event_id_for_nav,
                         Some(&author_for_nav),
                     ),
@@ -293,7 +287,7 @@ pub fn PollCard(
             div { class: "flex items-center gap-2 mb-3",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&author_pubkey_for_link),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey_for_link),
                     },
                     class: "font-semibold hover:underline",
                     "{author_name}"
@@ -542,19 +536,7 @@ pub fn PollCard(
                                         }
                                     }
                                 },
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    class: "h-4 w-4",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z",
-                                    }
-                                }
+                                crate::components::icons::ChatDotsIcon { class: "h-4 w-4".to_string() }
                                 "Quote"
                             }
                         }

@@ -2,8 +2,9 @@
 //!
 //! View a single NIP-34 Git issue (Kind 1621) with comments,
 //! bounty display, and permission-based status controls.
+use crate::components::viewers::ViewerHeader;
 use crate::components::code::status_badge::StatusDisplayContext;
-use crate::components::{icons, CodeStatusBadge};
+use crate::components::CodeStatusBadge;
 use crate::routes::Route;
 use crate::services::git_hosting::bounties::{
     claim_bounty, fetch_bounties_for_issue, release_bounty,
@@ -19,25 +20,25 @@ use crate::utils::nip34::{Bounty, GitComment, Issue, IssueStatus, Repository};
 use crate::utils::permissions;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Issue detail page component
 #[component]
 pub fn CodeIssueViewer(note_id: String) -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let mut issue_result = use_signal(|| None::<Result<Issue, String>>);
     let mut loading = use_signal(|| true);
-    let mut fetch_gen = use_signal(|| 0u32);
+    let fetch_gen = use_stale_guard();
     use_effect(use_reactive(&note_id, move |note_id| {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
             return;
         }
-        let gen = fetch_gen.peek().wrapping_add(1);
-        fetch_gen.set(gen);
+        let gen = fetch_gen.bump();
         issue_result.set(None);
         loading.set(true);
         spawn(async move {
             let result = fetch_issue(&note_id).await;
-            if *fetch_gen.peek() != gen {
+            if fetch_gen.current() != gen {
                 return;
             }
             issue_result.set(Some(result));
@@ -46,42 +47,12 @@ pub fn CodeIssueViewer(note_id: String) -> Element {
     }));
     rsx! {
         div { class: "min-h-screen",
-            div { class: "sticky top-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "p-4 flex items-center gap-3",
-                    Link {
-                        to: Route::CodeHome {},
-                        class: "text-muted-foreground hover:text-foreground",
-                        dangerous_inner_html: icons::ARROW_LEFT,
-                    }
-                    h1 { class: "text-xl font-bold flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            circle { cx: "12", cy: "12", r: "10" }
-                            line {
-                                x1: "12",
-                                y1: "8",
-                                x2: "12",
-                                y2: "12",
-                            }
-                            line {
-                                x1: "12",
-                                y1: "16",
-                                x2: "12.01",
-                                y2: "16",
-                            }
-                        }
-                        "Issue"
-                    }
-                }
+            ViewerHeader {
+                back_to: Some(Route::CodeHome {}),
+                title: "Issue".to_string(),
+                title_icon: rsx! {
+                    crate::components::icons::InfoCircleIcon { class: "w-5 h-5".to_string() }
+                },
             }
             div { class: "p-4",
                 if !*nostr_client::CLIENT_INITIALIZED.read()
@@ -126,19 +97,18 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
 
     // Fetch repository for permission checks
     let mut repo = use_signal(|| None::<Repository>);
-    let mut repo_gen = use_signal(|| 0u32);
+    let repo_gen = use_stale_guard();
     let repo_naddr = issue.repository_naddr.clone();
     use_effect(use_reactive(&repo_naddr, move |naddr| {
         repo.set(None); // clear stale data
-        let gen = repo_gen.peek().wrapping_add(1);
-        repo_gen.set(gen);
+        let gen = repo_gen.bump();
         if naddr.is_empty() {
             return;
         }
         spawn(async move {
             match fetch_repository(&naddr).await {
                 Ok(r) => {
-                    if *repo_gen.peek() == gen {
+                    if repo_gen.current() == gen {
                         repo.set(Some(r));
                     }
                 }
@@ -151,7 +121,7 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
 
     // Fetch bounties for this issue
     let mut bounties = use_signal(Vec::<Bounty>::new);
-    let mut bounties_gen = use_signal(|| 0u32);
+    let bounties_gen = use_stale_guard();
     let mut bounties_error = use_signal(|| None::<String>);
     let mut bounties_loading = use_signal(|| false);
     let issue_id_for_bounties = issue_id.clone();
@@ -159,19 +129,18 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
         bounties.set(Vec::new()); // clear stale data
         bounties_error.set(None);
         bounties_loading.set(true);
-        let gen = bounties_gen.peek().wrapping_add(1);
-        bounties_gen.set(gen);
+        let gen = bounties_gen.bump();
         spawn(async move {
             match fetch_bounties_for_issue(&id).await {
                 Ok(b) => {
-                    if *bounties_gen.peek() == gen {
+                    if bounties_gen.current() == gen {
                         bounties.set(b);
                         bounties_loading.set(false);
                     }
                 }
                 Err(e) => {
                     log::error!("Failed to fetch bounties: {e}");
-                    if *bounties_gen.peek() == gen {
+                    if bounties_gen.current() == gen {
                         bounties_error.set(Some(format!("Failed to load bounties: {e}")));
                         bounties_loading.set(false);
                     }
@@ -271,7 +240,7 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                 div { class: "flex items-center gap-3",
                     Link {
                         to: Route::Profile {
-                            pubkey: crate::utils::nip19_urls::profile_route_id(&issue.pubkey),
+                            pubkey: crate::utils::nips::nip19_urls::profile_route_id(&issue.pubkey),
                         },
                         class: "flex items-center gap-2 hover:underline",
                         div { class: "w-6 h-6 rounded-full bg-muted flex items-center justify-center overflow-hidden",
@@ -518,9 +487,9 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                                         bounty_error.set(Some(format!("Failed to claim bounty: {}", e)));
                                                                     } else {
                                                                         bounty_error.set(None);
-                                                                        let gen_before = *bounties_gen.peek();
+                                                                        let gen_before = bounties_gen.current();
                                                                         if let Ok(refreshed) = fetch_bounties_for_issue(&i).await {
-                                                                            if *bounties_gen.peek() == gen_before {
+                                                                            if bounties_gen.current() == gen_before {
                                                                                 bounties.set(refreshed);
                                                                             }
                                                                         }
@@ -582,9 +551,9 @@ fn IssueContent(issue: Issue, is_authenticated: bool, user_pubkey: String) -> El
                                                                     match release_bounty(b_id, i_id, &c, amount, repo_coord.as_ref()).await {
                                                                         Ok(_) => {
                                                                             bounty_error.set(None);
-                                                                            let gen_before = *bounties_gen.peek();
+                                                                            let gen_before = bounties_gen.current();
                                                                             if let Ok(refreshed) = fetch_bounties_for_issue(&i).await {
-                                                                                if *bounties_gen.peek() == gen_before {
+                                                                                if bounties_gen.current() == gen_before {
                                                                                     bounties.set(refreshed);
                                                                                 }
                                                                             }
@@ -663,7 +632,7 @@ fn CommentCard(comment: GitComment) -> Element {
             div { class: "flex items-center gap-2 mb-2",
                 Link {
                     to: Route::Profile {
-                        pubkey: crate::utils::nip19_urls::profile_route_id(&comment.pubkey),
+                        pubkey: crate::utils::nips::nip19_urls::profile_route_id(&comment.pubkey),
                     },
                     class: "flex items-center gap-2 hover:underline",
                     div { class: "w-5 h-5 rounded-full bg-muted flex items-center justify-center overflow-hidden",
@@ -692,31 +661,7 @@ fn ErrorState(message: String) -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-destructive/10 flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-destructive",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    circle { cx: "12", cy: "12", r: "10" }
-                    line {
-                        x1: "12",
-                        y1: "8",
-                        x2: "12",
-                        y2: "12",
-                    }
-                    line {
-                        x1: "12",
-                        y1: "16",
-                        x2: "12.01",
-                        y2: "16",
-                    }
-                }
+                crate::components::icons::InfoCircleIcon { class: "w-8 h-8 text-destructive".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "Issue Not Found" }
             p { class: "text-muted-foreground text-sm mb-4", "{message}" }

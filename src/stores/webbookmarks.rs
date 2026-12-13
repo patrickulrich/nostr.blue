@@ -1,6 +1,9 @@
+use crate::stores::publish_queue::types::QueueEventType;
+use crate::stores::replaceable_publish::{publish_verified_replaceable, ListMutation};
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use dioxus_stores::Store;
+use nostr::event::Tag;
 use nostr::prelude::{WebBookmark};
 use nostr::prelude::{Event, Filter, IntoEventBuilder, Kind, PublicKey, Timestamp};
 use std::time::Duration;
@@ -12,6 +15,12 @@ pub struct WebBookmarksStore {
 }
 pub static WEB_BOOKMARKS: GlobalSignal<Store<WebBookmarksStore>> =
     Signal::global(|| Store::new(WebBookmarksStore::default()));
+
+/// Reset the bookmarks store (logout): the kind-39701 list is re-fetched for
+/// the next account.
+pub fn reset() {
+    WEB_BOOKMARKS.read().data().write().clear();
+}
 /// Add a new web bookmark
 ///
 /// # Arguments
@@ -58,18 +67,14 @@ pub async fn add_webbookmark(
     }
     let mut builder = bookmark.into_event_builder();
     if let Some(img) = image_url {
-        use nostr::event::Tag;
         builder = builder.tag(Tag::custom("image", vec![img]));
     }
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("webbookmark".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     Ok(())
 }
 /// Update an existing web bookmark (creates new event with same URL)
@@ -100,65 +105,64 @@ pub async fn delete_webbookmark(event: &Event) -> Result<(), String> {
     use nostr::nips::nip09::EventDeletionRequest;
     let request = EventDeletionRequest::new().id(event.id);
     let builder = request.into_event_builder();
-    let signed_event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        signed_event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("webbookmark".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     log::info!("Web bookmark deleted");
     let mut bookmarks = WEB_BOOKMARKS.read().data().read().clone();
     bookmarks.retain(|e| e.id != event.id);
     *WEB_BOOKMARKS.read().data().write() = bookmarks;
     Ok(())
 }
-/// Toggle favorite status for a web bookmark
-/// This adds/removes a "favorite" hashtag to the bookmark
+/// The `t` tags that mark a bookmark as a favorite, or as archived.
+const FAVORITE_HASHTAG: &str = "favorite";
+const ARCHIVED_HASHTAG: &str = "archived";
+
+/// The change that puts one hashtag on a bookmark, or takes it off.
+fn set_hashtag(hashtag: &str, present: bool) -> ListMutation {
+    if present {
+        ListMutation::add(Tag::hashtag(hashtag))
+    } else {
+        let hashtag = hashtag.to_string();
+        ListMutation::remove_where(move |tag| {
+            tag.kind() == "t" && tag.content() == Some(hashtag.as_str())
+        })
+    }
+}
+
+/// Put one hashtag on a bookmark — or take it off — on the bookmark's
+/// newest verified version, so everything else it carries stays: a field
+/// another client wrote, an image, the other hashtags. (A rebuild from the
+/// copy in memory dropped whatever that copy did not know.)
+async fn set_bookmark_hashtag(url: &str, hashtag: &str, present: bool) -> Result<(), String> {
+    if !*nostr_client::HAS_SIGNER.read() {
+        return Err("No signer attached".to_string());
+    }
+    publish_verified_replaceable(
+        Kind::WebBookmark,
+        Some(url.to_string()),
+        set_hashtag(hashtag, present),
+        QueueEventType::Other("webbookmark".to_string()),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// Set a bookmark's favorite status (the `favorite` hashtag).
 pub async fn toggle_favorite(event: &Event, is_favorite: bool) -> Result<(), String> {
     let url = get_url(event).ok_or("Bookmark missing URL")?;
-    let title = get_title(event);
-    let description = if event.content.is_empty() {
-        None
-    } else {
-        Some(event.content.clone())
-    };
-    let image_url = get_image(event);
-    let published_at = get_published_at(event).map(|ts| ts.as_secs());
-    let mut hashtags = get_hashtags(event);
-    if is_favorite {
-        if !hashtags.contains(&"favorite".to_string()) {
-            hashtags.push("favorite".to_string());
-        }
-    } else {
-        hashtags.retain(|tag| tag != "favorite");
-    }
-    update_webbookmark(url, title, description, image_url, published_at, hashtags).await
+    set_bookmark_hashtag(&url, FAVORITE_HASHTAG, is_favorite).await
 }
-/// Toggle archived status for a web bookmark
-/// This adds/removes an "archived" hashtag to the bookmark
+
+/// Set a bookmark's archived status (the `archived` hashtag).
 #[allow(dead_code)]
 pub async fn toggle_archived(event: &Event, is_archived: bool) -> Result<(), String> {
     let url = get_url(event).ok_or("Bookmark missing URL")?;
-    let title = get_title(event);
-    let description = if event.content.is_empty() {
-        None
-    } else {
-        Some(event.content.clone())
-    };
-    let image_url = get_image(event);
-    let published_at = get_published_at(event).map(|ts| ts.as_secs());
-    let mut hashtags = get_hashtags(event);
-    if is_archived {
-        if !hashtags.contains(&"archived".to_string()) {
-            hashtags.push("archived".to_string());
-        }
-    } else {
-        hashtags.retain(|tag| tag != "archived");
-    }
-    update_webbookmark(url, title, description, image_url, published_at, hashtags).await
+    set_bookmark_hashtag(&url, ARCHIVED_HASHTAG, is_archived).await
 }
 /// Check if a bookmark is favorited
 pub fn is_favorite(event: &Event) -> bool {
@@ -310,6 +314,8 @@ pub fn normalize_bookmark_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stores::replaceable_publish::preview_mutation;
+    use nostr::event::{EventBuilder, FinalizeEvent};
 
     #[test]
     fn normalize_strips_only_https_scheme() {
@@ -323,5 +329,45 @@ mod tests {
         // Already-normalized and bare inputs pass through; whitespace trimmed.
         assert_eq!(normalize_bookmark_url("alice.blog/post"), "alice.blog/post");
         assert_eq!(normalize_bookmark_url("  https://alice.blog  "), "alice.blog");
+    }
+
+    /// Favoriting is one hashtag's worth of a delta on the whole bookmark.
+    /// It used to rebuild the bookmark from the copy in memory, dropping any
+    /// field that copy did not carry.
+    #[test]
+    fn favoriting_is_one_hashtag_of_a_delta() {
+        let keys = nostr::key::Keys::generate();
+        let bookmark = EventBuilder::new(Kind::WebBookmark, "A description")
+            .tags(vec![
+                Tag::identifier("example.test/page"),
+                Tag::custom("title", ["A title".to_string()]),
+                Tag::custom("image", ["https://example.test/a.png".to_string()]),
+                Tag::hashtag("rust"),
+                Tag::custom("x", ["not-read-by-this-client".to_string()]),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        let d = get_url(&bookmark).unwrap();
+
+        let favorited = preview_mutation(
+            Some(&bookmark),
+            &set_hashtag(FAVORITE_HASHTAG, true),
+            Some(&d),
+        );
+        assert!(is_favorite(&EventBuilder::new(Kind::WebBookmark, "")
+            .tags(favorited.clone())
+            .finalize(&keys)
+            .unwrap()));
+        assert_eq!(favorited.iter().filter(|tag| tag.kind() == "t").count(), 2);
+        assert_eq!(favorited.len(), bookmark.tags.len() + 1);
+
+        // Un-favoriting takes that one tag and nothing else.
+        let unfavorited = preview_mutation(
+            Some(&bookmark),
+            &set_hashtag(FAVORITE_HASHTAG, false),
+            Some(&d),
+        );
+        assert_eq!(unfavorited.len(), bookmark.tags.len());
+        assert_eq!(unfavorited.iter().filter(|tag| tag.kind() == "t").count(), 1);
     }
 }

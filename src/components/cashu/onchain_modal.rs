@@ -6,8 +6,13 @@
 //! Withdraw: fetch the mint's fee menu, pick an option, melt through the
 //! standard melt flow.
 
+use crate::hooks::use_selected_mint;
 use crate::stores::cashu::{self, onchain};
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
+use crate::components::QrCodeSvg;
 
 #[derive(Clone, Copy, PartialEq)]
 enum OnchainTab {
@@ -17,9 +22,10 @@ enum OnchainTab {
 
 #[component]
 pub fn CashuOnchainModal(on_close: EventHandler<()>) -> Element {
+    let open = use_signal(|| true);
     let mints = cashu::get_mints();
     let mut tab = use_signal(|| OnchainTab::Deposit);
-    let mut selected_mint = use_signal(|| mints.first().cloned().unwrap_or_default());
+    let mut selected_mint = use_selected_mint();
     let mut busy = use_signal(|| false);
     let mut error_message = use_signal(|| Option::<String>::None);
 
@@ -34,14 +40,6 @@ pub fn CashuOnchainModal(on_close: EventHandler<()>) -> Element {
     let mut fee_options = use_signal(Vec::<onchain::OnchainFeeOption>::new);
     let mut selected_fee = use_signal(|| Option::<usize>::None);
     let mut withdraw_result = use_signal(|| Option::<(bool, Option<String>, u64)>::None);
-
-    let deposit_qr_svg = use_memo(move || {
-        deposit_quote()
-            .map(|q| {
-                crate::components::animated_qr::generate_qr_svg(&format!("bitcoin:{}", q.address))
-            })
-            .unwrap_or_default()
-    });
 
     let create_deposit = move |_| {
         let mint = selected_mint.read().clone();
@@ -152,189 +150,193 @@ pub fn CashuOnchainModal(on_close: EventHandler<()>) -> Element {
     };
 
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-card border border-border rounded-lg max-w-md w-full shadow-xl max-h-[90vh] overflow-y-auto",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                    h3 { class: "text-xl font-bold", "On-Chain BTC" }
-                    button {
-                        class: "text-2xl text-muted-foreground hover:text-foreground transition",
-                        onclick: move |_| on_close.call(()),
-                        "×"
-                    }
+        Modal {
+            open: open,
+            size: ModalSize::Md,
+            class: "max-h-[90vh] overflow-y-auto".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
+                DialogTitle { class: "text-xl font-bold", "On-Chain BTC" }
+                button {
+                    class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                    onclick: move |_| on_close.call(()),
+                    "×"
                 }
-                div { class: "p-6 space-y-4",
-                    if mints.is_empty() {
-                        p { class: "text-sm text-muted-foreground", "Add a mint first." }
-                    } else {
-                        div {
-                            label { class: "block text-sm font-semibold mb-2", "Mint" }
-                            select {
-                                class: "w-full px-4 py-2 bg-background border border-border rounded-lg text-sm",
-                                value: selected_mint.read().clone(),
-                                onchange: move |evt| selected_mint.set(evt.value()),
-                                for mint in &mints {
-                                    option { value: "{mint}", selected: *selected_mint.read() == *mint, "{mint}" }
-                                }
-                            }
-                            p { class: "text-xs text-muted-foreground mt-1",
-                                "Only mints advertising an on-chain method (NUT-30) support this"
+            }
+            div { class: "p-6 space-y-4",
+                if mints.is_empty() {
+                    p { class: "text-sm text-muted-foreground", "Add a mint first." }
+                } else {
+                    div {
+                        label { class: "block text-sm font-semibold mb-2", "Mint" }
+                        select {
+                            class: "w-full px-4 py-2 bg-background border border-border rounded-lg text-sm",
+                            value: selected_mint.read().clone(),
+                            onchange: move |evt| selected_mint.set(evt.value()),
+                            for mint in &mints {
+                                option { value: "{mint}", selected: *selected_mint.read() == *mint, "{mint}" }
                             }
                         }
-                        div { class: "flex border border-border rounded-lg overflow-hidden",
-                            button {
-                                class: if *tab.read() == OnchainTab::Deposit { "flex-1 px-4 py-2 text-sm font-semibold bg-accent" } else { "flex-1 px-4 py-2 text-sm hover:bg-accent/50" },
-                                onclick: move |_| tab.set(OnchainTab::Deposit),
-                                "Deposit"
-                            }
-                            button {
-                                class: if *tab.read() == OnchainTab::Withdraw { "flex-1 px-4 py-2 text-sm font-semibold bg-accent" } else { "flex-1 px-4 py-2 text-sm hover:bg-accent/50" },
-                                onclick: move |_| tab.set(OnchainTab::Withdraw),
-                                "Withdraw"
-                            }
+                        p { class: "text-xs text-muted-foreground mt-1",
+                            "Only mints advertising an on-chain method (NUT-30) support this"
                         }
-                        if *tab.read() == OnchainTab::Deposit {
-                            div { class: "space-y-3",
-                                div {
-                                    label { class: "block text-sm font-semibold mb-1", "Amount (sats, optional)" }
-                                    input {
-                                        class: "w-full px-4 py-2 bg-background border border-border rounded-lg text-sm",
-                                        r#type: "number",
-                                        min: "0",
-                                        placeholder: "variable amount (top-up)",
-                                        disabled: deposit_quote.read().is_some(),
-                                        value: deposit_amount.read().clone(),
-                                        oninput: move |evt| deposit_amount.set(evt.value()),
-                                    }
-                                }
-                                button {
-                                    class: "w-full px-4 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition disabled:opacity-50",
-                                    disabled: *busy.read(),
-                                    onclick: create_deposit,
-                                    if *busy.read() { "Creating…" } else { "Get deposit address" }
-                                }
-                                if let Some(q) = deposit_quote.read().as_ref() {
-                                    div { class: "bg-accent/40 border border-border rounded-lg p-4 space-y-3",
-                                        p { class: "text-xs font-semibold text-muted-foreground", "Send BTC to:" }
-                                        p { class: "font-mono text-sm break-all", "{q.address}" }
-                                        div {
-                                            class: "bg-white rounded-lg p-3 border border-border flex justify-center",
-                                            dangerous_inner_html: "{deposit_qr_svg}",
-                                        }
-                                        if let Some(s) = deposit_status.read().as_ref() {
-                                            div { class: "text-xs text-muted-foreground space-y-1",
-                                                p { "state: {s.state}" }
-                                                p { "paid: {s.amount_paid} sats · minted: {s.amount_issued} sats · available: {s.mintable_sats} sats" }
-                                            }
-                                        }
-                                        div { class: "flex gap-2",
-                                            button {
-                                                class: "flex-1 px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
-                                                disabled: *busy.read(),
-                                                onclick: refresh_deposit,
-                                                "Refresh"
-                                            }
-                                            button {
-                                                class: "flex-1 px-3 py-2 bg-green-600 hover:bg-green-700 text-white rounded-lg text-sm font-semibold transition disabled:opacity-50",
-                                                disabled: *busy.read()
-                                                    || deposit_status
-                                                        .read()
-                                                        .as_ref()
-                                                        .map(|s| s.mintable_sats == 0)
-                                                        .unwrap_or(true),
-                                                onclick: mint_deposit,
-                                                "Mint confirmed"
-                                            }
-                                        }
-                                    }
+                    }
+                    div { class: "flex border border-border rounded-lg overflow-hidden",
+                        button {
+                            class: if *tab.read() == OnchainTab::Deposit { "flex-1 px-4 py-2 text-sm font-semibold bg-accent" } else { "flex-1 px-4 py-2 text-sm hover:bg-accent/50" },
+                            onclick: move |_| tab.set(OnchainTab::Deposit),
+                            "Deposit"
+                        }
+                        button {
+                            class: if *tab.read() == OnchainTab::Withdraw { "flex-1 px-4 py-2 text-sm font-semibold bg-accent" } else { "flex-1 px-4 py-2 text-sm hover:bg-accent/50" },
+                            onclick: move |_| tab.set(OnchainTab::Withdraw),
+                            "Withdraw"
+                        }
+                    }
+                    if *tab.read() == OnchainTab::Deposit {
+                        div { class: "space-y-3",
+                            div {
+                                label { class: "block text-sm font-semibold mb-1", "Amount (sats, optional)" }
+                                input {
+                                    class: "w-full px-4 py-2 bg-background border border-border rounded-lg text-sm",
+                                    r#type: "number",
+                                    min: "0",
+                                    placeholder: "variable amount (top-up)",
+                                    disabled: deposit_quote.read().is_some(),
+                                    value: deposit_amount.read().clone(),
+                                    oninput: move |evt| deposit_amount.set(evt.value()),
                                 }
                             }
-                        } else {
-                            div { class: "space-y-3",
-                                div {
-                                    label { class: "block text-sm font-semibold mb-1", "Bitcoin address" }
-                                    input {
-                                        class: "w-full px-4 py-2 bg-background border border-border rounded-lg text-sm font-mono",
-                                        placeholder: "bc1…",
-                                        value: withdraw_address.read().clone(),
-                                        oninput: move |evt| withdraw_address.set(evt.value()),
+                            button {
+                                class: "w-full px-4 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition disabled:opacity-50",
+                                disabled: *busy.read(),
+                                onclick: create_deposit,
+                                if *busy.read() { "Creating…" } else { "Get deposit address" }
+                            }
+                            if let Some(q) = deposit_quote.read().as_ref() {
+                                div { class: "bg-accent/40 border border-border rounded-lg p-4 space-y-3",
+                                    p { class: "text-xs font-semibold text-muted-foreground", "Send BTC to:" }
+                                    p { class: "font-mono text-sm break-all", "{q.address}" }
+                                    div {
+                                        class: "bg-white rounded-lg p-3 border border-border flex justify-center",
+                                        QrCodeSvg {
+                                            value: format!("bitcoin:{}", q.address),
+                                            label: "A QR code with the Bitcoin address to send to".to_string(),
+                                            class: "w-[220px] h-[220px]".to_string(),
+                                        }
                                     }
-                                }
-                                div {
-                                    label { class: "block text-sm font-semibold mb-1", "Amount (sats)" }
-                                    input {
-                                        class: "w-full px-4 py-2 bg-background border border-border rounded-lg text-sm",
-                                        r#type: "number",
-                                        min: "1",
-                                        placeholder: "1000",
-                                        value: withdraw_amount.read().clone(),
-                                        oninput: move |evt| withdraw_amount.set(evt.value()),
+                                    if let Some(s) = deposit_status.read().as_ref() {
+                                        div { class: "text-xs text-muted-foreground space-y-1",
+                                            p { "state: {s.state}" }
+                                            p { "paid: {s.amount_paid} sats · minted: {s.amount_issued} sats · available: {s.mintable_sats} sats" }
+                                        }
                                     }
-                                }
-                                button {
-                                    class: "w-full px-4 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition disabled:opacity-50",
-                                    disabled: *busy.read(),
-                                    onclick: fetch_fees,
-                                    if *busy.read() { "Fetching fees…" } else { "Get fee options" }
-                                }
-                                if !fee_options.read().is_empty() {
-                                    div { class: "space-y-2",
-                                        p { class: "text-xs font-semibold text-muted-foreground", "Select a fee option:" }
-                                        for (i, opt) in fee_options.read().iter().enumerate() {
-                                            label {
-                                                class: if *selected_fee.read() == Some(i) {
-                                                    "flex items-center justify-between gap-2 p-3 border border-blue-500 bg-accent rounded-lg cursor-pointer"
-                                                } else {
-                                                    "flex items-center justify-between gap-2 p-3 border border-border rounded-lg cursor-pointer hover:bg-accent/50"
-                                                },
-                                                onclick: move |_| selected_fee.set(Some(i)),
-                                                div {
-                                                    input {
-                                                        r#type: "radio",
-                                                        name: "onchain-fee",
-                                                        checked: *selected_fee.read() == Some(i),
-                                                        onchange: move |_| selected_fee.set(Some(i)),
-                                                    }
-                                                    span { class: "ml-2 text-sm",
-                                                        "{opt.fee_reserve_sats} sats fee"
-                                                    }
-                                                }
-                                                span { class: "text-xs text-muted-foreground",
-                                                    "~{opt.estimated_blocks} blocks"
-                                                }
-                                            }
+                                    div { class: "flex gap-2",
+                                        button {
+                                            class: "flex-1 px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
+                                            disabled: *busy.read(),
+                                            onclick: refresh_deposit,
+                                            "Refresh"
                                         }
                                         button {
-                                            class: "w-full px-4 py-3 bg-green-600 hover:bg-green-700 text-white font-semibold rounded-lg transition disabled:opacity-50",
-                                            disabled: *busy.read() || selected_fee.read().is_none(),
-                                            onclick: do_withdraw,
-                                            if *busy.read() { "Sending…" } else { "Withdraw on-chain" }
-                                        }
-                                    }
-                                }
-                                if let Some((paid, proof, amount)) = withdraw_result.read().as_ref() {
-                                    div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4 text-sm space-y-1",
-                                        if *paid {
-                                            p { class: "font-semibold text-green-700 dark:text-green-300",
-                                                "Sent {amount} sats on-chain"
-                                            }
-                                        } else {
-                                            p { class: "font-semibold text-amber-600", "Payment pending" }
-                                        }
-                                        if let Some(outpoint) = proof {
-                                            p { class: "text-xs text-muted-foreground break-all", "outpoint: {outpoint}" }
+                                            class: "flex-1 px-3 py-2 bg-green-600 hover:bg-green-700 text-white rounded-lg text-sm font-semibold transition disabled:opacity-50",
+                                            disabled: *busy.read()
+                                                || deposit_status
+                                                    .read()
+                                                    .as_ref()
+                                                    .map(|s| s.mintable_sats == 0)
+                                                    .unwrap_or(true),
+                                            onclick: mint_deposit,
+                                            "Mint confirmed"
                                         }
                                     }
                                 }
                             }
                         }
-                        if let Some(err) = error_message.read().as_ref() {
-                            div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-3 text-sm text-red-600 dark:text-red-400",
-                                "{err}"
+                    } else {
+                        div { class: "space-y-3",
+                            div {
+                                label { class: "block text-sm font-semibold mb-1", "Bitcoin address" }
+                                input {
+                                    class: "w-full px-4 py-2 bg-background border border-border rounded-lg text-sm font-mono",
+                                    placeholder: "bc1…",
+                                    value: withdraw_address.read().clone(),
+                                    oninput: move |evt| withdraw_address.set(evt.value()),
+                                }
                             }
+                            div {
+                                label { class: "block text-sm font-semibold mb-1", "Amount (sats)" }
+                                input {
+                                    class: "w-full px-4 py-2 bg-background border border-border rounded-lg text-sm",
+                                    r#type: "number",
+                                    min: "1",
+                                    placeholder: "1000",
+                                    value: withdraw_amount.read().clone(),
+                                    oninput: move |evt| withdraw_amount.set(evt.value()),
+                                }
+                            }
+                            button {
+                                class: "w-full px-4 py-3 bg-blue-500 hover:bg-blue-600 text-white font-semibold rounded-lg transition disabled:opacity-50",
+                                disabled: *busy.read(),
+                                onclick: fetch_fees,
+                                if *busy.read() { "Fetching fees…" } else { "Get fee options" }
+                            }
+                            if !fee_options.read().is_empty() {
+                                div { class: "space-y-2",
+                                    p { class: "text-xs font-semibold text-muted-foreground", "Select a fee option:" }
+                                    for (i, opt) in fee_options.read().iter().enumerate() {
+                                        label {
+                                            class: if *selected_fee.read() == Some(i) {
+                                                "flex items-center justify-between gap-2 p-3 border border-blue-500 bg-accent rounded-lg cursor-pointer"
+                                            } else {
+                                                "flex items-center justify-between gap-2 p-3 border border-border rounded-lg cursor-pointer hover:bg-accent/50"
+                                            },
+                                            onclick: move |_| selected_fee.set(Some(i)),
+                                            div {
+                                                input {
+                                                    r#type: "radio",
+                                                    name: "onchain-fee",
+                                                    checked: *selected_fee.read() == Some(i),
+                                                    onchange: move |_| selected_fee.set(Some(i)),
+                                                }
+                                                span { class: "ml-2 text-sm",
+                                                    "{opt.fee_reserve_sats} sats fee"
+                                                }
+                                            }
+                                            span { class: "text-xs text-muted-foreground",
+                                                "~{opt.estimated_blocks} blocks"
+                                            }
+                                        }
+                                    }
+                                    button {
+                                        class: "w-full px-4 py-3 bg-green-600 hover:bg-green-700 text-white font-semibold rounded-lg transition disabled:opacity-50",
+                                        disabled: *busy.read() || selected_fee.read().is_none(),
+                                        onclick: do_withdraw,
+                                        if *busy.read() { "Sending…" } else { "Withdraw on-chain" }
+                                    }
+                                }
+                            }
+                            if let Some((paid, proof, amount)) = withdraw_result.read().as_ref() {
+                                div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4 text-sm space-y-1",
+                                    if *paid {
+                                        p { class: "font-semibold text-green-700 dark:text-green-300",
+                                            "Sent {amount} sats on-chain"
+                                        }
+                                    } else {
+                                        p { class: "font-semibold text-amber-600", "Payment pending" }
+                                    }
+                                    if let Some(outpoint) = proof {
+                                        p { class: "text-xs text-muted-foreground break-all", "outpoint: {outpoint}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(err) = error_message.read().as_ref() {
+                        div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-3 text-sm text-red-600 dark:text-red-400",
+                            "{err}"
                         }
                     }
                 }

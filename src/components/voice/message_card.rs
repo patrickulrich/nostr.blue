@@ -1,6 +1,8 @@
+use crate::components::SensitiveGuard;
+use crate::components::UserAvatar;
 use super::reply_composer::VoiceReplyComposer;
 use crate::components::icons::{MessageCircleIcon, Repeat2Icon, ZapIcon};
-use crate::components::{ReactionButton, SensitiveContent, ZapModal};
+use crate::components::{ReactionButton, ZapModal};
 use crate::utils::nip36;
 use crate::hooks::use_reaction;
 use crate::routes::Route;
@@ -20,9 +22,6 @@ use nostr_sdk::prelude::{Event as NostrEvent, EventId, Filter, Kind};
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
 
-#[cfg(feature = "web")]
-const INTERACTIVE_ELEMENT_SELECTOR: &str =
-    "a, button, input, textarea, select, summary, audio, [role=\"button\"], [tabindex], [contenteditable=\"true\"]";
 #[component]
 pub fn VoiceMessageCard(
     event: NostrEvent,
@@ -55,30 +54,7 @@ pub fn VoiceMessageCard(
     let mut is_reposted = use_signal(|| false);
     let mut is_zapped = use_signal(|| false);
     let audio_id = format!("voice-audio-{}", event_id_str);
-    let imeta_duration = event
-        .tags
-        .iter()
-        .find(|tag| tag.as_slice().first().map(|s| s.as_str()) == Some("imeta"))
-        .and_then(|tag| {
-            let fields = tag.as_slice();
-            if fields.len() < 2 {
-                return None;
-            }
-            fields.iter().skip(1).find_map(|field| {
-                let field_str = field.as_str();
-                if field_str.starts_with("duration ") {
-                    field_str
-                        .strip_prefix("duration ")
-                        .and_then(|d| d.parse::<f64>().ok())
-                } else if field_str.starts_with("duration=") {
-                    field_str
-                        .strip_prefix("duration=")
-                        .and_then(|d| d.parse::<f64>().ok())
-                } else {
-                    None
-                }
-            })
-        });
+    let imeta_duration = crate::utils::event::imeta_duration(&event);
     use_effect(use_reactive(
         (&author_pubkey, &*nostr_client::CLIENT_INITIALIZED.read()),
         move |(pubkey, client_ready)| {
@@ -158,61 +134,32 @@ pub fn VoiceMessageCard(
                     repost_count.set(reposts.len());
                     is_reposted.set(user_has_reposted);
 
-                    let zaps: Vec<_> = events
+                    // Receipts are remote input: only a receipt that verifies
+                    // contributes its amount and zapper (see
+                    // `utils::nips::nip57_verify`); resolve the recipients'
+                    // provider keys first so they verify in this pass.
+                    let zaps: Vec<nostr::event::Event> = events
                         .iter()
                         .filter(|e| e.kind == Kind::ZapReceipt)
+                        .cloned()
                         .collect();
+                    crate::services::aggregation::prime_zap_recipient_keys(&zaps).await;
                     let mut user_has_zapped = false;
                     let total_sats: u64 = zaps
                         .iter()
                         .filter_map(|zap_event| {
-                            if let Some(ref user_pk) = current_user_pubkey {
-                                let zap_sender_pubkey = zap_event.tags.iter().find_map(|tag| {
-                                    let tag_vec = tag.clone().to_vec();
-                                    if tag_vec.len() >= 2 && tag_vec.first()?.as_str() == "P" {
-                                        Some(tag_vec.get(1)?.as_str().to_string())
-                                    } else {
-                                        None
-                                    }
-                                });
-                                if let Some(zap_sender) = zap_sender_pubkey {
-                                    if zap_sender == *user_pk {
-                                        user_has_zapped = true;
-                                    }
-                                }
+                            crate::services::aggregation::verified_zap(
+                                zap_event,
+                                Some(&event_id_parsed),
+                            )
+                        })
+                        .map(|zap| {
+                            if zap.sender.is_some_and(|sender| {
+                                current_user_pubkey.as_deref() == Some(sender.to_string().as_str())
+                            }) {
+                                user_has_zapped = true;
                             }
-                            zap_event.tags.iter().find_map(|tag| {
-                                let tag_vec = tag.clone().to_vec();
-                                if tag_vec.first()?.as_str() == "description" {
-                                    let zap_request_json = tag_vec.get(1)?.as_str();
-                                    if let Ok(zap_request) =
-                                        serde_json::from_str::<serde_json::Value>(zap_request_json)
-                                    {
-                                        if let Some(tags) =
-                                            zap_request.get("tags").and_then(|t| t.as_array())
-                                        {
-                                            for tag_array in tags {
-                                                if let Some(tag_vals) = tag_array.as_array() {
-                                                    if tag_vals.first().and_then(|v| v.as_str())
-                                                        == Some("amount")
-                                                    {
-                                                        if let Some(amount_str) =
-                                                            tag_vals.get(1).and_then(|v| v.as_str())
-                                                        {
-                                                            if let Ok(millisats) =
-                                                                amount_str.parse::<u64>()
-                                                            {
-                                                                return Some(millisats / 1000);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                None
-                            })
+                            zap.amount_sats()
                         })
                         .sum();
                     zap_amount_sats.set(total_sats);
@@ -361,17 +308,18 @@ pub fn VoiceMessageCard(
         .as_ref()
         .and_then(|m| m.picture.clone())
         .unwrap_or_default();
+    // A voice message is heard in the moment: under a minute counts the
+    // seconds, and past a day the days keep counting rather than turning
+    // into weeks.
     let time_ago = {
-        let now = crate::platform::timestamp::now_secs() as f64;
-        let diff = now - created_at.as_secs() as f64;
-        if diff < 60.0 {
-            format!("{}s", diff as u32)
-        } else if diff < 3600.0 {
-            format!("{}m", (diff / 60.0) as u32)
-        } else if diff < 86400.0 {
-            format!("{}h", (diff / 3600.0) as u32)
-        } else {
-            format!("{}d", (diff / 86400.0) as u32)
+        let diff = crate::platform::timestamp::now_secs().saturating_sub(created_at.as_secs());
+        match crate::utils::time::span_unit(diff) {
+            crate::utils::time::SpanUnit::Now => format!("{}s", diff),
+            unit @ (crate::utils::time::SpanUnit::Minutes(_)
+            | crate::utils::time::SpanUnit::Hours(_)) => {
+                format!("{}{}", unit.count().unwrap_or(0), unit.suffix())
+            }
+            _ => format!("{}d", diff / 86400),
         }
     };
     let nav = use_navigator();
@@ -382,21 +330,15 @@ pub fn VoiceMessageCard(
         move |_evt: Event<MouseData>| {
             #[cfg(feature = "web")]
             {
-                if let Some(target) = _evt.data.as_web_event().target() {
-                    if let Some(element) = target.dyn_ref::<web_sys::Element>() {
-                        if element
-                            .closest(INTERACTIVE_ELEMENT_SELECTOR)
-                            .ok()
-                            .flatten()
-                            .is_some()
-                        {
-                            return;
-                        }
-                    }
+                if crate::platform::dom::target_matches(
+                    _evt.data.as_web_event().as_ref(),
+                    crate::platform::dom::CONTROL_IN_CARD_SELECTOR,
+                ) {
+                    return;
                 }
             }
             nav.push(Route::AddressViewer {
-                address: crate::utils::nip19_urls::note_route_id(&voice_id, Some(&author_pk)),
+                address: crate::utils::nips::nip19_urls::note_route_id(&voice_id, Some(&author_pk)),
             });
         }
     };
@@ -417,30 +359,9 @@ pub fn VoiceMessageCard(
                     class: "shrink-0 w-10 h-10 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 transition flex items-center justify-center",
                     onclick: toggle_play,
                     if voice_messages_store::VOICE_PLAYBACK.read().currently_playing == Some(event_id) {
-                        svg {
-                            class: "w-5 h-5",
-                            view_box: "0 0 24 24",
-                            fill: "currentColor",
-                            rect {
-                                x: "6",
-                                y: "4",
-                                width: "4",
-                                height: "16",
-                            }
-                            rect {
-                                x: "14",
-                                y: "4",
-                                width: "4",
-                                height: "16",
-                            }
-                        }
+                        crate::components::icons::PauseBarsIcon { class: "w-5 h-5".to_string() }
                     } else {
-                        svg {
-                            class: "w-5 h-5 ml-0.5",
-                            view_box: "0 0 24 24",
-                            fill: "currentColor",
-                            polygon { points: "8,5 19,12 8,19" }
-                        }
+                        crate::components::icons::PlaySolidIcon { class: "w-5 h-5 ml-0.5".to_string() }
                     }
                 }
                 div { class: "flex-1",
@@ -463,6 +384,7 @@ pub fn VoiceMessageCard(
             class: "{card_class}",
             role: "button",
             tabindex: "0",
+            "data-card-root": "true",
             onclick: handle_click,
             onkeydown: {
                 let voice_id = event_id_str.clone();
@@ -478,48 +400,37 @@ pub fn VoiceMessageCard(
                     }
                     #[cfg(feature = "web")]
                     {
-                        if let Some(target) = evt.data.as_web_event().target() {
-                            if let Some(element) = target.dyn_ref::<web_sys::Element>() {
-                                if element
-                                    .closest(INTERACTIVE_ELEMENT_SELECTOR)
-                                    .ok()
-                                    .flatten()
-                                    .is_some()
-                                {
-                                    return;
-                                }
-                            }
+                        if crate::platform::dom::target_matches(
+                            evt.data.as_web_event().as_ref(),
+                            crate::platform::dom::CONTROL_IN_CARD_SELECTOR,
+                        ) {
+                            return;
                         }
                     }
                     evt.prevent_default();
                     nav.push(Route::AddressViewer {
-                        address: crate::utils::nip19_urls::note_route_id(&voice_id, Some(&author_pk)),
+                        address: crate::utils::nips::nip19_urls::note_route_id(&voice_id, Some(&author_pk)),
                     });
                 }
             },
             div { class: "flex items-start gap-3 mb-3",
                 Link {
                     to: Route::AddressViewer {
-                        address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                        address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                     },
                     class: "shrink-0",
                     onclick: |e: MouseEvent| e.stop_propagation(),
-                    if !author_avatar.is_empty() {
-                        img {
-                            src: "{author_avatar}",
-                            alt: "Avatar",
-                            class: "w-12 h-12 rounded-full object-cover bg-muted",
-                        }
-                    } else {
-                        div { class: "w-12 h-12 rounded-full bg-gradient-to-br from-primary to-secondary flex items-center justify-center text-primary-foreground font-bold text-lg",
-                            {author_name.chars().next().unwrap_or('?').to_string().to_uppercase()}
-                        }
+                    UserAvatar {
+                        picture: Some(author_avatar.clone()),
+                        name: author_name.clone(),
+                        class: "w-12 h-12 rounded-full".to_string(),
+                        disc_class: "bg-gradient-to-br from-primary to-secondary text-primary-foreground font-bold text-lg".to_string(),
                     }
                 }
                 div { class: "flex-1 min-w-0",
                     Link {
                         to: Route::AddressViewer {
-                            address: crate::utils::nip19_urls::profile_route_id(&author_pubkey),
+                            address: crate::utils::nips::nip19_urls::profile_route_id(&author_pubkey),
                         },
                         class: "hover:underline",
                         onclick: |e: MouseEvent| e.stop_propagation(),
@@ -535,9 +446,8 @@ pub fn VoiceMessageCard(
                     }
                 }
             }
-            if let Some(reason) = content_warning {
-                SensitiveContent { reason, {audio_player} }
-            } else {
+            SensitiveGuard {
+                reason: content_warning,
                 {audio_player}
             }
             div { class: "flex items-center justify-between text-muted-foreground",

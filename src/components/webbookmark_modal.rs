@@ -5,6 +5,9 @@ use crate::stores::webbookmarks::{
 use crate::utils::url_metadata::fetch_url_metadata;
 use dioxus::prelude::*;
 use nostr::event::Event as NostrEvent;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Mode for the bookmark modal (Add or Edit)
 #[derive(Clone, Copy, PartialEq)]
 pub enum BookmarkModalMode {
@@ -21,6 +24,7 @@ pub fn WebBookmarkModal(
     /// Handler to close the modal
     on_close: EventHandler<()>,
 ) -> Element {
+    let open = use_signal(|| true);
     let mut url_input = use_signal(String::new);
     let mut title_input = use_signal(String::new);
     let mut description_input = use_signal(String::new);
@@ -233,142 +237,142 @@ pub fn WebBookmarkModal(
         BookmarkModalMode::Edit => "Edit Web Bookmark",
     };
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-card rounded-lg shadow-xl max-w-2xl w-full max-h-[90vh] overflow-y-auto",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex items-center justify-between p-4 border-b border-border",
-                    h2 { class: "text-xl font-bold", "{modal_title}" }
-                    button {
-                        class: "text-muted-foreground hover:text-foreground transition",
-                        onclick: move |_| on_close.call(()),
-                        "✕"
+        Modal {
+            open: open,
+            size: ModalSize::Xl,
+            class: "max-h-[90vh] overflow-y-auto".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            div { class: "flex items-center justify-between p-4 border-b border-border",
+                DialogTitle { class: "text-xl font-bold", "{modal_title}" }
+                button {
+                    class: "text-muted-foreground hover:text-foreground transition",
+                    onclick: move |_| on_close.call(()),
+                    "✕"
+                }
+            }
+            div { class: "p-4 space-y-4",
+                if let Some(err) = error_msg.read().as_ref() {
+                    div { class: "p-3 bg-destructive/10 border border-destructive text-destructive rounded-lg text-sm",
+                        "{err}"
                     }
                 }
-                div { class: "p-4 space-y-4",
-                    if let Some(err) = error_msg.read().as_ref() {
-                        div { class: "p-3 bg-destructive/10 border border-destructive text-destructive rounded-lg text-sm",
-                            "{err}"
-                        }
-                    }
-                    div { class: "space-y-2",
-                        label { class: "text-sm font-medium", "URL *" }
-                        div { class: "flex gap-2",
-                            input {
-                                class: "flex-1 px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                r#type: "url",
-                                placeholder: "https://example.com/article",
-                                value: "{url_input}",
-                                oninput: handle_url_change,
-                                disabled: mode == BookmarkModalMode::Edit,
-                            }
-                            if mode == BookmarkModalMode::Add {
-                                button {
-                                    class: "px-4 py-2 bg-secondary text-secondary-foreground rounded-lg hover:bg-secondary/90 transition disabled:opacity-50",
-                                    r#type: "button",
-                                    onclick: handle_fetch_metadata,
-                                    disabled: *is_fetching_metadata.read() || url_input.read().trim().is_empty(),
-                                    if *is_fetching_metadata.read() {
-                                        "Fetching..."
-                                    } else {
-                                        "🔄 Fetch Metadata"
-                                    }
-                                }
-                            }
-                        }
-                        p { class: "text-xs text-muted-foreground",
-                            if mode == BookmarkModalMode::Add {
-                                "Paste a URL and we'll automatically fetch the title, description, and image"
-                            } else {
-                                "URL cannot be changed when editing"
-                            }
-                        }
-                    }
-                    div { class: "space-y-2",
-                        label { class: "text-sm font-medium", "Title" }
+                div { class: "space-y-2",
+                    label { class: "text-sm font-medium", "URL *" }
+                    div { class: "flex gap-2",
                         input {
-                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            r#type: "text",
-                            placeholder: "Article title",
-                            value: "{title_input}",
-                            oninput: move |evt| title_input.set(evt.value().clone()),
-                        }
-                    }
-                    div { class: "space-y-2",
-                        label { class: "text-sm font-medium", "Description" }
-                        textarea {
-                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
-                            rows: "3",
-                            placeholder: "Brief description or notes",
-                            value: "{description_input}",
-                            oninput: move |evt| description_input.set(evt.value().clone()),
-                        }
-                    }
-                    div { class: "space-y-2",
-                        label { class: "text-sm font-medium", "Image URL" }
-                        input {
-                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            class: "flex-1 px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
                             r#type: "url",
-                            placeholder: "https://example.com/image.jpg",
-                            value: "{image_input}",
-                            oninput: move |evt| image_input.set(evt.value().clone()),
+                            placeholder: "https://example.com/article",
+                            value: "{url_input}",
+                            oninput: handle_url_change,
+                            disabled: mode == BookmarkModalMode::Edit,
                         }
-                        if !image_input.read().is_empty() {
-                            div { class: "mt-2 border border-border rounded-lg overflow-hidden",
-                                img {
-                                    src: "{image_input}",
-                                    alt: "Preview",
-                                    class: "w-full h-40 object-cover",
-                                    loading: "lazy",
+                        if mode == BookmarkModalMode::Add {
+                            button {
+                                class: "px-4 py-2 bg-secondary text-secondary-foreground rounded-lg hover:bg-secondary/90 transition disabled:opacity-50",
+                                r#type: "button",
+                                onclick: handle_fetch_metadata,
+                                disabled: *is_fetching_metadata.read() || url_input.read().trim().is_empty(),
+                                if *is_fetching_metadata.read() {
+                                    "Fetching..."
+                                } else {
+                                    "🔄 Fetch Metadata"
                                 }
                             }
                         }
                     }
-                    div { class: "space-y-2",
-                        label { class: "text-sm font-medium", "Tags" }
-                        input {
-                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            r#type: "text",
-                            placeholder: "javascript, tutorial, web development",
-                            value: "{tags_input}",
-                            oninput: move |evt| tags_input.set(evt.value().clone()),
-                        }
-                        p { class: "text-xs text-muted-foreground",
-                            "Comma-separated tags (e.g., tech, article, rust)"
-                        }
-                    }
-                    div { class: "space-y-2",
-                        label { class: "text-sm font-medium", "Published Date" }
-                        input {
-                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                            r#type: "date",
-                            value: "{published_at_input}",
-                            oninput: move |evt| published_at_input.set(evt.value().clone()),
-                        }
-                        p { class: "text-xs text-muted-foreground",
-                            "Optional: When was this content published?"
+                    p { class: "text-xs text-muted-foreground",
+                        if mode == BookmarkModalMode::Add {
+                            "Paste a URL and we'll automatically fetch the title, description, and image"
+                        } else {
+                            "URL cannot be changed when editing"
                         }
                     }
                 }
-                div { class: "flex items-center justify-end gap-3 p-4 border-t border-border",
-                    button {
-                        class: "px-4 py-2 text-sm rounded-lg hover:bg-accent transition",
-                        onclick: move |_| on_close.call(()),
-                        "Cancel"
+                div { class: "space-y-2",
+                    label { class: "text-sm font-medium", "Title" }
+                    input {
+                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                        r#type: "text",
+                        placeholder: "Article title",
+                        value: "{title_input}",
+                        oninput: move |evt| title_input.set(evt.value().clone()),
                     }
-                    button {
-                        class: "px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50",
-                        onclick: handle_save,
-                        disabled: *is_saving.read() || url_input.read().trim().is_empty(),
-                        if *is_saving.read() {
-                            "Saving..."
-                        } else {
-                            match mode {
-                                BookmarkModalMode::Add => "Add Bookmark",
-                                BookmarkModalMode::Edit => "Save Changes",
+                }
+                div { class: "space-y-2",
+                    label { class: "text-sm font-medium", "Description" }
+                    textarea {
+                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
+                        rows: "3",
+                        placeholder: "Brief description or notes",
+                        value: "{description_input}",
+                        oninput: move |evt| description_input.set(evt.value().clone()),
+                    }
+                }
+                div { class: "space-y-2",
+                    label { class: "text-sm font-medium", "Image URL" }
+                    input {
+                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                        r#type: "url",
+                        placeholder: "https://example.com/image.jpg",
+                        value: "{image_input}",
+                        oninput: move |evt| image_input.set(evt.value().clone()),
+                    }
+                    if !image_input.read().is_empty() {
+                        div { class: "mt-2 border border-border rounded-lg overflow-hidden",
+                            img {
+                                src: "{image_input}",
+                                alt: "Preview",
+                                class: "w-full h-40 object-cover",
+                                loading: "lazy",
                             }
+                        }
+                    }
+                }
+                div { class: "space-y-2",
+                    label { class: "text-sm font-medium", "Tags" }
+                    input {
+                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                        r#type: "text",
+                        placeholder: "javascript, tutorial, web development",
+                        value: "{tags_input}",
+                        oninput: move |evt| tags_input.set(evt.value().clone()),
+                    }
+                    p { class: "text-xs text-muted-foreground",
+                        "Comma-separated tags (e.g., tech, article, rust)"
+                    }
+                }
+                div { class: "space-y-2",
+                    label { class: "text-sm font-medium", "Published Date" }
+                    input {
+                        class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                        r#type: "date",
+                        value: "{published_at_input}",
+                        oninput: move |evt| published_at_input.set(evt.value().clone()),
+                    }
+                    p { class: "text-xs text-muted-foreground",
+                        "Optional: When was this content published?"
+                    }
+                }
+            }
+            div { class: "flex items-center justify-end gap-3 p-4 border-t border-border",
+                button {
+                    class: "px-4 py-2 text-sm rounded-lg hover:bg-accent transition",
+                    onclick: move |_| on_close.call(()),
+                    "Cancel"
+                }
+                button {
+                    class: "px-4 py-2 text-sm bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50",
+                    onclick: handle_save,
+                    disabled: *is_saving.read() || url_input.read().trim().is_empty(),
+                    if *is_saving.read() {
+                        "Saving..."
+                    } else {
+                        match mode {
+                            BookmarkModalMode::Add => "Add Bookmark",
+                            BookmarkModalMode::Edit => "Save Changes",
                         }
                     }
                 }

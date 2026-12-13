@@ -1,7 +1,7 @@
 use crate::services::ai_chat::ChatModelKind;
 use crate::stores::ai_chat_store::PersistedChatState;
-use dioxus::prelude::*;
 use std::hash::{Hash, Hasher};
+use crate::hooks::use_stale_guard::StaleGuard;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayMessage {
@@ -39,11 +39,11 @@ pub struct FailedHistorySnapshot {
 }
 
 pub fn is_current_chat_history_request(
-    generation_signal: Signal<u32>,
+    generation_signal: StaleGuard,
     account_key: &str,
-    captured_generation: u32,
+    captured_generation: u64,
 ) -> bool {
-    *generation_signal.read() == captured_generation
+    generation_signal.current() == captured_generation
         && crate::stores::ai_chat_store::current_account_key() == account_key
 }
 

@@ -1,3 +1,4 @@
+use crate::utils::event::{tag_value, build_naddr};
 use crate::stores::{auth_store, nostr_client, profiles};
 use chrono::{DateTime, Utc};
 use dioxus::prelude::*;
@@ -196,7 +197,7 @@ pub struct NostrPlaylist {
     pub track_hints: HashMap<String, Vec<String>>,
     /// Category/genre tags
     pub categories: Vec<String>,
-    /// Public visibility (Quartz/NIP-WW rule: `private` is authoritative —
+    /// Public visibility (NIP-WW rule: `private` is authoritative —
     /// an event with no visibility tags defaults to public).
     pub is_public: bool,
     /// Collaborative editing
@@ -235,11 +236,11 @@ pub enum MusicFeedFilter {
 /// Parse a Kind 36787 event into a NostrTrack
 pub fn parse_track_event(event: &Event) -> Result<NostrTrack, String> {
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
-    let title = get_tag_value(event, "title").ok_or("Missing required 'title' tag")?;
-    let url = get_tag_value(event, "url").ok_or("Missing required 'url' tag")?;
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let title = tag_value(event, "title").ok_or("Missing required 'title' tag")?;
+    let url = tag_value(event, "url").ok_or("Missing required 'url' tag")?;
     let coordinate = format!("{}:{}:{}", KIND_MUSIC_TRACK, pubkey, d_tag);
-    let image = get_tag_value(event, "image");
+    let image = tag_value(event, "image");
     let gradient = event
         .tags
         .iter()
@@ -248,7 +249,7 @@ pub fn parse_track_event(event: &Event) -> Result<NostrTrack, String> {
             let slice = t.as_slice();
             slice.get(2).or(slice.get(1)).map(|s| s.to_string())
         });
-    let duration = get_tag_value(event, "duration").and_then(|d| d.parse::<u32>().ok());
+    let duration = tag_value(event, "duration").and_then(|d| d.parse::<u32>().ok());
     let genres: Vec<String> = event
         .tags
         .iter()
@@ -256,7 +257,7 @@ pub fn parse_track_event(event: &Event) -> Result<NostrTrack, String> {
         .filter_map(|t| t.as_slice().get(1).map(|s| s.to_string()))
         .filter(|g| g != "music")
         .collect();
-    let ai_generated = get_tag_value(event, "ai-generated")
+    let ai_generated = tag_value(event, "ai-generated")
         .map(|v| v == "true")
         .unwrap_or(false);
     Ok(NostrTrack {
@@ -326,7 +327,7 @@ pub fn content_looks_encrypted(content: &str) -> bool {
 /// Parse a music playlist event into a [NostrPlaylist].
 ///
 /// Accepts kind 34139 (NIP-WW) and playlist-shaped kind 30003 bookmark sets
-/// ([is_playlist_shaped_event]). Visibility follows the Quartz/NIP-WW rule:
+/// ([is_playlist_shaped_event]). Visibility follows the NIP-WW rule:
 /// the `private` tag is authoritative and absent flags default to public.
 pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
     let kind = event.kind.as_u16();
@@ -337,20 +338,20 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
-    let title = get_tag_value(event, "title")
+    let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let title = tag_value(event, "title")
         .or_else(|| {
             // NIP-51 bookmark sets use `name` (deprecated in favor of `title`).
             if kind == crate::utils::list_kinds::NAMED_BOOKMARKS {
-                get_tag_value(event, "name")
+                tag_value(event, "name")
             } else {
                 None
             }
         })
         .ok_or("Missing required 'title' tag")?;
     let coordinate = format!("{}:{}:{}", kind, pubkey, d_tag);
-    let naddr = build_naddr_for(kind, &pubkey, &d_tag);
-    let description = get_tag_value(event, "description").or_else(|| {
+    let naddr = build_naddr(kind, &pubkey, &d_tag);
+    let description = tag_value(event, "description").or_else(|| {
         // Only fall back to `content` when it is not an encrypted payload:
         // kind-30003 sets may carry NIP-44/NIP-04 ciphertext there, which
         // must never be surfaced as a description.
@@ -360,7 +361,7 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
             None
         }
     });
-    let image = get_tag_value(event, "image");
+    let image = tag_value(event, "image");
     let gradient = event
         .tags
         .iter()
@@ -394,13 +395,13 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
         .filter(|t| t.as_slice().first().map(|s| s.as_str()) == Some("t"))
         .filter_map(|t| t.as_slice().get(1).map(|s| s.to_string()))
         .collect();
-    // Quartz/NIP-WW visibility rule: `private` wins when asserted; absent or
-    // contradictory flags fall back to public. Matches MusicPlaylistEvent
-    // in quartz (`isPrivate() ?: false`, `isPublic() = !isPrivate()`).
-    let is_private = get_tag_value(event, "private")
+    // NIP-WW visibility rule: `private` wins when asserted; absent or
+    // contradictory flags fall back to public (private is read first;
+    // public is simply the absence of private).
+    let is_private = tag_value(event, "private")
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let is_collaborative = get_tag_value(event, "collaborative")
+    let is_collaborative = tag_value(event, "collaborative")
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     Ok(NostrPlaylist {
@@ -425,20 +426,7 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
 
 /// Backwards-compatible wrapper for kind-34139 playlists.
 #[allow(dead_code)]
-pub fn build_playlist_naddr(pubkey: &str, d_tag: &str) -> Option<String> {    build_naddr_for(KIND_PLAYLIST, pubkey, d_tag)
-}
-
-/// Build a bech32 `naddr` for an addressable event of any kind
-/// ("kind:pubkey:d-tag" coordinate). This is the canonical NIP-19
-/// reference for addressable events like playlists (34139) and
-/// playlist-shaped bookmark sets (30003).
-pub fn build_naddr_for(kind: u16, pubkey: &str, d_tag: &str) -> Option<String> {
-    let pk = PublicKey::from_hex(pubkey).ok()?;
-    let coordinate =
-        nostr::nips::nip01::Coordinate::new(Kind::Custom(kind), pk)
-            .identifier(d_tag);
-    let nip19 = Nip19Coordinate::new(coordinate, vec![]);
-    nip19.to_bech32().ok()
+pub fn build_playlist_naddr(pubkey: &str, d_tag: &str) -> Option<String> {    build_naddr(KIND_PLAYLIST, pubkey, d_tag)
 }
 
 /// Build a bech32 share id for a Nostr podcast EPISODE.
@@ -489,14 +477,6 @@ pub fn show_share_bech32(pubkey: &str, addr: &PodcastAddr) -> Option<String> {
     Nip19Coordinate::new(coord, vec![]).to_bech32().ok()
 }
 
-/// Helper to get a tag value by name
-fn get_tag_value(event: &Event, tag_name: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-}
 /// Ensure music specialty relays (Basspistol/nostria — the primary hosts of
 /// kind-36787 events) and, for signed-in users, the user's NIP-65 read relays
 /// are connected before a music fetch. Idempotent; no-op-safe when logged out.
@@ -698,22 +678,19 @@ pub async fn fetch_track_zap_totals(
     let zap_events = nostr_client::fetch_events_aggregated(filter, Duration::from_secs(6))
         .await
         .map_err(|e| format!("Failed to fetch zap receipts: {}", e))?;
+    // Resolve the recipients' LNURL provider keys first, so the receipts can
+    // be verified in this pass (see `aggregation::verified_zap`).
+    let receipts: Vec<_> = zap_events.to_vec();
+    crate::services::aggregation::prime_zap_recipient_keys(&receipts).await;
+    // A receipt is remote input: only a verified one counts, and it credits
+    // the track its (verified) zap request names — not whatever `a` tag the
+    // receipt itself carries.
     let mut totals: HashMap<String, u64> = HashMap::new();
-    for zap in zap_events {
-        let a_tag = zap
-            .tags
-            .iter()
-            .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("a"))
-            .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()));
-        let amount = zap
-            .tags
-            .iter()
-            .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some("bolt11"))
-            .and_then(|t| t.as_slice().get(1))
-            .and_then(|bolt11| crate::utils::bolt11::parse_bolt11_amount_msats(bolt11));
-        if let (Some(coord), Some(msats)) = (a_tag, amount) {
-            *totals.entry(coord).or_default() += msats;
-        }
+    for (zap, coordinate) in zap_events
+        .iter()
+        .filter_map(crate::services::aggregation::verified_zap_for_coordinate)
+    {
+        *totals.entry(coordinate).or_default() += zap.amount_msats;
     }
     {
         let mut cache = ZAP_TOTALS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1042,16 +1019,13 @@ pub async fn publish_track(
         ));
     }
     let builder = EventBuilder::new(Kind::from(KIND_MUSIC_TRACK), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("music".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 /// Publish a new music playlist (Kind 34139)
@@ -1079,7 +1053,7 @@ pub async fn publish_playlist(
             "alt",
             vec![format!("Music playlist: {}", title)],
         ),
-        // Category marker used by Quartz/Amethyst's music feeds.
+        // Category marker used by music feeds (the `playlist` hashtag convention).
         Tag::hashtag("playlist"),
     ];
     if let Some(desc) = description {
@@ -1101,9 +1075,9 @@ pub async fn publish_playlist(
         }
         tags.push(Tag::hashtag(cat));
     }
-    // Quartz/NIP-WW rule: emit exactly ONE visibility flag so clients that
+    // NIP-WW rule: emit exactly ONE visibility flag so clients that
     // read either `public` or `private` agree. A private playlist without a
-    // `private` tag renders as public in Quartz-based clients.
+    // `private` tag renders as public in clients that read only that tag.
     if is_public {
         tags.push(Tag::custom("public",
             vec!["true".to_string()],
@@ -1119,23 +1093,20 @@ pub async fn publish_playlist(
         ));
     }
     let builder = EventBuilder::new(Kind::from(KIND_PLAYLIST), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("music".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 // ---------------------------------------------------------------------------
 // Playlist mutation (NIP-WW lifecycle)
 //
-// Modeled on the music library's republish flow and Quartz's
-// `MusicPlaylistEvent.edit/addTrack/removeTrack`: re-fetch the latest event
+// Modeled on the music library's republish flow and the NIP-WW
+// edit/add-track/remove-track operations: re-fetch the latest event
 // version by coordinate, transform tags (preserving every tag the composer
 // doesn't own — including non-track `a` refs and unknown tags), re-sign and
 // enqueue through the publish queue (which coalesces replaceable events).
@@ -1179,7 +1150,7 @@ pub fn playlist_tags_with_track_removed(tags: &[Tag], coordinate: &str) -> Vec<T
 /// Reset the track list to `ordered_coordinates`, preserving each track's
 /// original tag (relay hints included) and every non-track tag (including
 /// non-track `a` refs, in their original relative order). The tracks are
-/// appended after the retained tags in the given order — Quartz `edit()`
+/// appended after the retained tags in the given order — the edit
 /// semantics where the editor's order is authoritative for the track list.
 pub fn playlist_tags_with_tracks_reordered(
     tags: &[Tag],
@@ -1217,7 +1188,7 @@ pub fn playlist_tags_with_tracks_reordered(
 
 /// Drop all `title`, `name`, `description`, `image`, `public`, `private` and
 /// `collaborative` tags, then re-add the composer-owned ones. Exactly one
-/// visibility flag is re-asserted (Quartz rule). The `d` tag, track refs,
+/// visibility flag is re-asserted (NIP-WW rule). The `d` tag, track refs,
 /// hashtags, and unknown tags are preserved. When the source set carried a
 /// deprecated NIP-51 `name` tag, it is re-added in sync with the new title
 /// (other bookmark-set clients read `name` and would keep showing the old
@@ -1297,7 +1268,7 @@ pub async fn fetch_own_playlists() -> Result<Vec<NostrPlaylist>, String> {
 
 /// Re-fetch the latest version of a playlist event by coordinate. Mutations
 /// must operate on the freshest version so concurrent edits aren't clobbered
-/// (best-effort: last-write-wins by `created_at`, matching Quartz).
+/// (best-effort: last-write-wins by `created_at`).
 async fn fetch_latest_playlist_event(
     playlist: &NostrPlaylist,
 ) -> Result<Event, String> {
@@ -1331,17 +1302,13 @@ fn ensure_playlist_owned(playlist: &NostrPlaylist) -> Result<(), String> {
 async fn republish_playlist_event(earlier: &Event, tags: Vec<Tag>) -> Result<String, String> {
     let builder =
         EventBuilder::new(earlier.kind, earlier.content.to_string()).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("music".to_string()),
-        None,
-        std::collections::HashMap::new(),
     )
-    .await;
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 
@@ -1375,7 +1342,7 @@ pub async fn remove_track_from_playlist(
     republish_playlist_event(&latest, tags).await
 }
 
-/// Update playlist metadata and track order (Quartz `edit` semantics):
+/// Update playlist metadata and track order (NIP-WW `edit` semantics):
 /// title always replaces; `None` image/description removes those tags;
 /// the track list is reset to `track_refs` order; unknown tags, non-track
 /// `a` refs, the `d` tag and `content` are preserved.
@@ -1414,17 +1381,13 @@ pub async fn delete_playlist(playlist: &NostrPlaylist) -> Result<String, String>
     let coord = Coordinate::new(Kind::Custom(playlist.kind), author)
         .identifier(&playlist.d_tag);
     let builder = EventDeletionRequest::new().coordinate(coord).into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign deletion: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("music".to_string()),
-        None,
-        std::collections::HashMap::new(),
     )
-    .await;
+    .await
+    .map_err(|e| format!("Failed to sign deletion: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 
@@ -1479,7 +1442,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Visibility semantics (Quartz/NIP-WW: `private` authoritative)
+    // Visibility semantics (NIP-WW: `private` authoritative)
     // ------------------------------------------------------------------
 
     #[test]
@@ -1637,7 +1600,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Tag transforms (Quartz edit/addTrack/removeTrack semantics)
+    // Tag transforms (NIP-WW edit/addTrack/removeTrack semantics)
     // ------------------------------------------------------------------
 
     fn sample_tags() -> Vec<Tag> {

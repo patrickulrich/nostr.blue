@@ -3,30 +3,28 @@ use crate::components::routstr_settings_panel::RoutstrSettingsPanel;
 use crate::stores::ai_provider_store::{
     self, normalize_base_url, ppq_provider, resolve_providers, routstr_provider,
     sanitize_provider_input, AiProviderKind, AiProviderState, CustomAiProvider, ProviderAuth,
-    PROVIDER_STATE_SAVE_EVENT,
 };
+use crate::hooks::{use_provider_state_sync, ProviderStateSync};
 use dioxus::prelude::*;
 use regex::Regex;
-use std::net::IpAddr;
 use std::sync::LazyLock;
 use url::Url;
 
 static LEADING_CREDENTIALS_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[^/@]+@").expect("valid credential-stripping regex"));
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum PendingSaveAction {
-    #[default]
-    None,
-    ResetEditor,
-}
-
 #[component]
 pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
-    let mut state = use_signal(AiProviderState::default);
+    let sync = use_provider_state_sync();
+    let ProviderStateSync {
+        state,
+        is_saving,
+        save_error,
+        save,
+    } = sync;
+    let mut state = state;
+    let mut save_error = save_error;
     let mut provider_state_load = use_signal(|| None::<Result<AiProviderState, String>>);
-    let mut save_error = use_signal(|| None::<String>);
-    let mut is_saving = use_signal(|| false);
     let mut editing_provider_id = use_signal(|| None::<String>);
     let mut name = use_signal(String::new);
     let mut provider_id = use_signal(String::new);
@@ -34,9 +32,6 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
     let mut api_key = use_signal(String::new);
     let mut provider_kind = use_signal(|| AiProviderKind::OpenAiCompatible);
     let mut model_name = use_signal(String::new);
-    let mut pending_save_snapshot = use_signal(|| None::<AiProviderState>);
-    let mut pending_save_action = use_signal(PendingSaveAction::default);
-    let mut pending_save_min_event_id = use_signal(|| 0u64);
     let provider_state_ready = matches!(provider_state_load.read().as_ref(), Some(Ok(_)));
 
     use_effect(move || {
@@ -78,40 +73,15 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
         }
     });
 
-    use_effect(move || {
-        let pending_snapshot = pending_save_snapshot.read().clone();
-        let Some(pending_snapshot) = pending_snapshot else {
-            return;
-        };
-        let Some(event) = PROVIDER_STATE_SAVE_EVENT.read().clone() else {
-            return;
-        };
-        if event.event_id <= *pending_save_min_event_id.read() || event.snapshot != pending_snapshot
-        {
-            return;
-        }
-
-        let action = *pending_save_action.read();
-        pending_save_snapshot.set(None);
-        pending_save_action.set(PendingSaveAction::None);
-        pending_save_min_event_id.set(event.event_id);
-        is_saving.set(false);
-
-        match event.result {
-            Ok(()) => {
-                save_error.set(None);
-                if matches!(action, PendingSaveAction::ResetEditor) {
-                    editing_provider_id.set(None);
-                    name.set(String::new());
-                    provider_id.set(String::new());
-                    base_url.set(String::new());
-                    api_key.set(String::new());
-                    provider_kind.set(AiProviderKind::OpenAiCompatible);
-                    model_name.set(String::new());
-                }
-            }
-            Err(err) => save_error.set(Some(err)),
-        }
+    // Once a provider is saved, its form is cleared for the next one.
+    let reset_editor = use_callback(move |_| {
+        editing_provider_id.set(None);
+        name.set(String::new());
+        provider_id.set(String::new());
+        base_url.set(String::new());
+        api_key.set(String::new());
+        provider_kind.set(AiProviderKind::OpenAiCompatible);
+        model_name.set(String::new());
     });
 
     if provider_state_load.read().is_none() {
@@ -169,16 +139,7 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                                 onclick: move |_| {
                                                     let mut next_state = state.read().clone();
                                                     next_state.selected_provider_id = provider_id_for_use.clone();
-                                                    persist_provider_state(
-                                                        next_state,
-                                                        state,
-                                                        is_saving,
-                                                        save_error,
-                                                        pending_save_snapshot,
-                                                        pending_save_action,
-                                                        pending_save_min_event_id,
-                                                        PendingSaveAction::None,
-                                                    );
+                                                    save.call((next_state, None));
                                                 },
                                                 "Use"
                                             }
@@ -216,20 +177,7 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                                     }
                                                     let should_reset_editor = editing_provider_id.read().as_deref()
                                                         == Some(provider_id_for_delete.as_str());
-                                                    persist_provider_state(
-                                                        next_state,
-                                                        state,
-                                                        is_saving,
-                                                        save_error,
-                                                        pending_save_snapshot,
-                                                        pending_save_action,
-                                                        pending_save_min_event_id,
-                                                        if should_reset_editor {
-                                                            PendingSaveAction::ResetEditor
-                                                        } else {
-                                                            PendingSaveAction::None
-                                                        },
-                                                    );
+                                                    save.call((next_state, if should_reset_editor { Some(reset_editor) } else { None }));
                                                 },
                                                 "Delete"
                                             }
@@ -242,19 +190,9 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                 }
             }
 
-            PpqSettingsPanel {
-                state,
-                is_saving,
-                save_error,
-                provider_state_ready,
-            }
+            PpqSettingsPanel { sync, provider_state_ready }
 
-            RoutstrSettingsPanel {
-                state,
-                is_saving,
-                save_error,
-                provider_state_ready,
-            }
+            RoutstrSettingsPanel { sync, provider_state_ready }
 
             div { class: "rounded-xl border border-border bg-card p-6",
                 h3 { class: "text-base font-semibold text-foreground",
@@ -396,16 +334,7 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                                         next_state.custom_providers.push(provider.clone());
                                         next_state.selected_provider_id = provider.id.clone();
                                     }
-                                    persist_provider_state(
-                                        next_state,
-                                        state,
-                                        is_saving,
-                                        save_error,
-                                        pending_save_snapshot,
-                                        pending_save_action,
-                                        pending_save_min_event_id,
-                                        PendingSaveAction::ResetEditor,
-                                    );
+                                    save.call((next_state, Some(reset_editor)));
                                 }
                                 Err(err) => save_error.set(Some(err)),
                             }
@@ -439,40 +368,6 @@ pub fn AiSettingsPanel(#[props(default = false)] headerless: bool) -> Element {
                 }
             }
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn persist_provider_state(
-    next_state: AiProviderState,
-    mut state: Signal<AiProviderState>,
-    mut is_saving: Signal<bool>,
-    mut save_error: Signal<Option<String>>,
-    mut pending_save_snapshot: Signal<Option<AiProviderState>>,
-    mut pending_save_action: Signal<PendingSaveAction>,
-    mut pending_save_min_event_id: Signal<u64>,
-    success_action: PendingSaveAction,
-) {
-    is_saving.set(true);
-    save_error.set(None);
-    if let Err(e) = ai_provider_store::cache_provider_state(&next_state) {
-        save_error.set(Some(e));
-        is_saving.set(false);
-        return;
-    }
-    state.set(next_state.clone());
-    pending_save_snapshot.set(Some(next_state.clone()));
-    pending_save_action.set(success_action);
-    pending_save_min_event_id.set(
-        PROVIDER_STATE_SAVE_EVENT
-            .read()
-            .as_ref()
-            .map(|event| event.event_id)
-            .unwrap_or(0),
-    );
-
-    if let Some(snapshot) = ai_provider_store::queue_provider_state_save(next_state) {
-        ai_provider_store::process_queued_provider_state_saves(snapshot);
     }
 }
 
@@ -549,16 +444,12 @@ fn validate_provider_base_url(base_url: &str) -> Result<(), String> {
     }
     match parsed.scheme() {
         "https" => Ok(()),
-        "http" => {
-            let host = parsed
-                .host_str()
-                .ok_or_else(|| "Base URL must include a host".to_string())?;
-            if is_private_development_host(host) {
-                Ok(())
-            } else {
-                Err("Base URL must use https unless it targets localhost or a private development host".to_string())
-            }
-        }
+        // Plain http is accepted only for non-public hosts (localhost, RFC 1918,
+        // link-local, ...): the canonical host rules decide, not a local list.
+        "http" if !crate::utils::validation::is_public_host(&parsed) => Ok(()),
+        "http" => Err(
+            "Base URL must use https unless it targets localhost or a private development host".to_string(),
+        ),
         _ => Err("Base URL must be an absolute HTTP/HTTPS URL".to_string()),
     }
 }
@@ -576,23 +467,6 @@ fn sanitize_display_base_url(base_url: &str) -> String {
             .replace(base_url, "")
             .trim_end_matches('/')
             .to_string(),
-    }
-}
-
-fn is_private_development_host(host: &str) -> bool {
-    if matches!(host, "localhost" | "127.0.0.1" | "::1") {
-        return true;
-    }
-
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => {
-            let octets = ip.octets();
-            octets[0] == 10
-                || (octets[0] == 192 && octets[1] == 168)
-                || (octets[0] == 172 && (16..=31).contains(&octets[1]))
-        }
-        Ok(IpAddr::V6(ip)) => ip.is_loopback(),
-        Err(_) => false,
     }
 }
 

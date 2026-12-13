@@ -1,11 +1,11 @@
 //! Pin Menu Component
 //! 3-dot menu for pin cards with actions like delete, copy link, pin to board, etc.
+use crate::components::{ActionMenuPanel, ActionMenuTrigger};
 use super::item_selector::PinToBoardModal;
-use crate::components::icons::MoreHorizontalIcon;
-use crate::components::ReportModal;
+use crate::components::{ConfirmModal, ReportModal};
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::pin_boards_store::{delete_pin, Pin, PinReference};
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr_sdk::prelude::*;
@@ -51,26 +51,20 @@ pub fn PinMenu(props: PinMenuProps) -> Element {
     let author_pubkey = pin.pubkey.clone();
     rsx! {
         div { class: "relative",
-            button {
-                class: "p-1.5 rounded-full hover:bg-accent transition-colors text-muted-foreground hover:text-foreground",
-                onclick: move |e: MouseEvent| {
-                    e.stop_propagation();
-                    is_open.set(!is_open());
-                },
-                MoreHorizontalIcon { class: "h-4 w-4".to_string(), filled: false }
+            ActionMenuTrigger {
+                label: "Pin actions".to_string(),
+                is_open,
+                class: "p-1.5 rounded-full hover:bg-accent transition-colors text-muted-foreground hover:text-foreground".to_string(),
+                icon_class: "h-4 w-4".to_string(),
             }
             if *is_open.read() {
-                div {
-                    class: "fixed inset-0 z-40",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
-                        is_open.set(false);
-                    },
-                }
-                div { class: "absolute right-0 mt-2 w-48 bg-background border border-border rounded-lg shadow-lg z-50 py-1",
+                ActionMenuPanel {
+                    label: "Pin actions".to_string(),
+                    is_open,
                     if *HAS_SIGNER.read() {
                         button {
-                            class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
                             onclick: {
                                 let pin_ref = pin_for_modal.reference.clone();
                                 let pin_title = pin_for_modal.title.clone();
@@ -92,6 +86,7 @@ pub fn PinMenu(props: PinMenuProps) -> Element {
                                 }
                             },
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 fill: "none",
                                 stroke: "currentColor",
@@ -157,6 +152,7 @@ pub fn PinMenu(props: PinMenuProps) -> Element {
                                 }
                             },
                             svg {
+                                "aria-hidden": "true",
                                 class: "w-4 h-4",
                                 fill: "none",
                                 stroke: "currentColor",
@@ -178,7 +174,8 @@ pub fn PinMenu(props: PinMenuProps) -> Element {
                         }
                     }
                     button {
-                        class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                        class: crate::components::action_menu::MENU_ITEM_CLASS,
+                        "role": "menuitem",
                         onclick: {
                             let pin = pin_for_copy.clone();
                             let toast_api = toast;
@@ -227,6 +224,7 @@ pub fn PinMenu(props: PinMenuProps) -> Element {
                             }
                         },
                         svg {
+                            "aria-hidden": "true",
                             class: "w-4 h-4",
                             fill: "none",
                             stroke: "currentColor",
@@ -248,18 +246,7 @@ pub fn PinMenu(props: PinMenuProps) -> Element {
                                 show_report_modal.set(true);
                                 is_open.set(false);
                             },
-                            svg {
-                                class: "w-4 h-4",
-                                fill: "none",
-                                stroke: "currentColor",
-                                view_box: "0 0 24 24",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z",
-                                }
-                            }
+                            crate::components::icons::WarningTriangleAlt2Icon { class: "w-4 h-4".to_string() }
                             span { class: "text-sm", "Report" }
                         }
                     }
@@ -273,18 +260,7 @@ pub fn PinMenu(props: PinMenuProps) -> Element {
                                 show_delete_confirm.set(true);
                                 is_open.set(false);
                             },
-                            svg {
-                                class: "w-4 h-4",
-                                fill: "none",
-                                stroke: "currentColor",
-                                view_box: "0 0 24 24",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    stroke_width: "2",
-                                    d: "M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16",
-                                }
-                            }
+                            crate::components::icons::TrashBinIcon { class: "w-4 h-4".to_string() }
                             span { class: "text-sm",
                                 if *is_deleting.read() {
                                     "Deleting..."
@@ -297,80 +273,49 @@ pub fn PinMenu(props: PinMenuProps) -> Element {
                 }
             }
             if *show_delete_confirm.read() {
-                div {
-                    class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
-                        show_delete_confirm.set(false);
-                    },
-                    div {
-                        class: "bg-background border border-border rounded-lg p-6 max-w-sm mx-4 w-full",
-                        onclick: move |e: MouseEvent| e.stop_propagation(),
-                        h3 { class: "text-lg font-bold mb-2", "Delete Pin?" }
-                        p { class: "text-muted-foreground text-sm mb-4",
-                            "This will remove the pin from this board. This action cannot be undone."
-                        }
-                        div { class: "flex gap-2 justify-end",
-                            button {
-                                class: "px-4 py-2 text-sm text-muted-foreground hover:text-foreground",
-                                disabled: *is_deleting.read(),
-                                onclick: move |e: MouseEvent| {
-                                    e.stop_propagation();
+                ConfirmModal {
+                    title: "Delete Pin?".to_string(),
+                    message: "This will remove the pin from this board. This action cannot be \
+                        undone."
+                        .to_string(),
+                    confirm_text: Some("Delete".to_string()),
+                    cancel_text: Some("Cancel".to_string()),
+                    busy: *is_deleting.read(),
+                    on_cancel: move |_| show_delete_confirm.set(false),
+                    on_confirm: EventHandler::new(move |_| {
+                        is_deleting.set(true);
+                        let event_id = pin_for_delete.event_id.clone();
+                        spawn(async move {
+                            match delete_pin(&event_id).await {
+                                Ok(_) => {
+                                    toast
+                                        .success(
+                                            "Deleted".to_string(),
+                                            ToastOptions::new()
+                                                .description("Pin removed")
+                                                .duration(Duration::from_secs(2))
+                                                .permanent(false),
+                                        );
                                     show_delete_confirm.set(false);
-                                },
-                                "Cancel"
-                            }
-                            button {
-                                class: "px-4 py-2 text-sm bg-red-500 hover:bg-red-600 text-white rounded-lg disabled:opacity-50",
-                                disabled: *is_deleting.read(),
-                                onclick: {
-                                    let pin = pin_for_delete.clone();
-                                    let toast_api = toast;
-                                    move |e: MouseEvent| {
-                                        e.stop_propagation();
-                                        is_deleting.set(true);
-                                        let event_id = pin.event_id.clone();
-                                        spawn(async move {
-                                            match delete_pin(&event_id).await {
-                                                Ok(_) => {
-                                                    toast_api
-                                                        .success(
-                                                            "Deleted".to_string(),
-                                                            ToastOptions::new()
-                                                                .description("Pin removed")
-                                                                .duration(Duration::from_secs(2))
-                                                                .permanent(false),
-                                                        );
-                                                    show_delete_confirm.set(false);
-                                                    if let Some(handler) = on_delete {
-                                                        handler.call(event_id);
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    log::error!("Failed to delete pin: {}", e);
-                                                    toast_api
-                                                        .error(
-                                                            "Error".to_string(),
-                                                            ToastOptions::new()
-                                                                .description("Failed to delete pin")
-                                                                .duration(Duration::from_secs(2))
-                                                                .permanent(false),
-                                                        );
-                                                    is_deleting.set(false);
-                                                }
-                                            }
-                                        });
+                                    if let Some(handler) = on_delete {
+                                        handler.call(event_id);
                                     }
-                                },
-                                if *is_deleting.read() {
-                                    span { class: "inline-block w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin mr-1" }
-                                    "Deleting..."
-                                } else {
-                                    "Delete"
+                                }
+                                Err(e) => {
+                                    log::error!("Failed to delete pin: {}", e);
+                                    toast
+                                        .error(
+                                            "Error".to_string(),
+                                            ToastOptions::new()
+                                                .description("Failed to delete pin")
+                                                .duration(Duration::from_secs(2))
+                                                .permanent(false),
+                                        );
+                                    is_deleting.set(false);
                                 }
                             }
-                        }
-                    }
+                        });
+                    }),
                 }
             }
         }

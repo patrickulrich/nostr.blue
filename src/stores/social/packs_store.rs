@@ -391,15 +391,12 @@ pub async fn delete_starter_pack(pack: &StarterPack) -> StdResult<(), String> {
     let deletion_request = EventDeletionRequest::new().coordinate(coord);
     let builder = deletion_request.into_event_builder();
 
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign starter pack deletion: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Pack,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign starter pack deletion: {}", e))?;
 
     PACKS_CACHE.write().pop(&pack.naddr);
     log::info!("Starter pack deleted: {}", pack.naddr);

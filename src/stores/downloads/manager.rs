@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+use crate::platform::timestamp::now_secs;
 
 const MAX_CONCURRENT: usize = 2;
 /// Cancel flag values.
@@ -46,10 +47,6 @@ static CANCEL_FLAGS: Mutex<Option<HashMap<String, CancelFlag>>> = Mutex::new(Non
 fn with_cancel_registry<R>(f: impl FnOnce(&mut HashMap<String, CancelFlag>) -> R) -> R {
     let mut guard = CANCEL_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
     f(guard.get_or_insert_with(HashMap::new))
-}
-
-fn now_secs() -> u64 {
-    chrono::Utc::now().timestamp().max(0) as u64
 }
 
 fn now_ms() -> u64 {

@@ -1,5 +1,8 @@
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 #[derive(Props, Clone, PartialEq)]
 pub struct ReportModalProps {
     pub event_id: String,
@@ -12,6 +15,7 @@ pub struct ReportModalProps {
 }
 #[component]
 pub fn ReportModal(props: ReportModalProps) -> Element {
+    let open = use_signal(|| true);
     let mut selected_type = use_signal(|| "spam".to_string());
     let mut details = use_signal(String::new);
     let mut loading = use_signal(|| false);
@@ -71,69 +75,69 @@ pub fn ReportModal(props: ReportModalProps) -> Element {
         });
     };
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50",
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "bg-background border border-border rounded-lg p-6 max-w-md mx-4 w-full",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex justify-between items-center mb-4",
-                    h2 { class: "text-xl font-bold", "Report Post" }
-                    button {
-                        class: "text-muted-foreground hover:text-foreground",
-                        onclick: move |_| on_close.call(()),
-                        "✕"
-                    }
+        Modal {
+            open: open,
+            size: ModalSize::Md,
+            class: "bg-background p-6 mx-4".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                on_close.call(());
+            })),
+            div { class: "flex justify-between items-center mb-4",
+                DialogTitle { class: "text-xl font-bold", "Report Post" }
+                button {
+                    class: "text-muted-foreground hover:text-foreground",
+                    onclick: move |_| on_close.call(()),
+                    "✕"
                 }
-                if *success.read() {
-                    div { class: "mb-4 p-3 bg-green-500/10 border border-green-500/20 rounded-lg text-green-600",
-                        "✓ Report submitted successfully. The post has been hidden."
-                    }
+            }
+            if *success.read() {
+                div { class: "mb-4 p-3 bg-green-500/10 border border-green-500/20 rounded-lg text-green-600",
+                    "✓ Report submitted successfully. The post has been hidden."
                 }
-                if !*success.read() {
-                    div { class: "space-y-4",
-                        div {
-                            label { class: "block text-sm font-medium mb-2", "Reason for reporting" }
-                            select {
-                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
-                                value: "{selected_type}",
-                                onchange: move |e| selected_type.set(e.value().clone()),
-                                for (value , label) in report_types.iter() {
-                                    option { value: "{value}", "{label}" }
-                                }
+            }
+            if !*success.read() {
+                div { class: "space-y-4",
+                    div {
+                        label { class: "block text-sm font-medium mb-2", "Reason for reporting" }
+                        select {
+                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary",
+                            value: "{selected_type}",
+                            onchange: move |e| selected_type.set(e.value().clone()),
+                            for (value , label) in report_types.iter() {
+                                option { value: "{value}", "{label}" }
                             }
                         }
-                        div {
-                            label { class: "block text-sm font-medium mb-2",
-                                "Additional details (optional)"
-                            }
-                            textarea {
-                                class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
-                                rows: 3,
-                                placeholder: "Provide additional context about why you're reporting this post...",
-                                value: "{details}",
-                                oninput: move |e| details.set(e.value().clone()),
-                            }
+                    }
+                    div {
+                        label { class: "block text-sm font-medium mb-2",
+                            "Additional details (optional)"
                         }
-                        if let Some(err) = error_msg.read().as_ref() {
-                            div { class: "text-red-500 text-sm", "{err}" }
+                        textarea {
+                            class: "w-full px-3 py-2 bg-background border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary resize-none",
+                            rows: 3,
+                            placeholder: "Provide additional context about why you're reporting this post...",
+                            value: "{details}",
+                            oninput: move |e| details.set(e.value().clone()),
                         }
-                        div { class: "flex gap-2 justify-end pt-2",
-                            button {
-                                class: "px-4 py-2 text-sm text-muted-foreground hover:text-foreground",
-                                disabled: *loading.read(),
-                                onclick: move |_| on_close.call(()),
-                                "Cancel"
-                            }
-                            button {
-                                class: "px-4 py-2 text-sm bg-red-500 hover:bg-red-600 text-white rounded-lg disabled:opacity-50 disabled:cursor-not-allowed",
-                                disabled: *loading.read(),
-                                onclick: handle_report,
-                                if *loading.read() {
-                                    "Reporting..."
-                                } else {
-                                    "Submit Report"
-                                }
+                    }
+                    if let Some(err) = error_msg.read().as_ref() {
+                        div { class: "text-red-500 text-sm", "{err}" }
+                    }
+                    div { class: "flex gap-2 justify-end pt-2",
+                        button {
+                            class: "px-4 py-2 text-sm text-muted-foreground hover:text-foreground",
+                            disabled: *loading.read(),
+                            onclick: move |_| on_close.call(()),
+                            "Cancel"
+                        }
+                        button {
+                            class: "px-4 py-2 text-sm bg-red-500 hover:bg-red-600 text-white rounded-lg disabled:opacity-50 disabled:cursor-not-allowed",
+                            disabled: *loading.read(),
+                            onclick: handle_report,
+                            if *loading.read() {
+                                "Reporting..."
+                            } else {
+                                "Submit Report"
                             }
                         }
                     }

@@ -12,20 +12,26 @@ compile_error!("Cannot enable both 'desktop' and 'mobile' features");
 compile_error!("Must enable exactly one of 'web', 'desktop', or 'mobile' feature");
 
 pub mod clipboard;
+pub mod dom;
 pub mod download;
 pub mod logging;
 pub mod perf;
 pub mod editor_dom;
 pub mod future;
+pub mod indexeddb;
 pub(crate) mod http;
 pub mod lightning;
+pub mod media_session;
 pub mod payto;
 pub mod spawn;
 pub mod storage;
 pub mod timer;
 pub mod timestamp;
 
-pub use lightning::open_lightning_invoice;
+pub use lightning::{open_lightning_invoice, pay_webln, webln_available};
+
+#[cfg(feature = "mobile_platform")]
+pub mod android_jni;
 
 #[cfg(feature = "mobile_platform")]
 pub mod android_signer;

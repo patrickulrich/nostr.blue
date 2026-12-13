@@ -40,7 +40,8 @@ use std::time::Duration;
 /// always-mounted root `Layout` component (`routes/mod.rs`). Safe to call
 /// before login / before Mostro keys exist — it no-ops (filter `None`)
 /// until `try_get_mostro_keys()` and `try_get_node_config()` both return
-/// `Some`.
+/// `Some` AND the node config names at least one relay (see
+/// [`session_filter_ready`]).
 #[allow(dead_code)]
 pub fn use_mostro_session() {
     // Dedup buffer for events we've already processed. A persistent signal
@@ -66,13 +67,19 @@ pub fn use_mostro_session() {
         }
     }
 
-    let session_filter = if all_pks.is_empty() {
-        None
-    } else {
+    // R9: the filter stays `None` while `relay_urls` is empty.
+    // `use_relay_subscription_to` treats an empty `relay_urls` as "Auto" (a
+    // pool-wide REQ), which would broadcast the DM/Mostro filters — the
+    // user's trade pubkeys and identity key — to every READ relay in the
+    // pool. Daemon replies only ever come from the configured daemon
+    // relays; with none configured there is nothing to subscribe to.
+    let session_filter = if session_filter_ready(!all_pks.is_empty(), !node_relays_for_sub.is_empty()) {
         // Transport-aware: reads the current daemon's protocol_version so
         // the subscription rebuilds on a transport flip (v2 pins
         // authors=[daemon] to disambiguate kind-14 from NIP-17 peer chat).
         Some(active_trade_filter(&all_pks))
+    } else {
+        None
     };
 
     let id_keys_for_cb = identity_keys.clone();
@@ -197,4 +204,28 @@ pub fn use_mostro_session() {
             });
         },
     );
+}
+
+/// Pure decision (R9): may the session filter be built? Only with at least
+/// one key to listen for AND at least one daemon relay to target. Without a
+/// relay the subscription hook would fall back to a pool-wide REQ, which
+/// must never carry the DM/Mostro filters.
+pub(crate) fn session_filter_ready(has_keys: bool, has_relays: bool) -> bool {
+    has_keys && has_relays
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_filter_ready;
+
+    #[test]
+    fn filter_requires_keys_and_relays() {
+        assert!(session_filter_ready(true, true));
+        // Pre-login: no keys.
+        assert!(!session_filter_ready(false, true));
+        // R9: keys but no daemon relay configured — must stay `None` rather
+        // than degrade to the pool-wide Auto subscription.
+        assert!(!session_filter_ready(true, false));
+        assert!(!session_filter_ready(false, false));
+    }
 }

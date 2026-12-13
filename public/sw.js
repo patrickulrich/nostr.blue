@@ -1,5 +1,39 @@
 // nostr.blue Service Worker
 const CACHE_NAME = 'nostr-blue-v2';
+const DEFAULT_NOTIFICATION_PATH = '/#/p2p/my-trades';
+
+// True only when `url` parses and has exactly this origin. Comparing origins
+// (not string prefixes or substrings) is what keeps look-alike hosts such as
+// `https://<origin>.evil.tld` or `https://evil.tld/?<origin>` from passing.
+function isSameOriginUrl(url) {
+  try {
+    return new URL(url).origin === self.location.origin;
+  } catch (_) {
+    return false;
+  }
+}
+
+// Resolve a notification's target to a same-origin path. The push payload's
+// `data.url` is not trusted to choose where a click navigates: only a path
+// on this origin (an absolute path, or an absolute URL on this origin) is
+// honored. Anything else — another origin, a protocol-relative `//host`, a
+// `javascript:`/`data:` scheme, a non-string — falls back to the default.
+function resolveNotificationUrl(raw) {
+  if (typeof raw !== 'string' || raw.length === 0) return DEFAULT_NOTIFICATION_PATH;
+  let parsed;
+  try {
+    // Parsed against the service worker's own URL: a protocol-relative or
+    // foreign absolute URL resolves to its own (foreign) origin, which the
+    // comparison below rejects.
+    parsed = new URL(raw, self.location.href);
+  } catch (_) {
+    return DEFAULT_NOTIFICATION_PATH;
+  }
+  if (parsed.origin !== self.location.origin) return DEFAULT_NOTIFICATION_PATH;
+  // Return a root-relative path so `openWindow` can only ever target us.
+  return parsed.pathname + parsed.search + parsed.hash;
+}
+
 const STATIC_ASSETS = [
   '/',
   '/index.html',  // Required for SPA offline fallback routing
@@ -71,7 +105,7 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
 
   // Skip cross-origin requests (relay connections, APIs, etc.)
-  if (!event.request.url.startsWith(self.location.origin)) return;
+  if (!isSameOriginUrl(event.request.url)) return;
 
   // For build artifacts (CSS/JS/WASM in /assets/ or /wasm/), use network-first
   // with cache fallback. The WASM bundles are not hash-named — serving them
@@ -232,12 +266,15 @@ self.addEventListener('push', (event) => {
 // Notification click — focus or open the app to the trades page.
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url)
-    || '/#/p2p/my-trades';
+  // Same-origin paths only: see `resolveNotificationUrl`.
+  const targetUrl = resolveNotificationUrl(
+    event.notification.data && event.notification.data.url
+  );
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {
-        if (client.url.includes(self.location.origin) && 'focus' in client) {
+        // Origin comparison, not a substring match on the full client URL.
+        if (isSameOriginUrl(client.url) && 'focus' in client) {
           return client.focus();
         }
       }

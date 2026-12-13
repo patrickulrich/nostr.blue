@@ -1,6 +1,4 @@
-use crate::components::{
-    ArticleContent, ClientInitializing, ReplyComposer, ShareModal, ThreadedComment,
-};
+use crate::components::{ArticleContent, ClientInitializing, ReplyComposer, ThreadedComment};
 use crate::hooks::{use_author_metadata, use_mute_block_cache, use_relay_subscription};
 use crate::routes::nips::registry;
 use crate::routes::Route;
@@ -10,6 +8,7 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
 use std::time::Duration;
+use crate::components::{ShareModal, ShareTarget};
 
 /// Load a registry spec into the UI signals.
 fn load_registry_spec(
@@ -482,8 +481,14 @@ pub fn NipDetail(nip_id: String) -> Element {
             if *show_share_modal.read() {
                 if let Some(event) = custom_event.read().clone() {
                     ShareModal {
-                        event,
-                        web_url: Some(format!("{}/{}", crate::stores::ui::settings_store::get_canonical_external_origin(), nip_id_for_render)),
+                        target: ShareTarget::event(
+                            &event,
+                            Some(format!(
+                                "{}/{}",
+                                crate::stores::ui::settings_store::get_canonical_external_origin(),
+                                nip_id_for_render
+                            )),
+                        ),
                         on_close: move |_| show_share_modal.set(false),
                     }
                 }

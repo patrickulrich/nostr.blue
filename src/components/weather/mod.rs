@@ -1,5 +1,7 @@
 pub mod weather_header;
+pub mod weather_metric_card;
 pub mod alert_banner;
+pub mod expanded_alert;
 pub mod daily_trend_card;
 pub mod hourly_trend_card;
 pub mod precipitation_nowcast;
@@ -16,7 +18,9 @@ pub mod location_picker;
 pub mod charts;
 
 pub use weather_header::WeatherHeader;
+pub use weather_metric_card::WeatherMetricCard;
 pub use alert_banner::AlertBanner;
+pub use expanded_alert::ExpandedAlert;
 pub use daily_trend_card::DailyTrendCard;
 pub use hourly_trend_card::HourlyTrendCard;
 #[allow(unused_imports)]

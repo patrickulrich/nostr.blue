@@ -1,9 +1,10 @@
 use crate::components::RelayDiscoveryCard;
 use crate::routes::Route;
 use crate::stores::nostr_client;
-use crate::utils::nip66;
+use crate::utils::nips::nip66;
 use dioxus::prelude::*;
 use std::time::Duration;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 const NETWORK_TYPES: &[&str] = &["all", "clearnet", "tor", "i2p", "loki"];
 const SORT_OPTIONS: &[&str] = &["rtt", "nips", "name"];
@@ -13,7 +14,7 @@ pub fn RelayExplorer() -> Element {
     let mut discoveries = use_signal(Vec::<nip66::RelayDiscoveryData>::new);
     let mut is_loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
-    let mut fetch_gen = use_signal(|| 0u32);
+    let fetch_gen = use_stale_guard();
     let mut search_query = use_signal(String::new);
     let mut search_input = use_signal(String::new);
     let mut filter_network = use_signal(|| "all".to_string());
@@ -26,8 +27,7 @@ pub fn RelayExplorer() -> Element {
         if !client_initialized {
             return;
         }
-        let gen = *fetch_gen.peek() + 1;
-        fetch_gen.set(gen);
+        let gen = fetch_gen.bump();
         is_loading.set(true);
         error.set(None);
 
@@ -39,7 +39,7 @@ pub fn RelayExplorer() -> Element {
             )
             .await;
 
-            if *fetch_gen.peek() != gen {
+            if fetch_gen.current() != gen {
                 return;
             }
 

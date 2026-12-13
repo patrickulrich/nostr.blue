@@ -1,22 +1,27 @@
 use crate::components::client_initializing::ClientInitializing;
 use crate::components::viewers::*;
 use crate::routes::Route;
-use crate::stores::nostr_client::fetching::{fetch_event_targeted, parse_event_id};
+use crate::stores::nostr_client::fetching::fetch_event_targeted;
+use crate::utils::nips::nip19::parse_event_id;
 use crate::stores::nostr_client::CLIENT_INITIALIZED;
 use crate::utils::route_for_kind::content_label_for_kind;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[component]
 pub fn AddressViewer(address: String) -> Element {
     let mut state: Signal<AddressState> = use_signal(|| AddressState::Loading);
-    let retry_nonce: Signal<u32> = use_signal(|| 0u32);
+    let retry_nonce = use_stale_guard();
 
+    // Read tracked: a retry bumps the guard, which re-renders this component
+    // and so re-runs the effect below with the new stamp.
+    let retry = retry_nonce.track();
     use_effect(use_reactive(
         (
             &address,
             &*CLIENT_INITIALIZED.read(),
-            &*retry_nonce.read(),
+            &retry,
         ),
         move |(addr, client_initialized, _retry)| {
             if !client_initialized {
@@ -32,16 +37,10 @@ pub fn AddressViewer(address: String) -> Element {
         },
     ));
 
-    let client_initialized = *CLIENT_INITIALIZED.read();
-    if !client_initialized {
-        return rsx! { ClientInitializing {} };
-    }
-
-    {
+    use_effect(move || {
         use crate::stores::ui::back_navigation::ADDRESS_WIDE_MODE;
-        let s = state.cloned();
         *ADDRESS_WIDE_MODE.write() = matches!(
-            s,
+            &*state.read(),
             AddressState::Video { .. }
                 | AddressState::LiveStream { .. }
                 | AddressState::Nest { .. }
@@ -64,6 +63,11 @@ pub fn AddressViewer(address: String) -> Element {
                 | AddressState::Photo { .. }
                 | AddressState::Place { .. }
         );
+    });
+
+    let client_initialized = *CLIENT_INITIALIZED.read();
+    if !client_initialized {
+        return rsx! { ClientInitializing {} };
     }
 
     let current_state = state.cloned();
@@ -78,8 +82,8 @@ pub fn AddressViewer(address: String) -> Element {
             }
         },
         AddressState::Error(msg) => {
-            let mut retry_nonce_sig = retry_nonce;
-            let attempt = *retry_nonce.read();
+            let retry_nonce_sig = retry_nonce;
+            let attempt = retry_nonce.current();
             rsx! {
                 div { class: "min-h-screen flex items-center justify-center p-4",
                     div { class: "text-center max-w-md",
@@ -98,11 +102,12 @@ pub fn AddressViewer(address: String) -> Element {
                             button {
                                 class: "inline-flex items-center gap-2 px-6 py-3 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition",
                                 onclick: move |_| {
-                                    retry_nonce_sig += 1;
+                                    retry_nonce_sig.bump();
                                 },
                                 "aria-label": "Retry",
                                 title: "Retry resolving from relays",
                                 svg {
+                                    "aria-hidden": "true",
                                     class: "w-4 h-4",
                                     xmlns: "http://www.w3.org/2000/svg",
                                     view_box: "0 0 24 24",
@@ -278,14 +283,13 @@ pub fn AddressViewer(address: String) -> Element {
 #[component]
 fn LongFormResolver(naddr: String) -> Element {
     let mut resolved: Signal<Option<AddressState>> = use_signal(|| None);
-    let mut generation: Signal<u32> = use_signal(|| 0u32);
+    let generation = use_stale_guard();
 
     use_effect(use_reactive!(|naddr| {
-        let gen = generation.peek().wrapping_add(1);
-        generation.set(gen);
+        let gen = generation.bump();
         let naddr_str = naddr.clone();
         spawn(async move {
-            let state = match crate::utils::nip19::parse_naddr(&naddr_str) {
+            let state = match crate::utils::nips::nip19::parse_naddr(&naddr_str) {
                 Ok(parsed) => {
                     match crate::stores::nostr_client::fetch_event_by_coordinate_with_relays(
                         parsed.kind,
@@ -314,7 +318,7 @@ fn LongFormResolver(naddr: String) -> Element {
                 }
                 Err(_) => AddressState::Article { naddr: naddr_str.clone() },
             };
-            if *generation.peek() == gen {
+            if generation.current() == gen {
                 resolved.set(Some(state));
             }
         });
@@ -464,7 +468,7 @@ async fn dispatch_raw_coordinate(
     address: &str,
     bech32_err: nostr::error::Error,
 ) -> std::result::Result<AddressState, String> {
-    match crate::utils::nip19::parse_naddr(address) {
+    match crate::utils::nips::nip19::parse_naddr(address) {
         Ok(parsed) => {
             let pubkey = PublicKey::from_hex(&parsed.pubkey)
                 .map_err(|e| format!("Invalid pubkey in coordinate: {}", e))?;
@@ -655,7 +659,7 @@ fn dispatch_by_event_kind(
         1040 => Ok(AddressState::VoiceMessage {
             voice_id: id_str.to_string(),
         }),
-        1068 => Ok(AddressState::Poll {
+        1068 | crate::utils::nips::zap_poll::KIND_ZAP_POLL => Ok(AddressState::Poll {
             noteid: id_str.to_string(),
         }),
         1301 => Ok(AddressState::Workout {
@@ -759,7 +763,7 @@ mod tests {
         let state = dispatch_by_event_kind(30023, "nevent1placeholder", Some(event)).unwrap();
         assert!(matches!(state, AddressState::Recipe { .. }));
         if let AddressState::Recipe { naddr } = state {
-            let parsed = crate::utils::nip19::parse_naddr(&naddr).unwrap();
+            let parsed = crate::utils::nips::nip19::parse_naddr(&naddr).unwrap();
             assert_eq!(parsed.kind, 30023);
             assert_eq!(parsed.identifier, "grandmas-pie");
         }
@@ -778,7 +782,7 @@ mod tests {
         let state = dispatch_by_event_kind(30023, "nevent1placeholder", Some(event)).unwrap();
         assert!(matches!(state, AddressState::Article { .. }));
         if let AddressState::Article { naddr } = state {
-            let parsed = crate::utils::nip19::parse_naddr(&naddr).unwrap();
+            let parsed = crate::utils::nips::nip19::parse_naddr(&naddr).unwrap();
             assert_eq!(parsed.identifier, "my-article");
         }
     }
@@ -824,7 +828,7 @@ mod tests {
         let state = dispatch_by_event_kind(39701, "nevent1placeholder", Some(event)).unwrap();
         match state {
             AddressState::WebBookmark { naddr } => {
-                let parsed = crate::utils::nip19::parse_naddr(&naddr).unwrap();
+                let parsed = crate::utils::nips::nip19::parse_naddr(&naddr).unwrap();
                 assert_eq!(parsed.kind, 39701);
                 assert_eq!(parsed.identifier, "alice.blog/post");
             }

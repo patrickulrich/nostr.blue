@@ -230,7 +230,7 @@ fn ThreadNode(
                         div {
                             class: "flex items-center gap-2",
                             Link {
-                                to: Route::AddressViewer { address: crate::utils::nip19_urls::profile_route_id(&thread.post.pubkey) },
+                                to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::profile_route_id(&thread.post.pubkey) },
                                 class: "flex items-center gap-1 hover:text-foreground transition",
                                 if let Some(pic) = &author_picture {
                                     img {
@@ -252,17 +252,7 @@ fn ThreadNode(
                                     e.stop_propagation();
                                     show_zap_modal.set(true);
                                 },
-                                svg {
-                                    class: "w-3.5 h-3.5",
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    view_box: "0 0 24 24",
-                                    fill: "none",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    polygon { points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2" }
-                                }
+                                crate::components::icons::ZapFilledIcon { class: "w-3.5 h-3.5".to_string() }
                             }
                         }
                     }

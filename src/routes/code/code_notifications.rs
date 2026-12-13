@@ -11,6 +11,8 @@ use crate::stores::{auth_store, nostr_client};
 use crate::utils::format::truncate_pubkey;
 use crate::utils::format_relative_time_or;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::ApiAuthRequiredState;
 /// Code notifications page component
 #[component]
 pub fn CodeNotifications() -> Element {
@@ -18,7 +20,7 @@ pub fn CodeNotifications() -> Element {
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut filter = use_signal(|| None::<CodeNotificationType>);
-    let mut request_gen = use_signal(|| 0u32);
+    let request_gen = use_stale_guard();
     use_effect(move || {
         let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
         if !client_initialized {
@@ -30,33 +32,38 @@ pub fn CodeNotifications() -> Element {
         if pubkey.is_empty() {
             return;
         }
-        let gen = request_gen.peek().wrapping_add(1);
-        request_gen.set(gen);
+        let gen = request_gen.bump();
         notifications.set(Vec::new());
         error.set(None);
         loading.set(true);
         spawn(async move {
             match fetch_code_notifications(50).await {
                 Ok(notifs) => {
-                    if *request_gen.peek() != gen {
+                    if request_gen.current() != gen {
                         return;
                     }
                     notifications.set(notifs);
                 }
                 Err(e) => {
-                    if *request_gen.peek() != gen {
+                    if request_gen.current() != gen {
                         return;
                     }
                     error.set(Some(e));
                 }
             }
-            if *request_gen.peek() == gen {
+            if request_gen.current() == gen {
                 loading.set(false);
             }
         });
     });
     if !auth_store::AUTH_STATE.read().is_authenticated {
-        return rsx! { NotAuthenticatedState {} };
+        return rsx! {
+            ApiAuthRequiredState {
+                description: Some("Connect with your Nostr identity to view your notifications.".to_string()),
+                back_to: Some(Route::CodeHome {}),
+                back_label: "Back to Code".to_string(),
+            }
+        };
     }
 
     let current_filter = filter.read().clone();
@@ -82,20 +89,7 @@ pub fn CodeNotifications() -> Element {
                         dangerous_inner_html: icons::ARROW_LEFT,
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
-                        svg {
-                            class: "w-5 h-5",
-                            xmlns: "http://www.w3.org/2000/svg",
-                            width: "24",
-                            height: "24",
-                            view_box: "0 0 24 24",
-                            fill: "none",
-                            stroke: "currentColor",
-                            stroke_width: "2",
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            path { d: "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" }
-                            path { d: "M13.73 21a2 2 0 0 1-3.46 0" }
-                        }
+                        crate::components::icons::BellOutlineIcon { class: "w-5 h-5".to_string() }
                         "Notifications"
                     }
                 }
@@ -192,13 +186,13 @@ fn NotificationCard(notification: CodeNotification) -> Element {
     };
     let route = match notification.notification_type {
         CodeNotificationType::IssueOpened => Route::AddressViewer {
-            address: crate::utils::nip19_urls::note_route_id(&notification.event_id, None),
+            address: crate::utils::nips::nip19_urls::note_route_id(&notification.event_id, None),
         },
         CodeNotificationType::PullRequestOpened => Route::AddressViewer {
-            address: crate::utils::nip19_urls::note_route_id(&notification.event_id, None),
+            address: crate::utils::nips::nip19_urls::note_route_id(&notification.event_id, None),
         },
         CodeNotificationType::ReviewReceived => Route::AddressViewer {
-            address: crate::utils::nip19_urls::note_route_id(
+            address: crate::utils::nips::nip19_urls::note_route_id(
                 &notification
                     .parent_event_id
                     .clone()
@@ -211,11 +205,11 @@ fn NotificationCard(notification: CodeNotification) -> Element {
         | CodeNotificationType::StatusChanged => {
             if let Some(ref parent_id) = notification.parent_event_id {
                 Route::AddressViewer {
-                    address: crate::utils::nip19_urls::note_route_id(parent_id, None),
+                    address: crate::utils::nips::nip19_urls::note_route_id(parent_id, None),
                 }
             } else {
                 Route::AddressViewer {
-                    address: crate::utils::nip19_urls::note_route_id(&notification.event_id, None),
+                    address: crate::utils::nips::nip19_urls::note_route_id(&notification.event_id, None),
                 }
             }
         }
@@ -227,6 +221,7 @@ fn NotificationCard(notification: CodeNotification) -> Element {
             div { class: "flex items-start gap-3",
                 div { class: "w-8 h-8 rounded-full {icon_bg} flex items-center justify-center shrink-0",
                     svg {
+                        "aria-hidden": "true",
                         class: "w-4 h-4 {icon_color}",
                         xmlns: "http://www.w3.org/2000/svg",
                         width: "24",
@@ -296,54 +291,11 @@ fn EmptyState() -> Element {
     rsx! {
         div { class: "text-center py-12",
             div { class: "w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center",
-                svg {
-                    class: "w-8 h-8 text-muted-foreground",
-                    xmlns: "http://www.w3.org/2000/svg",
-                    width: "24",
-                    height: "24",
-                    view_box: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    stroke_width: "2",
-                    stroke_linecap: "round",
-                    stroke_linejoin: "round",
-                    path { d: "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" }
-                    path { d: "M13.73 21a2 2 0 0 1-3.46 0" }
-                }
+                crate::components::icons::BellOutlineIcon { class: "w-8 h-8 text-muted-foreground".to_string() }
             }
             h3 { class: "font-semibold text-lg mb-2", "No Notifications" }
             p { class: "text-muted-foreground text-sm",
                 "You're all caught up! Notifications will appear here when someone mentions you, opens issues or PRs on your repositories, or leaves reviews."
-            }
-        }
-    }
-}
-#[component]
-fn NotAuthenticatedState() -> Element {
-    rsx! {
-        div { class: "min-h-screen flex items-center justify-center p-4",
-            div { class: "text-center max-w-md",
-                div { class: "w-20 h-20 mx-auto mb-6 rounded-full bg-muted flex items-center justify-center",
-                    svg {
-                        class: "w-10 h-10 text-muted-foreground",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        width: "24",
-                        height: "24",
-                        view_box: "0 0 24 24",
-                        fill: "none",
-                        stroke: "currentColor",
-                        stroke_width: "2",
-                        stroke_linecap: "round",
-                        stroke_linejoin: "round",
-                        path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-                        circle { cx: "12", cy: "7", r: "4" }
-                    }
-                }
-                h2 { class: "font-semibold text-xl mb-2", "Sign In Required" }
-                p { class: "text-muted-foreground mb-6",
-                    "Connect with your Nostr identity to view your notifications."
-                }
-                Link { to: Route::CodeHome {}, class: "text-primary hover:underline", "Back to Code" }
             }
         }
     }

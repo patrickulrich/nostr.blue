@@ -5,6 +5,8 @@ use crate::utils::nip69::{FiatAmount, OrderType, P2POrder};
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use std::time::Duration;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
 
 #[component]
 pub fn TakeMostroButton(order: P2POrder) -> Element {
@@ -169,6 +171,7 @@ fn render_daemon_switch_prompt(
     is_sell: bool,
     taking: Signal<bool>,
 ) -> Element {
+    let open = use_signal(|| true);
     let new_cfg_clone = new_cfg.clone();
     let new_cfg_for_cancel = new_cfg.clone();
     let new_pubkey = new_cfg.pubkey.clone();
@@ -179,71 +182,67 @@ fn render_daemon_switch_prompt(
         new_pubkey.clone()
     };
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm",
-            onclick: move |e| {
-                e.stop_propagation();
-                e.prevent_default();
-            },
-            div { class: "bg-card border border-border rounded-lg p-6 w-96 space-y-4",
-                h3 { class: "text-sm font-semibold", "Switch Mostro Daemon?" }
-                p { class: "text-xs text-muted-foreground",
-                    "This order was created on a different Mostro daemon. \
-                     Taking it will switch your active daemon."
+        Modal {
+            open: open,
+            class: "p-6 w-96 space-y-4".to_string(),
+            dismissible: false,
+            DialogTitle { class: "text-sm font-semibold", "Switch Mostro Daemon?" }
+            p { class: "text-xs text-muted-foreground",
+                "This order was created on a different Mostro daemon. \
+                 Taking it will switch your active daemon."
+            }
+            div { class: "p-3 bg-accent/50 rounded text-xs space-y-1",
+                p { "New daemon: " code { "{short_pk}" } }
+                p { "Relays: " {new_cfg.relays.to_vec().join(", ")} }
+            }
+            p { class: "text-xs text-muted-foreground",
+                "Trade keys are not affected (they are daemon-agnostic), \
+                 but your future Mostro requests will go to this daemon."
+            }
+            div { class: "flex gap-2",
+                button {
+                    class: "flex-1 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground",
+                    onclick: move |_| {
+                        log::info!(
+                            "User dismissed daemon switch to {}",
+                            new_cfg_for_cancel.pubkey
+                        );
+                        pending_daemon_switch.set(None);
+                    },
+                    "Cancel"
                 }
-                div { class: "p-3 bg-accent/50 rounded text-xs space-y-1",
-                    p { "New daemon: " code { "{short_pk}" } }
-                    p { "Relays: " {new_cfg.relays.to_vec().join(", ")} }
-                }
-                p { class: "text-xs text-muted-foreground",
-                    "Trade keys are not affected (they are daemon-agnostic), \
-                     but your future Mostro requests will go to this daemon."
-                }
-                div { class: "flex gap-2",
-                    button {
-                        class: "flex-1 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground",
-                        onclick: move |_| {
-                            log::info!(
-                                "User dismissed daemon switch to {}",
-                                new_cfg_for_cancel.pubkey
-                            );
-                            pending_daemon_switch.set(None);
-                        },
-                        "Cancel"
-                    }
-                    button {
-                        class: "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm",
-                        onclick: {
+                button {
+                    class: "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm",
+                    onclick: {
+                        let order = order.clone();
+                        let new_cfg = new_cfg_clone.clone();
+                        move |_| {
+                            let new_cfg = new_cfg.clone();
                             let order = order.clone();
-                            let new_cfg = new_cfg_clone.clone();
-                            move |_| {
-                                let new_cfg = new_cfg.clone();
-                                let order = order.clone();
-                                pending_daemon_switch.set(None);
-                                spawn(async move {
-                                    if let Err(e) = mostro::save_node_config(new_cfg.clone()).await {
-                                        let toast = consume_toast();
-                                        toast.error(
-                                            "Failed to switch daemon".to_string(),
-                                            ToastOptions::new()
-                                                .description(e)
-                                                .duration(Duration::from_secs(5)),
-                                        );
-                                        return;
-                                    }
-                                    // Switch saved — proceed with the take flow.
-                                    if is_range {
-                                        show_amount_modal.set(true);
-                                    } else if is_sell {
-                                        show_sell_invoice_modal.set(true);
-                                    } else {
-                                        do_take(&order, None, None, taking);
-                                    }
-                                });
-                            }
-                        },
-                        "Switch & Take"
-                    }
+                            pending_daemon_switch.set(None);
+                            spawn(async move {
+                                if let Err(e) = mostro::save_node_config(new_cfg.clone()).await {
+                                    let toast = consume_toast();
+                                    toast.error(
+                                        "Failed to switch daemon".to_string(),
+                                        ToastOptions::new()
+                                            .description(e)
+                                            .duration(Duration::from_secs(5)),
+                                    );
+                                    return;
+                                }
+                                // Switch saved — proceed with the take flow.
+                                if is_range {
+                                    show_amount_modal.set(true);
+                                } else if is_sell {
+                                    show_sell_invoice_modal.set(true);
+                                } else {
+                                    do_take(&order, None, None, taking);
+                                }
+                            });
+                        }
+                    },
+                    "Switch & Take"
                 }
             }
         }
@@ -304,56 +303,53 @@ fn render_sell_invoice_modal(
     mut show_modal: Signal<bool>,
     taking: Signal<bool>,
 ) -> Element {
+    let modal_shown = use_signal(|| true);
     // Phase 7.3: pre-fill with the user's default Lightning address if set.
     let mut invoice_input =
         use_signal(|| crate::stores::ui::p2p_settings::default_ln_address().unwrap_or_default());
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm",
-            onclick: move |e| {
-                e.stop_propagation();
-                e.prevent_default();
-            },
-            div { class: "bg-card border border-border rounded-lg p-6 w-96 space-y-4",
-                h3 { class: "text-sm font-semibold", "Payout Invoice (optional)" }
-                p { class: "text-xs text-muted-foreground",
-                    "You're taking a sell order (buying sats). Provide a \
-                     Lightning invoice or address where you'd like to \
-                     receive the payout. You can skip this and provide it later."
+        Modal {
+            open: modal_shown,
+            class: "p-6 w-96 space-y-4".to_string(),
+            dismissible: false,
+            DialogTitle { class: "text-sm font-semibold", "Payout Invoice (optional)" }
+            p { class: "text-xs text-muted-foreground",
+                "You're taking a sell order (buying sats). Provide a \
+                 Lightning invoice or address where you'd like to \
+                 receive the payout. You can skip this and provide it later."
+            }
+            input {
+                class: "w-full p-2 border border-border rounded-lg bg-background text-sm font-mono",
+                r#type: "text",
+                placeholder: "lnbc... or you@domain.com",
+                value: "{invoice_input}",
+                oninput: move |e| invoice_input.set(e.value()),
+            }
+            div { class: "flex gap-2",
+                button {
+                    class: "flex-1 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground",
+                    onclick: {
+                        let order = order.clone();
+                        move |_| {
+                            // Skip — no invoice. Daemon will request later.
+                            show_modal.set(false);
+                            do_take(&order, None, None, taking);
+                        }
+                    },
+                    "Skip"
                 }
-                input {
-                    class: "w-full p-2 border border-border rounded-lg bg-background text-sm font-mono",
-                    r#type: "text",
-                    placeholder: "lnbc... or you@domain.com",
-                    value: "{invoice_input}",
-                    oninput: move |e| invoice_input.set(e.value()),
-                }
-                div { class: "flex gap-2",
-                    button {
-                        class: "flex-1 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground",
-                        onclick: {
-                            let order = order.clone();
-                            move |_| {
-                                // Skip — no invoice. Daemon will request later.
-                                show_modal.set(false);
-                                do_take(&order, None, None, taking);
-                            }
-                        },
-                        "Skip"
-                    }
-                    button {
-                        class: "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50",
-                        disabled: invoice_input.read().trim().is_empty(),
-                        onclick: {
-                            let order = order.clone();
-                            move |_| {
-                                let inv = invoice_input.read().trim().to_string();
-                                show_modal.set(false);
-                                do_take(&order, None, Some(inv), taking);
-                            }
-                        },
-                        "Take Order"
-                    }
+                button {
+                    class: "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50",
+                    disabled: invoice_input.read().trim().is_empty(),
+                    onclick: {
+                        let order = order.clone();
+                        move |_| {
+                            let inv = invoice_input.read().trim().to_string();
+                            show_modal.set(false);
+                            do_take(&order, None, Some(inv), taking);
+                        }
+                    },
+                    "Take Order"
                 }
             }
         }
@@ -366,48 +362,45 @@ fn render_range_modal(
     mut range_amount: Signal<String>,
     taking: Signal<bool>,
 ) -> Element {
+    let modal_shown = use_signal(|| true);
     let (min, max) = match &order.fiat_amount {
         FiatAmount::Range { min, max } => (*min, *max),
         _ => return rsx! {},
     };
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm",
-            onclick: move |e| {
-                e.stop_propagation();
-                e.prevent_default();
-            },
-            div { class: "bg-card border border-border rounded-lg p-6 w-80 space-y-4",
-                h3 { class: "text-sm font-semibold", "Specify Amount" }
-                p { class: "text-xs text-muted-foreground",
-                    "This order accepts {min:.0}-{max:.0} {order.currency}. Enter your desired amount."
+        Modal {
+            open: modal_shown,
+            class: "p-6 w-80 space-y-4".to_string(),
+            dismissible: false,
+            DialogTitle { class: "text-sm font-semibold", "Specify Amount" }
+            p { class: "text-xs text-muted-foreground",
+                "This order accepts {min:.0}-{max:.0} {order.currency}. Enter your desired amount."
+            }
+            input {
+                class: "w-full p-2 border border-border rounded-lg bg-background text-sm",
+                r#type: "number",
+                placeholder: "{min:.0}-{max:.0}",
+                value: "{range_amount}",
+                oninput: move |e| range_amount.set(e.value()),
+            }
+            div { class: "flex gap-2",
+                button {
+                    class: "flex-1 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground",
+                    onclick: move |_| show_modal.set(false),
+                    "Cancel"
                 }
-                input {
-                    class: "w-full p-2 border border-border rounded-lg bg-background text-sm",
-                    r#type: "number",
-                    placeholder: "{min:.0}-{max:.0}",
-                    value: "{range_amount}",
-                    oninput: move |e| range_amount.set(e.value()),
-                }
-                div { class: "flex gap-2",
-                    button {
-                        class: "flex-1 px-3 py-2 border border-border rounded-lg text-sm text-muted-foreground",
-                        onclick: move |_| show_modal.set(false),
-                        "Cancel"
-                    }
-                    button {
-                        class: "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50",
-                        disabled: range_amount.read().trim().parse::<f64>().ok().filter(|&v| v >= min && v <= max).is_none(),
-                        onclick: {
-                            let order = order.clone();
-                            move |_| {
-                                let amt = range_amount.read().trim().parse::<f64>().ok();
-                                show_modal.set(false);
-                                do_take(&order, amt, None, taking);
-                            }
-                        },
-                        "Take Order"
-                    }
+                button {
+                    class: "flex-1 px-3 py-2 bg-primary text-primary-foreground rounded-lg text-sm disabled:opacity-50",
+                    disabled: range_amount.read().trim().parse::<f64>().ok().filter(|&v| v >= min && v <= max).is_none(),
+                    onclick: {
+                        let order = order.clone();
+                        move |_| {
+                            let amt = range_amount.read().trim().parse::<f64>().ok();
+                            show_modal.set(false);
+                            do_take(&order, amt, None, taking);
+                        }
+                    },
+                    "Take Order"
                 }
             }
         }

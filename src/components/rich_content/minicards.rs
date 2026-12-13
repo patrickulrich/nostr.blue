@@ -8,7 +8,7 @@ use crate::stores::publication_store::PublicationIndex;
 use crate::stores::ui::emoji_store::EmojiSet;
 use crate::stores::social::channel_store::{get_channel_display_info, parse_channel_creation};
 use crate::utils::article_meta::{get_image, get_summary, get_title};
-use crate::utils::nip19_urls::note_route_id_with_kind;
+use crate::utils::nips::nip19_urls::note_route_id_with_kind;
 use crate::utils::nip34::{Issue, IssueStatus, PullRequest};
 use crate::utils::nip58::BadgeDefinition;
 use crate::utils::nip99::{Product, ProductCollection, ProductReview};
@@ -1127,7 +1127,7 @@ pub(super) fn render_repost_minicard(event: &Event) -> Element {
         .or_else(|| {
             if event.content.starts_with("nostr:") {
                 let id_str = event.content.strip_prefix("nostr:").unwrap_or(&event.content);
-                crate::stores::nostr_client::parse_event_id(id_str)
+                crate::utils::nips::nip19::parse_event_id(id_str)
                     .map(|p| (p.event_id, p.author))
             } else {
                 None

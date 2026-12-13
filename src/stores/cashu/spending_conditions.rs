@@ -173,27 +173,6 @@ pub fn sign_sig_all_multisig(
     }
     Ok(signatures)
 }
-/// Verify a SIG_ALL signature against a message and public keys
-///
-/// Returns the number of valid signatures found.
-pub fn verify_sig_all_signatures(
-    _message: &str,
-    pubkeys: &[cdk::nuts::PublicKey],
-    signatures: &[String],
-) -> Result<u64, String> {
-    use std::collections::HashSet;
-    let mut verified_pubkeys: HashSet<String> = HashSet::new();
-    for pubkey in pubkeys {
-        for sig_str in signatures {
-            let pk_str = pubkey.to_hex();
-            if !sig_str.is_empty() && !verified_pubkeys.contains(&pk_str) {
-                verified_pubkeys.insert(pk_str);
-                break;
-            }
-        }
-    }
-    Ok(verified_pubkeys.len() as u64)
-}
 /// Check if all inputs in a request have matching SIG_ALL conditions
 ///
 /// For SIG_ALL to be valid, all inputs must have:

@@ -44,7 +44,7 @@ mod imp {
         if !android_health::has_all_health_permissions() {
             return CarouselState::NeedsPermission;
         }
-        let since = android_health::now_secs()
+        let since = crate::platform::timestamp::now_secs()
             .saturating_sub(android_health::LOOKBACK_DAYS * 24 * 60 * 60);
         let mut workouts = android_health::read_health_workouts(since);
         workouts.sort_by_key(|w| std::cmp::Reverse(w.start_time_epoch_seconds));

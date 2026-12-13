@@ -1,8 +1,9 @@
 //! Content Menu Component
 //! A reusable dropdown menu for Wiki, Recipe, Publication, and other content types
 //! Similar to NoteMenu but designed for addressable events with naddr
+use crate::components::{ActionMenuPanel, ActionMenuTrigger};
+use crate::hooks::{use_follow_action, FollowMenuItem};
 use crate::components::board::item_selector::PinToBoardModal;
-use crate::components::icons::MoreHorizontalIcon;
 use crate::components::{AddToListModal, ReportModal};
 use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::pin_boards_store::{PinContentType, PinReference};
@@ -69,18 +70,13 @@ pub struct ContentMenuProps {
 #[component]
 pub fn ContentMenu(props: ContentMenuProps) -> Element {
     let mut is_open = use_signal(|| false);
-    let mut is_following = use_signal(|| false);
-    let mut is_loading_follow_state = use_signal(|| true);
-    let mut is_updating_follow = use_signal(|| false);
-    let mut follow_check_gen = use_signal(|| 0u32);
     let mut show_report_modal = use_signal(|| false);
     let mut show_add_to_list_modal = use_signal(|| false);
     let mut show_pin_to_board_modal = use_signal(|| false);
     let toast = consume_toast();
     let content_type = props.content_type;
     let author_pubkey = props.author_pubkey.clone();
-    let author_pubkey_follow_check = author_pubkey.clone();
-    let author_pubkey_follow_action = author_pubkey.clone();
+    let follow = use_follow_action(author_pubkey.clone());
     let author_pubkey_block = author_pubkey.clone();
     let author_pubkey_modal = author_pubkey.clone();
     let author_pubkey_modal_list = author_pubkey.clone();
@@ -98,40 +94,6 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
     let clean_naddr_copy = clean_naddr.clone();
     let has_copyable_link = !clean_naddr.is_empty() || !event_id_hex.is_empty();
     let event_id_hex_copy = event_id_hex.clone();
-    use_effect(use_reactive(
-        (&author_pubkey_follow_check, &*HAS_SIGNER.read()),
-        move |(pubkey, has_signer)| {
-            let gen = follow_check_gen.with_mut(|current| {
-                *current = current.wrapping_add(1);
-                *current
-            });
-            if !has_signer {
-                is_following.set(false);
-                is_loading_follow_state.set(false);
-                return;
-            }
-            is_loading_follow_state.set(true);
-            spawn(async move {
-                match nostr_client::is_following(pubkey).await {
-                    Ok(following) => {
-                        if *follow_check_gen.peek() != gen {
-                            return;
-                        }
-                        is_following.set(following);
-                        is_loading_follow_state.set(false);
-                    }
-                    Err(e) => {
-                        if *follow_check_gen.peek() != gen {
-                            return;
-                        }
-                        log::warn!("Failed to check follow status: {}", e);
-                        is_following.set(false);
-                        is_loading_follow_state.set(false);
-                    }
-                }
-            });
-        },
-    ));
     let content_name = content_type.display_name();
     let pin_title = props
         .title
@@ -140,91 +102,19 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
         .unwrap_or_else(|| content_name.to_string());
     rsx! {
         div { class: "relative",
-            button {
-                class: "p-2 rounded-full hover:bg-accent transition-colors text-muted-foreground hover:text-foreground",
-                onclick: move |e: MouseEvent| {
-                    e.stop_propagation();
-                    is_open.set(!is_open());
-                },
-                MoreHorizontalIcon { class: "h-5 w-5".to_string(), filled: false }
+            ActionMenuTrigger {
+                label: "Content actions".to_string(),
+                is_open,
             }
             if *is_open.read() {
-                div {
-                    class: "fixed inset-0 z-40",
-                    onclick: move |e: MouseEvent| {
-                        e.stop_propagation();
-                        is_open.set(false);
-                    },
-                }
-                div { class: "absolute right-0 mt-2 w-48 bg-background border border-border rounded-lg shadow-lg z-50 py-1",
-                    button {
-                        class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
-                        disabled: *is_loading_follow_state.read() || *is_updating_follow.read() || !*HAS_SIGNER.read(),
-                        onclick: move |e: MouseEvent| {
-                            e.stop_propagation();
-                            if !*HAS_SIGNER.read() {
-                                log::warn!("Cannot follow/unfollow user: No signer connected");
-                                return;
-                            }
-                            let pubkey = author_pubkey_follow_action.clone();
-                            let currently_following = *is_following.read();
-                            let toast_api = toast;
-                            is_updating_follow.set(true);
-                            is_open.set(false);
-                            spawn(async move {
-                                let result = if currently_following {
-                                    nostr_client::unfollow_user(pubkey.clone()).await
-                                } else {
-                                    nostr_client::follow_user(pubkey.clone()).await
-                                };
-                                match result {
-                                    Ok(_) => {
-                                        is_following.set(!currently_following);
-                                        log::info!(
-                                            "{} user: {}", if currently_following { "Unfollowed" } else {
-                                            "Followed" }, pubkey
-                                        );
-                                    }
-                                    Err(e) => {
-                                        log::error!(
-                                            "Failed to {} user: {}", if currently_following { "unfollow" }
-                                            else { "follow" }, e
-                                        );
-                                        toast_api
-                                            .error(
-                                                format!(
-                                                    "Failed to {} user: {}",
-                                                    if currently_following { "unfollow" } else { "follow" },
-                                                    e,
-                                                ),
-                                                ToastOptions::new(),
-                                            );
-                                    }
-                                }
-                                is_updating_follow.set(false);
-                            });
-                        },
-                        span { class: "text-sm",
-                            {
-                                if *is_loading_follow_state.read() {
-                                    "Loading...".to_string()
-                                } else if *is_updating_follow.read() {
-                                    if *is_following.read() {
-                                        "Unfollowing...".to_string()
-                                    } else {
-                                        "Following...".to_string()
-                                    }
-                                } else if *is_following.read() {
-                                    "Unfollow author".to_string()
-                                } else {
-                                    "Follow author".to_string()
-                                }
-                            }
-                        }
-                    }
+                ActionMenuPanel {
+                    label: "Content actions".to_string(),
+                    is_open,
+                    FollowMenuItem { follow, who: "author", is_open }
                     if !event_id_hex.is_empty() {
                         button {
-                            class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
                                 show_add_to_list_modal.set(true);
@@ -235,7 +125,8 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
                     }
                     if *HAS_SIGNER.read() {
                         button {
-                            class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
                                 show_pin_to_board_modal.set(true);
@@ -246,7 +137,8 @@ pub fn ContentMenu(props: ContentMenuProps) -> Element {
                     }
                     if has_copyable_link {
                         button {
-                            class: "w-full text-left px-4 py-2 hover:bg-accent transition-colors flex items-center gap-2",
+                            class: crate::components::action_menu::MENU_ITEM_CLASS,
+                            "role": "menuitem",
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
                                 is_open.set(false);

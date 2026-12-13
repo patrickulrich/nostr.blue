@@ -8,6 +8,7 @@ use crate::stores::nostr_client::{self, HAS_SIGNER};
 use crate::stores::pin_boards_store::{self, Pinboard};
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 /// Number of boards to fetch per page
 const PAGE_SIZE: usize = 30;
 #[component]
@@ -22,7 +23,7 @@ pub fn PinBoardsHome() -> Element {
     let mut search_query = use_signal(String::new);
     let mut search_results = use_signal(|| None::<Vec<Pinboard>>);
     let mut search_loading = use_signal(|| false);
-    let mut search_version = use_signal(|| 0u32);
+    let search_version = use_stale_guard();
     let mut selected_tag = use_signal(|| None::<String>);
     let mut selected_board = use_signal(|| None::<Pinboard>);
     let mut show_slideover = use_signal(|| false);
@@ -97,14 +98,11 @@ pub fn PinBoardsHome() -> Element {
             search_loading.set(false);
             return;
         }
-        let version = search_version.with_mut(|v| {
-            *v = v.wrapping_add(1);
-            *v
-        });
+        let version = search_version.bump();
         search_loading.set(true);
         spawn(async move {
             crate::platform::timer::sleep_ms(300).await;
-            if *search_version.peek() != version {
+            if search_version.current() != version {
                 return;
             }
             let boards = discover_boards.read().clone();
@@ -121,7 +119,7 @@ pub fn PinBoardsHome() -> Element {
                             .any(|t| t.to_lowercase().contains(&query_lower))
                 })
                 .collect();
-            if *search_version.peek() == version {
+            if search_version.current() == version {
                 search_results.set(Some(filtered));
                 search_loading.set(false);
             }
@@ -247,19 +245,7 @@ pub fn PinBoardsHome() -> Element {
                     }
                     div { class: "flex gap-2",
                         div { class: "relative flex-1",
-                            svg {
-                                class: "absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground",
-                                fill: "none",
-                                stroke: "currentColor",
-                                view_box: "0 0 24 24",
-                                circle { cx: "11", cy: "11", r: "8" }
-                                line {
-                                    x1: "21",
-                                    y1: "21",
-                                    x2: "16.65",
-                                    y2: "16.65",
-                                }
-                            }
+                            crate::components::icons::MagnifierAlt2Icon { class: "absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground".to_string() }
                             input {
                                 class: "w-full pl-10 pr-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
                                 r#type: "text",

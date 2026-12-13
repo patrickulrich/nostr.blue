@@ -9,6 +9,10 @@ use crate::stores::citation_store::{
 use crate::utils::is_valid_http_url;
 use crate::utils::nkbip03::Citation;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Tab for citation type selection
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum CitationEditorTab {
@@ -49,6 +53,7 @@ pub struct CitationEditorModalProps {
 }
 #[component]
 pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
+    let open = use_signal(|| true);
     let mut active_tab = use_signal(|| CitationEditorTab::Internal);
     let mut title = use_signal(String::new);
     let mut author = use_signal(String::new);
@@ -63,8 +68,8 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
     let mut prompt_url = use_signal(String::new);
     let mut saving = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
-    let mut session_token = use_signal(|| 0u64);
-    let mut save_request_id = use_signal(|| 0u64);
+    let session_token = use_stale_guard();
+    let save_request_id = use_stale_guard();
     let is_editing = props.citation_to_edit.is_some();
     use_effect(use_reactive(
         (&*props.show.read(), &props.citation_to_edit),
@@ -128,14 +133,12 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
     ));
     use_effect(use_reactive(&*props.show.read(), move |is_shown| {
         if is_shown {
-            let new_token = *session_token.peek() + 1;
-            session_token.set(new_token);
+            session_token.bump();
         }
     }));
     use_effect(use_reactive(&props.citation_to_edit, move |_citation| {
         // Increment session_token when citation_to_edit changes to prevent stale saves
-        let new_token = *session_token.peek() + 1;
-        session_token.set(new_token);
+        session_token.bump();
     }));
     let close_modal = move |_| {
         props.show.set(false);
@@ -178,16 +181,13 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
         let prompt_url_val = prompt_url.read().trim().to_string();
         let on_save = props.on_save;
         let mut show = props.show;
-        let save_request = save_request_id.with_mut(|request_id| {
-            *request_id = request_id.wrapping_add(1);
-            *request_id
-        });
+        let save_request = save_request_id.bump();
         // Compute fresh from current props
         let existing_d_tag = props
             .citation_to_edit
             .as_ref()
             .and_then(|c| c.event.tags.identifier().map(|s| s.to_string()));
-        let my_token = *session_token.read();
+        let my_token = session_token.current();
         let captured_pubkey = auth_store::get_pubkey();
         spawn(async move {
             let result = match current_tab {
@@ -280,8 +280,8 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                     .await
                 }
             };
-            if *session_token.read() != my_token {
-                if *save_request_id.peek() == save_request {
+            if session_token.current() != my_token {
+                if save_request_id.current() == save_request {
                     saving.set(false);
                 }
                 return;
@@ -306,7 +306,7 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
                     error.set(Some(e));
                 }
             }
-            if *save_request_id.peek() == save_request {
+            if save_request_id.current() == save_request {
                 saving.set(false);
             }
         });
@@ -315,235 +315,235 @@ pub fn CitationEditorModal(mut props: CitationEditorModalProps) -> Element {
         return rsx! {};
     }
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4",
-            onclick: close_modal,
-            div {
-                class: "bg-background border border-border rounded-xl shadow-xl w-full max-w-lg max-h-[85vh] overflow-hidden flex flex-col",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "flex items-center justify-between px-6 py-4 border-b border-border",
-                    h2 { class: "text-lg font-semibold",
-                        if is_editing {
-                            "Edit Citation"
-                        } else {
-                            "New Citation"
-                        }
-                    }
-                    button {
-                        class: "p-2 text-muted-foreground hover:text-foreground rounded-lg hover:bg-accent transition-colors",
-                        r#type: "button",
-                        onclick: close_modal,
-                        aria_label: "Close",
-                        title: "Close",
-                        XIcon { class: "w-5 h-5".to_string() }
+        Modal {
+            open: open,
+            size: ModalSize::Lg,
+            class: "bg-background rounded-xl max-h-[85vh] overflow-hidden flex flex-col".to_string(),
+            on_close: Some(EventHandler::new(move |_| {
+                props.show.set(false);
+            })),
+            div { class: "flex items-center justify-between px-6 py-4 border-b border-border",
+                DialogTitle { class: "text-lg font-semibold",
+                    if is_editing {
+                        "Edit Citation"
+                    } else {
+                        "New Citation"
                     }
                 }
-                div { class: "flex border-b border-border px-4",
-                    {
-                        [
-                            CitationEditorTab::Internal,
-                            CitationEditorTab::External,
-                            CitationEditorTab::Hardcopy,
-                            CitationEditorTab::Prompt,
-                        ]
-                            .iter()
-                            .map(|tab| {
-                                let is_active = *active_tab.read() == *tab;
-                                let tab_clone = *tab;
-                                rsx! {
-                                    button {
-                                        key: "{tab.label()}",
-                                        class: if is_active { "flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 border-primary text-primary" } else { "flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 border-transparent text-muted-foreground hover:text-foreground transition-colors" },
-                                        onclick: move |_| active_tab.set(tab_clone),
-                                        {
-                                            match tab {
-                                                CitationEditorTab::Internal => rsx! {
-                                                    Link2Icon { class: "w-4 h-4".to_string() }
-                                                },
-                                                CitationEditorTab::External => rsx! {
-                                                    GlobeIcon { class: "w-4 h-4".to_string() }
-                                                },
-                                                CitationEditorTab::Hardcopy => rsx! {
-                                                    BookOpenIcon { class: "w-4 h-4".to_string() }
-                                                },
-                                                CitationEditorTab::Prompt => rsx! {
-                                                    SettingsIcon { class: "w-4 h-4".to_string() }
-                                                },
-                                            }
+                button {
+                    class: "p-2 text-muted-foreground hover:text-foreground rounded-lg hover:bg-accent transition-colors",
+                    r#type: "button",
+                    onclick: close_modal,
+                    aria_label: "Close",
+                    title: "Close",
+                    XIcon { class: "w-5 h-5".to_string() }
+                }
+            }
+            div { class: "flex border-b border-border px-4",
+                {
+                    [
+                        CitationEditorTab::Internal,
+                        CitationEditorTab::External,
+                        CitationEditorTab::Hardcopy,
+                        CitationEditorTab::Prompt,
+                    ]
+                        .iter()
+                        .map(|tab| {
+                            let is_active = *active_tab.read() == *tab;
+                            let tab_clone = *tab;
+                            rsx! {
+                                button {
+                                    key: "{tab.label()}",
+                                    class: if is_active { "flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 border-primary text-primary" } else { "flex items-center gap-2 px-4 py-3 text-sm font-medium border-b-2 border-transparent text-muted-foreground hover:text-foreground transition-colors" },
+                                    onclick: move |_| active_tab.set(tab_clone),
+                                    {
+                                        match tab {
+                                            CitationEditorTab::Internal => rsx! {
+                                                Link2Icon { class: "w-4 h-4".to_string() }
+                                            },
+                                            CitationEditorTab::External => rsx! {
+                                                GlobeIcon { class: "w-4 h-4".to_string() }
+                                            },
+                                            CitationEditorTab::Hardcopy => rsx! {
+                                                BookOpenIcon { class: "w-4 h-4".to_string() }
+                                            },
+                                            CitationEditorTab::Prompt => rsx! {
+                                                SettingsIcon { class: "w-4 h-4".to_string() }
+                                            },
                                         }
-                                        "{tab.label()}"
                                     }
+                                    "{tab.label()}"
                                 }
-                            })
-                    }
+                            }
+                        })
                 }
-                div { class: "flex-1 overflow-y-auto p-6 space-y-4",
-                    p { class: "text-sm text-muted-foreground mb-4",
-                        "{active_tab.read().description()}"
-                    }
-                    match *active_tab.read() {
-                        CitationEditorTab::Internal => rsx! {
-                            div { class: "space-y-1.5",
-                                label { class: "text-sm font-medium", "Nostr Address *" }
-                                input {
-                                    r#type: "text",
-                                    class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                    placeholder: "naddr1... or nevent1...",
-                                    value: "{coordinate}",
-                                    oninput: move |e| coordinate.set(e.value()),
-                                }
-                                p { class: "text-xs text-muted-foreground",
-                                    "The Nostr event you're citing (naddr, nevent, or note)"
-                                }
-                            }
-                        },
-                        CitationEditorTab::External => rsx! {
-                            div { class: "space-y-1.5",
-                                label { class: "text-sm font-medium", "URL *" }
-                                input {
-                                    r#type: "url",
-                                    class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                    placeholder: "https://...",
-                                    value: "{url}",
-                                    oninput: move |e| url.set(e.value()),
-                                }
-                            }
-                        },
-                        CitationEditorTab::Hardcopy => rsx! {
-                            div { class: "space-y-1.5",
-                                label { class: "text-sm font-medium", "Publisher" }
-                                input {
-                                    r#type: "text",
-                                    class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                    placeholder: "Publisher name",
-                                    value: "{publisher}",
-                                    oninput: move |e| publisher.set(e.value()),
-                                }
-                            }
-                            div { class: "grid grid-cols-2 gap-3",
-                                div { class: "space-y-1.5",
-                                    label { class: "text-sm font-medium", "Page Range" }
-                                    input {
-                                        r#type: "text",
-                                        class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                        placeholder: "pp. 42-56",
-                                        value: "{page_range}",
-                                        oninput: move |e| page_range.set(e.value()),
-                                    }
-                                }
-                                div { class: "space-y-1.5",
-                                    label { class: "text-sm font-medium", "DOI" }
-                                    input {
-                                        r#type: "text",
-                                        class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                        placeholder: "10.1234/...",
-                                        value: "{doi}",
-                                        oninput: move |e| doi.set(e.value()),
-                                    }
-                                }
-                            }
-                        },
-                        CitationEditorTab::Prompt => rsx! {
-                            div { class: "space-y-1.5",
-                                label { class: "text-sm font-medium", "AI Model *" }
-                                input {
-                                    r#type: "text",
-                                    class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                    placeholder: "e.g., Claude, GPT-4, Llama",
-                                    value: "{llm}",
-                                    oninput: move |e| llm.set(e.value()),
-                                }
-                            }
-                            div { class: "space-y-1.5",
-                                label { class: "text-sm font-medium", "Conversation URL" }
-                                input {
-                                    r#type: "url",
-                                    class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                    placeholder: "Link to shared conversation (optional)",
-                                    value: "{prompt_url}",
-                                    oninput: move |e| prompt_url.set(e.value()),
-                                }
-                            }
-                            div { class: "space-y-1.5",
-                                label { class: "text-sm font-medium", "Conversation Summary" }
-                                textarea {
-                                    class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50 min-h-[80px] resize-y",
-                                    placeholder: "Brief summary of the conversation context (optional)",
-                                    value: "{conversation_summary}",
-                                    oninput: move |e| conversation_summary.set(e.value()),
-                                }
-                            }
-                        },
-                    }
-                    div { class: "grid grid-cols-2 gap-3",
+            }
+            div { class: "flex-1 overflow-y-auto p-6 space-y-4",
+                p { class: "text-sm text-muted-foreground mb-4",
+                    "{active_tab.read().description()}"
+                }
+                match *active_tab.read() {
+                    CitationEditorTab::Internal => rsx! {
                         div { class: "space-y-1.5",
-                            label { class: "text-sm font-medium",
-                                if *active_tab.read() == CitationEditorTab::Hardcopy {
-                                    "Title *"
-                                } else {
-                                    "Title"
-                                }
-                            }
+                            label { class: "text-sm font-medium", "Nostr Address *" }
                             input {
                                 r#type: "text",
                                 class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                placeholder: "Source title",
-                                value: "{title}",
-                                oninput: move |e| title.set(e.value()),
+                                placeholder: "naddr1... or nevent1...",
+                                value: "{coordinate}",
+                                oninput: move |e| coordinate.set(e.value()),
+                            }
+                            p { class: "text-xs text-muted-foreground",
+                                "The Nostr event you're citing (naddr, nevent, or note)"
+                            }
+                        }
+                    },
+                    CitationEditorTab::External => rsx! {
+                        div { class: "space-y-1.5",
+                            label { class: "text-sm font-medium", "URL *" }
+                            input {
+                                r#type: "url",
+                                class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                placeholder: "https://...",
+                                value: "{url}",
+                                oninput: move |e| url.set(e.value()),
+                            }
+                        }
+                    },
+                    CitationEditorTab::Hardcopy => rsx! {
+                        div { class: "space-y-1.5",
+                            label { class: "text-sm font-medium", "Publisher" }
+                            input {
+                                r#type: "text",
+                                class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                placeholder: "Publisher name",
+                                value: "{publisher}",
+                                oninput: move |e| publisher.set(e.value()),
+                            }
+                        }
+                        div { class: "grid grid-cols-2 gap-3",
+                            div { class: "space-y-1.5",
+                                label { class: "text-sm font-medium", "Page Range" }
+                                input {
+                                    r#type: "text",
+                                    class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                    placeholder: "pp. 42-56",
+                                    value: "{page_range}",
+                                    oninput: move |e| page_range.set(e.value()),
+                                }
+                            }
+                            div { class: "space-y-1.5",
+                                label { class: "text-sm font-medium", "DOI" }
+                                input {
+                                    r#type: "text",
+                                    class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                    placeholder: "10.1234/...",
+                                    value: "{doi}",
+                                    oninput: move |e| doi.set(e.value()),
+                                }
+                            }
+                        }
+                    },
+                    CitationEditorTab::Prompt => rsx! {
+                        div { class: "space-y-1.5",
+                            label { class: "text-sm font-medium", "AI Model *" }
+                            input {
+                                r#type: "text",
+                                class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                                placeholder: "e.g., Claude, GPT-4, Llama",
+                                value: "{llm}",
+                                oninput: move |e| llm.set(e.value()),
                             }
                         }
                         div { class: "space-y-1.5",
-                            label { class: "text-sm font-medium",
-                                if *active_tab.read() == CitationEditorTab::Hardcopy {
-                                    "Author *"
-                                } else {
-                                    "Author"
-                                }
-                            }
+                            label { class: "text-sm font-medium", "Conversation URL" }
                             input {
-                                r#type: "text",
+                                r#type: "url",
                                 class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
-                                placeholder: "Author name",
-                                value: "{author}",
-                                oninput: move |e| author.set(e.value()),
+                                placeholder: "Link to shared conversation (optional)",
+                                value: "{prompt_url}",
+                                oninput: move |e| prompt_url.set(e.value()),
                             }
+                        }
+                        div { class: "space-y-1.5",
+                            label { class: "text-sm font-medium", "Conversation Summary" }
+                            textarea {
+                                class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50 min-h-[80px] resize-y",
+                                placeholder: "Brief summary of the conversation context (optional)",
+                                value: "{conversation_summary}",
+                                oninput: move |e| conversation_summary.set(e.value()),
+                            }
+                        }
+                    },
+                }
+                div { class: "grid grid-cols-2 gap-3",
+                    div { class: "space-y-1.5",
+                        label { class: "text-sm font-medium",
+                            if *active_tab.read() == CitationEditorTab::Hardcopy {
+                                "Title *"
+                            } else {
+                                "Title"
+                            }
+                        }
+                        input {
+                            r#type: "text",
+                            class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                            placeholder: "Source title",
+                            value: "{title}",
+                            oninput: move |e| title.set(e.value()),
                         }
                     }
                     div { class: "space-y-1.5",
-                        label { class: "text-sm font-medium", "Cited Text *" }
-                        textarea {
-                            class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50 min-h-[120px] resize-y",
-                            placeholder: "The quoted or cited content...",
-                            value: "{cited_text}",
-                            oninput: move |e| cited_text.set(e.value()),
+                        label { class: "text-sm font-medium",
+                            if *active_tab.read() == CitationEditorTab::Hardcopy {
+                                "Author *"
+                            } else {
+                                "Author"
+                            }
                         }
-                        p { class: "text-xs text-muted-foreground",
-                            "The text you're quoting or summarizing from the source"
-                        }
-                    }
-                    if let Some(err) = error.read().as_ref() {
-                        div { class: "p-3 bg-destructive/10 border border-destructive/30 rounded-lg",
-                            p { class: "text-sm text-destructive", "{err}" }
+                        input {
+                            r#type: "text",
+                            class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50",
+                            placeholder: "Author name",
+                            value: "{author}",
+                            oninput: move |e| author.set(e.value()),
                         }
                     }
                 }
-                div { class: "flex items-center justify-end gap-3 px-6 py-4 border-t border-border bg-muted/30",
-                    button {
-                        class: "px-4 py-2 text-sm font-medium text-muted-foreground hover:text-foreground transition-colors",
-                        onclick: close_modal,
-                        "Cancel"
+                div { class: "space-y-1.5",
+                    label { class: "text-sm font-medium", "Cited Text *" }
+                    textarea {
+                        class: "w-full px-3 py-2 bg-muted/50 border border-border rounded-lg focus:outline-hidden focus:ring-2 focus:ring-primary/50 min-h-[120px] resize-y",
+                        placeholder: "The quoted or cited content...",
+                        value: "{cited_text}",
+                        oninput: move |e| cited_text.set(e.value()),
                     }
-                    button {
-                        class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
-                        disabled: !*is_valid.read() || *saving.read(),
-                        onclick: handle_save,
-                        if *saving.read() {
-                            "Saving..."
-                        } else if is_editing {
-                            "Update Citation"
-                        } else {
-                            "Create Citation"
-                        }
+                    p { class: "text-xs text-muted-foreground",
+                        "The text you're quoting or summarizing from the source"
+                    }
+                }
+                if let Some(err) = error.read().as_ref() {
+                    div { class: "p-3 bg-destructive/10 border border-destructive/30 rounded-lg",
+                        p { class: "text-sm text-destructive", "{err}" }
+                    }
+                }
+            }
+            div { class: "flex items-center justify-end gap-3 px-6 py-4 border-t border-border bg-muted/30",
+                button {
+                    class: "px-4 py-2 text-sm font-medium text-muted-foreground hover:text-foreground transition-colors",
+                    onclick: close_modal,
+                    "Cancel"
+                }
+                button {
+                    class: "px-4 py-2 text-sm font-medium bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
+                    disabled: !*is_valid.read() || *saving.read(),
+                    onclick: handle_save,
+                    if *saving.read() {
+                        "Saving..."
+                    } else if is_editing {
+                        "Update Citation"
+                    } else {
+                        "Create Citation"
                     }
                 }
             }

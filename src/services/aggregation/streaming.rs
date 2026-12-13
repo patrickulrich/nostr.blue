@@ -1,6 +1,8 @@
 use super::*;
 
 use crate::stores::nostr_client::get_client;
+use crate::stores::notification_dispatcher::DispatcherHandle;
+use crate::stores::subscription_manager::{subscribe_target_with_id, SubTarget};
 use crate::stores::signer::SIGNER_INFO;
 use crate::utils::format::safe_slice;
 use dioxus::prelude::{ReadableExt, Signal, WritableExt};
@@ -10,15 +12,42 @@ use nostr::prelude::SingleLetterTag;
 use nostr::prelude::{
     Event, EventId, Filter, Kind, SubscriptionId, Timestamp,
 };
-use nostr_sdk::client::ClientNotification;
 use std::collections::{HashMap, HashSet};
 
-/// Subscription handle for cleanup
-#[derive(Clone, Debug)]
+/// Cancellation slot shared by every clone of an
+/// [`InteractionStreamHandle`]. Holds the stream task until something
+/// explicitly cancels it.
+#[derive(Debug)]
+struct TaskSlot(std::sync::Mutex<Option<dioxus::dioxus_core::Task>>);
+
+impl TaskSlot {
+    fn new(task: dioxus::dioxus_core::Task) -> Self {
+        Self(std::sync::Mutex::new(Some(task)))
+    }
+
+    fn cancel(&self) {
+        let mut guard = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(task) = guard.take() {
+            task.cancel();
+        }
+    }
+}
+
+/// Subscription handle for cleanup.
+///
+/// The task is cancelled by [`unsubscribe`](InteractionStreamHandle::unsubscribe)
+/// or when the **last** handle goes away — never by an intermediate clone
+/// being dropped. The handle is routinely cloned out of the signal that
+/// holds it (`peek().clone()` → spawn `unsubscribe` → `set(None)`), and with
+/// a per-handle `Drop` that `set(None)` cancelled the task a tick before the
+/// copy could run its relay-side unsubscribe. Clones share one
+/// [`TaskSlot`]; the drop below checks whether any other handle still holds
+/// it before cancelling.
+#[derive(Debug)]
 pub struct InteractionStreamHandle {
     pub subscription_id: SubscriptionId,
-    /// Task handle for cancellation (Dioxus pattern)
-    task: Option<dioxus::dioxus_core::Task>,
+    /// Task handle for cancellation (Dioxus pattern), shared with all clones.
+    task: Option<std::rc::Rc<TaskSlot>>,
 }
 
 /// Post-partition stream-delta recorder (R4 review). Receives
@@ -37,8 +66,13 @@ pub type StreamDeltaRecorder = std::sync::Arc<dyn Fn(&str, InteractionCounts)>;
 
 impl Drop for InteractionStreamHandle {
     fn drop(&mut self) {
-        if let Some(task) = self.task.as_ref() {
-            task.cancel();
+        let Some(slot) = self.task.take() else {
+            return;
+        };
+        // `slot` is the reference this handle held; every other live handle
+        // holds one more. Cancel only when this was the last.
+        if std::rc::Rc::strong_count(&slot) == 1 {
+            slot.cancel();
         }
     }
 }
@@ -47,8 +81,8 @@ impl InteractionStreamHandle {
     /// Cancel the background notification handler and unsubscribe
     /// nostr-sdk pattern: graceful shutdown via signal, then cleanup
     pub async fn unsubscribe(mut self) {
-        if let Some(task) = self.task.take() {
-            task.cancel();
+        if let Some(slot) = self.task.take() {
+            slot.cancel();
             log::debug!(
                 "Cancelled interaction stream task for {:?}",
                 self.subscription_id
@@ -78,8 +112,8 @@ fn counter_delta(
 ) -> InteractionCounts {
     let mut delta = InteractionCounts::default();
     if is_quote {
-        // NIP-18 q-tag quote: a reshare, never a reply (Amethyst boost
-        // parity). No user-state: undoing a quote means deleting the note.
+        // NIP-18 q-tag quote: a reshare, never a reply (the
+        // quote rule). No user-state: undoing a quote means deleting the note.
         delta.reposts += 1;
         return delta;
     }
@@ -212,12 +246,32 @@ pub async fn stream_interaction_counts(
     interaction_counts: Signal<HashMap<String, InteractionCounts>>,
     post_eose_timeout_secs: Option<u64>,
 ) -> Result<InteractionStreamHandle, String> {
-    stream_interaction_counts_since(
+    stream_interaction_counts_since_inner(
         event_ids,
         interaction_counts,
         post_eose_timeout_secs,
         None,
         None,
+        true,
+    )
+    .await
+}
+
+/// Stream replies, reactions, reposts, and edits for `event_ids` while
+/// excluding kind-9735 zap receipts (used for zap polls whose tallies are
+/// fetched separately via [`fetch_zap_poll_votes_batch`]).
+pub async fn stream_interaction_counts_without_zaps(
+    event_ids: Vec<EventId>,
+    interaction_counts: Signal<HashMap<String, InteractionCounts>>,
+    post_eose_timeout_secs: Option<u64>,
+) -> Result<InteractionStreamHandle, String> {
+    stream_interaction_counts_since_inner(
+        event_ids,
+        interaction_counts,
+        post_eose_timeout_secs,
+        None,
+        None,
+        false,
     )
     .await
 }
@@ -239,10 +293,29 @@ pub async fn stream_interaction_counts(
 /// partition's ledger.
 pub async fn stream_interaction_counts_since(
     event_ids: Vec<EventId>,
+    interaction_counts: Signal<HashMap<String, InteractionCounts>>,
+    post_eose_timeout_secs: Option<u64>,
+    since_override: Option<Timestamp>,
+    delta_ledger: Option<StreamDeltaRecorder>,
+) -> Result<InteractionStreamHandle, String> {
+    stream_interaction_counts_since_inner(
+        event_ids,
+        interaction_counts,
+        post_eose_timeout_secs,
+        since_override,
+        delta_ledger,
+        true,
+    )
+    .await
+}
+
+async fn stream_interaction_counts_since_inner(
+    event_ids: Vec<EventId>,
     mut interaction_counts: Signal<HashMap<String, InteractionCounts>>,
     post_eose_timeout_secs: Option<u64>,
     since_override: Option<Timestamp>,
     delta_ledger: Option<StreamDeltaRecorder>,
+    include_zaps: bool,
 ) -> Result<InteractionStreamHandle, String> {
     use nostr_sdk::relay::{RelayStatus as PoolRelayStatus, ReqExitPolicy, SubscribeAutoCloseOptions};
     if event_ids.is_empty() {
@@ -252,19 +325,22 @@ pub async fn stream_interaction_counts_since(
     let tracked_ids: HashSet<String> = event_ids.iter().map(|id| id.to_hex()).collect();
     let since = since_override.unwrap_or_else(Timestamp::now);
     let anchor_hexes: Vec<String> = event_ids.iter().map(|id| id.to_hex()).collect();
+    let mut kinds = vec![
+        Kind::TextNote,
+        Kind::Comment,
+        Kind::Reaction,
+        Kind::Repost,
+        Kind::GenericRepost,
+        Kind::Custom(1010),
+    ];
+    if include_zaps {
+        kinds.push(Kind::ZapReceipt);
+    }
     let interaction_filter = Filter::new()
-        .kinds(vec![
-            Kind::TextNote,
-            Kind::Comment,
-            Kind::Reaction,
-            Kind::Repost,
-            Kind::GenericRepost,
-            Kind::ZapReceipt,
-            Kind::Custom(1010),
-        ])
+        .kinds(kinds)
         .events(event_ids)
         .since(since);
-    // NIP-18 quote arm (Amethyst parity): `q`-tag quotes are reshares the
+    // NIP-18 quote arm: `q`-tag quotes are reshares the
     // `#e` dimensions can never see.
     let quote_filter = Filter::new()
         .kinds(vec![Kind::TextNote, Kind::Comment])
@@ -313,14 +389,23 @@ pub async fn stream_interaction_counts_since(
     // ("Failed to start interaction stream"). subscribe_target intersects
     // with current membership and retries, degrading to pool-auto only if
     // nothing survives.
-    let subscription_id = crate::stores::subscription_manager::subscribe_target(
+    // The listener is registered before the REQ goes out, so no event is
+    // dropped for want of a subscriber.
+    let subscription_id = SubscriptionId::generate();
+    let Some((listener, mut events)) = DispatcherHandle::create(subscription_id.clone()) else {
+        return Err("Notification dispatcher not available".to_string());
+    };
+    if let Err(e) = subscribe_target_with_id(
         &client,
-        crate::stores::subscription_manager::SubTarget::Targeted(targets),
+        SubTarget::Targeted(targets),
         Some(auto_close),
+        subscription_id.clone(),
     )
     .await
-    .map(|output| output.value)
-    .map_err(|e| format!("Failed to subscribe: {}", e))?;
+    {
+        listener.unregister().await;
+        return Err(format!("Failed to subscribe: {}", e));
+    }
     log::info!(
         "Started interaction stream subscription {:?} for {} events",
         subscription_id,
@@ -331,7 +416,6 @@ pub async fn stream_interaction_counts_since(
         .as_ref()
         .and_then(|info| nostr::key::PublicKey::from_hex(&info.public_key).ok());
     let tracked_ids = std::sync::Arc::new(tracked_ids);
-    let sub_id = std::sync::Arc::new(subscription_id.clone());
     let task = crate::platform::spawn::spawn_catch_unwind("interaction_stream", async move {
         let client = match get_client() {
             Some(c) => c,
@@ -340,140 +424,133 @@ pub async fn stream_interaction_counts_since(
                 return;
             }
         };
-        // Manual notification loop instead of `client.handle_notifications(...)`.
-        // The SDK's `handle_notifications` uses `while let Ok(...)` which silently
-        // dies on broadcast `Lagged` (a transient slow-consumer error). A manual
-        // loop keeps the interaction stream alive; in 0.45 the NotificationStream
-        // handles lag internally and ends when the client shuts down.
-        let mut notifications = client.notifications();
-        // R4 hardening: the pool's "fires once per event" guarantee has a
-        // narrow subscribe-time hole — two relays can concurrently pass
-        // the `check_id`/save race for the same new event and BOTH notify
-        // (`SaveEventStatus::Duplicate` sends the notification too).
-        // Dedup by event id at the consumer so one interaction can never
-        // increment twice.
-        let mut seen_event_ids: HashSet<EventId> = HashSet::new();
-        loop {
-            match notifications.next().await {
-                Some(ClientNotification::Event {
-                    subscription_id: event_sub_id,
-                    event,
-                    ..
-                }) => {
-                    if event_sub_id != *sub_id {
-                        continue;
-                    }
-                    if !seen_event_ids.insert(event.id) {
-                        continue;
-                    }
-                    let referenced_ids =
-                        extract_referenced_events_for_streaming(&event, &tracked_ids);
-                    if referenced_ids.is_empty() {
-                        continue;
-                    }
-                    let is_current_user = if event.kind == Kind::ZapReceipt {
-                        super::counting::extract_zap_sender(&event)
-                            .map(|sender| {
-                                current_user_pk
-                                    .map(|pk| sender == pk.to_hex())
-                                    .unwrap_or(false)
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        current_user_pk
-                            .map(|pk| event.pubkey == pk)
-                            .unwrap_or(false)
-                    };
-                    let zap_amount = if event.kind == Kind::ZapReceipt {
-                        super::counting::extract_zap_amount(&event)
-                    } else {
-                        None
-                    };
-                    let content = if event.kind == Kind::Reaction {
-                        Some(event.content.trim())
-                    } else {
-                        None
-                    };
-                    let repost_id = if matches!(event.kind, Kind::Repost | Kind::GenericRepost)
-                        && is_current_user
-                    {
-                        Some(event.id.to_hex())
-                    } else {
-                        None
-                    };
-                    for (referenced_id, is_quote) in referenced_ids {
-                        if let Some(updated_counts) = increment_cached_counts(
+        // Events arrive on the dispatcher's channel for this REQ alone, each
+        // once: the dispatcher consumes both notification shapes and
+        // deduplicates by event id (R4 — the pool can notify the same new
+        // event twice when two relays pass its save race).
+        while let Some(event) = events.recv().await {
+            let referenced_ids = extract_referenced_events_for_streaming(&event, &tracked_ids);
+            if referenced_ids.is_empty() {
+                continue;
+            }
+            // Zap receipts are remote input: only a receipt whose zap
+            // request references this note, whose invoice matches the
+            // request and which is signed by the recipient's LNURL
+            // provider is counted (see `utils::nips::nip57_verify`).
+            let verified_zap = if event.kind == Kind::ZapReceipt {
+                let target = referenced_ids
+                    .first()
+                    .and_then(|(id, _)| nostr::event::EventId::from_hex(id).ok());
+                super::counting::verified_zap(&event, target.as_ref())
+            } else {
+                None
+            };
+            if event.kind == Kind::ZapReceipt && verified_zap.is_none() {
+                continue;
+            }
+            let is_current_user = if event.kind == Kind::ZapReceipt {
+                verified_zap
+                    .as_ref()
+                    .and_then(|zap| zap.sender)
+                    .map(|sender| current_user_pk == Some(sender))
+                    .unwrap_or(false)
+            } else {
+                current_user_pk
+                    .map(|pk| event.pubkey == pk)
+                    .unwrap_or(false)
+            };
+            let zap_amount = if event.kind == Kind::ZapReceipt {
+                verified_zap.as_ref().map(|zap| zap.amount_sats())
+            } else {
+                None
+            };
+            let content = if event.kind == Kind::Reaction {
+                Some(event.content.trim())
+            } else {
+                None
+            };
+            let repost_id = if matches!(event.kind, Kind::Repost | Kind::GenericRepost)
+                && is_current_user
+            {
+                Some(event.id.to_hex())
+            } else {
+                None
+            };
+            for (referenced_id, is_quote) in referenced_ids {
+                if let Some(updated_counts) = increment_cached_counts(
+                    &referenced_id,
+                    event.kind,
+                    content,
+                    is_current_user,
+                    zap_amount,
+                    repost_id.as_deref(),
+                    is_quote,
+                ) {
+                    // R4 review: record the applied increment in the
+                    // caller's delta ledger BEFORE merging, so a later
+                    // relay-truth batch replace can re-apply it
+                    // (only increments actually applied are recorded
+                    // — a missing L2 entry merges nothing and must
+                    // not re-appear on top of a replaced baseline).
+                    if let Some(record) = delta_ledger.as_ref() {
+                        record(
                             &referenced_id,
-                            event.kind,
-                            content,
-                            is_current_user,
-                            zap_amount,
-                            repost_id.as_deref(),
-                            is_quote,
-                        ) {
-                            // R4 review: record the applied increment in the
-                            // caller's delta ledger BEFORE merging, so a later
-                            // relay-truth batch replace can re-apply it
-                            // (only increments actually applied are recorded
-                            // — a missing L2 entry merges nothing and must
-                            // not re-appear on top of a replaced baseline).
-                            if let Some(record) = delta_ledger.as_ref() {
-                                record(
-                                    &referenced_id,
-                                    counter_delta(event.kind, content, is_quote, zap_amount),
-                                );
-                            }
-                            // Merge, never overwrite: the L2 entry can lag
-                            // the signal map (batch attribution happened
-                            // before later merges), and a replace would
-                            // lower painted counters — the count-flicker
-                            // regression.
-                            let mut map = interaction_counts.write();
-                            match map.get_mut(&referenced_id) {
-                                Some(existing) => existing.merge_max(&updated_counts),
-                                None => {
-                                    map.insert(referenced_id.clone(), updated_counts);
-                                }
-                            }
-                            log::debug!(
-                                "Streamed interaction update for {}: kind={} quote={}",
-                                safe_slice(&referenced_id, 8),
-                                event.kind.as_u16(),
-                                is_quote
+                            counter_delta(event.kind, content, is_quote, zap_amount),
+                        );
+                    }
+                    // Merge, never overwrite: the L2 entry can lag
+                    // the signal map (batch attribution happened
+                    // before later merges), and a replace would
+                    // lower painted counters — the count-flicker
+                    // regression.
+                    let mut map = interaction_counts.write();
+                    match map.get_mut(&referenced_id) {
+                        Some(existing) => existing.merge_max(&updated_counts),
+                        None => {
+                            map.insert(referenced_id.clone(), updated_counts);
+                        }
+                    }
+                    log::debug!(
+                        "Streamed interaction update for {}: kind={} quote={}",
+                        safe_slice(&referenced_id, 8),
+                        event.kind.as_u16(),
+                        is_quote
+                    );
+                }
+                if event.kind.as_u16() == 1010 {
+                    if let Ok(original_id) = nostr::event::EventId::from_hex(&referenced_id)
+                    {
+                        // Only the original author may edit a note. The
+                        // author is taken from the stored original event —
+                        // never from the edit event itself — and an edit
+                        // whose original is unknown cannot be verified, so
+                        // it is skipped rather than applied.
+                        if let Ok(Some(original)) =
+                            client.database().event_by_id(&original_id).await
+                        {
+                            crate::stores::edit_cache::process_edit_event(
+                                &original_id,
+                                &event,
+                                original.pubkey,
                             );
                         }
-                        if event.kind.as_u16() == 1010 {
-                            if let Ok(original_id) = nostr::event::EventId::from_hex(&referenced_id)
-                            {
-                                crate::stores::edit_cache::process_edit_event(
-                                    &original_id,
-                                    &event,
-                                    None,
-                                );
-                            }
-                        }
                     }
                 }
-                Some(ClientNotification::Shutdown) => {
-                    log::debug!("Interaction stream: pool shutdown");
-                    break;
-                }
-                // Stream ended (client shut down / dropped).
-                None => {
-                    log::debug!("Interaction stream: stream ended");
-                    break;
-                }
-                Some(_) => {}
             }
         }
+        // The stream ended (client shut down / dropped, or the channel's
+        // last sender went away).
+        log::debug!("Interaction stream: stream ended");
+        listener.unregister().await;
     });
     Ok(InteractionStreamHandle {
         subscription_id,
-        task: Some(task),
+        task: Some(std::rc::Rc::new(TaskSlot::new(task))),
     })
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test-only: runs on the host, where std has a clock")]
 mod tests {
     use super::*;
 
@@ -509,7 +586,7 @@ mod tests {
 
     /// A streamed NIP-18 `q`-tag quote increments the reshare counter —
     /// never the reply counter — even though the carrying event is a
-    /// kind-1 text note (Amethyst boost parity).
+    /// kind-1 text note (the quote rule).
     #[test]
     fn increment_cached_counts_treats_quote_as_repost() {
         let event_id = format!(

@@ -18,37 +18,13 @@ pub fn PollTimer(ends_at: Timestamp) -> Element {
         div { class: "text-sm text-gray-600 dark:text-gray-400",
             if is_expired {
                 span { class: "flex items-center gap-1",
-                    svg {
-                        class: "w-4 h-4",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            stroke_width: "2",
-                            d: "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z",
-                        }
-                    }
+                    crate::components::icons::TimerAltIcon { class: "w-4 h-4".to_string() }
                     "Poll ended "
                     {format_ended_date(ends_at)}
                 }
             } else {
                 span { class: "flex items-center gap-1",
-                    svg {
-                        class: "w-4 h-4 text-green-600 dark:text-green-400",
-                        xmlns: "http://www.w3.org/2000/svg",
-                        fill: "none",
-                        view_box: "0 0 24 24",
-                        stroke: "currentColor",
-                        path {
-                            stroke_linecap: "round",
-                            stroke_linejoin: "round",
-                            stroke_width: "2",
-                            d: "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z",
-                        }
-                    }
+                    crate::components::icons::TimerAltIcon { class: "w-4 h-4 text-green-600 dark:text-green-400".to_string() }
                     {format_time_remaining(time_remaining())}
                 }
             }

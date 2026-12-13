@@ -5,14 +5,16 @@
   "scripts": {
     "dev": "npm run build:assets && dx serve -r --debug-symbols=false",
     "build": "npm run build:assets && dx build --release --debug-symbols=false",
-    "build:assets": "npm run tailwind:build && npm run git-worker:build",
+    "build:assets": "npm run tailwind:build && npm run git-worker:build && npm run moq:build",
     "tailwind:build": "tailwindcss -i tailwind.css -o public/tailwind.css --minify",
     "tailwind:watch": "tailwindcss -i tailwind.css -o public/tailwind.css --watch",
     "git-worker:build": "esbuild src/js/git-worker.js --bundle --outfile=public/git-worker.js --format=esm --platform=browser --target=es2020 --minify",
     "git-worker:watch": "esbuild src/js/git-worker.js --bundle --outfile=public/git-worker.js --format=esm --platform=browser --target=es2020 --watch",
+    "moq:build": "esbuild node_modules/@moq/net/index.js --bundle --outfile=public/vendor/moq-net.esm.js --format=esm --platform=browser --target=es2020 --minify",
     "build:all": "npm run build:assets"
   },
   "devDependencies": {
+    "@moq/net": "0.1.2",
     "@tailwindcss/cli": "^4.1.18",
     "@tailwindcss/typography": "^0.5.19",
     "esbuild": "^0.27.2",

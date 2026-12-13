@@ -47,6 +47,7 @@ pub fn RelayDisplay(relays: Vec<String>) -> Element {
         div { class: "bg-card border border-border rounded-lg p-4",
             h3 { class: "text-sm font-semibold text-foreground mb-3 flex items-center gap-2",
                 svg {
+                    "aria-hidden": "true",
                     class: "w-4 h-4",
                     xmlns: "http://www.w3.org/2000/svg",
                     width: "24",

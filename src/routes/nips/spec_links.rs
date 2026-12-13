@@ -10,7 +10,9 @@
 //!
 //! - Links to specs we **support** → in-app `/nips/<route_id>` (same-tab).
 //! - Links to specs we **don't** support → the canonical upstream URL (GitHub
-//!   for NIPs/NUTs/BUDs, nostr.blue wiki for NKBIPs) opened in a new tab.
+//!   for NIPs/NUTs/BUDs; the nostr.blue wiki for NKBIPs — the wiki stays the
+//!   upstream link, while `SupportedSpec::event` records each supported
+//!   NKBIP's current text event) opened in a new tab.
 //!
 //! Bare-number links (e.g. `13.md`) are resolved under the source document's
 //! spec family, so `13.md` in a NUT doc means NUT-13 while in a NIP doc it means

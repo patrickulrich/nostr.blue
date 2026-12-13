@@ -5,12 +5,10 @@
 //!
 //! NIP-69 defines a standard for P2P trading orders to create a unified
 //! liquidity pool across multiple platforms (Mostro, lnp2pBot, RoboSats, Peach).
+use crate::utils::event::{tag_value, tag_list, build_naddr};
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
-/// Get current Unix timestamp in seconds (WASM-compatible)
-fn now_secs() -> u64 {
-    crate::platform::timestamp::now_secs()
-}
+use crate::platform::timestamp::now_secs;
 /// P2P order event kind (addressable)
 /// Note: Kind::PeerToPeerOrder is also available in nostr-sdk
 pub const KIND_P2P_ORDER: u16 = 38383;
@@ -347,37 +345,37 @@ pub fn parse_p2p_order(event: &Event) -> Result<P2POrder, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let order_id = get_tag_value(event, "d").ok_or("Missing required 'd' tag (order ID)")?;
+    let order_id = tag_value(event, "d").ok_or("Missing required 'd' tag (order ID)")?;
     let coordinate = format!("{}:{}:{}", KIND_P2P_ORDER, pubkey, order_id);
-    let naddr = build_naddr(&pubkey, &order_id).unwrap_or_default();
-    let order_type = get_tag_value(event, "k")
+    let naddr = build_naddr(KIND_P2P_ORDER, &pubkey, &order_id).unwrap_or_default();
+    let order_type = tag_value(event, "k")
         .and_then(|s| OrderType::from_str(&s))
         .ok_or("Missing or invalid 'k' tag (order type: buy/sell)")?;
-    let currency = get_tag_value(event, "f").ok_or("Missing required 'f' tag (currency)")?;
-    let status = get_tag_value(event, "s")
+    let currency = tag_value(event, "f").ok_or("Missing required 'f' tag (currency)")?;
+    let status = tag_value(event, "s")
         .and_then(|s| OrderStatus::from_str(&s))
         .unwrap_or(OrderStatus::Pending);
-    let amount_sats = get_tag_value(event, "amt")
+    let amount_sats = tag_value(event, "amt")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     let fiat_amount =
         parse_fiat_amount(event).ok_or("Missing or invalid 'fa' tag (fiat amount)")?;
-    let premium = get_tag_value(event, "premium").and_then(|s| s.parse::<f64>().ok());
-    let payment_methods = get_tag_values(event, "pm");
-    let network = get_tag_value(event, "network")
+    let premium = tag_value(event, "premium").and_then(|s| s.parse::<f64>().ok());
+    let payment_methods = tag_list(event, "pm");
+    let network = tag_value(event, "network")
         .and_then(|s| Network::from_str(&s))
         .unwrap_or(Network::Mainnet);
-    let layer = get_tag_value(event, "layer")
+    let layer = tag_value(event, "layer")
         .and_then(|s| Layer::from_str(&s))
         .unwrap_or(Layer::Lightning);
-    let platform = get_tag_value(event, "y");
-    let source = get_tag_value(event, "source");
-    let maker_name = get_tag_value(event, "name");
-    let rating = get_tag_value(event, "rating").and_then(|s| Rating::from_json(&s));
-    let geohash = get_tag_value(event, "g");
-    let bond = get_tag_value(event, "bond").and_then(|s| s.parse::<f64>().ok());
-    let expires_at = get_tag_value(event, "expires_at").and_then(|s| s.parse::<u64>().ok());
-    let expiration = get_tag_value(event, "expiration").and_then(|s| s.parse::<u64>().ok());
+    let platform = tag_value(event, "y");
+    let source = tag_value(event, "source");
+    let maker_name = tag_value(event, "name");
+    let rating = tag_value(event, "rating").and_then(|s| Rating::from_json(&s));
+    let geohash = tag_value(event, "g");
+    let bond = tag_value(event, "bond").and_then(|s| s.parse::<f64>().ok());
+    let expires_at = tag_value(event, "expires_at").and_then(|s| s.parse::<u64>().ok());
+    let expiration = tag_value(event, "expiration").and_then(|s| s.parse::<u64>().ok());
     Ok(P2POrder {
         order_id,
         event_id: event.id.to_hex(),
@@ -404,23 +402,6 @@ pub fn parse_p2p_order(event: &Event) -> Result<P2POrder, String> {
         expiration,
     })
 }
-/// Get a tag value by name (first parameter after tag name)
-fn get_tag_value(event: &Event, tag_name: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-}
-/// Get all values of a tag (for multi-value tags like pm)
-fn get_tag_values(event: &Event, tag_name: &str) -> Vec<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .map(|t| t.as_slice()[1..].iter().map(|s| s.to_string()).collect())
-        .unwrap_or_default()
-}
 /// Parse fiat amount from fa tag (can be single value or range)
 fn parse_fiat_amount(event: &Event) -> Option<FiatAmount> {
     let fa_tag = event
@@ -438,13 +419,6 @@ fn parse_fiat_amount(event: &Event) -> Option<FiatAmount> {
     } else {
         None
     }
-}
-/// Build naddr from pubkey and order_id
-fn build_naddr(pubkey: &str, order_id: &str) -> Option<String> {
-    let pk = PublicKey::from_hex(pubkey).ok()?;
-    let coordinate = Coordinate::new(Kind::Custom(KIND_P2P_ORDER), pk).identifier(order_id);
-    let nip19 = Nip19Coordinate::new(coordinate, vec![]);
-    nip19.to_bech32().ok()
 }
 #[cfg(test)]
 mod tests {

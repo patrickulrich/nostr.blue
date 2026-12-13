@@ -1,6 +1,9 @@
 use crate::stores::cashu::{self, TransferProgress, TRANSFER_PROGRESS};
 use crate::utils::shorten_url;
 use dioxus::prelude::*;
+use crate::components::modal::DialogTitle;
+use crate::components::Modal;
+use crate::components::modal::ModalSize;
 /// Select a valid mint from the list, optionally excluding one mint
 fn select_valid_mint(current: &str, mints: &[String], exclude: Option<&str>) -> Option<String> {
     if !current.is_empty() && mints.iter().any(|m| m == current) && (exclude != Some(current)) {
@@ -13,6 +16,7 @@ fn select_valid_mint(current: &str, mints: &[String], exclude: Option<&str>) -> 
 }
 #[component]
 pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
+    let open = use_signal(|| true);
     let mut amount = use_signal(String::new);
     let mints = use_memo(cashu::get_mints);
     let mut source_mint = use_signal(String::new);
@@ -140,210 +144,208 @@ pub fn CashuTransferModal(on_close: EventHandler<()>) -> Element {
         fee_estimate.set(None);
     };
     rsx! {
-        div {
-            class: "fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4",
-            onclick: move |_| {
+        Modal {
+            open: open,
+            size: ModalSize::Md,
+            on_close: Some(EventHandler::new(move |_| {
                 if !*is_transferring.read() {
-                    on_close.call(());
+                on_close.call(());
                 }
-            },
-            div {
-                class: "bg-card border border-border rounded-lg max-w-md w-full shadow-xl",
-                onclick: move |e| e.stop_propagation(),
-                div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
-                    h3 { class: "text-xl font-bold", "Transfer Between Mints" }
-                    if !*is_transferring.read() {
-                        button {
-                            class: "text-2xl text-muted-foreground hover:text-foreground transition",
-                            onclick: move |_| on_close.call(()),
-                            "×"
-                        }
+            })),
+            div { class: "px-6 py-4 border-b border-border flex items-center justify-between",
+                DialogTitle { class: "text-xl font-bold", "Transfer Between Mints" }
+                if !*is_transferring.read() {
+                    button {
+                        class: "text-2xl text-muted-foreground hover:text-foreground transition",
+                        onclick: move |_| on_close.call(()),
+                        "×"
                     }
                 }
-                div { class: "p-6 space-y-4",
-                    if mints().len() >= 2 {
-                        div {
-                            label { class: "block text-sm font-semibold mb-2", "From Mint" }
-                            select {
-                                class: "w-full px-4 py-3 bg-background border border-border rounded-lg",
-                                value: source_mint.read().clone(),
-                                onchange: move |evt| {
-                                    source_mint.set(evt.value());
-                                    fee_estimate.set(None);
-                                },
-                                for mint_url in mints().iter() {
+            }
+            div { class: "p-6 space-y-4",
+                if mints().len() >= 2 {
+                    div {
+                        label { class: "block text-sm font-semibold mb-2", "From Mint" }
+                        select {
+                            class: "w-full px-4 py-3 bg-background border border-border rounded-lg",
+                            value: source_mint.read().clone(),
+                            onchange: move |evt| {
+                                source_mint.set(evt.value());
+                                fee_estimate.set(None);
+                            },
+                            for mint_url in mints().iter() {
+                                option { value: mint_url.clone(),
+                                    "{shorten_url(mint_url, 30)} ({cashu::get_mint_balance(mint_url)} sats)"
+                                }
+                            }
+                        }
+                        p { class: "text-xs text-muted-foreground mt-1",
+                            "Balance: {source_balance} sats"
+                        }
+                    }
+                    div { class: "flex justify-center",
+                        button {
+                            class: "p-2 text-muted-foreground hover:text-foreground transition rounded-full hover:bg-muted",
+                            onclick: on_swap_mints,
+                            title: "Swap source and target",
+                            svg {
+                                "aria-hidden": "true",
+                                xmlns: "http://www.w3.org/2000/svg",
+                                class: "w-6 h-6",
+                                fill: "none",
+                                view_box: "0 0 24 24",
+                                stroke: "currentColor",
+                                stroke_width: "2",
+                                path {
+                                    stroke_linecap: "round",
+                                    stroke_linejoin: "round",
+                                    d: "M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4",
+                                }
+                            }
+                        }
+                    }
+                    div {
+                        label { class: "block text-sm font-semibold mb-2", "To Mint" }
+                        select {
+                            class: "w-full px-4 py-3 bg-background border border-border rounded-lg",
+                            value: target_mint.read().clone(),
+                            onchange: move |evt| {
+                                target_mint.set(evt.value());
+                                fee_estimate.set(None);
+                            },
+                            for mint_url in mints().iter() {
+                                if *mint_url != *source_mint.read() {
                                     option { value: mint_url.clone(),
                                         "{shorten_url(mint_url, 30)} ({cashu::get_mint_balance(mint_url)} sats)"
                                     }
                                 }
                             }
-                            p { class: "text-xs text-muted-foreground mt-1",
-                                "Balance: {source_balance} sats"
-                            }
                         }
-                        div { class: "flex justify-center",
-                            button {
-                                class: "p-2 text-muted-foreground hover:text-foreground transition rounded-full hover:bg-muted",
-                                onclick: on_swap_mints,
-                                title: "Swap source and target",
-                                svg {
-                                    xmlns: "http://www.w3.org/2000/svg",
-                                    class: "w-6 h-6",
-                                    fill: "none",
-                                    view_box: "0 0 24 24",
-                                    stroke: "currentColor",
-                                    stroke_width: "2",
-                                    path {
-                                        stroke_linecap: "round",
-                                        stroke_linejoin: "round",
-                                        d: "M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4",
-                                    }
-                                }
-                            }
+                    }
+                } else {
+                    div { class: "bg-yellow-50 dark:bg-yellow-950/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-4",
+                        p { class: "text-sm text-yellow-800 dark:text-yellow-200",
+                            "You need at least 2 mints to transfer between them. Add another mint first."
                         }
-                        div {
-                            label { class: "block text-sm font-semibold mb-2", "To Mint" }
-                            select {
-                                class: "w-full px-4 py-3 bg-background border border-border rounded-lg",
-                                value: target_mint.read().clone(),
-                                onchange: move |evt| {
-                                    target_mint.set(evt.value());
+                    }
+                }
+                if mints().len() >= 2 {
+                    div {
+                        label { class: "block text-sm font-semibold mb-2", "Amount (sats)" }
+                        div { class: "flex gap-2",
+                            input {
+                                class: "flex-1 px-4 py-3 bg-background border border-border rounded-lg text-lg",
+                                r#type: "number",
+                                placeholder: "0",
+                                min: "1",
+                                value: amount.read().clone(),
+                                oninput: move |evt| {
+                                    amount.set(evt.value());
                                     fee_estimate.set(None);
                                 },
-                                for mint_url in mints().iter() {
-                                    if *mint_url != *source_mint.read() {
-                                        option { value: mint_url.clone(),
-                                            "{shorten_url(mint_url, 30)} ({cashu::get_mint_balance(mint_url)} sats)"
-                                        }
-                                    }
-                                }
                             }
-                        }
-                    } else {
-                        div { class: "bg-yellow-50 dark:bg-yellow-950/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-4",
-                            p { class: "text-sm text-yellow-800 dark:text-yellow-200",
-                                "You need at least 2 mints to transfer between them. Add another mint first."
-                            }
-                        }
-                    }
-                    if mints().len() >= 2 {
-                        div {
-                            label { class: "block text-sm font-semibold mb-2", "Amount (sats)" }
-                            div { class: "flex gap-2",
-                                input {
-                                    class: "flex-1 px-4 py-3 bg-background border border-border rounded-lg text-lg",
-                                    r#type: "number",
-                                    placeholder: "0",
-                                    min: "1",
-                                    value: amount.read().clone(),
-                                    oninput: move |evt| {
-                                        amount.set(evt.value());
-                                        fee_estimate.set(None);
-                                    },
-                                }
-                                button {
-                                    class: "px-4 py-3 bg-muted hover:bg-muted/80 rounded-lg text-sm font-medium transition",
-                                    disabled: *is_estimating.read() || *is_transferring.read(),
-                                    onclick: on_estimate_fees,
-                                    if *is_estimating.read() {
-                                        "..."
-                                    } else {
-                                        "Est. Fee"
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(fee) = *fee_estimate.read() {
-                            div { class: "bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3",
-                                p { class: "text-sm text-blue-800 dark:text-blue-200",
-                                    "Estimated fee: {fee} sats"
-                                }
-                                if let Ok(amt) = amount.read().parse::<u64>() {
-                                    p { class: "text-xs text-blue-600 dark:text-blue-400 mt-1",
-                                        "Total cost: {amt + fee} sats"
-                                    }
+                            button {
+                                class: "px-4 py-3 bg-muted hover:bg-muted/80 rounded-lg text-sm font-medium transition",
+                                disabled: *is_estimating.read() || *is_transferring.read(),
+                                onclick: on_estimate_fees,
+                                if *is_estimating.read() {
+                                    "..."
+                                } else {
+                                    "Est. Fee"
                                 }
                             }
                         }
                     }
-                    if *is_transferring.read() {
-                        div { class: "bg-muted rounded-lg p-4",
-                            p { class: "text-sm font-medium text-center",
-                                match &progress {
-                                    Some(TransferProgress::CreatingMintQuote) => "Creating invoice at target mint...",
-                                    Some(TransferProgress::CreatingMeltQuote) => {
-                                        "Creating payment quote at source..."
-                                    }
-                                    Some(TransferProgress::QuotesReady { .. }) => {
-                                        "Quotes ready, preparing transfer..."
-                                    }
-                                    Some(TransferProgress::Melting) => "Paying Lightning invoice...",
-                                    Some(TransferProgress::WaitingForPayment) => {
-                                        "Waiting for payment confirmation..."
-                                    }
-                                    Some(TransferProgress::Minting) => "Minting tokens at target...",
-                                    Some(TransferProgress::Completed { .. }) => "Transfer complete!",
-                                    Some(TransferProgress::Failed { .. }) => "Transfer failed",
-                                    None => "Processing...",
-                                }
+                    if let Some(fee) = *fee_estimate.read() {
+                        div { class: "bg-blue-50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3",
+                            p { class: "text-sm text-blue-800 dark:text-blue-200",
+                                "Estimated fee: {fee} sats"
                             }
-                        }
-                    }
-                    if let Some(msg) = error_message.read().as_ref() {
-                        div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
-                            div { class: "flex items-start gap-3",
-                                div { class: "text-2xl", "⚠️" }
-                                div {
-                                    p { class: "text-sm text-red-800 dark:text-red-200",
-                                        "{msg}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(result) = transfer_result.read().as_ref() {
-                        div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
-                            div { class: "flex items-start gap-3",
-                                div { class: "text-2xl", "✅" }
-                                div { class: "flex-1",
-                                    p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
-                                        "Transfer complete!"
-                                    }
-                                    div { class: "text-xs text-green-700 dark:text-green-300 mt-2 space-y-1",
-                                        p { "Sent: {result.amount_sent} sats" }
-                                        p { "Received: {result.amount_received} sats" }
-                                        p { "Fees: {result.fees_paid} sats" }
-                                    }
+                            if let Ok(amt) = amount.read().parse::<u64>() {
+                                p { class: "text-xs text-blue-600 dark:text-blue-400 mt-1",
+                                    "Total cost: {amt + fee} sats"
                                 }
                             }
                         }
                     }
                 }
-                if mints().len() >= 2 {
-                    div { class: "px-6 py-4 border-t border-border flex gap-3",
-                        button {
-                            class: "flex-1 px-4 py-3 bg-muted hover:bg-muted/80 rounded-lg font-medium transition",
-                            onclick: move |_| on_close.call(()),
-                            "Cancel"
-                        }
-                        button {
-                            class: "flex-1 px-4 py-3 bg-primary text-primary-foreground rounded-lg font-medium transition hover:opacity-90 disabled:opacity-50",
-                            disabled: *is_transferring.read() || amount.read().is_empty(),
-                            onclick: on_transfer,
-                            if *is_transferring.read() {
-                                "Transferring..."
-                            } else {
-                                "Transfer"
+                if *is_transferring.read() {
+                    div { class: "bg-muted rounded-lg p-4",
+                        p { class: "text-sm font-medium text-center",
+                            match &progress {
+                                Some(TransferProgress::CreatingMintQuote) => "Creating invoice at target mint...",
+                                Some(TransferProgress::CreatingMeltQuote) => {
+                                    "Creating payment quote at source..."
+                                }
+                                Some(TransferProgress::QuotesReady { .. }) => {
+                                    "Quotes ready, preparing transfer..."
+                                }
+                                Some(TransferProgress::Melting) => "Paying Lightning invoice...",
+                                Some(TransferProgress::WaitingForPayment) => {
+                                    "Waiting for payment confirmation..."
+                                }
+                                Some(TransferProgress::Minting) => "Minting tokens at target...",
+                                Some(TransferProgress::Completed { .. }) => "Transfer complete!",
+                                Some(TransferProgress::Failed { .. }) => "Transfer failed",
+                                None => "Processing...",
                             }
                         }
                     }
-                } else {
-                    div { class: "px-6 py-4 border-t border-border",
-                        button {
-                            class: "w-full px-4 py-3 bg-muted hover:bg-muted/80 rounded-lg font-medium transition",
-                            onclick: move |_| on_close.call(()),
-                            "Close"
+                }
+                if let Some(msg) = error_message.read().as_ref() {
+                    div { class: "bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-800 rounded-lg p-4",
+                        div { class: "flex items-start gap-3",
+                            div { class: "text-2xl", "⚠️" }
+                            div {
+                                p { class: "text-sm text-red-800 dark:text-red-200",
+                                    "{msg}"
+                                }
+                            }
                         }
+                    }
+                }
+                if let Some(result) = transfer_result.read().as_ref() {
+                    div { class: "bg-green-50 dark:bg-green-950/20 border border-green-200 dark:border-green-800 rounded-lg p-4",
+                        div { class: "flex items-start gap-3",
+                            div { class: "text-2xl", "✅" }
+                            div { class: "flex-1",
+                                p { class: "text-sm font-semibold text-green-800 dark:text-green-200",
+                                    "Transfer complete!"
+                                }
+                                div { class: "text-xs text-green-700 dark:text-green-300 mt-2 space-y-1",
+                                    p { "Sent: {result.amount_sent} sats" }
+                                    p { "Received: {result.amount_received} sats" }
+                                    p { "Fees: {result.fees_paid} sats" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if mints().len() >= 2 {
+                div { class: "px-6 py-4 border-t border-border flex gap-3",
+                    button {
+                        class: "flex-1 px-4 py-3 bg-muted hover:bg-muted/80 rounded-lg font-medium transition",
+                        onclick: move |_| on_close.call(()),
+                        "Cancel"
+                    }
+                    button {
+                        class: "flex-1 px-4 py-3 bg-primary text-primary-foreground rounded-lg font-medium transition hover:opacity-90 disabled:opacity-50",
+                        disabled: *is_transferring.read() || amount.read().is_empty(),
+                        onclick: on_transfer,
+                        if *is_transferring.read() {
+                            "Transferring..."
+                        } else {
+                            "Transfer"
+                        }
+                    }
+                }
+            } else {
+                div { class: "px-6 py-4 border-t border-border",
+                    button {
+                        class: "w-full px-4 py-3 bg-muted hover:bg-muted/80 rounded-lg font-medium transition",
+                        onclick: move |_| on_close.call(()),
+                        "Close"
                     }
                 }
             }

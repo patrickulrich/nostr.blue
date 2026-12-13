@@ -1,5 +1,5 @@
 use crate::components::icons::*;
-use crate::components::UnifiedTrackCard;
+use crate::components::TrackCard;
 use crate::routes::Route;
 use crate::services::wavlake::{get_artist, WavlakeArtist};
 use crate::stores::music_player::MusicTrack;
@@ -328,7 +328,7 @@ fn NostrArtistSection(pubkey: String) -> Element {
                                     }
                                     Link {
                                         to: Route::AddressViewer {
-                                            address: crate::utils::nip19_urls::profile_route_id(&pubkey),
+                                            address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey),
                                         },
                                         class: "inline-flex items-center gap-1 px-3 py-1 rounded-full bg-purple-900/30 text-sm text-purple-300 hover:bg-purple-900/50 transition",
                                         UserIcon { class: "w-3 h-3" }
@@ -365,7 +365,7 @@ fn NostrArtistSection(pubkey: String) -> Element {
                         } else {
                             div { class: "space-y-1",
                                 for track in music_tracks.iter() {
-                                    UnifiedTrackCard {
+                                    TrackCard {
                                         key: "{track.id}",
                                         track: track.clone(),
                                         show_album: false,

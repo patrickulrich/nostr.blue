@@ -4,9 +4,9 @@ A multi-platform Nostr client built using **Rust + Dioxus + Nostr Dev Kit** with
 
 ![Version](https://img.shields.io/badge/version-0.8.24-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Rust](https://img.shields.io/badge/rust-1.82+-orange)
+![Rust](https://img.shields.io/badge/rust-1.95+-orange)
 ![Platforms](https://img.shields.io/badge/platforms-Web%20%7C%20Android%20%7C%20Desktop-blue)
-![CDK](https://img.shields.io/badge/CDK-0.16.0-purple)
+![CDK](https://img.shields.io/badge/CDK-0.18.3-purple)
 
 ## 🌟 Overview
 
@@ -76,7 +76,7 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
 - **[CDK](https://github.com/cashubtc/cdk)** - Cashu Development Kit for ecash wallet functionality
   - `cdk` - Core Cashu wallet implementation with mint/melt operations, quote management, and proof handling (with `auth` feature for NUT-21/22 protected mints)
   - `cdk-common` - Common types, database traits, and utilities for Cashu protocol
-  - `cdk-sqlite` - SQLite wallet database (native platforms)
+  - `cdk-redb` - Pure-Rust Redb wallet database (native platforms: desktop and Android)
   - Custom IndexedDB implementation of `WalletDatabase` trait for browser persistence
   - Atomic keyset counter management prevents "Blinded Message already signed" errors
 
@@ -110,7 +110,7 @@ nostr.blue is a modern Nostr client built entirely in Rust. It runs as a WebAsse
 
 ### Prerequisites (All Platforms)
 
-- **Rust 1.82+** (install via [rustup](https://rustup.rs/))
+- **Rust 1.95+** (install via [rustup](https://rustup.rs/))
 - **Node.js 18+** and **npm** (for TailwindCSS)
 - **Dioxus CLI 0.7.x** (development server and bundler)
 - **clang** - required even for web builds (dependency crates compile C code for wasm32 via `cc-rs`). Debian/Ubuntu: `sudo apt-get install -y clang`
@@ -393,18 +393,18 @@ The wallet is built on [CDK (Cashu Development Kit)](https://github.com/cashubtc
 
 \* NUT-20 support is detected and surfaced in the mint details UI; cdk 0.18 manages deterministic NUT-20 quote-locking keys internally (including key recovery via `fetch_mint_quote_with_key_search`), while response-level signature verification remains mint-side. NUT-25/30 are mint-gated: the flows activate only when a mint advertises the method.
 
-### NKBIP (Nostr Knowledge Base Interoperability Proposals)
+### NKBIP (Nostr Knowledge Base Implementation Possibilities)
 
-These specifications extend Nostr for publishing, citations, and knowledge management. Based on [gc-alexandria](https://github.com/limina1/gc-alexandria) implementation.
+An external proposal series that extends Nostr for publishing, citations, and knowledge management ([series origin](https://github.com/limina1/NKBIPs)). nostr.blue implements the following specs; each links to its in-app page.
 
 | NKBIP | Description | Kinds | Status |
 |-------|-------------|-------|--------|
-| [NKBIP-01](https://nostr.blue/wiki/nkbip-01) | Curated Publications | 30040, 30041 | ✅ |
-| [NKBIP-02](https://nostr.blue/wiki/nkbip-02) | Vector Embeddings | 1987 | ✅ |
-| [NKBIP-03](https://nostr.blue/wiki/nkbip-03) | Citations | 30, 31, 32, 33 | ✅ |
-| [NKBIP-04](https://nostr.blue/wiki/nkbip-04) | Directory System | 30042-30045 | ✅ |
-| [NKBIP-06](https://nostr.blue/wiki/nkbip-06) | Nostr MIME Types | M tag | ✅ |
-| [NKBIP-08](https://nostr.blue/wiki/nkbip-08) | Book Wikilinks | book:: macro | ✅ |
+| [NKBIP-01](https://nostr.blue/nips/nkbip-01) | Curated Publications | 30040, 30041 | ✅ |
+| [NKBIP-02](https://nostr.blue/nips/nkbip-02) | Vector Embeddings | 1987 | ✅ |
+| [NKBIP-03](https://nostr.blue/nips/nkbip-03) | Citations | 30, 31, 32, 33 | ✅ |
+| [NKBIP-04](https://nostr.blue/nips/nkbip-04) | Directory System | 30042-30045 | ✅ |
+| [NKBIP-06](https://nostr.blue/nips/nkbip-06) | Nostr MIME Types | M tag | ✅ |
+| [NKBIP-08](https://nostr.blue/nips/nkbip-08) | Book Wikilinks | book:: macro | ✅ |
 
 **NKBIP Features:**
 - **Publications (NKBIP-01)**: Create and browse curated publications with nested chapters/sections using Kind 30040 (index) and Kind 30041 (content) with AsciiDoc markup and wikilink support

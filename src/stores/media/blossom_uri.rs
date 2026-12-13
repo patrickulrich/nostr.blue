@@ -4,20 +4,22 @@
 //! hints first (https preferred for bare domains), then `as`-authors' kind
 //! 10063 server lists, then the user's configured servers. Verified URLs are
 //! cached keyed by sha256 so the cache survives server flips, with a short
-//! negative cache so dead URIs stay cheap (Amethyst's resolver pattern).
+//! negative cache so dead URIs stay cheap (the resolver pattern).
 
+use crate::utils::event::{imeta_fields, imeta_tags};
 use std::collections::HashMap;
 
 use dioxus::prelude::*;
 use nostr_blossom::bud03;
 use nostr_blossom::bud10::BlossomUri;
 use nostr_blossom::client::BlossomPaymentRequest;
-use nostr_sdk::prelude::{Filter, Kind, PublicKey, Timestamp};
+use nostr_sdk::prelude::{Filter, Kind, PublicKey};
 use nostr::types::Url;
 
 use crate::platform::http::http_client;
 use crate::stores::media::blossom_store::{get_servers, KIND_USER_BLOSSOM_SERVERS};
 use crate::stores::nostr_client;
+use crate::platform::timestamp::now_secs;
 
 /// How long a failed resolution stays memoized before re-probing.
 const MISS_TTL_SECS: u64 = 30;
@@ -26,8 +28,8 @@ const MISS_TTL_SECS: u64 = 30;
 /// Content-addressed (not URL-keyed) so entries survive server flips.
 pub static BLOSSOM_URL_CACHE: GlobalSignal<HashMap<String, (String, u64)>> =
     Signal::global(HashMap::new);
-/// Negative cache: `sha256 -> failed_at` (short TTL, see Amethyst's
-/// `MISS_TTL_MS` — a brief outage must not permanently hide a blob).
+/// Negative cache: `sha256 -> failed_at` (short TTL, see `MISS_TTL_SECS` —
+/// a brief outage must not permanently hide a blob).
 static BLOSSOM_MISS_CACHE: GlobalSignal<HashMap<String, u64>> = Signal::global(HashMap::new);
 
 /// What the renderer should do with a blob of a given file extension.
@@ -97,10 +99,6 @@ pub fn record_hit(sha256_hex: &str, url: &str) {
 pub fn record_miss(sha256_hex: &str) {
     let now = now_secs();
     BLOSSOM_MISS_CACHE.write().insert(sha256_hex.to_string(), now);
-}
-
-fn now_secs() -> u64 {
-    Timestamp::now().as_secs()
 }
 
 fn parse_server_url(s: &str) -> Option<Url> {
@@ -273,8 +271,7 @@ pub async fn head_probe(url: &str, expected_size: Option<u64>) -> ProbeOutcome {
 
 /// Server-controlled text (X-Reason) is display-only per BUD-05/12; replace
 /// control characters (including RTL/bidi overrides used to spoof dialogs)
-/// with spaces and clamp the length before rendering (Amethyst's
-/// `sanitizedReason`).
+/// with spaces and clamp the length before rendering.
 pub fn sanitize_server_text(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -294,16 +291,9 @@ pub fn sanitize_server_text(raw: &str) -> String {
 /// fields, `blossom:` URIs, and any 64-hex path segment in a content URL.
 pub fn extract_blob_hashes(event: &nostr::event::Event) -> Vec<String> {
     let mut hashes = Vec::new();
-    for tag in event.tags.iter() {
-        let values = tag.as_slice();
-        if values.first().map(String::as_str) == Some("imeta") {
-            for field in values.iter().skip(1) {
-                if let Some(url) = field.strip_prefix("url ") {
-                    if let Some(hash) = bud03::extract_sha256(url) {
-                        hashes.push(hash.to_string());
-                    }
-                }
-            }
+    for (_, url) in imeta_tags(event).flat_map(imeta_fields).filter(|(key, _)| *key == "url") {
+        if let Some(hash) = bud03::extract_sha256(url) {
+            hashes.push(hash.to_string());
         }
     }
     for token in crate::utils::content_parser::parse_content(&event.content, &event.tags) {

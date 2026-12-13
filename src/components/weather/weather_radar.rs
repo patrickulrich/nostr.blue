@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 
 use crate::services::weather::rainviewer::{self, RainviewerMaps};
 use std::sync::atomic::{AtomicU64, Ordering};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 static RADAR_MAP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -30,7 +31,7 @@ pub fn WeatherRadar(props: WeatherRadarProps) -> Element {
     let mut loading_maps = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
     let mut unmounted = use_signal(|| false);
-    let mut anim_gen = use_signal(|| 0u32);
+    let anim_gen = use_stale_guard();
 
     let lat = props.lat;
     let lon = props.lon;
@@ -187,14 +188,13 @@ pub fn WeatherRadar(props: WeatherRadarProps) -> Element {
         if frames.is_empty() {
             return;
         }
-        let this_gen = *anim_gen.peek() + 1;
-        anim_gen.set(this_gen);
+        let this_gen = anim_gen.bump();
         let id = container_id.read().clone();
         let host = radar_maps.read().as_ref().map(|m| m.host.clone()).unwrap_or_default();
         spawn(async move {
             loop {
                 crate::platform::timer::sleep_ms(600).await;
-                if *unmounted.read() || !*playing.read() || *anim_gen.read() != this_gen {
+                if *unmounted.read() || !*playing.read() || anim_gen.current() != this_gen {
                     break;
                 }
                 let next = (*current_frame.read() + 1) % frames.len();
@@ -268,19 +268,7 @@ pub fn WeatherRadar(props: WeatherRadarProps) -> Element {
                 if let Some(err) = error_msg.read().as_ref() {
                     div { class: "absolute inset-0 flex items-center justify-center bg-background/80",
                         div { class: "text-center p-4",
-                            svg {
-                                class: "w-12 h-12 mx-auto text-red-500 mb-2",
-                                xmlns: "http://www.w3.org/2000/svg",
-                                fill: "none",
-                                view_box: "0 0 24 24",
-                                stroke: "currentColor",
-                                stroke_width: "1.5",
-                                path {
-                                    stroke_linecap: "round",
-                                    stroke_linejoin: "round",
-                                    d: "M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z",
-                                }
-                            }
+                            crate::components::icons::ExclamationCircleIcon { class: "w-12 h-12 mx-auto text-red-500 mb-2".to_string() }
                             p { class: "text-sm text-muted-foreground", "{err}" }
                         }
                     }

@@ -30,7 +30,10 @@ pub async fn google_sign_in() -> Result<GoogleAuthResult, String> {
         .ok_or("Missing accessToken in sign-in result")?
         .to_string();
 
-    Ok(GoogleAuthResult { sub, access_token })
+    Ok(GoogleAuthResult {
+        sub,
+        access_token: crate::utils::zeroize_string::ZeroizeString(access_token),
+    })
 }
 
 pub async fn list_backups(access_token: &str) -> Result<Vec<(String, String)>, String> {

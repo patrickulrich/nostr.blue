@@ -1,4 +1,12 @@
+//! A topic's pins and a user's subscriptions are each one event. Every
+//! change to either is a delta on the event's newest verified version
+//! (`replaceable_publish::publish_verified_replaceable`), never a rebuild
+//! from the list in memory — so a pin set on another device, or a tag this
+//! client does not write, survives an edit made here.
+
 use super::*;
+use crate::stores::publish_queue::types::QueueEventType;
+use crate::stores::replaceable_publish::{publish_verified_replaceable, ListMutation, Published};
 use nostr::nips::nip22::CommentTarget;
 use nostr::nips::nip25::ReactionTarget;
 use nostr::nips::nip73::ExternalContentId;
@@ -19,18 +27,14 @@ pub async fn create_topic_metadata(
     let builder = EventBuilder::new(Kind::ApplicationSpecificData, content)
         .tag(Tag::identifier(&d_tag));
 
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign topic metadata: {}", e))?;
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Topic,
+    )
+    .await
+    .map_err(|e| format!("Failed to sign topic metadata: {}", e))?;
 
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Topic,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
 
     TOPIC_METADATA_CACHE.write().put(
         topic.to_string(),
@@ -47,6 +51,54 @@ pub async fn create_topic_metadata(
     Ok(event_id)
 }
 
+/// A topic's pins as its list event holds them: the `e` tags, in order.
+fn pins_from_tags<'a>(tags: impl IntoIterator<Item = &'a Tag>) -> Vec<String> {
+    tags.into_iter()
+        .filter(|tag| tag.kind() == "e")
+        .filter_map(|tag| tag.content())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The change to a topic's pins that pins `event_id`.
+fn add_topic_pin(event_id: &str) -> std::result::Result<ListMutation, String> {
+    let id = EventId::from_hex(event_id)
+        .map_err(|e| format!("Invalid event ID '{event_id}': {e}"))?;
+    Ok(ListMutation::add(Tag::event(id)))
+}
+
+/// The change that unpins it: the entries naming `event_id`, and nothing
+/// else.
+fn remove_topic_pin(event_id: &str) -> ListMutation {
+    let event_id = event_id.to_string();
+    ListMutation::remove_where(move |tag| {
+        tag.kind() == "e" && tag.content() == Some(event_id.as_str())
+    })
+}
+
+/// Publish one change to a topic's pins on the newest verified version of
+/// the list.
+async fn publish_topic_pins(
+    topic: &str,
+    mutation: ListMutation,
+) -> std::result::Result<Published, String> {
+    publish_verified_replaceable(
+        Kind::ApplicationSpecificData,
+        Some(topic_pins_d_tag(topic)),
+        mutation,
+        QueueEventType::Topic,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Pin a post in a topic. The change is a delta on the list's newest
+/// verified version, so its other pins — and anything else the list carries
+/// — stay. Returns the id of the event that reaches the relays; nothing is
+/// published when the base could not be verified.
+///
+/// `current_pins` is what the caller shows; it bounds the list before the
+/// publish, and the cache is then read off what was published.
 pub async fn pin_post(
     topic: &str,
     event_id: &str,
@@ -58,78 +110,23 @@ pub async fn pin_post(
     if current_pins.contains(&event_id.to_string()) {
         return Err("Post already pinned".to_string());
     }
-
-    let mut new_pins = current_pins.to_vec();
-    new_pins.push(event_id.to_string());
-
-    let d_tag = topic_pins_d_tag(topic);
-    let tags: Vec<Tag> = std::iter::once(Tag::identifier(&d_tag))
-        .chain(new_pins.iter().map(|id| Tag::event(EventId::from_hex(id).unwrap_or_else(|_| EventId::from_hex("0000000000000000000000000000000000000000000000000000000000000000").unwrap()))))
-        .collect();
-
-    let builder = EventBuilder::new(Kind::ApplicationSpecificData, "").tags(tags);
-
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign pin event: {}", e))?;
-
-    let id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Topic,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
-
+    let published = publish_topic_pins(topic, add_topic_pin(event_id)?).await?;
     TOPIC_PINS_CACHE
         .write()
-        .put(topic.to_string(), new_pins);
+        .put(topic.to_string(), pins_from_tags(published.tags.iter()));
     log::info!("Pinned post {} in topic #{}", event_id, topic);
-    Ok(id)
+    Ok(published.event_id.to_hex())
 }
 
-pub async fn unpin_post(
-    topic: &str,
-    event_id: &str,
-    current_pins: &[String],
-) -> std::result::Result<String, String> {
-    let new_pins: Vec<String> = current_pins
-        .iter()
-        .filter(|id| *id != event_id)
-        .cloned()
-        .collect();
-
-    let d_tag = topic_pins_d_tag(topic);
-    let tags: Vec<Tag> = std::iter::once(Tag::identifier(&d_tag))
-        .chain(
-            new_pins
-                .iter()
-                .filter_map(|id| EventId::from_hex(id).ok())
-                .map(Tag::event),
-        )
-        .collect();
-
-    let builder = EventBuilder::new(Kind::ApplicationSpecificData, "").tags(tags);
-
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign unpin event: {}", e))?;
-
-    let id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Topic,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
-
+/// Unpin a post in a topic, as a delta on the list's newest verified
+/// version. Returns the id of the event that reaches the relays.
+pub async fn unpin_post(topic: &str, event_id: &str) -> std::result::Result<String, String> {
+    let published = publish_topic_pins(topic, remove_topic_pin(event_id)).await?;
     TOPIC_PINS_CACHE
         .write()
-        .put(topic.to_string(), new_pins);
+        .put(topic.to_string(), pins_from_tags(published.tags.iter()));
     log::info!("Unpinned post {} in topic #{}", event_id, topic);
-    Ok(id)
+    Ok(published.event_id.to_hex())
 }
 
 pub async fn create_topic_post_with_media(
@@ -158,18 +155,14 @@ pub async fn create_topic_post_with_media(
         ));
     }
 
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign topic post: {}", e))?;
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Topic,
+    )
+    .await
+    .map_err(|e| format!("Failed to sign topic post: {}", e))?;
 
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Topic,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
 
     log::info!("Topic post with media published in #{}: {}", topic, event_id);
     Ok(event_id)
@@ -211,18 +204,14 @@ pub async fn reply_to_topic_post_with_media(
         ));
     }
 
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign reply: {}", e))?;
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Topic,
+    )
+    .await
+    .map_err(|e| format!("Failed to sign reply: {}", e))?;
 
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Topic,
-        None,
-        std::collections::HashMap::new(),
-    )
-    .await;
 
     log::info!("Topic reply with media published: {}", event_id);
     Ok(event_id)
@@ -257,17 +246,14 @@ pub async fn vote_on_post(
 
     let builder = ReactionBuilder::new(target, reaction).into_event_builder();
 
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign vote: {}", e))?;
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
+        crate::stores::publish_queue::types::QueueEventType::Topic,
+    )
+    .await
+    .map_err(|e| format!("Failed to sign vote: {}", e))?;
 
     let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Topic,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
 
     let mut counts = get_cached_votes(&post.id).unwrap_or_default();
     if let Some(prev) = counts.user_vote {
@@ -287,54 +273,166 @@ pub async fn vote_on_post(
     Ok((event_id, counts))
 }
 
-pub async fn subscribe_to_topic(topic: &str) -> std::result::Result<(), String> {
-    let mut current = get_subscribed_topic_names();
-    if !current.contains(&topic.to_string()) {
-        current.push(topic.to_string());
+/// The tag that lists `topic` in the subscriptions (kind 10073): the NIP-22
+/// external-content tag for a hashtag, uppercase as the kind is written.
+fn subscription_tag(topic: &str) -> Tag {
+    Tag::from(Nip22Tag::ExternalContent {
+        content: ExternalContentId::Hashtag(topic.to_string()),
+        hint: None,
+        uppercase: true,
+    })
+}
+
+/// Whether `tag` lists `topic` in the subscriptions, read the way
+/// [`parse_subscriptions`] reads them.
+fn names_subscription(topic: &str) -> impl Fn(&Tag) -> bool + Send + Sync + 'static {
+    let topic = topic.to_string();
+    move |tag| {
+        matches!(
+            Nip22Tag::try_from(tag),
+            Ok(Nip22Tag::ExternalContent {
+                content: ExternalContentId::Hashtag(name),
+                uppercase: true,
+                ..
+            }) if name == topic
+        )
     }
-    update_subscriptions(&current).await?;
+}
+
+/// Publish one change to the subscriptions on their newest verified version.
+async fn publish_subscriptions_change(
+    mutation: ListMutation,
+) -> std::result::Result<Published, String> {
+    publish_verified_replaceable(
+        Kind::Custom(KIND_TOPIC_SUBSCRIPTION),
+        None,
+        mutation,
+        QueueEventType::Topic,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Subscribe to a topic: one entry added to the list, the rest kept. An
+/// entry already naming the topic is left as it is.
+pub async fn subscribe_to_topic(topic: &str) -> std::result::Result<(), String> {
+    publish_subscriptions_change(ListMutation::add_tag_unless(
+        subscription_tag(topic),
+        names_subscription(topic),
+    ))
+    .await?;
     SUBSCRIBED_TOPICS.write().put(topic.to_string(), true);
     log::info!("Subscribed to topic #{}", topic);
     Ok(())
 }
 
+/// Unsubscribe: the entries naming the topic removed, the rest kept.
 pub async fn unsubscribe_from_topic(topic: &str) -> std::result::Result<(), String> {
-    let current: Vec<String> = get_subscribed_topic_names()
-        .into_iter()
-        .filter(|t| t != topic)
-        .collect();
-    update_subscriptions(&current).await?;
+    publish_subscriptions_change(ListMutation::remove_where(names_subscription(topic))).await?;
     SUBSCRIBED_TOPICS.write().pop(topic);
     log::info!("Unsubscribed from topic #{}", topic);
     Ok(())
 }
 
-pub async fn update_subscriptions(topics: &[String]) -> std::result::Result<(), String> {
-    let tags: Vec<Tag> = topics
-        .iter()
-        .map(|topic| {
-            Tag::from(Nip22Tag::ExternalContent {
-                content: ExternalContentId::Hashtag(topic.clone()),
-                hint: None,
-                uppercase: true,
-            })
-        })
-        .collect();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stores::replaceable_publish::preview_mutation;
+    use nostr::event::{EventBuilder, FinalizeEvent};
 
-    let builder = EventBuilder::new(Kind::Custom(KIND_TOPIC_SUBSCRIPTION), "").tags(tags);
+    fn pinned(id: u8) -> EventId {
+        EventId::from_slice(&[id; 32]).unwrap()
+    }
 
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign subscriptions: {}", e))?;
+    fn slices(tags: &[Tag]) -> Vec<Vec<String>> {
+        tags.iter()
+            .map(|tag| tag.as_slice().iter().map(|s| s.to_string()).collect())
+            .collect()
+    }
 
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Topic,
-        None,
-        std::collections::HashMap::new(),
+    fn list(kind: Kind, tags: &[Tag]) -> nostr::event::Event {
+        EventBuilder::new(kind, "")
+            .tags(tags.to_vec())
+            .finalize(&nostr::key::Keys::generate())
+            .unwrap()
+    }
 
-    ).await;
+    /// A pin and an unpin are one entry's worth: the list's other pins and
+    /// whatever else it carries stay. The first pin creates the list.
+    #[test]
+    fn a_pin_is_one_entry_of_a_delta() {
+        let base = list(
+            Kind::ApplicationSpecificData,
+            &[
+                Tag::identifier("nostr.blue/topic-pins:rust"),
+                Tag::event(pinned(1)),
+                Tag::custom("x", ["not-read-by-this-client".to_string()]),
+            ],
+        );
+        let added = preview_mutation(
+            Some(&base),
+            &add_topic_pin(&pinned(2).to_hex()).unwrap(),
+            Some("nostr.blue/topic-pins:rust"),
+        );
+        assert_eq!(
+            pins_from_tags(added.iter()),
+            vec![pinned(1).to_hex(), pinned(2).to_hex()]
+        );
+        assert_eq!(
+            slices(&added),
+            vec![
+                vec!["d".to_string(), "nostr.blue/topic-pins:rust".to_string()],
+                vec!["e".to_string(), pinned(1).to_hex()],
+                vec!["x".to_string(), "not-read-by-this-client".to_string()],
+                vec!["e".to_string(), pinned(2).to_hex()],
+            ]
+        );
+        let removed = preview_mutation(
+            Some(&list(Kind::ApplicationSpecificData, &added)),
+            &remove_topic_pin(&pinned(1).to_hex()),
+            Some("nostr.blue/topic-pins:rust"),
+        );
+        assert_eq!(pins_from_tags(removed.iter()), vec![pinned(2).to_hex()]);
 
-    log::info!("Updated topic subscriptions ({} topics)", topics.len());
-    Ok(())
+        let first = preview_mutation(
+            None,
+            &add_topic_pin(&pinned(1).to_hex()).unwrap(),
+            Some("nostr.blue/topic-pins:rust"),
+        );
+        assert_eq!(
+            slices(&first),
+            vec![
+                vec!["d".to_string(), "nostr.blue/topic-pins:rust".to_string()],
+                vec!["e".to_string(), pinned(1).to_hex()],
+            ]
+        );
+        // An id that is not one is refused before anything is published.
+        assert!(add_topic_pin("not-an-id").is_err());
+    }
+
+    /// A subscription and an unsubscription are one entry's worth, and what
+    /// they write reads back through the list's own parser.
+    #[test]
+    fn a_subscription_is_one_entry_of_a_delta() {
+        let base = list(
+            Kind::Custom(KIND_TOPIC_SUBSCRIPTION),
+            &[subscription_tag("rust"), subscription_tag("nostr")],
+        );
+        // Subscribing to a topic already listed changes nothing.
+        assert_eq!(
+            preview_mutation(Some(&base), &ListMutation::add_tag_unless(subscription_tag("rust"), names_subscription("rust")), None),
+            base.tags.iter().cloned().collect::<Vec<_>>()
+        );
+        let added = preview_mutation(Some(&base), &ListMutation::add_tag_unless(subscription_tag("rustlang"), names_subscription("rustlang")), None);
+        assert_eq!(parse_subscriptions(&list(Kind::Custom(KIND_TOPIC_SUBSCRIPTION), &added)), vec!["rust".to_string(), "nostr".to_string(), "rustlang".to_string()]);
+        let removed = preview_mutation(Some(&base), &ListMutation::remove_where(names_subscription("rust")), None);
+        assert_eq!(parse_subscriptions(&list(Kind::Custom(KIND_TOPIC_SUBSCRIPTION), &removed)), vec!["nostr".to_string()]);
+        // A URL entry, which the parser also reads, is not taken for a hashtag.
+        let with_url = list(
+            Kind::Custom(KIND_TOPIC_SUBSCRIPTION),
+            &[subscription_tag("rust"), Tag::from(Nip22Tag::ExternalContent { content: ExternalContentId::Url("https://example.test/c/rust".parse().unwrap()), hint: None, uppercase: true })],
+        );
+        let removed = preview_mutation(Some(&with_url), &ListMutation::remove_where(names_subscription("rust")), None);
+        assert_eq!(slices(&removed).len(), 1);
+    }
 }

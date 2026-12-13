@@ -31,19 +31,7 @@ pub fn PlaylistCard(props: PlaylistCardProps) -> Element {
                     }
                 } else {
                     div { class: "w-full h-full bg-gradient-to-br from-purple-500/30 to-blue-500/30 flex items-center justify-center",
-                        svg {
-                            xmlns: "http://www.w3.org/2000/svg",
-                            class: "w-12 h-12 text-muted-foreground/50",
-                            fill: "none",
-                            view_box: "0 0 24 24",
-                            stroke: "currentColor",
-                            stroke_width: "1.5",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                d: "M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3",
-                            }
-                        }
+                        crate::components::icons::MusicNotesAltIcon { class: "w-12 h-12 text-muted-foreground/50".to_string() }
                     }
                 }
                 div { class: "absolute bottom-2 right-2 px-2 py-1 bg-black/70 rounded text-xs text-white font-medium",
@@ -51,13 +39,7 @@ pub fn PlaylistCard(props: PlaylistCardProps) -> Element {
                 }
                 div { class: "absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center",
                     div { class: "w-12 h-12 bg-primary rounded-full flex items-center justify-center",
-                        svg {
-                            xmlns: "http://www.w3.org/2000/svg",
-                            class: "w-6 h-6 text-primary-foreground ml-1",
-                            fill: "currentColor",
-                            view_box: "0 0 24 24",
-                            path { d: "M8 5v14l11-7z" }
-                        }
+                        crate::components::icons::PlayTriangleAltIcon { class: "w-6 h-6 text-primary-foreground ml-1".to_string() }
                     }
                 }
             }

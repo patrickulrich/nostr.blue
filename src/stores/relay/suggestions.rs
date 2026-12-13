@@ -174,7 +174,7 @@ pub fn spawn_nip66_suggestions_fetch() {
         *fetched = true;
     }
     crate::platform::spawn::spawn_forever_catch_unwind("relay-suggestions-nip66", async move {
-        let filter = crate::utils::nip66::discovery_filter(300);
+        let filter = crate::utils::nips::nip66::discovery_filter(300);
         let Ok(events) = crate::stores::nostr_client::fetch_events_from_connected_relays(
             filter,
             Duration::from_secs(15),
@@ -185,9 +185,9 @@ pub fn spawn_nip66_suggestions_fetch() {
         };
         let parsed: Vec<_> = events
             .iter()
-            .filter_map(crate::utils::nip66::parse_relay_discovery)
+            .filter_map(crate::utils::nips::nip66::parse_relay_discovery)
             .collect();
-        let aggregated = crate::utils::nip66::aggregate_discoveries(&parsed);
+        let aggregated = crate::utils::nips::nip66::aggregate_discoveries(&parsed);
         let incoming: Vec<RelaySuggestion> = aggregated
             .into_iter()
             .filter_map(|discovery| {

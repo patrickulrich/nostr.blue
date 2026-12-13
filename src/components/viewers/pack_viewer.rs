@@ -2,6 +2,8 @@
 //!
 //! Full view of a starter pack with follow-all, edit, delete, and share actions.
 
+use crate::components::viewers::ViewerHeader;
+use crate::components::CopyButton;
 use std::time::Duration;
 
 use dioxus::prelude::*;
@@ -16,6 +18,7 @@ use crate::stores::{auth_store, nostr_client, packs_store, profiles};
 use crate::utils::time::format_relative_time;
 use crate::utils::validation::is_valid_http_url;
 use crate::utils::{process_events_to_feed_items, truncate_pubkey, FeedItem};
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 #[derive(Clone, Copy, PartialEq)]
 enum DetailTab {
@@ -34,12 +37,11 @@ pub fn PackViewer(naddr: String) -> Element {
     let mut deleting = use_signal(|| false);
     let mut show_delete_confirm = use_signal(|| false);
     let mut delete_error = use_signal(|| None::<String>);
-    let mut copied = use_signal(|| false);
     let mut active_tab = use_signal(|| DetailTab::People);
     let mut posts: Signal<Vec<FeedItem>> = use_signal(Vec::new);
     let mut posts_loading = use_signal(|| false);
-    let mut posts_request_id = use_signal(|| 0u32);
-    let mut pack_request_id = use_signal(|| 0u32);
+    let posts_request_id = use_stale_guard();
+    let pack_request_id = use_stale_guard();
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
 
     let navigator = use_navigator();
@@ -54,15 +56,14 @@ pub fn PackViewer(naddr: String) -> Element {
             if !client_initialized {
                 return;
             }
-            let current_id = pack_request_id.peek().wrapping_add(1);
-            pack_request_id.set(current_id);
+            let current_id = pack_request_id.bump();
             spawn(async move {
                 loading.set(true);
                 error.set(None);
 
                 match packs_store::fetch_pack_by_naddr(&addr).await {
                     Ok(Some(p)) => {
-                        if *pack_request_id.peek() != current_id {
+                        if pack_request_id.current() != current_id {
                             log::debug!("Discarding stale pack request");
                             return;
                         }
@@ -72,27 +73,27 @@ pub fn PackViewer(naddr: String) -> Element {
                         let mut to_prefetch = vec![p.author_pubkey.clone()];
                         to_prefetch.extend(member_pubkeys);
                         profiles::prefetch_profiles(to_prefetch).await;
-                        if *pack_request_id.peek() != current_id {
+                        if pack_request_id.current() != current_id {
                             log::debug!("Discarding stale pack request after prefetch");
                             return;
                         }
                         pack.set(Some(p));
                     }
                     Ok(None) => {
-                        if *pack_request_id.peek() != current_id {
+                        if pack_request_id.current() != current_id {
                             return;
                         }
                         error.set(Some("Pack not found".to_string()));
                     }
                     Err(e) => {
-                        if *pack_request_id.peek() != current_id {
+                        if pack_request_id.current() != current_id {
                             return;
                         }
                         log::error!("Failed to fetch pack: {}", e);
                         error.set(Some(e));
                     }
                 }
-                if *pack_request_id.peek() == current_id {
+                if pack_request_id.current() == current_id {
                     loading.set(false);
                 }
             });
@@ -107,13 +108,12 @@ pub fn PackViewer(naddr: String) -> Element {
             return;
         }
         if let Some(p) = pack_data_for_posts {
-            let current_id = posts_request_id.peek().wrapping_add(1);
-            posts_request_id.set(current_id);
+            let current_id = posts_request_id.bump();
             posts_loading.set(true);
             spawn(async move {
                 match packs_store::fetch_pack_member_posts(&p, 50, None).await {
                     Ok(events) => {
-                        if *posts_request_id.peek() != current_id {
+                        if posts_request_id.current() != current_id {
                             log::debug!("Discarding stale posts request");
                             posts.set(Vec::new());
                             posts_loading.set(false);
@@ -128,7 +128,7 @@ pub fn PackViewer(naddr: String) -> Element {
                             .collect();
                         profiles::prefetch_profiles(author_pks).await;
 
-                        if *posts_request_id.peek() != current_id {
+                        if posts_request_id.current() != current_id {
                             log::debug!("Discarding stale posts after prefetch");
                             return;
                         }
@@ -139,7 +139,7 @@ pub fn PackViewer(naddr: String) -> Element {
                         posts.set(Vec::new());
                     }
                 }
-                if *posts_request_id.peek() == current_id {
+                if posts_request_id.current() == current_id {
                     posts_loading.set(false);
                 }
             });
@@ -161,26 +161,9 @@ pub fn PackViewer(naddr: String) -> Element {
     rsx! {
         div { class: "min-h-screen",
             // Sticky header
-            div { class: "sticky top-0 bg-background/95 backdrop-blur z-20 border-b border-border",
-                div { class: "flex items-center gap-4 px-4 py-3",
-                    button {
-                        class: "p-2 hover:bg-accent rounded-lg transition",
-                        onclick: move |_| navigator.go_back(),
-                        svg {
-                            class: "w-5 h-5",
-                            fill: "none",
-                            stroke: "currentColor",
-                            view_box: "0 0 24 24",
-                            path {
-                                stroke_linecap: "round",
-                                stroke_linejoin: "round",
-                                stroke_width: "2",
-                                d: "M15 19l-7-7 7-7",
-                            }
-                        }
-                    }
-                    h1 { class: "text-xl font-bold", "Pack" }
-                }
+            ViewerHeader {
+                back_to: None,
+                title: "Pack".to_string(),
             }
 
             if *loading.read() {
@@ -249,7 +232,7 @@ pub fn PackViewer(naddr: String) -> Element {
                             rsx! {
                                 div { class: "flex items-center gap-3",
                                     Link {
-                                        to: Route::Profile { pubkey: crate::utils::nip19_urls::profile_route_id(&p.author_pubkey) },
+                                        to: Route::Profile { pubkey: crate::utils::nips::nip19_urls::profile_route_id(&p.author_pubkey) },
                                         class: "flex items-center gap-2 hover:underline",
                                         if let Some(ref pic) = author_picture.as_ref().filter(|u| is_valid_http_url(u)) {
                                             img {
@@ -332,14 +315,10 @@ pub fn PackViewer(naddr: String) -> Element {
                                             to: Route::PackNew {},
                                             class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition text-sm",
                                             onclick: move |_| {
-                                                #[cfg(feature = "web")]
-                                                {
-                                                    if let Some(window) = web_sys::window() {
-                                                        if let Ok(Some(storage)) = window.local_storage() {
-                                                            let _ = storage.set_item("pack_edit_naddr", &edit_naddr);
-                                                        }
-                                                    }
-                                                }
+                                                let _ = crate::platform::storage::set_string(
+                                                    "pack_edit_naddr",
+                                                    &edit_naddr,
+                                                );
                                             },
                                             "Edit"
                                         }
@@ -358,27 +337,10 @@ pub fn PackViewer(naddr: String) -> Element {
                             }
 
                             // Share
-                            button {
-                                class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition text-sm flex items-center gap-2",
-                                onclick: {
-                                    let naddr_str = p.naddr.clone();
-                                    move |_| {
-                                        let uri = format!("nostr:{}", naddr_str);
-                                        spawn(async move {
-                                            match crate::utils::clipboard::copy_to_clipboard(&uri).await {
-                                                Ok(()) => {
-                                                    copied.set(true);
-                                                    crate::platform::timer::sleep_ms(2000).await;
-                                                    copied.set(false);
-                                                }
-                                                Err(e) => {
-                                                    log::error!("Failed to copy: {:?}", e);
-                                                }
-                                            }
-                                        });
-                                    }
-                                },
-                                if *copied.read() { "Copied!" } else { "Share" }
+                            CopyButton {
+                                value: format!("nostr:{}", p.naddr),
+                                label: "Share".to_string(),
+                                class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition text-sm flex items-center gap-2".to_string(),
                             }
                         }
 
@@ -561,7 +523,7 @@ fn MemberRow(pubkey: String) -> Element {
     rsx! {
         div { class: "flex items-center gap-3 px-4 py-3 hover:bg-accent/50 transition",
             Link {
-                to: Route::Profile { pubkey: crate::utils::nip19_urls::profile_route_id(&pubkey) },
+                to: Route::Profile { pubkey: crate::utils::nips::nip19_urls::profile_route_id(&pubkey) },
                 class: "flex items-center gap-3 flex-1 min-w-0",
                 // Avatar
                 if let Some(ref pic) = picture.as_ref().filter(|u| is_valid_http_url(u)) {

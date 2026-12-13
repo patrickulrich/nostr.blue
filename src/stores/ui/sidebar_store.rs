@@ -211,7 +211,7 @@ impl SidebarItem {
             SidebarItem::Messages => Some(Route::DMs {}),
             SidebarItem::Bookmarks => Some(Route::Bookmarks {}),
             SidebarItem::Profile => pubkey.map(|pk| Route::AddressViewer {
-                address: crate::utils::nip19_urls::profile_route_id(pk),
+                address: crate::utils::nips::nip19_urls::profile_route_id(pk),
             }),
             SidebarItem::Settings => Some(Route::Settings {}),
             SidebarItem::VoiceMessages => Some(Route::VoiceMessages {}),
@@ -451,8 +451,9 @@ pub fn init_sidebar_from_cache() {
 /// 2. Query local database (nostr-sdk caches events)
 /// 3. Fetch from relays to sync any updates
 ///
-/// **Phase 4 sunset candidate**: once `nostr.blue/prefs` unified blob is
-/// populated for all users, this legacy loader will be removed.
+/// A migration fallback: `user_prefs::migration` calls it only when the
+/// unified `nostr.blue/prefs` blob was not applied, so it never runs
+/// alongside the blob it would otherwise race.
 pub async fn load_sidebar_preferences() {
     {
         let state = SIDEBAR_STATE.read().clone();
@@ -461,6 +462,7 @@ pub async fn load_sidebar_preferences() {
         }
         *SIDEBAR_STATE.write() = Nip78LoadState::Loading;
     }
+    let generation = auth_store::session_generation();
     log::info!("Loading sidebar preferences...");
     let mut loaded_from_cache = false;
     if let Some(cached) = load_cached_sidebar() {
@@ -531,7 +533,7 @@ pub async fn load_sidebar_preferences() {
         .identifier(SIDEBAR_D_TAG)
         .limit(1);
     if let Ok(db_events) = client.database().query(filter.clone()).await {
-        if let Some(event) = db_events.into_iter().next() {
+        if let Some(event) = db_events.into_iter().max_by_key(|event| event.created_at) {
             log::info!("Found sidebar preference in local database: {}", event.id);
             if let Ok(data) = serde_json::from_str::<SidebarPreferencesData>(&event.content) {
                 let data = data.migrate_to_v2();
@@ -544,13 +546,26 @@ pub async fn load_sidebar_preferences() {
             }
         }
     }
-    match crate::stores::user_prefs::fetch::fetch_newest_with_quorum(
+    // Gate: ensure the user's NIP-65 outbox relays are in the pool before
+    // fetching, so we query the right relays (not the bootstrap set).
+    crate::stores::relay::wait_for_user_relays(
+        std::time::Duration::from_secs(5),
+        "sidebar_store::load_sidebar_preferences",
+    )
+    .await;
+    let fetched = crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,
         Duration::from_secs(6),
     )
-    .await
-    {
+    .await;
+    // A load that outlived its session must not apply the previous
+    // account's data under the next one.
+    if !auth_store::session_current(generation) {
+        log::info!("Sidebar load: session changed during fetch, not applying");
+        return;
+    }
+    match fetched {
         Ok(Some(event)) => {
             log::info!("Found sidebar preference event from relays: {}", event.id);
             match serde_json::from_str::<SidebarPreferencesData>(&event.content) {
@@ -634,15 +649,12 @@ pub async fn save_sidebar_preferences(
         .map_err(|e| format!("Failed to serialize sidebar data: {}", e))?;
     let builder =
         EventBuilder::new(Kind::from(APP_DATA_KIND), content).tag(Tag::identifier(SIDEBAR_D_TAG));
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign: {}", e))?;
-    crate::stores::publish_queue::enqueue(
-        event,
+    crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("sidebar".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign: {}", e))?;
     cache_sidebar(&data);
     *SIDEBAR_ITEMS.write() = items;
     *SIDEBAR_SLOT_COUNT.write() = items_per_page;

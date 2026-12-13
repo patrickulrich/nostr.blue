@@ -5,18 +5,15 @@
 //! - Episode list with Podcasting 2.0 features
 //! - V4V payment support (if available)
 //! - Chapters, transcripts, soundbites
-use crate::components::{
-    icons, ContentShareModal, ContentType, DisplayEpisode, PodcastEpisodeList,
-};
-use crate::hooks::use_infinite_scroll;
-use crate::routes::podcast::podcast_shared_states::{
-    PodcastApiAuthRequiredState, PodcastApiInitializingState,
-};
+use crate::components::{icons, DisplayEpisode, PodcastEpisodeList};
+use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
+use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::podcast_index::{self, PodcastFeed};
 use crate::stores::{auth_store, nostr_client, podcast_subscription};
 use crate::utils::markdown::sanitize_html;
 use dioxus::prelude::*;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 
 enum RssPodcastDetailState {
     Initializing,
@@ -75,17 +72,15 @@ pub fn PodcastRssFeedDetail(props: PodcastRssFeedDetailProps) -> Element {
             }
             match &*podcast_data.read() {
                 Some(RssPodcastDetailState::Initializing) => rsx! {
-                    PodcastApiInitializingState {
+                    PodcastIndexInitializingState {
                         item_label: "podcast",
-                    }
+}
                 },
                 Some(RssPodcastDetailState::Loaded(feed, id)) => rsx! {
                     RssPodcastDetailContent { feed: (**feed).clone(), podcast_id: *id }
                 },
                 Some(RssPodcastDetailState::AuthRequired) => rsx! {
-                    PodcastApiAuthRequiredState {
-                        item_label: "podcast",
-                    }
+                    {podcast_index_auth_required("podcast", Route::PodcastHome {}, "Back To Podcasts")}
                 },
                 Some(RssPodcastDetailState::Error(e)) => rsx! {
                     div { class: "p-4 text-center",
@@ -119,6 +114,7 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
     let mut has_more = use_signal(|| true);
     let mut initial_load_started = use_signal(|| false);
     let mut initial_load_complete = use_signal(|| false);
+    let list_generation = use_stale_guard();
 
     // Initial episode load
     {
@@ -156,6 +152,7 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                             }
                         }
                         episodes.set(display_eps);
+                        list_generation.bump();
                     }
                     Err(e) => log::error!("Failed to load episodes: {}", e),
                 }
@@ -206,7 +203,8 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
             }
         };
 
-    let sentinel_id = use_infinite_scroll(load_more, has_more, loading_more);
+    let sentinel_id =
+        use_infinite_scroll_with_generation(load_more, has_more, loading_more, list_generation);
 
     let image_url = feed.get_image().map(|s| s.to_string()).unwrap_or_else(|| {
         format!(
@@ -340,19 +338,25 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                                 "Boost"
                             }
                         }
-                        a {
-                            href: "{feed.url}",
-                            target: "_blank",
-                            class: "px-4 py-2 text-sm font-medium border border-border rounded-full hover:bg-muted transition",
-                            "RSS Feed"
+                        if let Some(href) = crate::utils::validation::safe_external_href(&feed.url) {
+                            a {
+                                href: "{href}",
+                                target: "_blank",
+                                rel: "noopener noreferrer",
+                                class: "px-4 py-2 text-sm font-medium border border-border rounded-full hover:bg-muted transition",
+                                "RSS Feed"
+                            }
                         }
                         if let Some(ref link) = feed.link {
-                            a {
-                                href: "{link}",
-                                target: "_blank",
-                                class: "p-2 hover:bg-muted rounded-full transition",
-                                title: "Visit website",
-                                dangerous_inner_html: icons::EXTERNAL_LINK,
+                            if let Some(href) = crate::utils::validation::safe_external_href(link) {
+                                a {
+                                    href: "{href}",
+                                    target: "_blank",
+                                    rel: "noopener noreferrer",
+                                    class: "p-2 hover:bg-muted rounded-full transition",
+                                    title: "Visit website",
+                                    dangerous_inner_html: icons::EXTERNAL_LINK,
+                                }
                             }
                         }
                         button {
@@ -370,11 +374,14 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                 }
             }
             if *show_share_modal.read() {
-                ContentShareModal {
-                    title: feed.title.clone(),
-                    url: format!("https://nostr.blue/podcast/rss/{}", podcast_id),
-                    content_type: ContentType::Podcast,
-                    image_url: feed.get_image().map(String::from),
+                ShareModal {
+                    target: ShareTarget::content(
+                        feed.title.clone(),
+                        format!("https://nostr.blue/podcast/rss/{}", podcast_id),
+                        ShareKind::Podcast,
+                        feed.get_image().map(String::from),
+                        None,
+                    ),
                     on_close: move |_| show_share_modal.set(false),
                 }
             }

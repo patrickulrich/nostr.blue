@@ -7,6 +7,7 @@
 //!
 //! NIP-54 defines a standard for collaborative wiki articles on Nostr
 //! using AsciiDoc content with [[wikilinks]] for internal linking.
+use crate::utils::event::{tag_value, build_naddr};
 use nostr_sdk::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -229,14 +230,14 @@ pub fn parse_wiki_article(event: &Event) -> Result<WikiArticle, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let identifier = get_tag_value(event, "d").ok_or("Missing required 'd' tag (identifier)")?;
+    let identifier = tag_value(event, "d").ok_or("Missing required 'd' tag (identifier)")?;
     if !is_normalized_dtag(&identifier) {
         log::warn!("Wiki article d-tag is not normalized: {}", identifier);
     }
     let coordinate = format!("{}:{}:{}", KIND_WIKI_ARTICLE, pubkey, identifier);
     let naddr = build_wiki_naddr(&pubkey, &identifier).unwrap_or_default();
-    let title = get_tag_value(event, "title").unwrap_or_else(|| identifier.clone());
-    let summary = get_tag_value(event, "summary");
+    let title = tag_value(event, "title").unwrap_or_else(|| identifier.clone());
+    let summary = tag_value(event, "summary");
     let forward_links = extract_wikilinks(&event.content)
         .into_iter()
         .map(|w| w.target)
@@ -270,11 +271,11 @@ pub fn parse_wiki_redirect(event: &Event) -> Result<WikiRedirect, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let from = get_tag_value(event, "d").ok_or("Missing required 'd' tag")?;
+    let from = tag_value(event, "d").ok_or("Missing required 'd' tag")?;
     let to = if !event.content.trim().is_empty() {
         normalize_wiki_dtag(&event.content)
     } else {
-        get_tag_value(event, "a")
+        tag_value(event, "a")
             .and_then(|coord| coord.split(':').next_back().map(|s| s.to_string()))
             .ok_or("Missing redirect target")?
     };
@@ -296,9 +297,9 @@ pub fn parse_merge_request(event: &Event) -> Result<WikiMergeRequest, String> {
         ));
     }
     let pubkey = event.pubkey.to_hex();
-    let destination = get_tag_value(event, "a").ok_or("Missing required 'a' tag (destination)")?;
+    let destination = tag_value(event, "a").ok_or("Missing required 'a' tag (destination)")?;
     let destination_author =
-        get_tag_value(event, "p").ok_or("Missing required 'p' tag (destination author)")?;
+        tag_value(event, "p").ok_or("Missing required 'p' tag (destination author)")?;
     let source_event_id =
         get_tag_with_marker(event, "e", "source").ok_or("Missing source event ID")?;
     let base_version = get_first_e_tag_without_marker(event);
@@ -315,10 +316,7 @@ pub fn parse_merge_request(event: &Event) -> Result<WikiMergeRequest, String> {
 }
 /// Build a NIP-19 naddr for a wiki article
 pub fn build_wiki_naddr(pubkey: &str, identifier: &str) -> Option<String> {
-    let pk = PublicKey::from_hex(pubkey).ok()?;
-    let coordinate = Coordinate::new(Kind::Custom(KIND_WIKI_ARTICLE), pk).identifier(identifier);
-    let nip19 = Nip19Coordinate::new(coordinate, vec![]);
-    nip19.to_bech32().ok()
+    build_naddr(KIND_WIKI_ARTICLE, pubkey, identifier)
 }
 /// Build a filter for wiki articles
 pub fn wiki_articles_filter(limit: usize) -> Filter {
@@ -335,21 +333,7 @@ pub fn wiki_backlinks_filter(identifier: &str, limit: usize) -> Filter {
         .limit(limit)
 }
 /// Simple HTML escaping for display text
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-/// Get first value of a tag by name
-fn get_tag_value(event: &Event, tag_name: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-}
+use crate::utils::html_escape;
 /// Get tag value with a specific marker (e.g., ["a", "...", "relay", "fork"])
 fn get_tag_with_marker(event: &Event, tag_name: &str, marker: &str) -> Option<String> {
     event

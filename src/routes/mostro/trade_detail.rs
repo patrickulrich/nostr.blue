@@ -8,23 +8,15 @@
 
 use crate::components::mostro::hold_invoice_panel::HoldInvoicePanel;
 use crate::components::mostro::trade_action_panel::{TradeAction, TradeActionPanel};
-use crate::components::mostro::trade_chat::{
-    ChatMsg, TradeChat, load_chat_messages, save_chat_messages,
-    decode_chat_content, encode_chat_content, is_dup_chat_msg,
-};
-use crate::components::mostro::dispute_chat::{
-    DisputeChat, DisputeChatMsg, load_dispute_chat_messages, save_dispute_chat_messages,
-    is_dup_dispute_msg,
-};
+use crate::components::{ChatFlavor, EncryptedChat};
+use crate::hooks::use_mostro_chat_channel;
+use crate::stores::mostro::chat_log::ChatHistory;
 use crate::components::mostro::trade_status_badge::TradeStatusBadge;
 use crate::components::mostro::trade_timeline::TradeTimeline;
 use crate::components::ClientInitializing;
 use crate::routes::Route;
 use crate::stores::mostro::{
     self, cant_do_message, trade_store::{Trade, TradeRole, TradeStatus},
-};
-use crate::stores::mostro::encrypted_attachment::{
-    AttachmentMeta, encrypt_attachment, attachment_key_from_shared_secret, encode_nonce,
 };
 use crate::stores::mostro::client::{active_trade_filter, unwrap_mostro_response, ensure_node_relays_connected};
 use dioxus::prelude::*;
@@ -39,8 +31,6 @@ use mostro_core::chat::SharedKey;
 #[component]
 pub fn MostroTradeDetail(order_id: String) -> Element {
     let mut trade_signal: Signal<Option<Trade>> = use_signal(|| mostro::find_by_order_id(&order_id));
-    let mut chat_messages: Signal<Vec<ChatMsg>> = use_signal(|| load_chat_messages(&order_id));
-    let mut dispute_chat_messages: Signal<Vec<DisputeChatMsg>> = use_signal(Vec::new);
     let mut action_busy = use_signal(|| false);
     let mut action_error = use_signal(|| Option::<String>::None);
     let countdown_tick = use_signal(|| 0u64);
@@ -57,7 +47,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
     });
     let trade_pubkey = trade_keys.as_ref().map(|k| k.public_key());
     let trade_keys_for_proto = trade_keys.clone();
-    let trade_keys_for_chat = trade_keys.clone();
 
     let node_relays = mostro::try_get_node_config()
         .map(|n| n.relays)
@@ -70,7 +59,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
             .and_then(|cp| SharedKey::derive(tk.secret_key(), &cp).ok()),
         _ => None,
     };
-    let shared_key_for_chat = shared_key.clone();
 
     let solver_pubkey = trade.as_ref().and_then(|t| t.solver_pubkey.clone());
     let admin_shared_key = match (&trade_keys, &solver_pubkey) {
@@ -79,14 +67,30 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
             .and_then(|sp| SharedKey::derive(tk.secret_key(), &sp).ok()),
         _ => None,
     };
-    let admin_shared_key_for_dispute = admin_shared_key.clone();
     let dispute_id = trade.as_ref().and_then(|t| t.dispute_id.clone());
 
-    {
-        if let Some(ref id) = dispute_id {
-            dispute_chat_messages.set(load_dispute_chat_messages(id));
-        }
-    }
+    // Both chats: with the counterparty, and with the dispute's solver once
+    // one is assigned. Each reads the live envelope and the legacy one, keeps
+    // its history, and sends.
+    let my_pubkey_hex = trade_pubkey.map(|p| p.to_hex()).unwrap_or_default();
+    let chat = use_mostro_chat_channel(
+        trade_keys.clone(),
+        shared_key.clone(),
+        counterparty.clone(),
+        my_pubkey_hex.clone(),
+        node_relays.clone(),
+        ChatHistory::Trade(order_id.clone()),
+        true,
+    );
+    let dispute_chat = use_mostro_chat_channel(
+        trade_keys.clone(),
+        admin_shared_key.clone(),
+        solver_pubkey.clone(),
+        my_pubkey_hex,
+        node_relays.clone(),
+        ChatHistory::Dispute(dispute_id.clone()),
+        false,
+    );
 
     // Ensure daemon relays are in the client pool before subscribing
     {
@@ -675,270 +679,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
         },
     );
 
-    // Chat subscription (dual-read): live kind-14 K_conv/K_sign envelope +
-    // legacy kind-1059 hydration for pre-migration peers/history.
-    // `chat.rs` explains the send-new-only / dual-read policy.
-    let chat_filter = shared_key.as_ref().and_then(|sk| mostro::chat_filter_new(sk).ok());
-    let legacy_chat_filter = shared_key.as_ref().map(mostro::chat_filter_legacy);
-    let sign_pk_for_chat = shared_key.as_ref().and_then(|sk| {
-        sk.chat_keys().ok().map(|(_, sign)| sign.public_key())
-    });
-    let sk_for_chat = shared_key_for_chat.clone();
-    let cp_for_chat_filter = counterparty.clone();
-    let my_pubkey_for_chat = trade_pubkey.map(|p| p.to_hex()).unwrap_or_default();
-    let my_pubkey_for_chat_legacy = my_pubkey_for_chat.clone();
-    let relays_for_chat = node_relays.clone();
-    let oid_for_chat = order_id.clone();
-    let oid_for_chat_legacy = oid_for_chat.clone();
-    crate::hooks::use_relay_subscription_to(
-        chat_filter,
-        None,
-        relays_for_chat.clone(),
-        move |event: &nostr::event::Event| {
-            let event = event.clone();
-            if crate::stores::mostro::dedup::is_seen(&event.id) {
-                return;
-            }
-            crate::stores::mostro::dedup::mark_seen(event.id);
-            let sk = sk_for_chat.clone();
-            let sign_pk = sign_pk_for_chat;
-            let cp = cp_for_chat_filter.clone();
-            let my_pk = my_pubkey_for_chat.clone();
-            let oid = oid_for_chat.clone();
-            spawn(async move {
-                let (shared, sign_pk) = match (sk, sign_pk) {
-                    (Some(s), Some(sp)) => (s, sp),
-                    _ => return,
-                };
-                let mut allowed = vec![];
-                if let Ok(mine) = PublicKey::from_hex(&my_pk) {
-                    allowed.push(mine);
-                }
-                if let Some(peer) = cp.as_deref().and_then(|h| PublicKey::from_hex(h).ok()) {
-                    allowed.push(peer);
-                }
-                match mostro::decode_chat_event(&shared, &sign_pk, &allowed, &event).await {
-                    Ok(chat_msg) => {
-                        let is_me = chat_msg.sender.to_hex() == my_pk;
-                        let (text, attachments) = decode_chat_content(&chat_msg.content);
-                        let msg = ChatMsg {
-                            content: text,
-                            sender_hex: chat_msg.sender.to_hex(),
-                            is_me,
-                            timestamp: chat_msg.created_at.as_secs() as i64,
-                            attachments,
-                        };
-                        if !is_dup_chat_msg(&chat_messages.read(), &msg) {
-                            chat_messages.write().push(msg);
-                            save_chat_messages(&oid, &chat_messages.read());
-                        }
-                    }
-                    Err(e) => {
-                        log::debug!("chat unwrap: {e}");
-                    }
-                }
-            });
-        },
-    );
-    // Legacy 1059 hydration for the trade chat (pre-migration peers).
-    {
-        let sk = shared_key_for_chat.clone();
-        let sign_pk = sign_pk_for_chat;
-        let cp = counterparty.clone();
-        let my_pk = my_pubkey_for_chat_legacy.clone();
-        let relays = relays_for_chat;
-        let oid = oid_for_chat_legacy.clone();
-        crate::hooks::use_relay_subscription_to(
-            legacy_chat_filter,
-            None,
-            relays,
-            move |event: &nostr::event::Event| {
-                let event = event.clone();
-                if crate::stores::mostro::dedup::is_seen(&event.id) {
-                    return;
-                }
-                crate::stores::mostro::dedup::mark_seen(event.id);
-                let sk = sk.clone();
-                let sign_pk = sign_pk;
-                let cp = cp.clone();
-                let my_pk = my_pk.clone();
-                let oid = oid.clone();
-                spawn(async move {
-                    let (shared, sign_pk) = match (sk, sign_pk) {
-                        (Some(s), Some(sp)) => (s, sp),
-                        _ => return,
-                    };
-                    let mut allowed = vec![];
-                    if let Ok(mine) = PublicKey::from_hex(&my_pk) {
-                        allowed.push(mine);
-                    }
-                    if let Some(peer) = cp.as_deref().and_then(|h| PublicKey::from_hex(h).ok()) {
-                        allowed.push(peer);
-                    }
-                    match mostro::decode_chat_event(&shared, &sign_pk, &allowed, &event).await {
-                        Ok(chat_msg) => {
-                            let is_me = chat_msg.sender.to_hex() == my_pk;
-                            let (text, attachments) = decode_chat_content(&chat_msg.content);
-                            let msg = ChatMsg {
-                                content: text,
-                                sender_hex: chat_msg.sender.to_hex(),
-                                is_me,
-                                timestamp: chat_msg.created_at.as_secs() as i64,
-                                attachments,
-                            };
-                            if !is_dup_chat_msg(&chat_messages.read(), &msg) {
-                                chat_messages.write().push(msg);
-                                save_chat_messages(&oid, &chat_messages.read());
-                            }
-                        }
-                        Err(e) => {
-                            log::debug!("legacy chat unwrap: {e}");
-                        }
-                    }
-                });
-            },
-        );
-    }
-
-    // Dispute chat subscription (dual-read): live kind-14 + legacy 1059
-    // hydration, addressed to the admin/solver ECDH channel.
-    let dispute_sign_pk = admin_shared_key.as_ref().and_then(|sk| {
-        sk.chat_keys().ok().map(|(_, sign)| sign.public_key())
-    });
-    let dispute_chat_filter = admin_shared_key
-        .as_ref()
-        .and_then(|sk| mostro::chat_filter_new(sk).ok());
-    let legacy_dispute_chat_filter = admin_shared_key
-        .as_ref()
-        .map(mostro::chat_filter_legacy);
-    let ask_for_dispute = admin_shared_key_for_dispute.clone();
-    let my_pubkey_for_dispute = trade_pubkey.map(|p| p.to_hex()).unwrap_or_default();
-    let my_pubkey_for_dispute_legacy = my_pubkey_for_dispute.clone();
-    let solver_for_dispute = solver_pubkey.clone();
-    let relays_for_dispute = node_relays.clone();
-    let did_for_dispute = dispute_id.clone();
-    let did_for_dispute_legacy = did_for_dispute.clone();
-    crate::hooks::use_relay_subscription_to(
-        dispute_chat_filter,
-        None,
-        relays_for_dispute.clone(),
-        move |event: &nostr::event::Event| {
-            let event = event.clone();
-            if crate::stores::mostro::dedup::is_seen(&event.id) {
-                return;
-            }
-            crate::stores::mostro::dedup::mark_seen(event.id);
-            let ask = ask_for_dispute.clone();
-            let sign_pk = dispute_sign_pk;
-            let solver = solver_for_dispute.clone();
-            let my_pk = my_pubkey_for_dispute.clone();
-            let did = did_for_dispute.clone();
-            spawn(async move {
-                let (shared, sign_pk) = match (ask, sign_pk) {
-                    (Some(s), Some(sp)) => (s, sp),
-                    _ => return,
-                };
-                let mut allowed = vec![];
-                if let Ok(mine) = PublicKey::from_hex(&my_pk) {
-                    allowed.push(mine);
-                }
-                if let Some(solver) = solver.as_deref().and_then(|h| PublicKey::from_hex(h).ok()) {
-                    allowed.push(solver);
-                }
-                match mostro::decode_chat_event(&shared, &sign_pk, &allowed, &event).await {
-                    Ok(chat_msg) => {
-                        let is_me = chat_msg.sender.to_hex() == my_pk;
-                        // Phase 5.3 (M15): decode attachments from the chat
-                        // content using the same decode_chat_content helper
-                        // as the trade chat. Previously this was hardcoded to
-                        // `attachment: None`, so inbound dispute file messages
-                        // appeared as raw JSON text instead of a file bubble.
-                        let (text, attachments) = decode_chat_content(&chat_msg.content);
-                        let attachment = attachments.into_iter().next();
-                        let msg = DisputeChatMsg {
-                            content: text,
-                            sender_hex: chat_msg.sender.to_hex(),
-                            is_me,
-                            timestamp: chat_msg.created_at.as_secs() as i64,
-                            attachment,
-                        };
-                        if !is_dup_dispute_msg(&dispute_chat_messages.read(), &msg) {
-                            dispute_chat_messages.write().push(msg);
-                            if let Some(ref dispute_id) = did {
-                                save_dispute_chat_messages(dispute_id, &dispute_chat_messages.read());
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::debug!("dispute chat unwrap: {e}");
-                    }
-                }
-            });
-        },
-    );
-    // Legacy 1059 hydration for the dispute chat (pre-migration solvers).
-    {
-        let ask = admin_shared_key_for_dispute.clone();
-        let sign_pk = dispute_sign_pk;
-        let solver = solver_pubkey.clone();
-        let my_pk = my_pubkey_for_dispute_legacy.clone();
-        let relays = relays_for_dispute;
-        let did = did_for_dispute_legacy.clone();
-        crate::hooks::use_relay_subscription_to(
-            legacy_dispute_chat_filter,
-            None,
-            relays,
-            move |event: &nostr::event::Event| {
-                let event = event.clone();
-                if crate::stores::mostro::dedup::is_seen(&event.id) {
-                    return;
-                }
-                crate::stores::mostro::dedup::mark_seen(event.id);
-                let ask = ask.clone();
-                let sign_pk = sign_pk;
-                let solver = solver.clone();
-                let my_pk = my_pk.clone();
-                let did = did.clone();
-                spawn(async move {
-                    let (shared, sign_pk) = match (ask, sign_pk) {
-                        (Some(s), Some(sp)) => (s, sp),
-                        _ => return,
-                    };
-                    let mut allowed = vec![];
-                    if let Ok(mine) = PublicKey::from_hex(&my_pk) {
-                        allowed.push(mine);
-                    }
-                    if let Some(solver) = solver.as_deref().and_then(|h| PublicKey::from_hex(h).ok()) {
-                        allowed.push(solver);
-                    }
-                    match mostro::decode_chat_event(&shared, &sign_pk, &allowed, &event).await {
-                        Ok(chat_msg) => {
-                            let is_me = chat_msg.sender.to_hex() == my_pk;
-                            let (text, attachments) = decode_chat_content(&chat_msg.content);
-                            let attachment = attachments.into_iter().next();
-                            let msg = DisputeChatMsg {
-                                content: text,
-                                sender_hex: chat_msg.sender.to_hex(),
-                                is_me,
-                                timestamp: chat_msg.created_at.as_secs() as i64,
-                                attachment,
-                            };
-                            if !is_dup_dispute_msg(&dispute_chat_messages.read(), &msg) {
-                                dispute_chat_messages.write().push(msg);
-                                if let Some(ref dispute_id) = did {
-                                    save_dispute_chat_messages(dispute_id, &dispute_chat_messages.read());
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            log::debug!("legacy dispute chat unwrap: {e}");
-                        }
-                    }
-                });
-            },
-        );
-    }
-
     let on_action = {
         let order_id = order_id.clone();
         let node_relays = node_relays.clone();
@@ -1294,324 +1034,6 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
         }
     };
 
-    let on_chat_send = {
-        let tk = trade_keys_for_chat.clone();
-        let sk = shared_key.clone();
-        let nr = node_relays.clone();
-        let oid = order_id.clone();
-        let cpk_for_notify = counterparty.clone();
-        move |text: String| {
-            let tk = tk.clone();
-            let sk = sk.clone();
-            let nr = nr.clone();
-            let oid = oid.clone();
-            let cpk_notify = cpk_for_notify.clone();
-            spawn(async move {
-                let trade_k = match tk {
-                    Some(k) => k,
-                    None => return,
-                };
-                let shared = match sk {
-                    Some(s) => s,
-                    None => return,
-                };
-                {
-                     let now = crate::platform::timestamp::now_secs();
-                     let my_hex = trade_k.public_key().to_hex();
-                     let msg = ChatMsg {
-                         content: text.clone(),
-                         sender_hex: my_hex,
-                         is_me: true,
-                         timestamp: now as i64,
-                         attachments: Vec::new(),
-                     };
-                     if !is_dup_chat_msg(&chat_messages.read(), &msg) {
-                         chat_messages.write().push(msg);
-                         save_chat_messages(&oid, &chat_messages.read());
-                     }
-                 }
-                match mostro::encode_chat_event(&trade_k, &shared, &text).await {
-                    Ok(event) => {
-                        use crate::stores::publish_queue::{self, types::QueueEventType};
-                        publish_queue::enqueue(
-                            event,
-                            QueueEventType::DirectMessage,
-                            Some(nr),
-                            std::collections::HashMap::new(),
-                        )
-                        .await;
-                        // Phase 10.4: fire-and-forget peer wake via the
-                        // Mostro push server. The push server looks up
-                        // the peer's trade pubkey in its registered-tokens
-                        // database and sends a push notification to wake
-                        // their device.
-                        if let Some(ref peer_pk) = cpk_notify {
-                            crate::services::mostro_push::notify_peer(peer_pk).await;
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("chat wrap failed: {e}");
-                    }
-                }
-            });
-        }
-    };
-
-    let on_dispute_chat_send = {
-        let tk = trade_keys.clone();
-        let ask = admin_shared_key.clone();
-        let nr = node_relays.clone();
-        let did = dispute_id.clone();
-        move |text: String| {
-            let tk = tk.clone();
-            let ask = ask.clone();
-            let nr = nr.clone();
-            let did = did.clone();
-            spawn(async move {
-                let trade_k = match tk {
-                    Some(k) => k,
-                    None => return,
-                };
-                let admin_sk = match ask {
-                    Some(s) => s,
-                    None => return,
-                };
-                {
-                     let now = crate::platform::timestamp::now_secs();
-                     let my_hex = trade_k.public_key().to_hex();
-                     let msg = DisputeChatMsg {
-                         content: text.clone(),
-                         sender_hex: my_hex,
-                         is_me: true,
-                         timestamp: now as i64,
-                         attachment: None,
-                     };
-                     if !is_dup_dispute_msg(&dispute_chat_messages.read(), &msg) {
-                         dispute_chat_messages.write().push(msg);
-                         if let Some(ref dispute_id) = did {
-                             save_dispute_chat_messages(dispute_id, &dispute_chat_messages.read());
-                         }
-                     }
-                 }
-                  match mostro::encode_chat_event(&trade_k, &admin_sk, &text).await {
-                    Ok(event) => {
-                        use crate::stores::publish_queue::{self, types::QueueEventType};
-                        publish_queue::enqueue(
-                            event,
-                            QueueEventType::DirectMessage,
-                            Some(nr),
-                            std::collections::HashMap::new(),
-                        )
-                        .await;
-                    }
-                    Err(e) => {
-                        log::warn!("dispute chat wrap failed: {e}");
-                    }
-                }
-            });
-        }
-    };
-
-    let on_upload_chat_file = {
-        let tk = trade_keys_for_chat.clone();
-        let sk = shared_key.clone();
-        let nr = node_relays.clone();
-        let oid = order_id.clone();
-        move |(file_name, bytes, mime_type): (String, Vec<u8>, String)| {
-            let tk = tk.clone();
-            let sk = sk.clone();
-            let nr = nr.clone();
-            let oid = oid.clone();
-            spawn(async move {
-                let trade_k = match tk {
-                    Some(k) => k,
-                    None => return,
-                };
-                let shared = match sk {
-                    Some(s) => s,
-                    None => return,
-                };
-                let att_key = {
-                    let raw = shared.secret_key().to_secret_bytes();
-                    attachment_key_from_shared_secret(&raw)
-                };
-                let (encrypted, nonce) = match encrypt_attachment(&bytes, &att_key) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        log::warn!("chat attachment encrypt failed: {e}");
-                        return;
-                    }
-                };
-                let server = crate::stores::media::blossom_store::get_primary_server();
-                // Phase 5.5 (M17): sign the Blossom upload with the trade
-                // key, not the user's primary identity. This preserves the
-                // per-trade key separation that the Mostro protocol enforces.
-                let url = match crate::stores::media::blossom_store::upload_raw_blob_with_signer(
-                    encrypted,
-                    "application/octet-stream".to_string(),
-                    Some(server),
-                    &trade_k,
-                )
-                .await
-                {
-                    Ok(u) => u,
-                    Err(e) => {
-                        log::warn!("chat attachment upload failed: {e}");
-                        return;
-                    }
-                };
-                // Phase 5.1 (C7): spec-compatible AttachmentMeta with all
-                // fields for cross-client interop.
-                let meta = AttachmentMeta {
-                    kind: AttachmentMeta::classify(&mime_type),
-                    blossom_url: url,
-                    nonce: encode_nonce(&nonce),
-                    mime_type: mime_type.clone(),
-                    original_size: bytes.len() as u64,
-                    filename: Some(file_name.clone()),
-                    encrypted_size: Some((bytes.len() + 12 + 16) as u64),
-                    file_type: Some(AttachmentMeta::file_type_label(&mime_type).to_string()),
-                    width: None,
-                    height: None,
-                };
-                let content = encode_chat_content(
-                    &format!("Sent a file: {file_name}"),
-                    vec![meta.clone()],
-                );
-                {
-                     let now = crate::platform::timestamp::now_secs();
-                     let my_hex = trade_k.public_key().to_hex();
-                     let msg = ChatMsg {
-                         content: format!("Sent a file: {file_name}"),
-                         sender_hex: my_hex,
-                         is_me: true,
-                         timestamp: now as i64,
-                         attachments: vec![meta],
-                     };
-                     if !is_dup_chat_msg(&chat_messages.read(), &msg) {
-                         chat_messages.write().push(msg);
-                         save_chat_messages(&oid, &chat_messages.read());
-                     }
-                 }
-                 match mostro::encode_chat_event(&trade_k, &shared, &content).await {
-                    Ok(event) => {
-                        use crate::stores::publish_queue::{self, types::QueueEventType};
-                        publish_queue::enqueue(
-                            event,
-                            QueueEventType::DirectMessage,
-                            Some(nr),
-                            std::collections::HashMap::new(),
-                        )
-                        .await;
-                    }
-                    Err(e) => {
-                        log::warn!("chat attachment wrap failed: {e}");
-                    }
-                }
-            });
-        }
-    };
-
-    let on_upload_dispute_file = {
-        let tk = trade_keys.clone();
-        let ask = admin_shared_key.clone();
-        let nr = node_relays.clone();
-        let did = dispute_id.clone();
-        move |(file_name, bytes, mime_type): (String, Vec<u8>, String)| {
-            let tk = tk.clone();
-            let ask = ask.clone();
-            let nr = nr.clone();
-            let did = did.clone();
-            spawn(async move {
-                let trade_k = match tk {
-                    Some(k) => k,
-                    None => return,
-                };
-                let admin_sk = match ask {
-                    Some(s) => s,
-                    None => return,
-                };
-                let att_key = {
-                    let raw = admin_sk.secret_key().to_secret_bytes();
-                    attachment_key_from_shared_secret(&raw)
-                };
-                let (encrypted, nonce) = match encrypt_attachment(&bytes, &att_key) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        log::warn!("dispute attachment encrypt failed: {e}");
-                        return;
-                    }
-                };
-                let server = crate::stores::media::blossom_store::get_primary_server();
-                // Phase 5.5 (M17): sign the dispute-chat Blossom upload
-                // with the trade key (not the primary identity).
-                let url = match crate::stores::media::blossom_store::upload_raw_blob_with_signer(
-                    encrypted,
-                    "application/octet-stream".to_string(),
-                    Some(server),
-                    &trade_k,
-                )
-                .await
-                {
-                    Ok(u) => u,
-                    Err(e) => {
-                        log::warn!("dispute attachment upload failed: {e}");
-                        return;
-                    }
-                };
-                // Phase 5.1 (C7): spec-compatible AttachmentMeta.
-                let meta = AttachmentMeta {
-                    kind: AttachmentMeta::classify(&mime_type),
-                    blossom_url: url,
-                    nonce: encode_nonce(&nonce),
-                    mime_type: mime_type.clone(),
-                    original_size: bytes.len() as u64,
-                    filename: Some(file_name.clone()),
-                    encrypted_size: Some((bytes.len() + 12 + 16) as u64),
-                    file_type: Some(AttachmentMeta::file_type_label(&mime_type).to_string()),
-                    width: None,
-                    height: None,
-                };
-                let content = encode_chat_content(
-                    &format!("Sent a file: {file_name}"),
-                    vec![meta.clone()],
-                );
-                {
-                     let now = crate::platform::timestamp::now_secs();
-                     let my_hex = trade_k.public_key().to_hex();
-                     let msg = DisputeChatMsg {
-                         content: format!("Sent a file: {file_name}"),
-                         sender_hex: my_hex,
-                         is_me: true,
-                         timestamp: now as i64,
-                         attachment: Some(meta),
-                     };
-                     if !is_dup_dispute_msg(&dispute_chat_messages.read(), &msg) {
-                         dispute_chat_messages.write().push(msg);
-                         if let Some(ref dispute_id) = did {
-                             save_dispute_chat_messages(dispute_id, &dispute_chat_messages.read());
-                         }
-                     }
-                 }
-                 match mostro::encode_chat_event(&trade_k, &admin_sk, &content).await {
-                    Ok(event) => {
-                        use crate::stores::publish_queue::{self, types::QueueEventType};
-                        publish_queue::enqueue(
-                            event,
-                            QueueEventType::DirectMessage,
-                            Some(nr),
-                            std::collections::HashMap::new(),
-                        )
-                        .await;
-                    }
-                    Err(e) => {
-                        log::warn!("dispute attachment wrap failed: {e}");
-                    }
-                }
-            });
-        }
-    };
-
     rsx! {
         div { class: "min-h-screen p-4 max-w-3xl mx-auto",
             if !*crate::stores::nostr_client::CLIENT_INITIALIZED.read() {
@@ -1866,15 +1288,14 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
 
                         // Chat (only when counterparty known)
                         {let chat_locked = t.counterparty_pubkey.is_none();
-                        let my_pk = trade_pubkey.map(|p| p.to_hex()).unwrap_or_default();
-                        let shared_key_hex = shared_key_for_chat.as_ref().map(|sk| sk.to_hex());
+                        let shared_key_hex = shared_key.as_ref().map(|sk| sk.to_hex());
                         rsx! {
-                            TradeChat {
-                                messages: chat_messages.read().clone(),
+                            EncryptedChat {
+                                flavor: ChatFlavor::Trade,
+                                messages: chat.messages.read().clone(),
                                 locked: chat_locked,
-                                my_pubkey_hex: my_pk,
-                                on_send: on_chat_send,
-                                on_upload_file: on_upload_chat_file,
+                                on_send: chat.send,
+                                on_upload_file: chat.upload_file,
                                 shared_key_hex: shared_key_hex,
                             }
                         }}
@@ -1889,16 +1310,15 @@ pub fn MostroTradeDetail(order_id: String) -> Element {
                         {
                             {let dispute_locked = admin_shared_key.is_none()
                                 || !matches!(t.status, TradeStatus::Dispute);
-                            let my_pk = trade_pubkey.map(|p| p.to_hex()).unwrap_or_default();
-                            let admin_sk_hex = admin_shared_key_for_dispute.as_ref().map(|sk| sk.to_hex());
+                            let admin_sk_hex = admin_shared_key.as_ref().map(|sk| sk.to_hex());
                             rsx! {
                                 div { class: "mt-4",
-                                    DisputeChat {
-                                        messages: dispute_chat_messages.read().clone(),
+                                    EncryptedChat {
+                                        flavor: ChatFlavor::Dispute,
+                                        messages: dispute_chat.messages.read().clone(),
                                         locked: dispute_locked,
-                                        my_pubkey_hex: my_pk,
-                                        on_send: on_dispute_chat_send,
-                                        on_upload_file: on_upload_dispute_file,
+                                        on_send: dispute_chat.send,
+                                        on_upload_file: dispute_chat.upload_file,
                                         shared_key_hex: admin_sk_hex,
                                     }
                                 }

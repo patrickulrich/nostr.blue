@@ -1,9 +1,11 @@
 mod persistence;
+#[allow(clippy::disallowed_methods)] // DRY wrapper: the publish queue is where events leave (see clippy.toml)
 pub mod processor;
 pub mod signing;
 pub mod types;
 
 use dioxus::prelude::*;
+use nostr::prelude::EventId;
 use dioxus_stores::Store;
 use std::collections::{HashMap, HashSet};
 use types::{PublishQueueStore, PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType, QueuedEvent};
@@ -24,6 +26,13 @@ pub enum PublishNotice {
     /// Local SQLite cache corruption was detected; a rebuild + reload was
     /// scheduled (web) or flagged (native).
     CacheRecovery { error: String },
+    /// Signed events that could not be delivered before the session ended
+    /// (logout or shutdown). They stay queued for that account and are sent
+    /// at the next login.
+    Undelivered { count: usize },
+    /// Changes made to a list while offline did not survive: another device
+    /// published a newer version without them.
+    Rebased { count: usize },
     /// Local SQLite cache corruption was detected, but the automatic
     /// rebuild + reload has failed too many times (cache-file deletion is
     /// blocked — e.g. OPFS quota or another tab holding the pool
@@ -54,12 +63,38 @@ pub fn drain_notices() -> Vec<PublishNotice> {
     drained
 }
 
-pub async fn enqueue(
+/// Serializes the enqueue critical section — the coalescing decision, the
+/// in-memory mutation and its persistence — so two concurrent enqueues of
+/// the same replaceable event cannot interleave and leave both queued. A
+/// tokio mutex rather than a signal guard because persistence is awaited
+/// inside; signal guards are taken only for the short synchronous spans.
+static ENQUEUE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// What an enqueue did, for callers that need the queued entry rather than
+/// the event they passed in.
+enum EnqueueOutcome {
+    /// The event was queued (or was already in the queue) under this id.
+    Queued(String),
+    /// A newer version of the same replaceable/addressable event is already
+    /// queued; nothing was enqueued and that entry's id is returned so
+    /// callers await or report the version that will actually be published.
+    Superseded(String),
+}
+
+/// Same pubkey + kind (and `d` tag for addressable kinds): the candidates a
+/// replaceable publish is coalesced against.
+fn replaces(existing: &QueuedEvent, incoming: &QueuedEvent, is_addressable: bool) -> bool {
+    existing.pubkey == incoming.pubkey
+        && existing.kind == incoming.kind
+        && (!is_addressable || existing.d_tag == incoming.d_tag)
+}
+
+async fn enqueue_inner(
     event: nostr::event::Event,
     event_type: QueueEventType,
     target_relays: Option<Vec<String>>,
     metadata: HashMap<String, String>,
-) -> String {
+) -> EnqueueOutcome {
     let event_id = event.id.to_hex();
     let pubkey = event.pubkey.to_hex();
     let event_json = serde_json::to_string(&event).unwrap_or_default();
@@ -85,87 +120,198 @@ pub async fn enqueue(
         d_tag: d_tag.clone(),
     };
 
-    let action = {
+    let _enqueue = ENQUEUE_LOCK.lock().await;
+
+    // Decide and mutate in memory under the signal guard; the persistence
+    // the decision implies runs after the guard drops.
+    enum Plan {
+        AlreadyQueued(String),
+        Superseded(String),
+        Enqueued { stale_ids: Vec<String> },
+    }
+    let plan = {
         let queue = PUBLISH_QUEUE.write();
         let mut events = queue.events();
-        let mut events_guard = events.write();
-        if events_guard.iter().any(|e| e.event_id == event_id) {
+        let mut guard = events.write();
+        if let Some(existing) = guard.iter().find(|e| e.event_id == event_id) {
             log::debug!("Dedup: event {} already in queue", event_id);
-            return events_guard
-                .iter()
-                .find(|e| e.event_id == event_id)
-                .map(|e| e.id.clone())
-                .unwrap_or(id);
-        }
-        if do_coalesce {
-            let mut to_remove: Option<usize> = None;
-            for (i, existing) in events_guard.iter().enumerate() {
-                if existing.pubkey != queued.pubkey {
+            Plan::AlreadyQueued(existing.id.clone())
+        } else if do_coalesce {
+            let mut stale_ids = Vec::new();
+            let mut superseded_by = None;
+            for existing in guard.iter() {
+                if !replaces(existing, &queued, is_addressable) {
                     continue;
                 }
-                if existing.kind != Some(event.kind) {
-                    continue;
+                if existing.created_at > created_at {
+                    // A newer version is already on its way: the incoming
+                    // (older) event must not be published after it.
+                    superseded_by = Some(existing.id.clone());
+                    break;
                 }
-                if is_addressable && existing.d_tag != d_tag {
-                    continue;
-                }
-                if existing.created_at <= created_at {
-                    to_remove = Some(i);
-                }
+                // Older, or same second: the incoming event is the latest
+                // intent and replaces every queued version.
+                stale_ids.push(existing.id.clone());
             }
-            if let Some(idx) = to_remove {
-                let old_id = events_guard[idx].id.clone();
-                events_guard.remove(idx);
-                drop(events_guard);
-                drop(queue);
-                EnqueueAction::CoalesceRemoveAndAdd { old_id, queued: Box::new(queued) }
-            } else {
-                events_guard.push(queued);
-                drop(events_guard);
-                drop(queue);
-                EnqueueAction::PersistNew
+            match superseded_by {
+                Some(newer_id) => Plan::Superseded(newer_id),
+                None => {
+                    let stale = stale_ids.clone();
+                    guard.retain(|e| !stale.contains(&e.id));
+                    guard.push(queued);
+                    Plan::Enqueued { stale_ids }
+                }
             }
         } else {
-            events_guard.push(queued);
-            drop(events_guard);
-            drop(queue);
-            EnqueueAction::PersistNew
+            guard.push(queued);
+            Plan::Enqueued {
+                stale_ids: Vec::new(),
+            }
         }
     };
 
-    match action {
-        EnqueueAction::CoalesceRemoveAndAdd { old_id, queued } => {
-            let _ = persistence::remove_queued_event(&old_id).await;
-            let queue = PUBLISH_QUEUE.write();
-            queue.events().write().push(*queued);
-            drop(queue);
+    match plan {
+        Plan::AlreadyQueued(queue_id) => EnqueueOutcome::Queued(queue_id),
+        Plan::Superseded(newer_id) => {
+            log::info!(
+                "Event {} superseded by a newer queued version ({}), not enqueued",
+                event_id,
+                newer_id
+            );
+            EnqueueOutcome::Superseded(newer_id)
         }
-        EnqueueAction::PersistNew => {}
+        Plan::Enqueued { stale_ids } => {
+            for old_id in &stale_ids {
+                let _ = persistence::remove_queued_event(old_id).await;
+            }
+            let persisted = {
+                let binding = PUBLISH_QUEUE.read().events();
+                let queue_events = binding.read();
+                queue_events.iter().find(|e| e.id == id).cloned()
+            };
+            if let Some(entry) = persisted {
+                let _ = persistence::add_queued_event(&entry).await;
+            }
+            log::debug!("Enqueued event {} (queue id: {})", event_id, id);
+            EnqueueOutcome::Queued(id)
+        }
     }
+}
 
-    let qe_clone = {
-        let binding = PUBLISH_QUEUE.read().events();
-        let queue_events = binding.read();
-        queue_events
-            .iter()
-            .find(|e| e.id == id)
-            .cloned()
-    };
-    if let Some(qe_clone) = qe_clone {
-        let _ = persistence::add_queued_event(&qe_clone).await;
-    }
-    log::debug!("Enqueued event {} (queue id: {})", event_id, id);
+fn kick_processor() {
     spawn(async {
         if let Err(e) = processor::process_once_guarded().await {
             log::error!("Immediate publish queue processing failed: {}", e);
         }
     });
-    id
 }
 
-enum EnqueueAction {
-    CoalesceRemoveAndAdd { old_id: String, queued: Box<QueuedEvent> },
-    PersistNew,
+pub async fn enqueue(
+    event: nostr::event::Event,
+    event_type: QueueEventType,
+    target_relays: Option<Vec<String>>,
+    metadata: HashMap<String, String>,
+) -> String {
+    let outcome = enqueue_inner(event, event_type, target_relays, metadata).await;
+    let queue_id = match outcome {
+        EnqueueOutcome::Queued(id) | EnqueueOutcome::Superseded(id) => id,
+    };
+    kick_processor();
+    queue_id
+}
+
+/// Sign `builder` with the attached signer and [`enqueue`] it: no relay
+/// targets, no metadata. The signed event comes back — the id it will be
+/// published under is its own — so the caller can record or show it.
+pub async fn enqueue_builder(
+    builder: nostr::event::EventBuilder,
+    event_type: QueueEventType,
+) -> StdResult<nostr::event::Event, String> {
+    let event = signing::sign_event_builder(builder).await?;
+    enqueue(event.clone(), event_type, None, HashMap::new()).await;
+    Ok(event)
+}
+
+/// [`enqueue_builder`], with the queue entry's id too — for a caller that
+/// reports the entry.
+pub async fn enqueue_builder_tracked(
+    builder: nostr::event::EventBuilder,
+    event_type: QueueEventType,
+) -> StdResult<(String, nostr::event::Event), String> {
+    let event = signing::sign_event_builder(builder).await?;
+    let queue_id = enqueue(event.clone(), event_type, None, HashMap::new()).await;
+    Ok((queue_id, event))
+}
+
+/// Metadata key marking a queued event whose delivery is STRICT-TARGET:
+/// it is sent to exactly `target_relays` (after connecting any that are not
+/// in the pool) and to nothing else. There is no WRITE-relay fallback and no
+/// broadcast, so a failure to reach a target is reported, never papered over
+/// by disclosing the event elsewhere.
+pub const STRICT_TARGET: &str = "strict_target";
+
+/// Enqueue `event` for delivery to exactly `relays` and nothing else.
+///
+/// For events whose audience must be bounded: a NIP-59 gift wrap names its
+/// recipient in its `p` tag, so broadcasting it to every write relay tells
+/// every one of them who is talking to whom. Delivery connects relays that
+/// are not in the pool yet. An empty `relays` is refused: a strict send with
+/// no target has nowhere to go, and silently widening it is exactly what
+/// this function exists to prevent.
+pub async fn enqueue_targeted(
+    event: nostr::event::Event,
+    event_type: QueueEventType,
+    relays: Vec<String>,
+    mut metadata: HashMap<String, String>,
+) -> StdResult<String, String> {
+    let relays: Vec<String> = relays
+        .into_iter()
+        .filter(|url| !url.trim().is_empty())
+        .collect();
+    if relays.is_empty() {
+        return Err("No relay to deliver this event to".to_string());
+    }
+    metadata.insert(STRICT_TARGET.to_string(), "1".to_string());
+    let outcome = enqueue_inner(event, event_type, Some(relays), metadata).await;
+    let queue_id = match outcome {
+        EnqueueOutcome::Queued(id) | EnqueueOutcome::Superseded(id) => id,
+    };
+    kick_processor();
+    Ok(queue_id)
+}
+
+/// Enqueue `event` and return the `EventId` that will be published: the
+/// event's own id, or — when a newer version of the same replaceable event
+/// is already queued — that version's id.
+///
+/// For callers that persist a reference to the published event (Cashu token
+/// and history linkage). Never synthesize an id, and never report the
+/// passed-in event as published when it was superseded.
+// Only the Cashu wallet needs the published id today; builds without that
+// feature (Play Store) compile the callers out.
+#[cfg_attr(not(feature = "cashu"), allow(dead_code))]
+pub async fn enqueue_and_return_id(
+    event: nostr::event::Event,
+    event_type: QueueEventType,
+    target_relays: Option<Vec<String>>,
+    metadata: HashMap<String, String>,
+) -> EventId {
+    let own_id = event.id;
+    let outcome = enqueue_inner(event, event_type, target_relays, metadata).await;
+    let published_id = match outcome {
+        EnqueueOutcome::Queued(_) => own_id,
+        EnqueueOutcome::Superseded(newer_queue_id) => {
+            let binding = PUBLISH_QUEUE.read().events();
+            let queue_events = binding.read();
+            queue_events
+                .iter()
+                .find(|e| e.id == newer_queue_id)
+                .and_then(|e| EventId::parse(&e.event_id).ok())
+                .unwrap_or(own_id)
+        }
+    };
+    kick_processor();
+    published_id
 }
 
 pub async fn retry(id: &str) {
@@ -265,13 +411,92 @@ pub fn get_pending_count() -> usize {
         .count()
 }
 
+/// Events still waiting for a terminal outcome.
+pub fn pending_count() -> usize {
+    let queue = PUBLISH_QUEUE.read();
+    queue
+        .events()
+        .read()
+        .iter()
+        .filter(|e| matches!(e.status, QueueEventStatus::Pending | QueueEventStatus::Publishing))
+        .count()
+}
+
+/// Deliver as many queued events as possible before the session ends,
+/// bounded by `deadline`.
+///
+/// Called before the client is rebuilt without a signer (logout): queued
+/// events are already signed, so delivery does not need the signer — but it
+/// does need the relay pool with the user's write relays, which the rebuild
+/// replaces. The background processor is stopped first so the two do not
+/// race; whatever remains queued stays persisted for that account and is
+/// surfaced to the user. Returns the number of events still pending.
+pub async fn drain_before_shutdown(deadline: std::time::Duration) -> usize {
+    processor::stop_processor();
+    let started = instant::Instant::now();
+    loop {
+        let pending = pending_count();
+        if pending == 0 || started.elapsed() >= deadline {
+            return pending;
+        }
+        // No-ops while another processing pass holds the guard; that pass is
+        // making progress, so just keep polling until the deadline.
+        if let Err(e) = processor::process_once_guarded().await {
+            log::warn!("Drain pass failed: {e}");
+        }
+        crate::platform::timer::sleep_ms(150).await;
+    }
+}
+
+/// Whether `event` was signed by `account` (a hex pubkey, any case). Signed
+/// out (`None`): by nobody.
+fn signed_by(account: Option<&str>, event: &QueuedEvent) -> bool {
+    account.is_some_and(|account| account.eq_ignore_ascii_case(&event.pubkey))
+}
+
+/// Empty the in-memory queue: the session that owned it has ended.
+///
+/// Called from `set_read_only` once [`drain_before_shutdown`] has returned.
+/// What the drain could not deliver is already persisted for its account —
+/// every queue mutation is written through — so nothing is lost, and nothing
+/// of that account may stay in memory: [`load_from_storage`] merges into
+/// whatever is there, and the processor publishes every pending event
+/// without asking who signed it.
+pub fn forget_in_memory() {
+    let queue = PUBLISH_QUEUE.write();
+    *queue.events().write() = Vec::new();
+}
+
+/// Load the persisted queue for the signed-in account.
+///
+/// The persisted store is shared across accounts (one IndexedDB database /
+/// one file), and every queued event carries its signer's pubkey: only the
+/// current account's events are in memory, so another account's signed,
+/// undelivered events are never published from this session. They stay in
+/// the store for that account's next login. Signed out, nothing is loaded.
 pub async fn load_from_storage() {
+    let account = crate::stores::auth_store::get_pubkey()
+        .filter(|_| *crate::stores::nostr_client::HAS_SIGNER.read());
+    let account = account.as_deref();
     match persistence::get_all_queued_events().await {
         Ok(loaded) => {
             let queue = PUBLISH_QUEUE.write();
-            let mut current = queue.events().read().clone();
+            // Only this account's events may be in memory, whichever side they
+            // arrive from. Logout empties the queue ([`forget_in_memory`]); a
+            // login that did not follow a logout must not carry the previous
+            // account's events into this session.
+            let mut current: Vec<QueuedEvent> = queue
+                .events()
+                .read()
+                .iter()
+                .filter(|event| signed_by(account, event))
+                .cloned()
+                .collect();
 
-            let mut loaded = loaded;
+            let mut loaded: Vec<QueuedEvent> = loaded
+                .into_iter()
+                .filter(|event| signed_by(account, event))
+                .collect();
             for event in &mut loaded {
                 if matches!(event.status, QueueEventStatus::Publishing) {
                     log::warn!(
@@ -312,14 +537,42 @@ pub fn get_status(queue_id: &str) -> Option<QueueEventStatus> {
         .map(|e| e.status.clone())
 }
 
+/// The queued entry that supersedes `event`: same pubkey + kind (+ `d` tag
+/// for addressable kinds) and not older. Used by [`enqueue_and_await`] when
+/// the entry it is waiting on is coalesced away.
+fn superseding_entry(event: &nostr::event::Event) -> Option<(String, String)> {
+    let is_addressable = event.kind.is_addressable();
+    let d_tag = event.tags.identifier().map(|s| s.to_string());
+    let binding = PUBLISH_QUEUE.read().events();
+    let queue_events = binding.read();
+    queue_events
+        .iter()
+        .filter(|e| {
+            e.event_id != event.id.to_hex()
+                && e.pubkey == event.pubkey.to_hex()
+                && e.kind == Some(event.kind)
+                && (!is_addressable || e.d_tag == d_tag)
+                && e.created_at >= event.created_at.as_secs()
+        })
+        .max_by_key(|e| e.created_at)
+        .map(|e| (e.id.clone(), e.event_id.clone()))
+}
+
+/// Enqueue `event` and wait until the queue reports a terminal outcome.
+///
+/// Returns the hex id of the event that was published. When a newer version
+/// of the same replaceable event is queued while waiting, the wait follows
+/// that version (the older one is never published) instead of timing out on
+/// an entry that no longer exists. Delivery to at least one relay counts as
+/// published, matching the queue's own classification.
 pub async fn enqueue_and_await(
     event: nostr::event::Event,
     event_type: QueueEventType,
     target_relays: Option<Vec<String>>,
     metadata: HashMap<String, String>,
 ) -> StdResult<String, String> {
-    let event_id = event.id.to_hex();
-    let queue_id = enqueue(event, event_type, target_relays, metadata).await;
+    let mut published_event_id = event.id.to_hex();
+    let mut queue_id = enqueue(event.clone(), event_type, target_relays, metadata).await;
 
     if let Err(e) = processor::process_once_guarded().await {
         return Err(format!("Publish queue processing failed: {}", e));
@@ -329,17 +582,33 @@ pub async fn enqueue_and_await(
     loop {
         let status = get_status(&queue_id);
         match status {
-            Some(QueueEventStatus::Success) => return Ok(event_id),
+            Some(QueueEventStatus::Success | QueueEventStatus::PartialFailure) => {
+                return Ok(published_event_id)
+            }
             Some(QueueEventStatus::Failed { error }) => return Err(error),
             Some(QueueEventStatus::MaxRetriesExceeded { error }) => return Err(error),
             Some(QueueEventStatus::Aborted) => return Err("Publish aborted".to_string()),
-            _ => {}
+            Some(QueueEventStatus::Pending | QueueEventStatus::Publishing) => {}
+            None => match superseding_entry(&event) {
+                Some((newer_queue_id, newer_event_id)) => {
+                    log::info!(
+                        "Enqueued event {} was superseded by {}; awaiting the newer version",
+                        published_event_id,
+                        newer_event_id
+                    );
+                    queue_id = newer_queue_id;
+                    published_event_id = newer_event_id;
+                }
+                None => {
+                    return Err("Event left the publish queue before delivery".to_string());
+                }
+            },
         }
         attempts += 1;
         if attempts >= 100 {
             return Err("Timed out waiting for event to be published to relays".to_string());
         }
-        crate::stores::nostr_client::platform_sleep_ms(200).await;
+        crate::platform::timer::sleep_ms(200).await;
     }
 }
 
@@ -348,8 +617,55 @@ pub fn start_processor() {
     processor::resume_gossip_propagation();
 }
 
-pub fn stop_processor() {
-    processor::stop_processor();
-}
-
 type StdResult<T, E> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queued(pubkey: &str) -> QueuedEvent {
+        QueuedEvent {
+            id: format!("queue-{pubkey}"),
+            event_json: "{}".to_string(),
+            event_type: QueueEventType::Note,
+            event_id: "event".to_string(),
+            pubkey: pubkey.to_string(),
+            status: QueueEventStatus::Pending,
+            target_relays: None,
+            created_at: 1,
+            retry_count: 0,
+            max_retries: 5,
+            last_retry_at: None,
+            metadata: HashMap::new(),
+            kind: None,
+            d_tag: None,
+        }
+    }
+
+    /// The in-memory queue is one account's. It used to survive logout, and
+    /// the next login merged its own events into it.
+    #[test]
+    fn forget_in_memory_empties_the_queue() {
+        // The queue is a global signal, which belongs to a runtime.
+        let vdom = dioxus::prelude::VirtualDom::new(|| dioxus::prelude::rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
+            *PUBLISH_QUEUE.write().events().write() = vec![queued("aa"), queued("bb")];
+            assert_eq!(pending_count(), 2);
+
+            forget_in_memory();
+
+            assert!(PUBLISH_QUEUE.read().events().read().is_empty());
+        });
+    }
+
+    #[test]
+    fn signed_by_matches_the_account_in_any_case_and_nobody_when_signed_out() {
+        let event = queued(&"AA".repeat(32));
+        assert!(signed_by(Some(&"aa".repeat(32)), &event));
+        assert!(signed_by(Some(&"AA".repeat(32)), &event));
+        assert!(!signed_by(Some(&"bb".repeat(32)), &event));
+        assert!(!signed_by(None, &event));
+    }
+}

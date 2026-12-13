@@ -46,6 +46,7 @@
 
 use crate::platform::timer::sleep_ms;
 use dioxus::prelude::*;
+use crate::hooks::use_stale_guard::use_stale_guard;
 
 /// Default long-press duration. Matches Android's `ViewConfiguration`
 /// long-press timeout (~500ms).
@@ -76,7 +77,7 @@ pub fn use_long_press(
     // Generation counter: bumped on every cancellation, so a stale timer can
     // detect it was superseded by comparing its captured token to the current
     // value.
-    let mut generation = use_signal(|| 0u32);
+    let generation = use_stale_guard();
 
     // Capture the callback into a Signal so the closures can read it without
     // capturing non-`Copy` state directly. Refresh on every render so a
@@ -88,27 +89,23 @@ pub fn use_long_press(
 
     (
         move |_| {
-            let token = generation.peek().wrapping_add(1);
-            generation.set(token);
+            let token = generation.bump();
             let cb = *callback.peek();
             spawn(async move {
                 sleep_ms(duration_ms).await;
-                if *generation.peek() == token {
+                if generation.current() == token {
                     cb.call(());
                 }
             });
         },
         move |_| {
-            let next = generation.peek().wrapping_add(1);
-            generation.set(next);
+            generation.bump();
         },
         move |_| {
-            let next = generation.peek().wrapping_add(1);
-            generation.set(next);
+            generation.bump();
         },
         move |_| {
-            let next = generation.peek().wrapping_add(1);
-            generation.set(next);
+            generation.bump();
         },
     )
 }

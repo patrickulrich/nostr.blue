@@ -1,14 +1,13 @@
 use crate::components::icons::*;
-use crate::components::{ContentShareModal, ContentType, UnifiedTrackCard, UnifiedTrackCardSkeleton};
-use crate::routes::podcast::podcast_shared_states::{
-    PodcastApiAuthRequiredState, PodcastApiInitializingState,
-};
+use crate::components::{TrackCard, TrackCardSkeleton};
+use crate::components::{podcast_index_auth_required, PodcastIndexInitializingState};
 use crate::routes::Route;
 use crate::services::podcast_index::{self, Episode, PodcastFeed};
 use crate::stores::music_player::{self, MusicTrack};
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
 use std::sync::Arc;
+use crate::components::{ShareKind, ShareModal, ShareTarget};
 
 enum RssAlbumState {
     Initializing,
@@ -59,10 +58,10 @@ pub fn MusicRssAlbum(feed_id: u64) -> Element {
             }
             match &*album_data.read() {
                 Some(RssAlbumState::Initializing) => rsx! {
-                    PodcastApiInitializingState { item_label: "album" }
+                    PodcastIndexInitializingState { item_label: "album" }
                 },
                 Some(RssAlbumState::AuthRequired) => rsx! {
-                    PodcastApiAuthRequiredState { item_label: "album" }
+                    {podcast_index_auth_required("album", Route::MusicHome {}, "Back to Music")}
                 },
                 Some(RssAlbumState::Error(e)) => rsx! {
                     div { class: "bg-muted/30 rounded-lg border border-border p-8 text-center",
@@ -179,11 +178,14 @@ pub fn MusicRssAlbum(feed_id: u64) -> Element {
                                 }
                             }
                             if *show_share_modal.read() {
-                                ContentShareModal {
-                                    title: feed.title.clone(),
-                                    url: format!("https://nostr.blue/music/rss/album/{}", feed_id),
-                                    content_type: ContentType::MusicAlbum,
-                                    image_url: feed.get_image().map(String::from),
+                                ShareModal {
+                                    target: ShareTarget::content(
+                                        feed.title.clone(),
+                                        format!("https://nostr.blue/music/rss/album/{}", feed_id),
+                                        ShareKind::MusicAlbum,
+                                        feed.get_image().map(String::from),
+                                        None,
+                                    ),
                                     on_close: move |_| show_share_modal.set(false),
                                 }
                             }
@@ -200,7 +202,7 @@ pub fn MusicRssAlbum(feed_id: u64) -> Element {
                                 } else {
                                     div { class: "divide-y divide-border/50",
                                         for track in tracks.iter() {
-                                            UnifiedTrackCard {
+                                            TrackCard {
                                                 key: "{track.id}",
                                                 track: track.clone(),
                                                 show_album: false,
@@ -227,7 +229,7 @@ pub fn MusicRssAlbum(feed_id: u64) -> Element {
                     }
                     div { class: "mt-6 space-y-1",
                         for i in 0..8 {
-                            UnifiedTrackCardSkeleton { key: "{i}" }
+                            TrackCardSkeleton { key: "{i}" }
                         }
                     }
                 },

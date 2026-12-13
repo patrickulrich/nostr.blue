@@ -39,14 +39,14 @@ use super::proofs::{
 use super::signals::InFlightGuard;
 use super::signals::{try_acquire_mint_lock, WALLET_TOKENS};
 use super::types::{
-    ExtendedCashuProof, ExtendedTokenEvent, InFlightSendRequest, PendingEventType, ProofData,
-    TokenData, WalletTokensStoreStoreExt,
+    InFlightSendRequest, ProofData, TokenData, WalletTokensStoreStoreExt,
 };
-use super::utils::{mint_matches, normalize_mint_url, now_secs};
-use crate::stores::{auth_store, cashu_cdk_bridge, nostr_client};
+use crate::platform::timestamp::now_secs;
+use super::utils::{mint_matches, normalize_mint_url};
+use crate::stores::{cashu_cdk_bridge, nostr_client};
 use cdk::nuts::SpendingConditions;
 use dioxus::prelude::ReadableExt;
-use nostr::prelude::{EventId, Kind, PublicKey};
+use nostr::prelude::EventId;
 /// Options for swap operations
 #[derive(Debug, Clone, Default)]
 pub struct SwapOptions {
@@ -520,21 +520,12 @@ async fn publish_swap_events(
     if output_proofs.is_empty() {
         return Err("No proofs to publish".to_string());
     }
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let _client = nostr_client::NOSTR_CLIENT
         .read()
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
     let proof_data: Vec<ProofData> = output_proofs.iter().map(cdk_proof_to_proof_data).collect();
-    let extended_proofs: Vec<ExtendedCashuProof> = proof_data
-        .iter()
-        .map(|p| ExtendedCashuProof::from(p.clone()))
-        .collect();
     let valid_del_ids: Vec<String> = event_ids_to_delete
         .iter()
         .filter(|id| {
@@ -549,32 +540,14 @@ async fn publish_swap_events(
         })
         .cloned()
         .collect();
-    let token_event_data = ExtendedTokenEvent {
-        mint: mint_url.to_string(),
-        unit: "sat".to_string(),
-        proofs: extended_proofs,
-        del: valid_del_ids.clone(),
-    };
-    let json_content = serde_json::to_string(&token_event_data)
-        .map_err(|e| format!("Failed to serialize token event: {}", e))?;
-    let encrypted = signer
-        .nip44_encrypt(&pubkey, &json_content)
-        .await
-        .map_err(|e| format!("Failed to encrypt token event: {}", e))?;
-    let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted);
-    let signed_event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign token event: {}", e))?;
-    let event_id_hex = signed_event.id.to_hex();
-    let mut metadata = std::collections::HashMap::new();
-    metadata.insert("pending_token_id".to_string(), pending_event_id.to_string());
-    metadata.insert("mint_url".to_string(), mint_url.to_string());
-    crate::stores::publish_queue::enqueue(
-        signed_event,
-        crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        metadata,
-    ).await;
+    let event_id_hex = super::events::publish_token_event(
+        mint_url,
+        "sat",
+        &proof_data,
+        valid_del_ids,
+        Some(pending_event_id.to_string()),
+    )
+    .await?;
     log::info!("Queued swap token event: {}", event_id_hex);
     Ok(SwapPublishOutcome::Published {
         event_id: event_id_hex,
@@ -597,19 +570,6 @@ fn record_deletion_follow_up(
         Ok(())
     }
 }
-/// Build deletion event tags for token events
-///
-/// CDK pattern: centralize tag building for publish_deletion_events
-fn build_deletion_tags(event_ids: &[EventId]) -> Vec<nostr::event::Tag> {
-    let mut tags: Vec<_> = event_ids
-        .iter()
-        .map(|eid| nostr::event::Tag::event(*eid))
-        .collect();
-    tags.push(nostr::event::Tag::custom("k",
-        ["7375"],
-    ));
-    tags
-}
 /// Publish deletion events for consumed token events
 ///
 /// Note: Deletion events are only published AFTER the new token event is confirmed
@@ -623,46 +583,16 @@ async fn publish_deletion_events(
     if event_ids_to_delete.is_empty() {
         return Ok(());
     }
-    let valid_event_ids: Vec<EventId> = event_ids_to_delete
+    let valid_count = event_ids_to_delete
         .iter()
-        .filter_map(|id| EventId::from_hex(id).ok())
-        .collect();
-    if valid_event_ids.is_empty() {
-        return Ok(());
-    }
-    let tags = build_deletion_tags(&valid_event_ids);
-    let deletion_builder = nostr::event::EventBuilder::new(Kind::from(5), "Swapped token").tags(tags);
-    match crate::stores::publish_queue::signing::sign_event_builder(deletion_builder.clone()).await {
-        Ok(signed_event) => {
-            crate::stores::publish_queue::enqueue(
-                signed_event,
-                crate::stores::publish_queue::types::QueueEventType::Cashu,
-                None,
-                std::collections::HashMap::new(),
-    ).await;
-            log::info!(
-                "Queued deletion events for {} token events",
-                valid_event_ids.len()
-            );
-        }
-        Err(e) => {
-            log::warn!("Failed to sign swap deletion event, queuing unsigned: {}", e);
-            if let Err(queue_err) = super::events::queue_event_for_retry(
-                deletion_builder,
-                PendingEventType::DeletionEvent,
-                None,
-                None,
-            )
-            .await
-            {
-                return Err(format!(
-                    "Failed to queue swap deletion event for retry: {}",
-                    queue_err
-                ));
-            }
-        }
-    }
-    let invalid_count = event_ids_to_delete.len() - valid_event_ids.len();
+        .filter(|id| EventId::from_hex(id).is_ok())
+        .count();
+    super::events::publish_token_deletion(event_ids_to_delete, "Swapped token")
+        .await
+        .map_err(|queue_err| {
+            format!("Failed to queue swap deletion event for retry: {}", queue_err)
+        })?;
+    let invalid_count = event_ids_to_delete.len() - valid_count;
     if invalid_count > 0 {
         log::warn!("Skipped {} invalid event IDs in deletion", invalid_count);
     }

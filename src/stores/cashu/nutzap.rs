@@ -20,13 +20,15 @@ use super::nutzap_signals::*;
 use super::proofs::cdk_proof_to_proof_data;
 use super::signals::{try_acquire_mint_lock, WALLET_STATE, WALLET_TOKENS};
 use super::types::{
-    ExtendedCashuProof, ExtendedTokenEvent, ProofData, TokenData, WalletTokensStoreStoreExt,
+    ProofData, TokenData, WalletTokensStoreStoreExt,
 };
 use super::utils::{mint_matches, normalize_mint_url};
+use crate::stores::notification_dispatcher::DispatcherHandle;
+use crate::stores::subscription_manager::{subscribe_target_with_id, SubTarget};
 use crate::stores::{auth_store, cashu_cdk_bridge, nostr_client};
 use crate::utils::format::safe_slice;
 use dioxus::prelude::*;
-use futures::StreamExt;
+use nostr_sdk::prelude::SubscriptionId;
 use nostr::prelude::{EventId, Filter, Kind, PublicKey, Tag, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -150,16 +152,13 @@ pub async fn publish_nutzap_info(
         [p2pk_pubkey.as_str()],
     ));
     let builder = nostr::event::EventBuilder::new(Kind::from(10019), "").tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign nutzap info: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Cashu,
-        None,
-        std::collections::HashMap::new(),
-    ).await;
+    )
+    .await
+    .map_err(|e| format!("Failed to sign nutzap info: {}", e))?;
+    let event_id = event.id.to_hex();
     log::info!("Queued nutzap info event: {}", event_id);
     let info = NutzapInfo {
         pubkey: pubkey_str.clone(),
@@ -259,7 +258,9 @@ pub(crate) fn parse_nutzap_info_event(
         return Err(format!(
             "Invalid P2PK pubkey format for {}: expected 66 hex chars (02-prefixed), got '{}' ({} chars)",
             expected_pubkey,
-            &p2pk_pubkey[..p2pk_pubkey.len().min(16)],
+            // Remote input: truncate on a char boundary (a raw slice here
+            // panicked when the tag held multibyte text).
+            safe_slice(&p2pk_pubkey, 16),
             p2pk_pubkey.len(),
         ));
     }
@@ -529,9 +530,8 @@ pub async fn send_nutzap(
         Ok(e) => e,
         Err(e) => {
             log::warn!("Failed to sign nutzap, queuing unsigned for retry: {}", e);
-            super::events::queue_event_for_retry(
+            super::events::enqueue_cashu_event(
                 builder,
-                super::types::PendingEventType::NutzapEvent,
                 Some(pending_event_id.clone()),
                 Some(mint_url.to_string()),
             )
@@ -688,51 +688,39 @@ pub async fn start_nutzap_subscription() -> Result<(), String> {
     log::info!("Starting nutzap subscription with filter: {:?}", filter);
     spawn(async move {
         let _guard = SubscriptionGuard::new();
-        let client = match nostr_client::NOSTR_CLIENT.read().as_ref() {
-            Some(c) => c.clone(),
+        let client = match nostr_client::get_client() {
+            Some(c) => c,
             None => {
                 log::error!("Client not initialized for nutzap subscription");
                 return;
             }
         };
-        let sub_output = match client.subscribe(filter).await {
-            Ok(output) => output,
-            Err(e) => {
-                log::error!("Failed to subscribe to nutzaps: {}", e);
-                return;
-            }
+        // The listener is registered before the REQ goes out, so no event
+        // is dropped for want of a subscriber. Events are then processed one
+        // at a time, in arrival order.
+        let sub_id = SubscriptionId::generate();
+        let Some((handle, mut events)) = DispatcherHandle::create(sub_id.clone()) else {
+            log::error!("Nutzap subscription: notification dispatcher not available");
+            return;
         };
-        let sub_id = sub_output.value;
+        if let Err(e) = subscribe_target_with_id(
+            &client,
+            SubTarget::Auto(filter),
+            None,
+            sub_id.clone(),
+        )
+        .await
+        {
+            log::error!("Failed to subscribe to nutzaps: {}", e);
+            handle.unregister().await;
+            return;
+        }
         log::info!("Nutzap subscription started: {:?}", sub_id);
-        // Manual notification loop instead of `client.handle_notifications(...)`.
-        // The SDK's `handle_notifications` uses `while let Ok(...)` which silently
-        // dies on broadcast `Lagged` (a transient slow-consumer error). A manual
-        // loop lets us keep the nutzap watcher alive; in 0.45 the NotificationStream
-        // handles lag internally and ends when the client shuts down.
-        let mut notifications = client.notifications();
-        loop {
-            match notifications.next().await {
-                Some(nostr_sdk::client::ClientNotification::Event {
-                    subscription_id,
-                    event,
-                    ..
-                }) => {
-                    if subscription_id == sub_id && event.kind == Kind::from(9321) {
-                        if let Err(e) = process_nutzap_event(&event).await {
-                            log::warn!("Failed to process nutzap {}: {}", event.id.to_hex(), e);
-                        }
-                    }
+        while let Some(event) = events.recv().await {
+            if event.kind == Kind::from(9321) {
+                if let Err(e) = process_nutzap_event(&event).await {
+                    log::warn!("Failed to process nutzap {}: {}", event.id.to_hex(), e);
                 }
-                Some(nostr_sdk::client::ClientNotification::Shutdown) => {
-                    log::debug!("Nutzap watcher: pool shutdown");
-                    break;
-                }
-                // Stream ended (client shut down / dropped).
-                None => {
-                    log::debug!("Nutzap watcher: stream ended");
-                    break;
-                }
-                Some(_) => {}
             }
         }
     });
@@ -1149,52 +1137,30 @@ async fn publish_change_token_event(
     proofs: &[cdk::nuts::Proof],
     event_ids_to_delete: &[String],
 ) -> Result<String, String> {
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let proof_data: Vec<ProofData> = proofs.iter().map(cdk_proof_to_proof_data).collect();
-    let extended_proofs: Vec<ExtendedCashuProof> = proof_data
-        .iter()
-        .map(|p| ExtendedCashuProof::from(p.clone()))
-        .collect();
-    let token_event_data = ExtendedTokenEvent {
-        mint: mint_url.to_string(),
-        unit: unit.to_string(),
-        proofs: extended_proofs,
-        del: event_ids_to_delete.to_vec(),
-    };
-    let json_content = serde_json::to_string(&token_event_data)
-        .map_err(|e| format!("Failed to serialize: {}", e))?;
-    let encrypted = signer
-        .nip44_encrypt(&pubkey, &json_content)
-        .await
-        .map_err(|e| format!("Failed to encrypt: {}", e))?;
-    let builder = nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted.clone());
+    // Without a signer there is nothing to publish with; a signing that
+    // fails (a dismissed prompt) leaves a pending id, so the proofs stay
+    // tracked locally.
+    let builder = super::events::token_event_builder(
+        mint_url,
+        unit,
+        &proof_data,
+        event_ids_to_delete.to_vec(),
+    )
+    .await?;
     match crate::stores::publish_queue::signing::sign_event_builder(builder).await {
-        Ok(signed_event) => {
-            let event_id = signed_event.id.to_hex();
-            let mut metadata = std::collections::HashMap::new();
-            metadata.insert("pending_token_id".to_string(), event_id.clone());
-            metadata.insert("mint_url".to_string(), mint_url.to_string());
-            crate::stores::publish_queue::enqueue(
-                signed_event,
-                crate::stores::publish_queue::types::QueueEventType::Cashu,
-                None,
-                metadata,
-            ).await;
-            Ok(event_id)
+        Ok(event) => {
+            let pending = event.id.to_hex();
+            Ok(super::events::enqueue_signed_cashu_event(
+                event,
+                Some(pending),
+                Some(mint_url.to_string()),
+            )
+            .await)
         }
         Err(e) => {
             let pending_id = format!("pending_{}", uuid::Uuid::new_v4());
-            log::warn!("Failed to sign change token event, queuing unsigned: {}", e);
-            super::events::queue_token_event_for_retry(
-                nostr::event::EventBuilder::new(Kind::CashuWalletUnspentProof, encrypted),
-                pending_id.clone(),
-                mint_url.to_string(),
-            )
-            .await;
+            log::warn!("Failed to sign change token event: {}", e);
             Ok(pending_id)
         }
     }

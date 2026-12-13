@@ -126,19 +126,7 @@ pub fn PhotoNew() -> Element {
                                         button {
                                             class: "absolute top-2 right-2 bg-red-500 hover:bg-red-600 text-white rounded-full p-2 opacity-0 group-hover:opacity-100 transition",
                                             onclick: move |_| handle_remove_image(index),
-                                            svg {
-                                                xmlns: "http://www.w3.org/2000/svg",
-                                                class: "w-4 h-4",
-                                                fill: "none",
-                                                view_box: "0 0 24 24",
-                                                stroke: "currentColor",
-                                                stroke_width: "2",
-                                                path {
-                                                    stroke_linecap: "round",
-                                                    stroke_linejoin: "round",
-                                                    d: "M6 18L18 6M6 6l12 12",
-                                                }
-                                            }
+                                            crate::components::icons::XMarkAlt2Icon { class: "w-4 h-4".to_string() }
                                         }
                                     }
                                 }
@@ -146,7 +134,7 @@ pub fn PhotoNew() -> Element {
                         }
                         if *show_image_uploader.read() {
                             MediaUploader {
-                                accept: "image/*".to_string(),
+                                accept: "image/*",
                                 on_upload: handle_image_uploaded
                             }
                         }

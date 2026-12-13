@@ -1,23 +1,59 @@
-//! Recipe Card Component
-//! Displays a recipe in a grid card format with image, title, and author
-//! Standard recipe card (160x237px)
+//! A recipe on a card. Two shapes, one account of the recipe and its
+//! author: the grid card (160x237px, with its times, tags and a menu) and
+//! the cover card of the Discover shelf (w-56 h-72, the title over the
+//! photograph).
 use super::tag_chip::RecipeTagChipSmall;
 use crate::components::content_menu::{ContentMenu, ContentMenuType};
+use crate::components::UserAvatar;
 use crate::hooks::use_author_metadata;
 use crate::routes::Route;
 use crate::stores::recipe_store::CachedRecipe;
 use crate::utils::truncate_pubkey;
+use crate::utils::validation::css_safe_url;
 use dioxus::prelude::*;
-/// Recipe card for grid display
-#[component]
-pub fn RecipeCard(recipe: CachedRecipe) -> Element {
-    let title = recipe.metadata.title.clone();
-    let image_url = recipe.metadata.primary_image().cloned();
-    let summary = recipe.metadata.summary.clone();
-    let tags = recipe.metadata.tags.clone();
-    let naddr = recipe.naddr.clone();
+
+/// What a recipe card shows of a recipe and its author.
+struct RecipeCardData {
+    title: String,
+    /// The photograph, when the recipe has one.
+    image_url: Option<String>,
+    naddr: String,
+    /// The author as their profile names them; their pubkey, shortened,
+    /// until the profile has answered.
+    display_name: String,
+    profile_picture: Option<String>,
+}
+
+fn use_recipe_card_data(recipe: &CachedRecipe) -> RecipeCardData {
     let author_pubkey = recipe.event.pubkey.to_hex();
     let author_metadata = use_author_metadata(author_pubkey.clone());
+    let profile = author_metadata.read();
+    RecipeCardData {
+        title: recipe.metadata.title.clone(),
+        image_url: recipe.metadata.primary_image().cloned(),
+        naddr: recipe.naddr.clone(),
+        display_name: profile
+            .as_ref()
+            .and_then(crate::stores::profiles::display_name_or_name)
+            .unwrap_or_else(|| truncate_pubkey(&author_pubkey)),
+        profile_picture: profile.as_ref().and_then(|metadata| metadata.picture.clone()),
+    }
+}
+
+/// A recipe in a grid (160x237px): the photograph, the title, the times,
+/// the tags and the author.
+#[component]
+pub fn RecipeCard(recipe: CachedRecipe) -> Element {
+    let RecipeCardData {
+        title,
+        image_url,
+        naddr,
+        display_name,
+        profile_picture,
+    } = use_recipe_card_data(&recipe);
+    let summary = recipe.metadata.summary.clone();
+    let tags = recipe.metadata.tags.clone();
+    let author_pubkey = recipe.event.pubkey.to_hex();
     let (prep_time, cook_time, servings) = if let Some(ref parsed) = recipe.parsed {
         (
             parsed.details.prep_time.clone(),
@@ -27,21 +63,6 @@ pub fn RecipeCard(recipe: CachedRecipe) -> Element {
     } else {
         (None, None, None)
     };
-    let display_name = author_metadata
-        .read()
-        .as_ref()
-        .and_then(crate::stores::profiles::display_name_or_name)
-        .unwrap_or_else(|| truncate_pubkey(&author_pubkey));
-    let profile_picture = author_metadata
-        .read()
-        .as_ref()
-        .and_then(|m| m.picture.clone());
-    let avatar_letter = display_name
-        .chars()
-        .next()
-        .unwrap_or('?')
-        .to_uppercase()
-        .to_string();
     let displayed_tags: Vec<String> = tags.iter().take(2).cloned().collect();
     let preview = summary
         .or_else(|| recipe.parsed.as_ref().and_then(|p| p.chef_notes.clone()))
@@ -53,16 +74,14 @@ pub fn RecipeCard(recipe: CachedRecipe) -> Element {
                 s
             }
         });
-    let author_pubkey_menu = author_pubkey.clone();
-    let naddr_menu = naddr.clone();
     let event_id = recipe.event.id.to_hex();
     rsx! {
-        div { class: "group relative bg-card rounded-lg border border-border overflow-hidden hover:border-primary/50 transition-all duration-200 hover:shadow-lg w-[160px] min-h-[237px] flex flex-col",
+        div { class: "group relative bg-card rounded-lg border border-border overflow-hidden hover:border-primary/50 transition-all duration-200 hover:shadow-lg w-[160px]",
             div { class: "absolute top-1 right-1 z-20",
                 ContentMenu {
                     content_type: ContentMenuType::Recipe,
-                    author_pubkey: author_pubkey_menu,
-                    naddr: naddr_menu,
+                    author_pubkey: author_pubkey.clone(),
+                    naddr: naddr.clone(),
                     event_id: Some(event_id),
                 }
             }
@@ -72,7 +91,10 @@ pub fn RecipeCard(recipe: CachedRecipe) -> Element {
                 },
                 class: "block flex-1 flex flex-col",
                 div { class: "relative w-full h-24 bg-muted overflow-hidden",
-                    if let Some(ref img_url) = image_url {
+                    if let Some(ref img_url) = image_url
+                        .as_ref()
+                        .filter(|url| !url.trim().is_empty() && crate::utils::validation::is_valid_http_url(url))
+                    {
                         img {
                             src: "{img_url}",
                             alt: "{title}",
@@ -127,19 +149,12 @@ pub fn RecipeCard(recipe: CachedRecipe) -> Element {
                         }
                     }
                     div { class: "flex items-center gap-1 mt-1",
-                        div { class: "w-5 h-5 rounded-full overflow-hidden bg-muted flex items-center justify-center shrink-0",
-                            if let Some(ref pic_url) = profile_picture {
-                                img {
-                                    src: "{pic_url}",
-                                    alt: "{display_name}",
-                                    class: "w-full h-full object-cover",
-                                    loading: "lazy",
-                                }
-                            } else {
-                                span { class: "text-[8px] font-semibold text-muted-foreground",
-                                    "{avatar_letter}"
-                                }
-                            }
+                        UserAvatar {
+                            picture: profile_picture.clone(),
+                            name: display_name.clone(),
+                            class: "w-5 h-5 rounded-full overflow-hidden shrink-0".to_string(),
+                            disc_class: "bg-muted text-[8px] font-semibold text-muted-foreground".to_string(),
+                            alt: display_name.clone(),
                         }
                         span { class: "text-xs text-muted-foreground truncate", "{display_name}" }
                     }
@@ -148,7 +163,66 @@ pub fn RecipeCard(recipe: CachedRecipe) -> Element {
         }
     }
 }
-/// Skeleton loader for recipe cards
+
+/// A recipe on the Discover shelf (w-56 h-72): the photograph fills the
+/// card, the author's picture sits at the top left and the title at the
+/// bottom.
+#[component]
+pub fn DiscoverRecipeCard(recipe: CachedRecipe) -> Element {
+    let RecipeCardData {
+        title,
+        image_url,
+        naddr,
+        display_name,
+        profile_picture,
+    } = use_recipe_card_data(&recipe);
+    // The photograph goes into a stylesheet, so it has to be a URL that
+    // cannot break out of `url('...')`.
+    let photo = image_url.as_deref().and_then(css_safe_url);
+    rsx! {
+        div { class: "group relative rounded-xl overflow-hidden hover:scale-[1.02] transition-transform duration-200 w-56 h-72 shrink-0 cursor-pointer",
+            Link {
+                to: Route::RecipeDetail {
+                    naddr: naddr.clone(),
+                },
+                class: "block w-full h-full",
+                if let Some(photo) = photo {
+                    div {
+                        class: "absolute inset-0",
+                        style: "background-image: url('{photo}'); background-size: cover; background-position: center;",
+                        div { class: "absolute inset-0 bg-black/20 group-hover:bg-black/10 transition-colors" }
+                    }
+                } else {
+                    RecipeFallbackImage {}
+                }
+                div { class: "absolute top-3 left-3",
+                    UserAvatar {
+                        picture: profile_picture.clone(),
+                        name: display_name.clone(),
+                        class: "w-8 h-8 rounded-full overflow-hidden ring-2 ring-white".to_string(),
+                        disc_class: "bg-muted text-xs font-semibold text-muted-foreground".to_string(),
+                        alt: display_name.clone(),
+                    }
+                }
+                div { class: "absolute inset-x-0 bottom-0 p-4 bg-gradient-to-t from-black/80 via-black/60 to-transparent",
+                    h3 { class: "text-white font-semibold text-sm line-clamp-2", "{title}" }
+                }
+            }
+        }
+    }
+}
+
+/// The pan that stands in for a recipe without a usable photograph.
+#[component]
+fn RecipeFallbackImage() -> Element {
+    rsx! {
+        div { class: "absolute inset-0 bg-gradient-to-br from-gray-200 to-gray-300 flex items-center justify-center",
+            span { class: "text-5xl opacity-50", "🍳" }
+        }
+    }
+}
+
+/// Skeleton loader for the grid card.
 #[component]
 pub fn RecipeCardSkeleton() -> Element {
     rsx! {
@@ -168,5 +242,13 @@ pub fn RecipeCardSkeleton() -> Element {
                 }
             }
         }
+    }
+}
+
+/// Skeleton loader for the cover card.
+#[component]
+pub fn DiscoverRecipeCardSkeleton() -> Element {
+    rsx! {
+        div { class: "shrink-0 w-56 h-72 bg-muted rounded-xl animate-pulse" }
     }
 }

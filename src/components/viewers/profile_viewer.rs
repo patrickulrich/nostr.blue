@@ -1,4 +1,5 @@
-use crate::components::dialog::{DialogDescription, DialogRoot, DialogTitle};
+use crate::utils::video_kinds::video_event_meta;
+use crate::components::modal::{DialogDescription, DialogTitle, Modal};
 use chrono::Utc;
 use crate::components::icons::{CopyIcon, InfoIcon, Link2Icon, ListIcon, MailIcon, Repeat2Icon};
 use crate::components::rich_content::mentions::{MentionRenderer, TextLinkMention};
@@ -14,7 +15,7 @@ use crate::services::profile_stats;
 use crate::stores::ui::settings_store::get_canonical_external_origin;
 use crate::stores::{auth_store, dms, nostr_client, pinned_notes, profiles};
 use crate::utils::article_meta::get_published_at;
-use crate::utils::clipboard::copy_to_clipboard;
+use crate::platform::clipboard::copy_to_clipboard;
 use crate::utils::content_parser::{parse_content, ContentToken};
 use crate::utils::pagination::{clamped_cursor, is_likely_future, merge_page_events};
 use crate::utils::repost::{expand_events_for_prefetch, extract_reposted_event, repost_original_ref};
@@ -23,12 +24,13 @@ use dioxus_primitives::toast::{consume_toast, ToastOptions, Toasts};
 use nostr::nips::nip19::ToBech32;
 use nostr_sdk::prelude::*;
 use nostr::event::Event as NostrEvent;
-use qrcode::render::svg;
-use qrcode::QrCode;
 use std::time::Duration;
 
 use crate::routes::profile::loader::{load_tab_events_db, load_tab_events, prefetch_author_metadata, build_tab_filter, process_tab_events, load_likes_relays};
 use crate::routes::profile::types::{TabData, default_tab_data_map, dedupe_articles_by_address, get_display_name, get_username, get_avatar_initial, strip_https, get_empty_state_message, get_empty_state_icon, format_timestamp};
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::components::modal::ModalSize;
+use crate::components::QrCodeSvg;
 
 /// Resolved originals for e-tag-only NIP-18 reposts (empty `content`; the
 /// `e` tag is the authoritative reference) on the visited profile — filled
@@ -160,16 +162,16 @@ pub fn ProfileViewer(pubkey: String) -> Element {
     let mut pinned_events = use_signal(Vec::<NostrEvent>::new);
     let mut pinned_loading = use_signal(|| true);
     let mut user_write_relays = use_signal(Vec::<String>::new);
-    let mut request_id = use_signal(|| 0u32);
+    let request_id = use_stale_guard();
     let mut current_pubkey = use_signal(|| pubkey.clone());
-    let mut feed_reset_generation = use_signal(|| 0u64);
+    let feed_reset_generation = use_stale_guard();
     // The events sentinel unmounts when the pubkey resets (tab_data cleared,
     // current_tab_has_more forced true) and when switching to a not-yet-loaded
     // tab empties the current list. Bump the generation so the observer
     // re-attaches to the sentinel that mounts with the new data.
     use_effect(move || {
         let _ = *active_tab.read();
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
     });
     let (cached_muted_posts, cached_blocked_users, cached_muted_words) = use_mute_block_cache();
     let pubkey_for_button = pubkey.clone();
@@ -178,7 +180,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
     let pubkey_for_info = pubkey.clone();
     let pubkey_for_pinned = pubkey.clone();
     let pubkey_for_list = pubkey.clone();
-    let parsed_pubkey = crate::utils::nip19_urls::parse_profile_id(&pubkey);
+    let parsed_pubkey = crate::utils::nips::nip19::parse_pubkey(&pubkey);
     let auth = auth_store::AUTH_STATE.read();
     let is_own_profile = auth
         .pubkey
@@ -187,8 +189,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         .and_then(|user_pk| parsed_pubkey.map(|profile_pk| user_pk == profile_pk))
         .unwrap_or(false);
     use_effect(use_reactive(&pubkey, move |_new_pubkey| {
-        let current_id = request_id.peek().wrapping_add(1);
-        request_id.set(current_id);
+        request_id.bump();
         current_pubkey.set(_new_pubkey.clone());
         profile_data.set(None);
         loading.set(true);
@@ -200,7 +201,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         REPOST_ORIGINALS.write().clear();
         loading_events.set(false);
         current_tab_has_more.set(true);
-        feed_reset_generation += 1;
+        feed_reset_generation.bump();
         is_following.set(false);
         follows_you.set(false);
         following_count.set(0);
@@ -218,17 +219,19 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                 let all = client.relays().all().await;
                 let to_remove: Vec<String> = all
                     .iter()
-                    .filter(|(_, r)| {
-                        let caps = r.capabilities();
-                        caps.has_read() && caps.has_write() && !caps.has_discovery()
-                    })
-                    .filter_map(|(url, _)| {
-                        // Only remove ephemeral relays (tracked in EPHEMERAL_IN_USE)
-                        if crate::stores::relay::coverage::is_ephemeral_relay(url.as_str()) {
-                            Some(url.to_string())
-                        } else {
-                            None
-                        }
+                    .filter_map(|(url, r)| {
+                        // Only ephemeral subscription-target relays: the
+                        // GOSSIP-without-DISCOVERY shape `connect_ephemeral_relays`
+                        // creates, and still claimed in EPHEMERAL_IN_USE. Other
+                        // GOSSIP-only members (feed, room, outbox routing) are
+                        // owned elsewhere and left alone.
+                        let in_use =
+                            crate::stores::relay::coverage::is_ephemeral_relay(url.as_str());
+                        crate::stores::relay::is_ephemeral_subscription_relay(
+                            &r.capabilities().load(),
+                            in_use,
+                        )
+                        .then(|| url.to_string())
                     })
                     .collect();
                 if !to_remove.is_empty() {
@@ -254,12 +257,12 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                 return;
             }
             pinned_loading.set(true);
-            let current_id = *request_id.peek();
+            let current_id = request_id.current();
             let rid = request_id;
             spawn(async move {
                 match pinned_notes::fetch_pinned_notes_for_user(&pubkey_str).await {
                     Ok((pin_ids, events)) => {
-                        if *rid.peek() != current_id {
+                        if rid.current() != current_id {
                             return;
                         }
                         let mut sorted_events = Vec::new();
@@ -271,14 +274,14 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         pinned_events.set(sorted_events);
                     }
                     Err(e) => {
-                        if *rid.peek() != current_id {
+                        if rid.current() != current_id {
                             return;
                         }
                         log::warn!("Failed to fetch pinned notes: {}", e);
                         pinned_events.set(Vec::new());
                     }
                 }
-                if *rid.peek() == current_id {
+                if rid.current() == current_id {
                     pinned_loading.set(false);
                 }
             });
@@ -300,15 +303,15 @@ pub fn ProfileViewer(pubkey: String) -> Element {
             if auth_store::is_authenticated() && !has_signer {
                 return;
             }
-            let current_id = *request_id.peek();
+            let current_id = request_id.current();
             let rid = request_id;
             spawn(async move {
-                if *rid.peek() != current_id {
+                if rid.current() != current_id {
                     return;
                 }
                 loading.set(true);
                 metadata_error.set(None);
-                let public_key = match crate::utils::nip19_urls::parse_profile_id(&pubkey_str) {
+                let public_key = match crate::utils::nips::nip19::parse_pubkey(&pubkey_str) {
                     Some(pk) => pk,
                     None => {
                         error.set(Some("Invalid public key".to_string()));
@@ -324,7 +327,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         return;
                     }
                 };
-                if *rid.peek() != current_id {
+                if rid.current() != current_id {
                     return;
                 }
                 let hex_pubkey = public_key.to_hex();
@@ -334,7 +337,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                 // than 24h, race indexers/outbox in the background and
                 // replace only on a strictly-newer result.
                 if let Some(cached) = profiles::get_cached_profile(&hex_pubkey) {
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         return;
                     }
                     log::debug!("Loaded profile metadata from LRU cache");
@@ -366,7 +369,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                             crate::stores::relay::coverage::RelayPurpose::Write,
                         )
                         .await;
-                        if *rid_bg.peek() == cid_bg && !write_relays.is_empty() {
+                        if rid_bg.current() == cid_bg && !write_relays.is_empty() {
                             user_write_relays.set(write_relays);
                         }
                     });
@@ -379,7 +382,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                             match race_profile_metadata(&hex_rv).await {
                                 Ok(Some((metadata, created_at)))
                                     if created_at > displayed_created_at
-                                        && *rid_rv.peek() == cid_rv =>
+                                        && rid_rv.current() == cid_rv =>
                                 {
                                     log::info!(
                                         "Profile {} revalidated: newer kind 0 (created_at {} > {})",
@@ -414,7 +417,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     .kind(Kind::Metadata)
                     .limit(1);
                 if let Ok(db_events) = client.database().query(db_filter).await {
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         return;
                     }
                     // `Events` iterates newest-first.
@@ -449,7 +452,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                         crate::stores::relay::coverage::RelayPurpose::Write,
                                     )
                                     .await;
-                                if *rid_bg.peek() == cid_bg && !write_relays.is_empty() {
+                                if rid_bg.current() == cid_bg && !write_relays.is_empty() {
                                     user_write_relays.set(write_relays);
                                 }
                             });
@@ -467,7 +470,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                     match race_profile_metadata(&hex_rv).await {
                                         Ok(Some((metadata, created_at)))
                                             if created_at > event_created_at
-                                                && *rid_rv.peek() == cid_rv =>
+                                                && rid_rv.current() == cid_rv =>
                                         {
                                             log::info!(
                                                 "Profile {} revalidated: newer kind 0 (created_at {} > {})",
@@ -497,7 +500,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     }
                 }
 
-                if *rid.peek() != current_id {
+                if rid.current() != current_id {
                     return;
                 }
 
@@ -517,7 +520,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                             crate::stores::relay::coverage::RelayPurpose::Write,
                         )
                         .await;
-                        if *rid_bg.peek() == cid_bg && !write_relays.is_empty() {
+                        if rid_bg.current() == cid_bg && !write_relays.is_empty() {
                             uwr.set(write_relays);
                         }
                     });
@@ -531,7 +534,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                 // to the remaining future.
                 let metadata_result = race_profile_metadata(&hex_pubkey).await;
 
-                if *rid.peek() != current_id {
+                if rid.current() != current_id {
                     return;
                 }
                 match metadata_result {
@@ -554,7 +557,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         profile_data.set(Some(nostr::nips::nip01::Metadata::new()));
                     }
                 }
-                if *rid.peek() == current_id {
+                if rid.current() == current_id {
                     loading.set(false);
                 }
             });
@@ -589,15 +592,15 @@ pub fn ProfileViewer(pubkey: String) -> Element {
             loading_events.set(true);
             let pubkey_for_relay = pubkey_str.clone();
             let tab_for_relay = tab.clone();
-            let current_id = *request_id.peek();
+            let current_id = request_id.current();
             let rid = request_id;
             spawn(async move {
-                if *rid.peek() != current_id {
+                if rid.current() != current_id {
                     return;
                 }
                 match load_tab_events_db(&pubkey_str, &tab, None).await {
                     Ok(db_outcome) => {
-                        if *rid.peek() != current_id {
+                        if rid.current() != current_id {
                             return;
                         }
                         // The loader's true page floor — no gap heuristic: a
@@ -640,11 +643,11 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         log::warn!("DB phase failed: {}, will try relays", e);
                     }
                 }
-                if *rid.peek() != current_id {
+                if rid.current() != current_id {
                     return;
                 }
                 spawn(async move {
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         loading_events.set(false);
                         return;
                     }
@@ -656,11 +659,11 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         "profile_tab_events",
                     )
                     .await;
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         loading_events.set(false);
                         return;
                     }
-                    let public_key_for_relay = match crate::utils::nip19_urls::parse_profile_id(&pubkey_for_relay) {
+                    let public_key_for_relay = match crate::utils::nips::nip19::parse_pubkey(&pubkey_for_relay) {
                         Some(pk) => pk,
                         None => {
                             loading_events.set(false);
@@ -695,7 +698,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                 Duration::from_secs(5),
                             )
                             .await;
-                            if *rid.peek() != current_id {
+                            if rid.current() != current_id {
                                 loading_events.set(false);
                                 return;
                             }
@@ -706,7 +709,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     if matches!(tab_for_relay, ProfileTab::Likes) {
                         match load_likes_relays(public_key_for_relay, None).await {
                             Ok(relay_outcome) => {
-                                if *rid.peek() != current_id {
+                                if rid.current() != current_id {
                                     loading_events.set(false);
                                     return;
                                 }
@@ -737,7 +740,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                             }
                             Err(e) => log::warn!("Likes relay phase failed: {}", e),
                         }
-                        if *rid.peek() == current_id {
+                        if rid.current() == current_id {
                             loading_events.set(false);
                         }
                         return;
@@ -745,7 +748,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     if matches!(tab_for_relay, ProfileTab::Zaps(_)) {
                         match load_tab_events(&pubkey_for_relay, &tab_for_relay, None).await {
                             Ok(outcome) => {
-                                if *rid.peek() != current_id {
+                                if rid.current() != current_id {
                                     loading_events.set(false);
                                     return;
                                 }
@@ -790,7 +793,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                             }
                             Err(e) => log::warn!("Zaps relay phase failed: {}", e),
                         }
-                        if *rid.peek() == current_id {
+                        if rid.current() == current_id {
                             loading_events.set(false);
                         }
                         return;
@@ -822,7 +825,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                             let collector = collector.clone();
                             let all_streamed = all_streamed.clone();
                             move |event| {
-                                if *rid_stream.peek() != cid_stream {
+                                if rid_stream.current() != cid_stream {
                                     return;
                                 }
                                 if is_likely_future(event.created_at) {
@@ -834,7 +837,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                     let tfr = tfr_stream.clone();
                                     let mut pc = pc_stream;
                                     move |batch| {
-                                        if *rid_stream.peek() != cid_stream {
+                                        if rid_stream.current() != cid_stream {
                                             return;
                                         }
                                         spawn_profile_repost_hydration(&batch);
@@ -899,7 +902,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         log::warn!("Profile tab stream error for {:?}: {}", tab_for_relay, e);
                     }
 
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         loading_events.set(false);
                         return;
                     }
@@ -987,7 +990,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         });
                     }
 
-                    if *rid.peek() == current_id {
+                    if rid.current() == current_id {
                         loading_events.set(false);
                     }
                 });
@@ -1001,9 +1004,9 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         }
         let is_authenticated = auth_store::is_authenticated();
         let my_pubkey = auth_store::get_pubkey();
-        let current_id = *request_id.peek();
+        let current_id = request_id.current();
         let rid = request_id;
-        let hex_pubkey = match crate::utils::nip19_urls::parse_profile_id(&pubkey_str) {
+        let hex_pubkey = match crate::utils::nips::nip19::parse_pubkey(&pubkey_str) {
             Some(pk) => pk.to_hex(),
             None => return,
         };
@@ -1013,14 +1016,14 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         spawn(async move {
             if is_authenticated {
                 if let Ok(following) = nostr_client::is_following(hex_for_following).await {
-                    if *rid.peek() != current_id { return; }
+                    if rid.current() != current_id { return; }
                     is_following.set(following);
                 }
             }
         });
         spawn(async move {
             if let Ok(contacts) = nostr_client::fetch_contacts(hex_pubkey).await {
-                if *rid.peek() != current_id { return; }
+                if rid.current() != current_id { return; }
                 following_count.set(contacts.len());
                 if is_authenticated {
                     if let Some(ref my_pk) = my_pubkey {
@@ -1033,7 +1036,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         });
         spawn(async move {
             if let Ok(stats) = profile_stats::fetch_profile_stats(&hex_for_stats).await {
-                if *rid.peek() != current_id { return; }
+                if rid.current() != current_id { return; }
                 if let Some(count) = stats.followers_pubkey_count {
                     followers_count.set(count as usize);
                 }
@@ -1063,7 +1066,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         let live_filter: Option<Filter> =
             if live_loaded && *nostr_client::CLIENT_INITIALIZED.read() && is_simple_tab {
                 live_since.and_then(|since| {
-                    crate::utils::nip19_urls::parse_profile_id(&pubkey)
+                    crate::utils::nips::nip19::parse_pubkey(&pubkey)
                         .map(|pk| build_tab_filter(pk, &live_tab, None, 10).since(since))
                 })
             } else {
@@ -1146,13 +1149,13 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         }
         let pubkey_str = current_pubkey.read().clone();
         let mut post_count_clone = post_count;
-        let current_id = *request_id.peek();
+        let current_id = request_id.current();
         let rid = request_id;
         loading_events.set(true);
         spawn(async move {
             match load_tab_events(&pubkey_str, &tab, until).await {
                 Ok(outcome) => {
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         return;
                     }
                     let mut data_map = tab_data.read().clone();
@@ -1177,11 +1180,17 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         // page floor (dedup rejects the re-served boundary).
                         data.oldest_timestamp =
                             clamped_cursor(data.oldest_timestamp, outcome.oldest_cursor);
-                        // Progress-based termination (Amethyst `onEose` rule,
+                        // Progress-based termination (the EOSE-progress rule,
                         // mirrored by `BackwardPageCursor::fold_page`): a page
                         // that appended nothing new is the bottom — stop
                         // instead of re-requesting the same window forever.
-                        let has_more_val = appended > 0;
+                        // Tabs that exclude events from their pages report
+                        // the raw page's end instead, so an all-story page
+                        // keeps the tab loading.
+                        let has_more_val = outcome
+                            .reached_end
+                            .map(|ended| !ended)
+                            .unwrap_or(appended > 0);
                         data.has_more = has_more_val;
                         if tab == ProfileTab::Posts {
                             post_count_clone.set(data.events.len());
@@ -1203,7 +1212,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     });
                 }
                 Err(e) => {
-                    if *rid.peek() != current_id {
+                    if rid.current() != current_id {
                         return;
                     }
                     log::error!("Failed to load more events: {}", e);
@@ -1215,7 +1224,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     tab_data.set(data_map);
                 }
             }
-            if *rid.peek() == current_id {
+            if rid.current() == current_id {
                 loading_events.set(false);
             }
         });
@@ -1233,7 +1242,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
             if let Some(metadata) = profile_data.read().as_ref() {
                 if let Some(nip05_str) = &metadata.nip05 {
                     if !nip05_str.is_empty() {
-                        let pk_hex = crate::utils::nip19_urls::parse_profile_id(&pubkey_for_nip05)
+                        let pk_hex = crate::utils::nips::nip19::parse_pubkey(&pubkey_for_nip05)
                             .map(|p| p.to_hex())
                             .unwrap_or_else(|| pubkey_for_nip05.clone());
                         nip05::verify_nip05(&pk_hex, nip05_str);
@@ -1267,7 +1276,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         } else {
                             h2 { class: "text-xl font-bold",
                                 {
-                                    if let Some(pk) = crate::utils::nip19_urls::parse_profile_id(&pubkey_for_display) {
+                                    if let Some(pk) = crate::utils::nips::nip19::parse_pubkey(&pubkey_for_display) {
                                         let npub = pk.to_bech32().unwrap_or_else(|_| pubkey_for_display.clone());
                                         if npub.len() > 16 {
                                             format!("{}...{}", &npub[..12], &npub[npub.len() - 4..])
@@ -1329,6 +1338,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                     "aria-label": "Retry",
                                     title: "Retry loading profile",
                                     svg {
+                                        "aria-hidden": "true",
                                         class: "w-5 h-5",
                                         xmlns: "http://www.w3.org/2000/svg",
                                         view_box: "0 0 24 24",
@@ -1383,7 +1393,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                 let pubkey_clone = pubkey_for_button.clone();
                                 follow_loading.set(true);
                                 spawn(async move {
-                                    let hex_pubkey = match crate::utils::nip19_urls::parse_profile_id(&pubkey_clone) {
+                                    let hex_pubkey = match crate::utils::nips::nip19::parse_pubkey(&pubkey_clone) {
                                         Some(pk) => pk.to_hex(),
                                         None => { follow_loading.set(false); return; }
                                     };
@@ -1445,6 +1455,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                                         class: "inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-400 rounded-full",
                                         title: "This account is a bot",
                                         svg {
+                                            "aria-hidden": "true",
                                             class: "w-3 h-3",
                                             xmlns: "http://www.w3.org/2000/svg",
                                             fill: "none",
@@ -1468,7 +1479,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                         if let Some(nip05_str) = &metadata.nip05 {
                             if !nip05_str.is_empty() {
                                 Nip05Badge {
-                                    pubkey: crate::utils::nip19_urls::parse_profile_id(&pubkey_for_display)
+                                    pubkey: crate::utils::nips::nip19::parse_pubkey(&pubkey_for_display)
                                         .map(|pk| pk.to_hex())
                                         .unwrap_or_else(|| pubkey_for_display.clone()),
                                     nip05: nip05_str.clone(),
@@ -1485,9 +1496,9 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     }
                     div { class: "flex flex-wrap gap-4 mt-3 text-sm text-muted-foreground",
                         if let Some(website) = &metadata.website {
-                            if !website.is_empty() {
+                            if let Some(href) = crate::utils::validation::safe_external_href(website) {
                                 a {
-                                    href: "{website}",
+                                    href: "{href}",
                                     target: "_blank",
                                     rel: "noopener noreferrer",
                                     class: "text-blue-500 hover:underline flex items-center gap-1",
@@ -1574,7 +1585,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                 } else {
                     h1 { class: "text-2xl font-bold",
                         {
-                            if let Some(pk) = crate::utils::nip19_urls::parse_profile_id(&pubkey_for_display) {
+                            if let Some(pk) = crate::utils::nips::nip19::parse_pubkey(&pubkey_for_display) {
                                 let npub = pk.to_bech32().unwrap_or_else(|_| pubkey_for_display.clone());
                                 if npub.len() > 16 {
                                     format!("{}...{}", &npub[..12], &npub[npub.len() - 4..])
@@ -1588,7 +1599,7 @@ pub fn ProfileViewer(pubkey: String) -> Element {
                     }
                     p { class: "text-muted-foreground",
                         {
-                            if let Some(pk) = crate::utils::nip19_urls::parse_profile_id(&pubkey_for_display) {
+                            if let Some(pk) = crate::utils::nips::nip19::parse_pubkey(&pubkey_for_display) {
                                 let npub = pk.to_bech32().unwrap_or_else(|_| pubkey_for_display.clone());
                                 if npub.len() > 18 {
                                     format!("@{}...{}", &npub[..12], &npub[npub.len() - 6..])
@@ -1901,87 +1912,81 @@ pub fn ProfileViewer(pubkey: String) -> Element {
             initial_tab: *followers_modal_tab.read(),
             open: show_followers_modal,
         }
-        DialogRoot { open: *show_dm_dialog.read(),
-            div {
-                class: "fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4",
-                onclick: move |_| {
-                    if !*dm_sending.read() {
+        Modal {
+            open: show_dm_dialog,
+            dismissible: !*dm_sending.read(),
+            on_close: Some(EventHandler::new(move |_| {
+                dm_message.set(String::new());
+                dm_error.set(None);
+            })),
+            size: ModalSize::Md,
+            class: "p-6".to_string(),
+            DialogTitle { class: "text-xl font-semibold mb-2",
+                if let Some(metadata) = profile_data.read().as_ref() {
+                    "Send message to {metadata.name.as_deref().unwrap_or(\"user\")}"
+                } else {
+                    "Send message"
+                }
+            }
+            DialogDescription { class: "text-sm text-muted-foreground mb-4",
+                "This message will be encrypted and sent privately."
+            }
+            textarea {
+                class: "w-full p-3 border border-border rounded-lg bg-background text-foreground resize-none focus:outline-hidden focus:ring-2 focus:ring-blue-500",
+                rows: "4",
+                placeholder: "Type your message...",
+                value: "{dm_message.read()}",
+                oninput: move |e| dm_message.set(e.value()),
+                disabled: *dm_sending.read(),
+            }
+            if let Some(err) = dm_error.read().as_ref() {
+                div { class: "mt-2 text-sm text-red-500", "{err}" }
+            }
+            div { class: "flex justify-end gap-2 mt-4",
+                button {
+                    class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition",
+                    onclick: move |_| {
                         show_dm_dialog.set(false);
                         dm_message.set(String::new());
                         dm_error.set(None);
-                    }
-                },
-                div {
-                    class: "bg-card border border-border rounded-lg shadow-xl p-6 max-w-md w-full",
-                    onclick: move |e| e.stop_propagation(),
-                    DialogTitle { class: "text-xl font-semibold mb-2",
-                        if let Some(metadata) = profile_data.read().as_ref() {
-                            "Send message to {metadata.name.as_deref().unwrap_or(\"user\")}"
-                        } else {
-                            "Send message"
-                        }
-                    }
-                    DialogDescription { class: "text-sm text-muted-foreground mb-4",
-                        "This message will be encrypted and sent privately."
-                    }
-                    textarea {
-                        class: "w-full p-3 border border-border rounded-lg bg-background text-foreground resize-none focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                        rows: "4",
-                        placeholder: "Type your message...",
-                        value: "{dm_message.read()}",
-                        oninput: move |e| dm_message.set(e.value()),
-                        disabled: *dm_sending.read(),
-                    }
-                    if let Some(err) = dm_error.read().as_ref() {
-                        div { class: "mt-2 text-sm text-red-500", "{err}" }
-                    }
-                    div { class: "flex justify-end gap-2 mt-4",
-                        button {
-                            class: "px-4 py-2 border border-border rounded-lg hover:bg-accent transition",
-                            onclick: move |_| {
-                                show_dm_dialog.set(false);
-                                dm_message.set(String::new());
-                                dm_error.set(None);
-                            },
-                            disabled: *dm_sending.read(),
-                            "Cancel"
-                        }
-                        button {
-                            class: "px-4 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600 transition disabled:opacity-50",
-                            disabled: dm_message.read().trim().is_empty() || *dm_sending.read(),
-                            onclick: move |_| {
-                                let message = dm_message.read().clone();
-                                let recipient = pubkey_for_dm.clone();
-                                dm_sending.set(true);
-                                dm_error.set(None);
-                                spawn(async move {
-                                    let hex_pubkey = match crate::utils::nip19_urls::parse_profile_id(&recipient) {
-                                        Some(pk) => pk.to_hex(),
-                                        None => {
-                                            dm_error.set(Some("Invalid public key".to_string()));
-                                            dm_sending.set(false);
-                                            return;
-                                        }
-                                    };
-                                    match dms::send_dm(hex_pubkey, message).await {
-                                        Ok(_) => {
-                                            show_dm_dialog.set(false);
-                                            dm_message.set(String::new());
-                                            dm_error.set(None);
-                                        }
-                                        Err(e) => {
-                                            dm_error.set(Some(format!("Failed to send message: {}", e)));
-                                        }
-                                    }
+                    },
+                    disabled: *dm_sending.read(),
+                    "Cancel"
+                }
+                button {
+                    class: "px-4 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600 transition disabled:opacity-50",
+                    disabled: dm_message.read().trim().is_empty() || *dm_sending.read(),
+                    onclick: move |_| {
+                        let message = dm_message.read().clone();
+                        let recipient = pubkey_for_dm.clone();
+                        dm_sending.set(true);
+                        dm_error.set(None);
+                        spawn(async move {
+                            let hex_pubkey = match crate::utils::nips::nip19::parse_pubkey(&recipient) {
+                                Some(pk) => pk.to_hex(),
+                                None => {
+                                    dm_error.set(Some("Invalid public key".to_string()));
                                     dm_sending.set(false);
-                                });
-                            },
-                            if *dm_sending.read() {
-                                "Sending..."
-                            } else {
-                                "Send"
+                                    return;
+                                }
+                            };
+                            match dms::send_dm(hex_pubkey, message).await {
+                                Ok(_) => {
+                                    show_dm_dialog.set(false);
+                                    dm_message.set(String::new());
+                                    dm_error.set(None);
+                                }
+                                Err(e) => {
+                                    dm_error.set(Some(format!("Failed to send message: {}", e)));
+                                }
                             }
-                        }
+                            dm_sending.set(false);
+                        });
+                    },
+                    if *dm_sending.read() {
+                        "Sending..."
+                    } else {
+                        "Send"
                     }
                 }
             }
@@ -2011,138 +2016,128 @@ fn ProfileInfoDialog(
     let toast = consume_toast();
     let payto_targets = crate::hooks::use_payto_targets(&pubkey);
 
-    let npub = crate::utils::nip19_urls::parse_profile_id(&pubkey)
+    let npub = crate::utils::nips::nip19::parse_pubkey(&pubkey)
         .and_then(|pk| pk.to_bech32().ok())
         .unwrap_or_else(|| pubkey.clone());
 
-    let route_id = crate::utils::nip19_urls::profile_route_id(&pubkey);
+    let route_id = crate::utils::nips::nip19_urls::profile_route_id(&pubkey);
     let profile_link = format!("{}/{}", get_canonical_external_origin(), route_id);
 
     // Encode a NIP-21 URI (nostr:nprofile1...) so phone cameras route
     // straight into Nostr apps; the relay hints embedded in the nprofile
     // improve fetch reliability when scanned. Fall back to the raw npub if
     // bech32 encoding failed (route_id doesn't start with 'n').
-    let qr_svg = if *open.read() {
-        let qr_payload = if route_id.starts_with('n') {
-            format!("nostr:{route_id}")
-        } else {
-            npub.clone()
-        };
-        QrCode::new(qr_payload.as_bytes()).ok().map(|code| {
-            code.render::<svg::Color>()
-                .min_dimensions(200, 200)
-                .dark_color(svg::Color("#000000"))
-                .light_color(svg::Color("#ffffff"))
-                .build()
-        })
-    } else {
-        None
-    };
 
     rsx! {
-        DialogRoot { open: *open.read(),
-            div {
-                class: "fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4",
-                onclick: move |_| open.set(false),
-                div {
-                    class: "bg-card border border-border rounded-lg shadow-xl p-6 max-w-md w-full",
-                    onclick: move |e| e.stop_propagation(),
-                    DialogTitle { class: "text-xl font-semibold mb-2", "Profile Information" }
-                    DialogDescription { class: "text-sm text-muted-foreground mb-4",
-                        "Scan the QR code or copy the public key, profile link, or lightning address"
-                    }
-                    div { class: "space-y-4",
-                        div { class: "flex justify-center",
-                            if let Some(ref svg_str) = qr_svg {
-                                div {
-                                    class: "p-4 bg-black rounded-lg",
-                                    dangerous_inner_html: "{svg_str}",
-                                }
-                            } else {
-                                div { class: "w-[200px] h-[200px] bg-muted rounded-lg flex items-center justify-center",
-                                    p { class: "text-sm text-muted-foreground", "QR generation failed" }
-                                }
+        Modal {
+            open,
+            // Kept in the tree while closed, so it answers a request itself.
+            on_close: Some(EventHandler::new(move |_| open.set(false))),
+            class: "w-full max-w-md p-6",
+            DialogTitle { class: "text-xl font-semibold mb-2", "Profile Information" }
+            DialogDescription { class: "text-sm text-muted-foreground mb-4",
+                "Scan the QR code or copy the public key, profile link, or lightning address"
+            }
+            div { class: "space-y-4",
+                div { class: "flex justify-center",
+                    // Drawn only while the dialog is open.
+                    if *open.read() {
+                        div {
+                            class: "p-4 bg-black rounded-lg",
+                            QrCodeSvg {
+                                // A NIP-21 URI, so that a phone's camera opens it in a Nostr app.
+                                value: if route_id.starts_with('n') {
+                                    format!("nostr:{route_id}")
+                                } else {
+                                    npub.clone()
+                                },
+                                label: "A QR code with the profile's Nostr address".to_string(),
+                                class: "block w-[200px] h-[200px]".to_string(),
                             }
                         }
+                    } else {
+                        div { class: "w-[200px] h-[200px] bg-muted rounded-lg flex items-center justify-center",
+                            p { class: "text-sm text-muted-foreground", "QR generation failed" }
+                        }
+                    }
+                }
+                div {
+                    label { class: "block text-sm font-medium mb-1", "Public Key (npub)" }
+                    div { class: "flex items-center gap-2",
+                        div { class: "flex-1 p-2 bg-muted rounded border border-border text-sm font-mono break-all",
+                            "{npub}"
+                        }
+                        button {
+                            class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
+                            title: "Copy npub",
+                            aria_label: "Copy npub to clipboard",
+                            r#type: "button",
+                            onclick: move |_| copy_with_toast(toast, npub.clone(), "npub"),
+                            CopyIcon { class: "w-4 h-4" }
+                        }
+                        button {
+                            class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
+                            title: "Copy profile link",
+                            aria_label: "Copy profile link to clipboard",
+                            r#type: "button",
+                            onclick: move |_| copy_with_toast(toast, profile_link.clone(), "profile link"),
+                            Link2Icon { class: "w-4 h-4" }
+                        }
+                    }
+                }
+                if let Some(metadata) = profile_data.read().as_ref() {
+                    if let Some(lud16) = &metadata.lud16 {
                         div {
-                            label { class: "block text-sm font-medium mb-1", "Public Key (npub)" }
+                            label { class: "block text-sm font-medium mb-1", "Lightning Address" }
                             div { class: "flex items-center gap-2",
-                                div { class: "flex-1 p-2 bg-muted rounded border border-border text-sm font-mono break-all",
-                                    "{npub}"
+                                div { class: "flex-1 p-2 bg-muted rounded border border-border text-sm break-all",
+                                    "{lud16}"
                                 }
                                 button {
                                     class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
-                                    title: "Copy npub",
-                                    aria_label: "Copy npub to clipboard",
+                                    title: "Copy lightning address",
+                                    aria_label: "Copy lightning address to clipboard",
                                     r#type: "button",
-                                    onclick: move |_| copy_with_toast(toast, npub.clone(), "npub"),
+                                    onclick: {
+                                        let lud16 = lud16.clone();
+                                        move |_| copy_with_toast(toast, lud16.clone(), "lightning address")
+                                    },
                                     CopyIcon { class: "w-4 h-4" }
                                 }
-                                button {
-                                    class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
-                                    title: "Copy profile link",
-                                    aria_label: "Copy profile link to clipboard",
-                                    r#type: "button",
-                                    onclick: move |_| copy_with_toast(toast, profile_link.clone(), "profile link"),
-                                    Link2Icon { class: "w-4 h-4" }
-                                }
                             }
                         }
-                        if let Some(metadata) = profile_data.read().as_ref() {
-                            if let Some(lud16) = &metadata.lud16 {
-                                div {
-                                    label { class: "block text-sm font-medium mb-1", "Lightning Address" }
-                                    div { class: "flex items-center gap-2",
-                                        div { class: "flex-1 p-2 bg-muted rounded border border-border text-sm break-all",
-                                            "{lud16}"
-                                        }
-                                        button {
-                                            class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
-                                            title: "Copy lightning address",
-                                            aria_label: "Copy lightning address to clipboard",
-                                            r#type: "button",
-                                            onclick: {
-                                                let lud16 = lud16.clone();
-                                                move |_| copy_with_toast(toast, lud16.clone(), "lightning address")
-                                            },
-                                            CopyIcon { class: "w-4 h-4" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        {
-                            let payto_now = payto_targets.read().clone();
-                            if payto_now.is_empty() {
-                                rsx! {}
-                            } else {
-                                rsx! {
-                                    div {
-                                        label { class: "block text-sm font-medium mb-1", "Payment Addresses" }
-                                        div { class: "space-y-2",
-                                            for target in payto_now.iter() {
-                                                {
-                                                    let target = target.clone();
-                                                    rsx! {
-                                                        div { class: "flex items-center gap-2",
-                                                            div { class: "flex-1 p-2 bg-muted rounded border border-border text-sm break-all",
-                                                                span { class: "text-muted-foreground mr-1",
-                                                                    "{crate::utils::nips::nipa3::label_for(&target)}:"
-                                                                }
-                                                                "{target.address}"
-                                                            }
-                                                            button {
-                                                                class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
-                                                                title: "Copy payment address",
-                                                                aria_label: "Copy payment address to clipboard",
-                                                                r#type: "button",
-                                                                onclick: {
-                                                                    let target = target.clone();
-                                                                    move |_| copy_with_toast(toast, target.address.clone(), "payment address")
-                                                                },
-                                                                CopyIcon { class: "w-4 h-4" }
-                                                            }
+                    }
+                }
+                {
+                    let payto_now = payto_targets.read().clone();
+                    if payto_now.is_empty() {
+                        rsx! {}
+                    } else {
+                        rsx! {
+                            div {
+                                label { class: "block text-sm font-medium mb-1", "Payment Addresses" }
+                                div { class: "space-y-2",
+                                    for target in payto_now.iter() {
+                                        {
+                                            let target = target.clone();
+                                            rsx! {
+                                                div { class: "flex items-center gap-2",
+                                                    div { class: "flex-1 p-2 bg-muted rounded border border-border text-sm break-all",
+                                                        span { class: "text-muted-foreground mr-1",
+                                                            "{crate::utils::nips::nipa3::label_for(&target)}:"
                                                         }
+                                                        "{target.address}"
+                                                    }
+                                                    button {
+                                                        class: "shrink-0 p-2 hover:bg-accent rounded-lg transition text-muted-foreground hover:text-foreground",
+                                                        title: "Copy payment address",
+                                                        aria_label: "Copy payment address to clipboard",
+                                                        r#type: "button",
+                                                        onclick: {
+                                                            let target = target.clone();
+                                                            move |_| copy_with_toast(toast, target.address.clone(), "payment address")
+                                                        },
+                                                        CopyIcon { class: "w-4 h-4" }
                                                     }
                                                 }
                                             }
@@ -2151,20 +2146,20 @@ fn ProfileInfoDialog(
                                 }
                             }
                         }
-                        {
-                            #[cfg(feature = "cashu")]
-                            { render_cashu_p2pk_section(is_own_profile) }
-                            #[cfg(not(feature = "cashu"))]
-                            { rsx! {} }
-                        }
                     }
-                    div { class: "flex justify-end mt-6",
-                        button {
-                            class: "px-4 py-2 bg-accent rounded-lg hover:bg-accent/80 transition",
-                            onclick: move |_| open.set(false),
-                            "Close"
-                        }
-                    }
+                }
+                {
+                    #[cfg(feature = "cashu")]
+                    { render_cashu_p2pk_section(is_own_profile) }
+                    #[cfg(not(feature = "cashu"))]
+                    { rsx! {} }
+                }
+            }
+            div { class: "flex justify-end mt-6",
+                button {
+                    class: "px-4 py-2 bg-accent rounded-lg hover:bg-accent/80 transition",
+                    onclick: move |_| open.set(false),
+                    "Close"
                 }
             }
         }
@@ -2201,41 +2196,6 @@ fn ProfileTabButton(
         }
     }
 }
-#[derive(Clone, Debug, PartialEq)]
-struct VideoMeta {
-    url: Option<String>,
-    thumbnail: Option<String>,
-    title: Option<String>,
-}
-fn parse_video_meta(event: &NostrEvent) -> VideoMeta {
-    let mut meta = VideoMeta {
-        url: None,
-        thumbnail: None,
-        title: None,
-    };
-    for tag in event.tags.iter() {
-        let tag_vec = (*tag).clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("title") && tag_vec.len() > 1 {
-            meta.title = Some(tag_vec[1].clone());
-            break;
-        }
-    }
-    for tag in event.tags.iter() {
-        let tag_vec = (*tag).clone().to_vec();
-        if tag_vec.first().map(|s| s.as_str()) == Some("imeta") {
-            for field in tag_vec.iter().skip(1) {
-                if let Some((key, value)) = field.split_once(' ') {
-                    match key {
-                        "url" => meta.url = Some(value.to_string()),
-                        "image" => meta.thumbnail = Some(value.to_string()),
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    meta
-}
 #[cfg(feature = "cashu")]
 fn render_cashu_p2pk_section(is_own_profile: bool) -> Element {
     if !is_own_profile {
@@ -2256,15 +2216,9 @@ fn render_cashu_p2pk_section(is_own_profile: bool) -> Element {
                 div { class: "flex-1 p-2 bg-muted rounded border border-border text-xs font-mono break-all",
                     "{p2pk_pubkey}"
                 }
-                button {
-                    class: "px-3 py-2 bg-purple-500 text-white rounded hover:bg-purple-600 transition",
-                    onclick: move |_| {
-                        #[cfg(feature = "web")]
-                        if let Some(window) = web_sys::window() {
-                            let _ = window.navigator().clipboard().write_text(&pubkey_for_copy);
-                        }
-                    },
-                    "Copy"
+                crate::components::CopyButton {
+                    value: pubkey_for_copy,
+                    class: "px-3 py-2 bg-purple-500 text-white rounded hover:bg-purple-600 transition".to_string(),
                 }
             }
         }
@@ -2273,7 +2227,7 @@ fn render_cashu_p2pk_section(is_own_profile: bool) -> Element {
 
 #[component]
 fn VertsVideoCard(event: NostrEvent) -> Element {
-    let video_meta = parse_video_meta(&event);
+    let video_meta = video_event_meta(&event);
     let mut is_hovering = use_signal(|| false);
     let video_element_id = format!("preview-vert-{}", &event.id.to_hex()[..12]);
     let video_element_id_for_effect = video_element_id.clone();
@@ -2282,7 +2236,9 @@ fn VertsVideoCard(event: NostrEvent) -> Element {
         spawn(async move {
             let action = if hovering { "play" } else { "pause" };
             let js = format!(
-                r#"(function() {{ var v = document.getElementById("{id}"); if (v) {{ if ("{action}" === "play") {{ v.play().catch(function(){{}}); }} else {{ v.pause(); v.currentTime = 0; }} }} }})()"#
+                r#"(function() {{ var v = document.getElementById({id}); if (v) {{ if ({action} === "play") {{ v.play().catch(function(){{}}); }} else {{ v.pause(); v.currentTime = 0; }} }} }})()"#,
+                id = crate::platform::editor_dom::js_string_literal(&id),
+                action = crate::platform::editor_dom::js_string_literal(action),
             );
             let _ = document::eval(&js).await;
         });

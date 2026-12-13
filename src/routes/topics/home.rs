@@ -1,5 +1,5 @@
 use crate::components::TopicPostCard;
-use crate::hooks::{use_infinite_scroll, use_stale_guard};
+use crate::hooks::{use_infinite_scroll_with_generation, use_stale_guard};
 use crate::stores::auth_store;
 use crate::stores::nostr_client::{self, CLIENT_INITIALIZED};
 use crate::stores::profiles::prefetch_profiles;
@@ -25,7 +25,8 @@ pub fn TopicsHome() -> Element {
     let mut pending_posts = use_signal(Vec::<TopicPost>::new);
     let pending_count = use_memo(move || pending_posts.read().len());
     let mut subscription_ids = use_signal(Vec::<subscription_manager::SpawnedSubscription>::new);
-    let mut stale = use_stale_guard();
+    let stale = use_stale_guard();
+    let list_generation = use_stale_guard();
 
     let _subscriptions = use_resource(move || async move {
         if let Some(pk) = auth_store::get_pubkey() {
@@ -67,6 +68,7 @@ pub fn TopicsHome() -> Element {
                 if subscribed.is_empty() {
                     loading.set(false);
                     posts.set(Vec::new());
+                    list_generation.bump();
                     return;
                 }
                 let topic_hashtags: Vec<String> = subscribed
@@ -99,6 +101,7 @@ pub fn TopicsHome() -> Element {
                 vote_counts.write().extend(db_votes);
                 has_more.set(db_posts.len() >= 30);
                 posts.set(db_posts);
+                list_generation.bump();
                 loading.set(false);
                 loading_new.set(true);
             }
@@ -130,6 +133,7 @@ pub fn TopicsHome() -> Element {
                 }
                 has_more.set(fetched.len() >= 30);
                 posts.set(fetched);
+                list_generation.bump();
             }
             loading.set(false);
             loading_new.set(false);
@@ -277,7 +281,8 @@ pub fn TopicsHome() -> Element {
         });
     };
 
-    let sentinel_id = use_infinite_scroll(load_more, has_more, pagination_loading);
+    let sentinel_id =
+        use_infinite_scroll_with_generation(load_more, has_more, pagination_loading, list_generation);
 
     rsx! {
         div {

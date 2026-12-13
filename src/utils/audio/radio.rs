@@ -5,6 +5,7 @@
 //!
 //! Radio stations contain stream URLs, metadata, and genre tags
 //! for live internet radio playback.
+use crate::utils::event::{tag_value, build_naddr};
 use crate::stores::nostr_client::fetch_radio_events;
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -249,9 +250,9 @@ impl RadioStation {
             ));
         }
         let pubkey = event.pubkey.to_hex();
-        let d_tag = get_tag_value(event, "d").ok_or("Missing required 'd' tag (station ID)")?;
+        let d_tag = tag_value(event, "d").ok_or("Missing required 'd' tag (station ID)")?;
         let name =
-            get_tag_value(event, "name").ok_or("Missing required 'name' tag (station name)")?;
+            tag_value(event, "name").ok_or("Missing required 'name' tag (station name)")?;
         let coordinate = format!("{}:{}:{}", KIND_RADIO_STATION, pubkey, d_tag);
         let naddr = build_station_naddr(&pubkey, &d_tag);
         let mut streams: Vec<RadioStream> = event
@@ -307,11 +308,11 @@ impl RadioStation {
             coordinate,
             naddr,
             name,
-            description: get_tag_value(event, "description"),
-            thumbnail: get_tag_value(event, "thumbnail"),
-            website: get_tag_value(event, "website"),
-            location: get_tag_value(event, "location"),
-            country_code: get_tag_value(event, "country"),
+            description: tag_value(event, "description"),
+            thumbnail: tag_value(event, "thumbnail"),
+            website: tag_value(event, "website"),
+            location: tag_value(event, "location"),
+            country_code: tag_value(event, "country"),
             genres,
             languages,
             streams,
@@ -768,14 +769,6 @@ pub async fn search_radio_stations(
         }
     }
 }
-/// Get first value of a tag by name
-fn get_tag_value(event: &Event, tag_name: &str) -> Option<String> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.as_slice().first().map(|s| s.as_str()) == Some(tag_name))
-        .and_then(|t| t.as_slice().get(1).map(|s| s.to_string()))
-}
 /// Extract genres from station tags.
 ///
 /// WaveFunc shape: `["c", <genre>, "genre"]` — the third element marks the
@@ -803,10 +796,7 @@ fn parse_genre_tags(tags: &Tags) -> Vec<String> {
 }
 /// Build a NIP-19 naddr for a radio station
 pub fn build_station_naddr(pubkey: &str, d_tag: &str) -> Option<String> {
-    let pk = PublicKey::from_hex(pubkey).ok()?;
-    let coordinate = Coordinate::new(Kind::Custom(KIND_RADIO_STATION), pk).identifier(d_tag);
-    let nip19 = Nip19Coordinate::new(coordinate, vec![]);
-    nip19.to_bech32().ok()
+    build_naddr(KIND_RADIO_STATION, pubkey, d_tag)
 }
 
 /// Best shareable naddr for a parsed station: the stored naddr when
@@ -914,17 +904,13 @@ pub async fn delete_radio_station(coordinate: &str) -> Result<String, String> {
     }
     let deletion_request = EventDeletionRequest::new().coordinate(coord);
     let builder = deletion_request.into_event_builder();
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign deletion: {}", e))?;
-    let event_id = event.id.to_hex();
-    crate::stores::publish_queue::enqueue(
-        event,
+    let event = crate::stores::publish_queue::enqueue_builder(
+        builder,
         crate::stores::publish_queue::types::QueueEventType::Other("radio".to_string()),
-        None,
-        std::collections::HashMap::new(),
     )
-    .await;
+    .await
+    .map_err(|e| format!("Failed to sign deletion: {}", e))?;
+    let event_id = event.id.to_hex();
     Ok(event_id)
 }
 
