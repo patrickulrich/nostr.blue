@@ -26,7 +26,6 @@ pub fn generate_mnemonic() -> Result<String, String> {
 /// Derive a Nostr `Keys` from a BIP-39 mnemonic and optional passphrase.
 ///
 /// Uses the default NIP-06 path `m/44'/1237'/0'/0/0`.
-#[allow(dead_code)]
 pub fn keys_from_mnemonic(words: &str, passphrase: Option<&str>) -> Result<Keys, String> {
     Keys::from_mnemonic(words, passphrase).map_err(|e| e.to_string())
 }

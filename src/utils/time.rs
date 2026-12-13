@@ -193,12 +193,6 @@ fn format_future_time(diff: u64, use_long: bool) -> String {
 pub fn format_relative_time(timestamp: Timestamp) -> String {
     format_relative_time_ex(timestamp, false, false)
 }
-/// Format a timestamp as a human-readable date and time
-#[allow(dead_code)]
-pub fn format_datetime(timestamp: Timestamp) -> String {
-    let dt = DateTime::from_timestamp(timestamp.as_secs() as i64, 0).unwrap_or_else(Utc::now);
-    dt.format("%Y-%m-%d %H:%M:%S").to_string()
-}
 /// Format a [`Timestamp`] as an RFC 3339 datetime string.
 ///
 /// Replacement for the `Timestamp::to_human_datetime` helper removed in

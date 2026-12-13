@@ -596,7 +596,6 @@ fn get_proofs_and_events_for_mint(
 /// Fee breakdown from PreparedMelt for UI display
 #[derive(Clone, Debug)]
 pub struct MeltFeePreview {
-    #[allow(dead_code)]
     pub amount: u64,
     pub swap_fee: u64,
     pub input_fee: u64,

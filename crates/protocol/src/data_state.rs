@@ -71,7 +71,6 @@ impl<T> DataState<T> {
     }
     /// Consumes self and returns the data if loaded, None otherwise (test helper)
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn into_data(self) -> Option<T> {
         match self {
             DataState::Loaded(data) => Some(data),

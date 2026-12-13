@@ -40,20 +40,6 @@ const CLEARED_SENTINEL_KEY: &str = "mostro_node_config_cleared";
 /// Bumped only if the on-wire `MostroNodeConfig` schema changes.
 pub const NODE_CONFIG_VERSION: u32 = 2;
 
-/// Default mainnet Mostro daemon — used as a starter config so the user can
-/// trade immediately. They can swap it out in `/settings/p2p`.
-///
-/// Relays match the official daemon's kind 10002 relay list.
-/// Auto-updated via `sync_relays_from_nip65()` when the daemon publishes changes.
-#[allow(dead_code)]
-pub const DEFAULT_NODE_PUBKEY: &str =
-    "82fa8cb978b43c79b2156585bac2c011176a21d2aead6d9f7c575c005be88390";
-#[allow(dead_code)]
-pub const DEFAULT_NODE_RELAYS: &[&str] = &[
-    "wss://mostro-p2p.tech",
-    "wss://nos.lol",
-    "wss://relay.mostro.network",
-];
 
 /// Persisted representation of the user's Mostro node selection.
 ///
@@ -62,7 +48,6 @@ pub const DEFAULT_NODE_RELAYS: &[&str] = &[
 /// `bond_payout_claim_window_days` were persisted; all other fields lived
 /// only in the in-memory `MOSTRO_NODE_INFO` signal and were lost on logout
 /// or restart.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MostroNodeConfig {
     /// Bumped when the schema changes; older records are ignored.
@@ -142,7 +127,6 @@ fn default_protocol_version() -> u8 {
 /// `bond_slash_node_share_pct`, `lnd_uris` (daemon-published tag name),
 /// the non-spec `lnd_node_alias`/`lnd_node_pubkey` which are kept for
 /// backward compat).
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct MostroNodeInfo {
     pub mostro_version: Option<String>,
@@ -291,7 +275,7 @@ impl MostroNodeInfo {
 
 impl MostroNodeConfig {
     /// Construct a new config. Returns an error if `relays` is empty.
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(pubkey: String, relays: Vec<String>, label: Option<String>) -> Result<Self, String> {
         if relays.is_empty() {
             return Err("node config must include at least one relay".to_string());
@@ -390,14 +374,8 @@ pub fn transport_from_protocol_version(protocol_version: u8) -> Transport {
     }
 }
 
-/// Convenience: resolve transport from a parsed `MostroNodeInfo`.
-#[allow(dead_code)]
-pub fn transport_from_info(info: &MostroNodeInfo) -> Transport {
-    transport_from_protocol_version(info.protocol_version)
-}
 
 /// Global reactive state. Read with `MOSTRO_NODE_CONFIG()`.
-#[allow(dead_code)]
 pub static MOSTRO_NODE_CONFIG: GlobalSignal<Option<MostroNodeConfig>> = Signal::global(|| None);
 
 /// Load from local cache. Returns `None` if nothing is cached.
@@ -417,34 +395,10 @@ fn clear_cache() {
     let _ = storage::delete(CACHE_KEY);
 }
 
-/// Verify an event: pubkey matches user, event.verify() passes, content
-/// deserializes to a valid `MostroNodeConfig` with a current version.
-/// Phase 1.2 (C4): the event content may be NIP-44-encrypted (new format)
-/// or plaintext JSON (legacy, pre-upgrade). The
-/// `private_app_data::decrypt_from_self_or_legacy` helper tries decrypt
-/// first, then falls back to plaintext.
-fn evaluate_event(event: &NostrEvent, user_pubkey: &PublicKey) -> Option<MostroNodeConfig> {
-    if event.pubkey != *user_pubkey {
-        return None;
-    }
-    if event.verify().is_err() {
-        return None;
-    }
-    let parsed: MostroNodeConfig =
-        crate::stores::private_app_data::decrypt_from_self_or_legacy(&event.content).ok()?;
-    if parsed.version != NODE_CONFIG_VERSION {
-        return None;
-    }
-    if parsed.relays.is_empty() {
-        return None;
-    }
-    Some(parsed)
-}
 
 /// Load the cached config synchronously into the global signal.
 /// Call this during app init (alongside the other NIP-78 first-loaders)
 /// for instant availability in the UI.
-#[allow(dead_code)]
 pub fn init_from_cache() {
     if MOSTRO_NODE_CONFIG.read().is_some() {
         return;
@@ -462,65 +416,6 @@ pub fn init_from_cache() {
     }
 }
 
-/// Try to refresh the config from relays. Safe to call multiple times.
-///
-/// Order of operations:
-/// 1. Read cache. If present, also set the global signal synchronously.
-/// 2. If the user is authenticated and the client is initialized, fetch the
-///    kind 30078 event from relays, validate, and update both cache and
-///    signal.
-/// 3. On any failure, leave the existing state alone.
-#[allow(dead_code)]
-pub async fn refresh_from_relays() -> Result<Option<MostroNodeConfig>, String> {
-    if MOSTRO_NODE_CONFIG.read().is_none() {
-        if let Some(c) = read_cache() {
-            *MOSTRO_NODE_CONFIG.write() = Some(c);
-        }
-    }
-
-    let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
-    let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {e}"))?;
-    let client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
-    let filter = Filter::new()
-        .author(pubkey)
-        .kind(Kind::from(30078))
-        .identifier(NODE_CONFIG_D_TAG)
-        .limit(1);
-    // Gate: ensure the user's NIP-65 outbox relays are in the pool before
-    // fetching, so we query the right relays (not the bootstrap set).
-    crate::stores::relay::wait_for_user_relays(
-        std::time::Duration::from_secs(5),
-        "mostro::node_config::fetch_config_from_relays",
-    )
-    .await;
-    nostr_client::ensure_relays_ready(&client).await;
-
-    match nostr_client::fetch_with_client(
-        &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Ui,
-    )
-    .await
-    {
-        Ok(events) => {
-            let cfg = events.iter().find_map(|e| evaluate_event(e, &pubkey));
-            if let Some(ref c) = cfg {
-                write_cache(c)?;
-                *MOSTRO_NODE_CONFIG.write() = Some(c.clone());
-            }
-            Ok(cfg)
-        }
-        Err(e) => {
-            log::warn!("Failed to fetch Mostro node config: {e}");
-            // Cache hit is good enough
-            Ok(read_cache())
-        }
-    }
-}
 
 /// Extract the `pow` tag and `bond_payout_claim_window_days` from a kind 38385
 /// daemon info event and update the current node config in memory + cache.
@@ -528,7 +423,6 @@ pub async fn refresh_from_relays() -> Result<Option<MostroNodeConfig>, String> {
 /// Phase 6.2 (M14): now copies ALL fields from the info event into the
 /// persisted config (was only `pow` + `bond_payout_claim_window_days`).
 /// This ensures the config survives restarts with full daemon capabilities.
-#[allow(dead_code)]
 pub fn update_pow_from_event(event: &NostrEvent) {
     if event.kind.as_u16() != 38385 {
         return;
@@ -559,7 +453,6 @@ pub static MOSTRO_NODE_INFO: GlobalSignal<Option<MostroNodeInfo>> = Signal::glob
 /// deferred until keys become available (see
 /// `auth_store::run_post_login_init` which calls `save_config` again after
 /// `mostro::init()` succeeds).
-#[allow(dead_code)]
 pub async fn save_config(cfg: MostroNodeConfig) -> Result<(), String> {
     if !auth_store::is_authenticated() {
         return Err("Not authenticated".to_string());
@@ -604,7 +497,6 @@ pub async fn save_config(cfg: MostroNodeConfig) -> Result<(), String> {
 }
 
 /// Convenience accessor.
-#[allow(dead_code)]
 pub fn try_get() -> Option<MostroNodeConfig> {
     MOSTRO_NODE_CONFIG.read().clone()
 }
@@ -614,7 +506,6 @@ pub fn try_get() -> Option<MostroNodeConfig> {
 /// Returns a list of warning strings (empty if all checks pass). These are
 /// advisory — the caller should surface them as toasts, not block the action.
 /// The daemon will ultimately reject invalid takes via `CantDo`.
-#[allow(dead_code)]
 pub fn validate_against_node_limits(
     fiat_code: &str,
     sats_amount: Option<i64>,
@@ -726,7 +617,6 @@ pub fn validate_against_node_limits(
 
 /// Fetch the daemon's NIP-65 relay list (kind 10002) and update the node
 /// config's relay list if it differs from what we have cached.
-#[allow(dead_code)]
 pub async fn sync_relays_from_nip65() -> Result<(), String> {
     let cfg = try_get().ok_or("Node not configured")?;
     let pk = PublicKey::from_hex(&cfg.pubkey)
@@ -781,7 +671,6 @@ pub async fn sync_relays_from_nip65() -> Result<(), String> {
 /// does a one-shot fetch, this accepts a pre-fetched event.
 ///
 /// Compares sorted relay lists and updates cache + signal only when changed.
-#[allow(dead_code)]
 pub fn update_relays_from_nip65_event(event: &NostrEvent) -> Result<(), String> {
     if event.kind.as_u16() != 10002 {
         return Ok(());
@@ -823,7 +712,6 @@ pub fn update_relays_from_nip65_event(event: &NostrEvent) -> Result<(), String> 
 /// coordinate, wipe local cache, set a sentinel to prevent re-seeding the
 /// default community node on next app load, and set the global signal to
 /// `None`.
-#[allow(dead_code)]
 pub async fn clear_config() -> Result<(), String> {
     if !auth_store::is_authenticated() {
         return Err("Not authenticated".to_string());

@@ -2,7 +2,6 @@
 //!
 //! Multi-source file fetching with fallback chain:
 //! GitHub API → GitLab API → Codeberg API → Generic HTTP
-#![allow(dead_code)]
 use crate::platform::http::http_client;
 use crate::utils::nip34::Repository;
 use serde::Deserialize;

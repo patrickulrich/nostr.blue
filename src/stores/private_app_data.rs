@@ -29,6 +29,7 @@
 //!    `node_config` falls back to local-only persistence when Mostro keys
 //!    are absent (see Phase 1.2 / `node_config::save_config`).
 
+#[cfg(test)]
 use base64::Engine;
 use nostr::nips::nip44::{self, Version};
 use nostr::event::{EventBuilder, Kind, Tag};
@@ -118,7 +119,7 @@ pub fn decrypt_from_self_or_legacy<T: DeserializeOwned>(content: &str) -> Result
 /// version marker `0x02`. We decode the base64 prefix and check the version
 /// byte. This is used to decide whether a legacy re-publish is needed after
 /// a successful `decrypt_from_self_or_legacy` fallback.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn looks_encrypted(content: &str) -> bool {
     // Trim whitespace; NIP-78 content shouldn't have leading/trailing space
     // but be defensive.

@@ -31,7 +31,6 @@ struct ChatEnvelope {
 ///   format — other clients will see the JSON as text, but it's valid JSON
 ///   and not garbage). This case is rare (most messages have either text OR
 ///   attachment, not both).
-#[allow(dead_code)]
 pub fn encode_chat_content(text: &str, attachments: Vec<AttachmentMeta>) -> String {
     if attachments.is_empty() {
         return text.to_string();

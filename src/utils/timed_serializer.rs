@@ -23,7 +23,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 /// A debouncer that delays execution until a quiet period
-#[allow(dead_code)]
 pub struct Debouncer {
     #[cfg(all(feature = "web", target_arch = "wasm32"))]
     timeout: Rc<RefCell<Option<Timeout>>>,
@@ -31,7 +30,6 @@ pub struct Debouncer {
     generation: Rc<std::cell::Cell<u32>>,
     delay_ms: u32,
 }
-#[allow(dead_code)]
 impl Debouncer {
     /// Create a new debouncer with specified delay in milliseconds
     pub fn new(delay_ms: u32) -> Self {
@@ -110,12 +108,10 @@ impl Clone for Debouncer {
 /// `Clone` shares `pending_data` and the underlying `debouncer`, so cloned values
 /// coordinate pending saves and cancellation. Use [`TimedSerializer::fork`] when
 /// you need an independent pending buffer and timer.
-#[allow(dead_code)]
 pub struct TimedSerializer<T: Clone + 'static> {
     debouncer: Debouncer,
     pending_data: Rc<RefCell<Option<T>>>,
 }
-#[allow(dead_code)]
 impl<T: Clone + 'static> TimedSerializer<T> {
     /// Create a new timed serializer with default 1 second delay
     pub fn new() -> Self {
@@ -142,13 +138,6 @@ impl<T: Clone + 'static> TimedSerializer<T> {
                 save_fn(data);
             }
         });
-    }
-    /// Create a serializer with the same debounce delay but independent state.
-    pub fn fork(&self) -> Self {
-        Self {
-            debouncer: Debouncer::new(self.debouncer.delay_ms),
-            pending_data: Rc::new(RefCell::new(None)),
-        }
     }
     /// Immediately flush any pending save
     pub fn flush<F>(&self, save_fn: F)
@@ -178,32 +167,6 @@ impl<T: Clone + 'static> Clone for TimedSerializer<T> {
             debouncer: self.debouncer.clone(),
             pending_data: Rc::clone(&self.pending_data),
         }
-    }
-}
-/// Helper function to create a debounced callback
-///
-/// # Example
-/// ```
-/// let debounced_save = create_debounced(1000, || {
-///     save_to_storage();
-/// });
-///
-/// // Call multiple times rapidly
-/// debounced_save(); // Scheduled
-/// debounced_save(); // Previous cancelled, new scheduled
-/// debounced_save(); // Previous cancelled, new scheduled
-/// // Only one save happens after 1 second
-/// ```
-#[allow(dead_code)]
-pub fn create_debounced<F>(delay_ms: u32, callback: F) -> impl Fn()
-where
-    F: Fn() + 'static,
-{
-    let debouncer = Debouncer::new(delay_ms);
-    let callback = Rc::new(callback);
-    move || {
-        let callback = Rc::clone(&callback);
-        debouncer.debounce(move || callback());
     }
 }
 #[cfg(test)]

@@ -58,7 +58,7 @@ pub use use_reaction::{format_count, use_reaction, ReactionEmoji, ReactionState,
 pub use use_relay_subscription::{use_relay_subscription, use_relay_subscription_opts, use_relay_subscription_to};
 #[allow(unused_imports)]
 pub use use_unsaved_changes::{
-    calculate_hash, calculate_multi_hash, use_unsaved_changes, UseUnsavedChanges,
+    calculate_multi_hash, use_unsaved_changes, UseUnsavedChanges,
 };
 pub use use_nostr_resource::{
     use_nostr_resource, use_nostr_resource_public, use_nostr_resource_public_for, NostrResourceState,

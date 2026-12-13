@@ -247,7 +247,7 @@ async fn run_native_setup(
 /// This intentional runtime split ensures proper cleanup on both platforms.
 #[derive(Clone)]
 struct CleanupGuard {
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
     video_id: String,
 }
 impl Drop for CleanupGuard {

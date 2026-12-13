@@ -1,7 +1,6 @@
 //! Pull Requests Service
 //!
 //! Handles fetching and publishing NIP-34 Git patch events (Kind 1617).
-#![allow(dead_code)]
 use crate::stores::code_store::{cache_pr_events, get_cached_pr, update_pr_statuses};
 use crate::stores::nostr_client::{fetch_events_aggregated, get_client, HAS_SIGNER};
 use crate::utils::nip34::{decode_event_id, GitComment, IssueStatus, PullRequest};

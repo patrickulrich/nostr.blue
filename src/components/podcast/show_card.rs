@@ -170,7 +170,7 @@ pub fn PodcastShowCard(props: PodcastShowCardProps) -> Element {
                     div {
                         class: "flex items-center text-amber-500",
                         title: "Supports Value4Value",
-                        dangerous_inner_html: icons::ZAP,
+                        icons::ZapIcon { class: "w-5 h-5" }
                     }
                 }
                 if props.show_episode_count {

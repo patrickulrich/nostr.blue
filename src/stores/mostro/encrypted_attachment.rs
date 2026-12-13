@@ -15,8 +15,6 @@
 //! See `mostro-cli/src/util/messaging.rs` and `mostro/mobile/lib/services/
 //! encryption_service.dart` for the reference implementations.
 
-#![allow(dead_code)]
-
 use chacha20poly1305::{
     aead::Aead, ChaCha20Poly1305, KeyInit, Nonce,
 };

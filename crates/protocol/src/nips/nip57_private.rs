@@ -60,7 +60,6 @@ pub fn anonymous_zap_request(data: ZapRequestData) -> Result<Event, PrivateZapCr
 
 /// Create the NIP-57 encryption key for a **private** zap
 /// (`sha256(secret_hex || recipient_pubkey || created_at)`).
-#[allow(dead_code)]
 pub fn create_encryption_key(
     secret_key: &SecretKey,
     public_key: &PublicKey,
@@ -131,7 +130,6 @@ pub fn decrypt_received_private_zap_message(
 
 /// Decrypt a **private** zap message that was sent by the owner of
 /// `secret_key` to `public_key`.
-#[allow(dead_code)]
 pub fn decrypt_sent_private_zap_message(
     secret_key: &SecretKey,
     public_key: &PublicKey,

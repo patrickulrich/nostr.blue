@@ -140,7 +140,6 @@ pub enum PagingMode {
     Sentinel,
     /// Load subsequent pages only when the page calls `feed.load_more`; keeps
     /// scroll observers and polling inactive.
-    #[allow(dead_code)]
     Manual,
 }
 
@@ -166,7 +165,6 @@ pub struct PaginatedFeed<T: 'static> {
     /// Load the first page again.
     pub refresh: Callback<()>,
     /// Load the next page (used by manual paging buttons or sentinel triggers).
-    #[allow(dead_code)]
     pub load_more: Callback<()>,
     /// Clear `load_more_error` and retry loading the failed page at the same cursor.
     pub retry_load_more: Callback<()>,

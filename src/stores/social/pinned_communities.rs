@@ -218,26 +218,8 @@ fn parse_a_tag_to_coordinate(a_tag: &str) -> Option<Coordinate> {
     Some(Coordinate::new(Kind::Custom(kind_num), pubkey).identifier(identifier))
 }
 
-/// Undo, in the signal, every change whose publish failed (they were undone
-/// as they failed) and clear the failure.
-#[allow(dead_code)]
-pub fn rollback_pinned_communities() {
-    ListSync::rollback()
-}
 
-/// Retry the changes whose publish failed, in order. Each is applied
-/// optimistically again and undone again if it still fails; the changes
-/// after a failing one stay queued for the next retry.
-#[allow(dead_code)]
-pub async fn retry_pinned_communities_publish() {
-    ListSync::retry().await
-}
 
-/// Dismiss the failure: the failed changes stay undone and are forgotten.
-#[allow(dead_code)]
-pub fn dismiss_pinned_communities_error() {
-    ListSync::dismiss()
-}
 
 /// Reset the in-memory list for the logout registry
 /// (`stores::account_reset`): the list, the sync status and the failed
@@ -250,7 +232,7 @@ pub fn reset_pinned_communities() {
 }
 
 /// Get the total number of pinned communities
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn get_pinned_communities_count() -> usize {
     PINNED_COMMUNITIES.peek().data().peek().len()
 }

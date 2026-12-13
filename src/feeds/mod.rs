@@ -20,10 +20,10 @@
 //! See the plan document (`feeds/PLAN.md` if present, or the conversation
 //! history) for the full architecture and migration order.
 
+#![allow(dead_code)]
 // Phase 1 provides pure algorithmic primitives that don't have consumers
 // within this crate yet (Phase 2+ will wire them into the feed pipeline).
 // Dead-code warnings are expected and suppressed until consumers land.
-#![allow(dead_code)]
 #![allow(unused_imports)]
 #![allow(clippy::for_kv_map)]
 

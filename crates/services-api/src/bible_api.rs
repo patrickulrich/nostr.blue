@@ -242,7 +242,6 @@ pub struct Commentary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
 pub struct AvailableCommentariesResponse {
     pub commentaries: Vec<Commentary>,
 }
@@ -387,7 +386,6 @@ pub async fn fetch_complete_translation(
         .map_err(|e| format!("Failed to parse complete translation: {}", e))?;
     Ok(data)
 }
-#[allow(dead_code)]
 pub async fn fetch_commentaries() -> Result<Vec<Commentary>, String> {
     let url = format!("{}/available_commentaries.json", BIBLE_API_BASE);
     let response = get_with_timeout(&url, "fetch commentaries").await?;
@@ -444,7 +442,6 @@ pub fn get_chapter_api_url(translation: &str, book: &str, chapter: u32) -> Strin
     )
 }
 /// Get the display reference for a verse (e.g., "John 3:16 (BSB)")
-#[allow(dead_code)]
 pub fn format_verse_reference(
     book_name: &str,
     chapter: u32,
@@ -454,7 +451,6 @@ pub fn format_verse_reference(
     format!("{} {}:{} ({})", book_name, chapter, verse, translation)
 }
 /// Get the display reference for multiple verses (e.g., "John 3:16-18 (BSB)")
-#[allow(dead_code)]
 pub fn format_verse_range_reference(
     book_name: &str,
     chapter: u32,
@@ -473,7 +469,6 @@ pub fn format_verse_range_reference(
 }
 
 /// Get the display reference for an arbitrary verse selection.
-#[allow(dead_code)]
 pub fn format_selected_verses_reference(
     book_name: &str,
     chapter: u32,
@@ -518,7 +513,6 @@ pub fn format_selected_verses_reference(
         }
     }
 }
-#[allow(dead_code)]
 impl VerseContent {
     /// Extract plain text from verse content
     pub fn as_text(&self) -> Option<&str> {
@@ -543,7 +537,6 @@ impl VerseContent {
         }
     }
 }
-#[allow(dead_code)]
 impl ChapterContent {
     /// Get verse number if this is a verse
     pub fn verse_number(&self) -> Option<u32> {

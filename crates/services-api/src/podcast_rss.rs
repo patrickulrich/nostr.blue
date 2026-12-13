@@ -447,7 +447,6 @@ pub fn parse_podcast_feed(xml: &str, feed_url: &str) -> Result<RssPodcast, Strin
 }
 /// Fetch and parse JSON chapters file (direct request, may have CORS issues)
 /// Note: For browser use, prefer podcast_index::fetch_chapters_proxied
-#[allow(dead_code)]
 pub async fn fetch_chapters(url: &str) -> Result<ChaptersFile, String> {
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -465,7 +464,6 @@ pub async fn fetch_chapters(url: &str) -> Result<ChaptersFile, String> {
 }
 /// Fetch transcript content (direct request, may have CORS issues)
 /// Note: For browser use, prefer podcast_index::fetch_transcript_proxied
-#[allow(dead_code)]
 pub async fn fetch_transcript(transcript: &TranscriptRef) -> Result<String, String> {
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?

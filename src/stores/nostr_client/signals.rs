@@ -87,7 +87,7 @@ pub(crate) struct CachedContacts {
     pub last_refresh_spawned: Option<instant::Instant>,
     /// Dioxus pattern: Track cache generation for staleness (freshness.rs)
     /// Stored for debugging; staleness checks use get_cache_generation()
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     pub generation: u64,
 }
 static CONTACTS_CACHE: OnceLock<Mutex<Option<CachedContacts>>> = OnceLock::new();

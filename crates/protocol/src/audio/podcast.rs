@@ -38,7 +38,6 @@ pub const KIND_F4_EPISODE: u16 = 54;
 pub const KIND_F4_AUTHORED: u16 = 10164;
 /// NIP-F4 favorite podcasts (NIP-51, replaceable, kind 10054)
 /// (Subscriptions stay on kind 30003; this const documents the spec kind.)
-#[allow(dead_code)]
 pub const KIND_F4_FAVORITES: u16 = 10054;
 /// A podcast author/contributor (NIP-F4 `p` tag in kind 10154)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -670,7 +669,6 @@ pub fn is_any_podcast_metadata(event: &Event) -> bool {
 }
 
 /// Whether an event is a podcast episode (legacy 30054 or NIP-F4 54).
-#[allow(dead_code)]
 pub fn is_any_episode(event: &Event) -> bool {
     match event.kind.as_u16() {
         KIND_F4_EPISODE => {
@@ -689,7 +687,6 @@ pub fn is_any_episode(event: &Event) -> bool {
 ///
 /// Further tags (e.g. Podcasting 2.0 `value`/`funding`) may be chained onto the
 /// returned builder via `.tags(...)`.
-#[allow(dead_code)] // greenfield builder; no publish UI yet
 #[allow(clippy::too_many_arguments)]
 pub fn build_f4_metadata_event(
     title: String,
@@ -728,7 +725,6 @@ pub fn build_f4_metadata_event(
 ///
 /// `content_markdown` becomes the event `content` (show notes). Podcasting 2.0
 /// extras may be chained onto the returned builder via `.tags(...)`.
-#[allow(dead_code)] // greenfield builder; no publish UI yet
 pub fn build_f4_episode_event(
     title: String,
     description: Option<String>,
@@ -757,7 +753,6 @@ pub fn build_f4_episode_event(
 }
 
 /// Build a NIP-F4 authored-podcasts event (kind 10164) listing podcast pubkeys.
-#[allow(dead_code)] // greenfield builder; no publish UI yet
 pub fn build_f4_authored_event(podcast_pubkeys: Vec<String>) -> EventBuilder {
     let tags: Vec<Tag> = podcast_pubkeys
         .into_iter()

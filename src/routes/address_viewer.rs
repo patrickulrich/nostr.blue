@@ -339,8 +339,8 @@ fn LongFormResolver(naddr: String) -> Element {
     }
 }
 
+#[expect(dead_code)]
 #[derive(Clone, PartialEq)]
-#[allow(dead_code)]
 enum AddressState {
     Loading,
     FetchingEvent,

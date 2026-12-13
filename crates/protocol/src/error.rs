@@ -25,7 +25,6 @@ pub fn log_fetch_error(context: &str, error: impl std::fmt::Display) {
 /// # Arguments
 /// * `context` - A description of what was being parsed (e.g., "JSON response", "timestamp")
 /// * `error` - The error that occurred
-#[allow(dead_code)]
 pub fn log_parse_error(context: &str, error: impl std::fmt::Display) {
     log::warn!("[parse] Failed to parse {}: {}", context, error);
 }
@@ -39,7 +38,6 @@ pub fn log_parse_error(context: &str, error: impl std::fmt::Display) {
 ///
 /// # Returns
 /// A user-friendly error string like "Failed to load profile"
-#[allow(dead_code)]
 pub fn log_and_format_error(context: &str, error: impl std::fmt::Display) -> String {
     log::warn!("[error] Failed to {}: {}", context, error);
     format!("Failed to {}", context)

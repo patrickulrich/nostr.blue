@@ -43,10 +43,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub struct RelayHealthEntry {
+    #[expect(dead_code)]
     pub url: String,
     pub connected: bool,
+    #[expect(dead_code)]
     pub success_rate: f64,
     /// Consecutive polls in a failure state (`Disconnected` / `Terminated` /
     /// `Banned` / `Shutdown`, or sustained `Connecting`). Reset by any
@@ -61,9 +62,9 @@ pub struct RelayHealthEntry {
 }
 
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub struct RelayHealthState {
     pub relays: HashMap<String, RelayHealthEntry>,
+    #[expect(dead_code)]
     pub last_poll_ms: u64,
 }
 
@@ -442,27 +443,7 @@ pub fn start_health_poll(_client: Arc<Client>) {
     log::info!("Relay health polling started (interval: {}s)", POLL_INTERVAL_MS / 1000);
 }
 
-/// Get the number of currently connected relays from the health signal.
-#[allow(dead_code)]
-pub fn connected_count() -> usize {
-    RELAY_HEALTH
-        .peek()
-        .relays
-        .values()
-        .filter(|r| r.connected)
-        .count()
-}
 
-/// Get the number of quarantined relays.
-#[allow(dead_code)]
-pub fn quarantined_count() -> usize {
-    RELAY_HEALTH
-        .peek()
-        .relays
-        .values()
-        .filter(|r| r.quarantine_count > 0)
-        .count()
-}
 
 #[cfg(test)]
 mod tests {

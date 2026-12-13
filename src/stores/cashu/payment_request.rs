@@ -4,8 +4,6 @@
 //! Supports both Nostr transport (NIP-17 gift wrap) and HTTP transport.
 //!
 //! Uses CDK's native PaymentRequest types for NUT-18 compliance.
-#![allow(dead_code)]
-
 use cdk::mint_url::MintUrl;
 use cdk::nuts::{
     CurrencyUnit, PaymentRequest, PaymentRequestPayload as CdkPaymentRequestPayload, Transport,

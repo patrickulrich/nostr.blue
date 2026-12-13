@@ -117,7 +117,6 @@ pub struct SupportedSpec {
     pub naddr: Option<&'static str>,
     /// Address of the addressable event that holds the spec's current text.
     /// Reference data; nothing fetches it at runtime.
-    #[allow(dead_code)] // reference data; read by the registry tests
     pub event: Option<&'static str>,
 }
 

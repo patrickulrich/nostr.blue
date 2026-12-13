@@ -112,7 +112,6 @@ pub async fn has_mint(mint_url: &str) -> bool {
     repo.has_mint(&mint_url).await
 }
 /// Get total balance across all mints
-#[allow(dead_code)]
 pub async fn get_total_balance() -> Result<u64, String> {
     let repo = MULTI_WALLET
         .read()
@@ -210,13 +209,11 @@ pub async fn sync_wallet_state() -> Result<(), String> {
 /// Call `sync_wallet_state()` first to ensure WALLET_TOKENS is fresh.
 ///
 /// This is a lightweight, synchronous, no-network operation suitable for frequent calls.
-#[allow(dead_code)]
 pub fn sync_balance_only() -> u64 {
     super::cashu::signals::update_wallet_balances();
     WALLET_BALANCES.read().available
 }
 /// Clear the WalletRepository and all related UI signals (for logout)
-#[allow(dead_code)]
 pub fn clear_multi_wallet() {
     *MULTI_WALLET.write() = None;
     *WALLET_BALANCES.write() = WalletBalances::default();
@@ -230,7 +227,6 @@ pub fn is_initialized() -> bool {
     MULTI_WALLET.read().is_some()
 }
 /// Get all mint URLs from the wallet
-#[allow(dead_code)]
 pub async fn get_mint_urls() -> Result<Vec<String>, String> {
     let repo = MULTI_WALLET
         .read()

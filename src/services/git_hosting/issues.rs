@@ -1,7 +1,6 @@
 //! Issues Service
 //!
 //! Handles fetching and publishing NIP-34 Git issue events (Kind 1621).
-#![allow(dead_code)]
 use crate::stores::code_store::{cache_issue_events, get_cached_issue, update_issue_statuses};
 use crate::stores::nostr_client::{fetch_events_aggregated, get_client, HAS_SIGNER};
 use crate::utils::nip34::{decode_event_id, GitComment, Issue, IssueStatus};

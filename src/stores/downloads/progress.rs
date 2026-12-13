@@ -104,24 +104,6 @@ pub async fn get_position(track_id: &str) -> Option<PlaybackPosition> {
     }
 }
 
-/// Most recently updated positions, newest first. Reserved for
-/// continue-listening surfaces beyond the current resume-on-play behavior.
-#[allow(dead_code)]
-pub async fn recent_positions(limit: u32) -> Vec<(String, PlaybackPosition)> {
-    #[cfg(feature = "native")]
-    {
-        super::db::recent_positions(limit).await.unwrap_or_default()
-    }
-    #[cfg(feature = "web")]
-    {
-        let mut entries: Vec<(String, PlaybackPosition)> =
-            load_web_map().into_iter().collect();
-        entries.sort_by_key(|(_, pos)| std::cmp::Reverse(pos.updated_at));
-        entries.truncate(limit as usize);
-        entries
-    }
-}
-
 #[cfg(feature = "web")]
 fn load_web_map() -> HashMap<String, PlaybackPosition> {
     crate::platform::storage::get::<HashMap<String, PlaybackPosition>>(WEB_STORAGE_KEY)

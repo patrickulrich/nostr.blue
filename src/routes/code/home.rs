@@ -76,7 +76,7 @@ pub fn CodeHome() -> Element {
                         }
                         div {
                             class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground",
-                            dangerous_inner_html: icons::SEARCH,
+                            icons::SearchIcon { class: "w-4 h-4" }
                         }
                     }
                 }

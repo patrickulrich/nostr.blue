@@ -190,7 +190,7 @@ impl AiProviderConfig {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn supports_tools(&self) -> bool {
         true
     }

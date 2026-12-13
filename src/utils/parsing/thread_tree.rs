@@ -525,18 +525,6 @@ pub fn filter_replies_to_descendants(
         .collect()
 }
 
-/// Count the total number of replies in a thread tree (including nested replies)
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn count_total_replies(nodes: &[ThreadNode]) -> usize {
-    let mut count = 0;
-    for node in nodes {
-        count += 1;
-        count += count_total_replies(&node.children);
-    }
-    count
-}
-
 /// Invalidate cached thread tree for a root event
 ///
 /// Call this when a new reply is published to a thread to ensure

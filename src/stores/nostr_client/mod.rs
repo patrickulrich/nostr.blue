@@ -85,12 +85,12 @@ pub use crate::stores::relay::{
 };
 pub use nostr_sdk::relay::RelayStatus;
 pub use articles::{
-    fetch_articles, fetch_event_by_coordinate, fetch_event_by_coordinate_with_relays,
+    fetch_articles, fetch_event_by_coordinate_with_relays,
     publish_article_tracked, ARTICLES_PAGINATION_WINDOW_SECS,
 };
 pub use contacts::{
     fetch_contacts, fetch_followed_pubkeys, follow_user, follow_users_batch, is_following,
-    publish_contacts, publish_contacts_tracked, unfollow_user, warm_contacts_cache,
+    unfollow_user, warm_contacts_cache,
     FollowedAuthors,
 };
 pub use custom_nips::{
@@ -113,7 +113,7 @@ pub use fetching::{
     fetch_events_quorum, fetch_metadata_from_indexers, fetch_metadata_targeted,
     fetch_newest_with_quorum,
     fetch_page_per_relay, fetch_profile_events_db, fetch_profile_events_from_relays,
-    fetch_profile_events_from_relays_direct, fetch_profile_events_targeted,
+    fetch_profile_events_targeted,
     fetch_radio_events, fetch_radio_events_multi, fetch_nest_events, fetch_topic_events,
     parse_metadata_content, query_nest_db_cache, RelayPageResult,
 };
@@ -127,7 +127,7 @@ pub use media::{
 };
 pub use muting::{
     block_user, get_blocked_users, get_mute_list_data, get_muted_posts, get_muted_words,
-    is_post_muted, is_post_muted_cached, is_user_blocked, is_user_blocked_cached, is_word_muted,
+    is_post_muted, is_post_muted_cached, is_user_blocked, is_user_blocked_cached,
     mute_post, mute_word, report_post, unblock_user, unmute_post, unmute_word, MuteListData,
 };
 pub use notes::{publish_note, publish_note_tracked};
@@ -135,12 +135,10 @@ pub use polls::{
     get_cached_pubkey, publish_poll, publish_poll_tracked, publish_poll_vote,
     publish_poll_vote_tracked,
 };
-pub use profile::{
-    publish_metadata, publish_metadata_tracked, update_profile_banner, update_profile_picture,
-};
+pub use profile::{publish_metadata, publish_metadata_tracked};
 pub use reactions::{publish_reaction, publish_reaction_tracked};
 pub use relay_publishing::{
-    broadcast_presigned_event, publish_note_to_relays, publish_reaction_to_relays,
+    broadcast_presigned_event,
     publish_vanish_request_to_relays, send_presigned_event_to_relays,
 };
 pub use reposts::{delete_repost, publish_repost, publish_repost_tracked};
@@ -150,15 +148,15 @@ pub use signals::{
     MUTE_BLOCK_INVALIDATE, NOSTR_CLIENT,
 };
 pub use streaming::{
-    stream_events_batched, stream_events_collected, stream_events_from,
+    stream_events_batched, stream_events_from,
     stream_events_from_connected_relays_batched,
-    stream_events_immediate, stream_events_immediate_with_origin, stream_events_with_callback,
+    stream_events_immediate, stream_events_immediate_with_origin,
     stream_profile_events_from_relays,
     stream_video_events_from_connected_relays_batched,
 };
 pub use types::PublishResult;
 pub use workouts::{publish_workout, publish_workout_tracked};
-pub use compat::{db_contact_profiles, db_contacts_public_keys, db_metadata, fetch_metadata};
+pub use compat::{db_contact_profiles, db_contacts_public_keys};
 pub use eose::{fetch_quorum_threshold, realtime_liveness_threshold};
 /// Cross-platform async sleep helper (Dioxus pattern: compile-time cfg)
 /// Client generation: bumped inside `rebuild_client`'s client-swap critical
@@ -1085,7 +1083,6 @@ pub async fn initialize_client() -> std::result::Result<Arc<Client>, String> {
 }
 
 /// Check if the client has a signer attached
-#[allow(dead_code)]
 pub fn has_signer() -> bool {
     *HAS_SIGNER.read()
 }
@@ -1175,36 +1172,6 @@ pub async fn make_naddr_with_hints(
 ) -> std::result::Result<String, String> {
     let client = get_client().ok_or("Client not initialized")?;
     relay::make_naddr_with_hints(&client, kind, pubkey, identifier).await
-}
-/// Add a custom relay
-/// Delegates to relay::pool::add_relay for the actual implementation.
-#[allow(dead_code)]
-pub async fn add_relay(relay_url: &str) -> std::result::Result<(), String> {
-    let client = get_client().ok_or("Client not initialized")?;
-    relay::pool::add_relay(&client, relay_url).await
-}
-/// Remove a relay
-/// Delegates to relay::pool::remove_relay for the actual implementation.
-#[allow(dead_code)]
-pub async fn remove_relay(relay_url: &str) -> std::result::Result<(), String> {
-    let client = get_client().ok_or("Client not initialized")?;
-    relay::pool::remove_relay(&client, relay_url).await
-}
-/// Disconnect from all relays
-/// Delegates to relay::connection::disconnect for the actual implementation.
-#[allow(dead_code)]
-pub async fn disconnect() {
-    if let Some(client) = get_client() {
-        relay::connection::disconnect(&client).await;
-    }
-}
-/// Reconnect to all relays
-/// Delegates to relay::connection::reconnect for the actual implementation.
-#[allow(dead_code)]
-pub async fn reconnect() {
-    if let Some(client) = get_client() {
-        relay::connection::reconnect(&client).await;
-    }
 }
 /// Get display info for all connected relays (for Connections tab in settings)
 ///

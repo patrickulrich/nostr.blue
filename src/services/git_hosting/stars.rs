@@ -1,7 +1,6 @@
 //! Stars Service
 //!
 //! Handles repository stars using Kind 7 (Reaction) events.
-#![allow(dead_code)]
 use crate::error::NostrBlueError;
 use crate::stores::auth_store;
 use crate::stores::code_store::{is_repo_starred, star_repo, unstar_repo, STARRED_REPOS};

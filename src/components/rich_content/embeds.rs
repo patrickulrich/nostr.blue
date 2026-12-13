@@ -185,7 +185,7 @@ pub(super) fn WavlakeTrackRenderer(track_id: String) -> Element {
                                 class: "absolute inset-0 flex items-center justify-center bg-black/60 opacity-0 group-hover:opacity-100 transition",
                                 aria_label: "Play track",
                                 onclick: handle_play,
-                                dangerous_inner_html: icons::PLAY,
+                                icons::PlayIcon { class: "w-5 h-5" }
                             }
                         }
                         div { class: "flex-1 min-w-0",
@@ -374,7 +374,7 @@ pub(super) fn WavlakeAlbumRenderer(album_id: String) -> Element {
                                             span { class: "group-hover:hidden", "{index + 1}" }
                                             div {
                                                 class: "hidden group-hover:flex items-center justify-center",
-                                                dangerous_inner_html: icons::PLAY,
+                                                icons::PlayIcon { class: "w-5 h-5" }
                                             }
                                         }
                                         div { class: "flex-1 min-w-0",
@@ -506,7 +506,7 @@ pub(super) fn WavlakeArtistRenderer(artist_id: String) -> Element {
                         }
                         div {
                             class: "shrink-0 text-muted-foreground",
-                            dangerous_inner_html: r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-5 h-5"><path stroke-linecap="round" stroke-linejoin="round" d="M8.25 4.5l7.5 7.5-7.5 7.5" /></svg>"#,
+                            icons::ChevronRightAltIcon { class: "w-5 h-5" }
                         }
                     }
                 }
@@ -637,7 +637,7 @@ pub(super) fn WavlakePlaylistRenderer(playlist_id: String) -> Element {
                                             }
                                             div {
                                                 class: "absolute inset-0 flex items-center justify-center bg-black/60 opacity-0 group-hover:opacity-100 transition",
-                                                dangerous_inner_html: icons::PLAY_SMALL,
+                                                icons::PlaySolidIcon { class: "w-3 h-3" }
                                             }
                                         }
                                         div { class: "flex-1 min-w-0",
@@ -780,7 +780,7 @@ pub(super) fn SpotifyRenderer(content_type: String, content_id: String) -> Eleme
                     }
                     div {
                         class: "text-muted-foreground",
-                        dangerous_inner_html: icons::PLAY_SMALL,
+                        icons::PlaySolidIcon { class: "w-3 h-3" }
                     }
                 }
             }
@@ -841,7 +841,7 @@ pub(super) fn SoundCloudRenderer(url: String) -> Element {
                     }
                     div {
                         class: "text-muted-foreground",
-                        dangerous_inner_html: icons::PLAY_SMALL,
+                        icons::PlaySolidIcon { class: "w-3 h-3" }
                     }
                 }
             }
@@ -906,7 +906,7 @@ pub(super) fn AppleMusicRenderer(embed_url: String, is_song: bool) -> Element {
                     }
                     div {
                         class: "text-muted-foreground",
-                        dangerous_inner_html: icons::PLAY_SMALL,
+                        icons::PlaySolidIcon { class: "w-3 h-3" }
                     }
                 }
             }
@@ -964,7 +964,7 @@ pub(super) fn MixCloudRenderer(username: String, mix_name: String) -> Element {
                     }
                     div {
                         class: "text-muted-foreground",
-                        dangerous_inner_html: icons::PLAY_SMALL,
+                        icons::PlaySolidIcon { class: "w-3 h-3" }
                     }
                 }
             }
@@ -1090,7 +1090,7 @@ pub(super) fn TidalRenderer(embed_url: String) -> Element {
                     }
                     div {
                         class: "text-muted-foreground",
-                        dangerous_inner_html: icons::PLAY_SMALL,
+                        icons::PlaySolidIcon { class: "w-3 h-3" }
                     }
                 }
             }
@@ -1407,7 +1407,7 @@ pub(super) fn PodcastFeedRenderer(guid: String) -> Element {
                         div { class: "flex flex-col items-end gap-1 shrink-0",
                             div {
                                 class: "flex items-center gap-1 text-xs text-green-500",
-                                dangerous_inner_html: icons::PODCAST,
+                                icons::PodcastIcon { class: "w-5 h-5" }
                                 "Podcast"
                             }
                             if podcast.has_v4v() {
@@ -1547,7 +1547,7 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
                                 class: "absolute inset-0 flex items-center justify-center bg-black/60 opacity-0 group-hover:opacity-100 transition",
                                 aria_label: "Play episode",
                                 onclick: handle_play,
-                                dangerous_inner_html: icons::PLAY,
+                                icons::PlayIcon { class: "w-5 h-5" }
                             }
                         }
                         div { class: "flex-1 min-w-0",
@@ -1570,7 +1570,7 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
                             }
                             div {
                                 class: "flex items-center gap-1 text-xs text-green-500",
-                                dangerous_inner_html: icons::PODCAST,
+                                icons::PodcastIcon { class: "w-5 h-5" }
                                 "Episode"
                             }
                             if has_v4v {

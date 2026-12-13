@@ -39,7 +39,7 @@ pub fn PodcastSoundbites(props: PodcastSoundbitesProps) -> Element {
     rsx! {
         div { class: "space-y-2",
             div { class: "flex items-center gap-2 text-sm font-medium text-muted-foreground pb-2",
-                span { class: "w-4 h-4", dangerous_inner_html: icons::MUSIC_NOTE }
+                icons::MusicIcon { class: "w-4 h-4" }
                 "Preview Clips ({props.soundbites.len()})"
             }
             div { class: "space-y-1",
@@ -114,15 +114,9 @@ fn SoundbiteCard(props: SoundbiteCardProps) -> Element {
                     onclick: handle_play.clone(),
                     title: "Play clip",
                     if *is_playing.read() {
-                        span {
-                            class: "w-3 h-3",
-                            dangerous_inner_html: icons::PAUSE,
-                        }
+                        icons::PauseIcon { class: "w-3 h-3" }
                     } else {
-                        span {
-                            class: "w-3 h-3",
-                            dangerous_inner_html: icons::PLAY,
-                        }
+                        icons::PlayIcon { class: "w-3 h-3" }
                     }
                 }
                 span { class: "truncate flex-1", "{title}" }
@@ -136,7 +130,7 @@ fn SoundbiteCard(props: SoundbiteCardProps) -> Element {
                     class: "h-10 w-10 p-0 inline-flex items-center justify-center rounded-full bg-primary hover:bg-primary/90 text-primary-foreground transition-colors shrink-0",
                     onclick: handle_play.clone(),
                     title: "Play clip",
-                    span { dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY } }
+                    if *is_playing.read() { icons::PauseIcon { class: "w-5 h-5" } } else { icons::PlayIcon { class: "w-5 h-5" } }
                 }
                 div { class: "flex-1 min-w-0",
                     div { class: "font-medium text-sm truncate", "{title}" }
@@ -167,7 +161,7 @@ fn SoundbiteCard(props: SoundbiteCardProps) -> Element {
                             share_soundbite(&sb, ep_title.as_deref());
                         }
                     },
-                    dangerous_inner_html: icons::SHARE,
+                    icons::ShareIcon { class: "w-5 h-5" }
                 }
             }
         }
@@ -258,7 +252,7 @@ fn SoundbiteGridCard(props: SoundbiteGridCardProps) -> Element {
             div { class: "relative p-4",
                 div { class: "flex items-center justify-center mb-3",
                     div { class: "h-12 w-12 rounded-full bg-primary/90 group-hover:bg-primary flex items-center justify-center text-primary-foreground transition shadow-lg",
-                        span { dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY } }
+                        if *is_playing.read() { icons::PauseIcon { class: "w-5 h-5" } } else { icons::PlayIcon { class: "w-5 h-5" } }
                     }
                 }
                 div { class: "font-semibold text-sm truncate mb-1", "{title}" }
@@ -365,16 +359,13 @@ pub fn FeaturedSoundbite(props: FeaturedSoundbiteProps) -> Element {
                         class: "absolute inset-0 flex items-center justify-center bg-black/40 hover:bg-black/50 transition",
                         onclick: handle_play,
                         div { class: "h-12 w-12 rounded-full bg-primary flex items-center justify-center text-primary-foreground shadow-lg",
-                            span { dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY } }
+                            if *is_playing.read() { icons::PauseIcon { class: "w-5 h-5" } } else { icons::PlayIcon { class: "w-5 h-5" } }
                         }
                     }
                 }
                 div { class: "flex-1 min-w-0",
                     div { class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-primary/20 text-primary text-xs font-medium mb-2",
-                        span {
-                            class: "w-3 h-3",
-                            dangerous_inner_html: icons::MUSIC_NOTE,
-                        }
+                        icons::MusicIcon { class: "w-3 h-3" }
                         "Soundbite"
                     }
                     h3 { class: "font-bold text-lg truncate mb-1", "{title}" }

@@ -300,10 +300,7 @@ pub fn LockedRailCard(props: LockedRailCardProps) -> Element {
             div {
                 class: "absolute inset-0 flex items-center justify-center",
                 div { class: "flex items-center gap-3 bg-card border border-border rounded-xl p-3 pr-4 max-w-md shadow-sm",
-                    span {
-                        class: "shrink-0 text-muted-foreground",
-                        dangerous_inner_html: icons::LOCK,
-                    }
+                    icons::LockIcon { class: "w-5 h-5 shrink-0 text-muted-foreground" }
                     div { class: "min-w-0",
                         h4 { class: "font-semibold text-sm", "{props.title}" }
                         p { class: "text-xs text-muted-foreground mt-0.5", "{props.description}" }

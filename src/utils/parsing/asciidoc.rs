@@ -182,13 +182,6 @@ pub fn render_asciidoc(content: &str) -> String {
     let html = render_asciidoc_internal(content);
     sanitize_html(&html)
 }
-/// Render AsciiDoc with wikilink processing
-///
-/// First processes [[wikilinks]] to HTML links, then renders AsciiDoc.
-#[allow(dead_code)]
-pub fn render_asciidoc_with_wikilinks(content: &str) -> String {
-    render_asciidoc_with_wikilinks_and_author(content, None)
-}
 /// Render AsciiDoc with wikilink processing and author context
 ///
 /// When author_npub is provided, wikilinks point to that author's version.
@@ -592,7 +585,6 @@ pub async fn copy_formatted_content(content: &str) -> Result<(), String> {
 }
 
 /// Wrap rendered HTML in a styled container
-#[allow(dead_code)]
 pub fn wrap_with_prose_styles(html: &str) -> String {
     format!(
         r#"<div class="prose prose-neutral dark:prose-invert max-w-none asciidoc-content">{}</div>"#,
@@ -604,18 +596,8 @@ pub fn wrap_with_prose_styles(html: &str) -> String {
 /// Convenience function that renders content (auto-detecting Markdown vs AsciiDoc)
 /// and wraps the output in a styled prose container. Useful for contexts where
 /// you need complete styled HTML output in one step.
-#[allow(dead_code)]
 pub fn render_content_styled(content: &str) -> String {
     let html = render_content_auto(content);
-    wrap_with_prose_styles(&html)
-}
-/// Render AsciiDoc content and wrap with prose styles
-///
-/// Convenience function for AsciiDoc-only content that renders and
-/// wraps the output in a styled prose container.
-#[allow(dead_code)]
-pub fn render_asciidoc_styled(content: &str) -> String {
-    let html = render_asciidoc(content);
     wrap_with_prose_styles(&html)
 }
 /// Result of rendering content with citations
@@ -644,20 +626,6 @@ pub fn extract_citation_identifiers(content: &str) -> Vec<String> {
         .into_iter()
         .map(|c| c.identifier)
         .collect()
-}
-/// Render content with automatic format detection and citation support
-///
-/// Returns rendered HTML along with citation information.
-/// If `resolved_citations` is provided, citations will be rendered with full data.
-/// Otherwise, citations render as placeholders that can be hydrated later.
-/// The `enable_wikilinks` parameter controls whether [[wikilinks]] are processed.
-#[allow(dead_code)]
-pub fn render_content_with_citations(
-    content: &str,
-    resolved_citations: &HashMap<String, ResolvedCitation>,
-    enable_wikilinks: bool,
-) -> RenderedContentWithCitations {
-    render_content_with_citations_and_author(content, resolved_citations, enable_wikilinks, None)
 }
 /// Render content with automatic format detection and citation support
 ///

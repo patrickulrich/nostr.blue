@@ -271,13 +271,6 @@ pub async fn get_muted_words() -> std::result::Result<Vec<String>, String> {
     Ok(get_mute_list_data().await?.muted_words.into_iter().collect())
 }
 
-#[allow(dead_code)]
-pub fn is_word_muted(word: &str, muted_words: &HashSet<String>) -> bool {
-    let word_lower = word.to_lowercase();
-    muted_words
-        .iter()
-        .any(|w| w.to_lowercase() == word_lower)
-}
 
 /// Mute a word or phrase (NIP-51 `word` tag)
 pub async fn mute_word(word: String) -> std::result::Result<(), String> {

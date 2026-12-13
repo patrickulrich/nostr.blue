@@ -16,7 +16,6 @@
 //! Status: primitive landed, first consumer wiring (plan: video_card
 //! interaction counts / notification badge) is the Phase 6 follow-up and
 //! needs live `dx serve` validation of the live-refresh path.
-#![allow(dead_code)] // plan phase 6: first consumer wiring pending
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,7 +37,6 @@ pub struct ObserveGuard {
 }
 
 impl ObserveGuard {
-    #[allow(dead_code)] // first consumer wiring is plan phase 6 follow-up
     pub async fn shutdown(self) {
         self.sub.shutdown().await;
     }
@@ -213,7 +211,6 @@ mod tests {
         );
     }
 
-    #[allow(dead_code)] // live-refresh path doc: requires the app Dioxus runtime
     async fn _observe_full_path_needs_app_runtime() {
         // The full observe_with_client (live subscription + debounced
         // re-queries) requires the app's Dioxus runtime for

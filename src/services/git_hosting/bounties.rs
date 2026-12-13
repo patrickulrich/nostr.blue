@@ -1,7 +1,6 @@
 //! Bounties Service
 //!
 //! Handles fetching and publishing Kind 9806 bounty events for git issues.
-#![allow(dead_code)]
 use crate::stores::code_store::{cache_bounty_events, get_cached_bounties};
 use crate::stores::nostr_client::{fetch_events_aggregated, get_client, HAS_SIGNER};
 use crate::stores::nwc_store;

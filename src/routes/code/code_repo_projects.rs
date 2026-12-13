@@ -1,7 +1,6 @@
 //! Project Board
 //!
 //! Kanban-style view of issues and PRs organized by status.
-#![allow(dead_code)]
 use crate::components::code::RepoTabNav;
 use crate::routes::Route;
 use crate::services::git_hosting::{fetch_repo_issues, fetch_repo_prs, fetch_repository};

@@ -2,7 +2,6 @@
 //!
 //! Reusable store for Nostr starter packs — curated lists of profiles for discovery.
 //! Designed for use by /packs and other features (e.g., /news).
-#![allow(dead_code)]
 
 use dioxus::prelude::*;
 use lru::LruCache;

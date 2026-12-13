@@ -37,7 +37,7 @@ pub fn CodeSnippets() -> Element {
                         Link {
                             to: Route::CodeHome {},
                             class: "text-muted-foreground hover:text-foreground",
-                            dangerous_inner_html: icons::ARROW_LEFT,
+                            icons::ArrowLeftIcon { class: "w-5 h-5" }
                         }
                         h1 { class: "text-xl font-bold flex items-center gap-2",
                             crate::components::icons::CodeBracketIcon { class: "w-5 h-5".to_string() }
@@ -62,7 +62,7 @@ pub fn CodeSnippets() -> Element {
                         }
                         div {
                             class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground",
-                            dangerous_inner_html: icons::SEARCH,
+                            icons::SearchIcon { class: "w-4 h-4" }
                         }
                     }
                 }

@@ -14,7 +14,6 @@
 //! 3. Sender creates P2PK-locked proofs and publishes kind:9321
 //! 4. Recipient receives kind:9321, validates P2PK lock, redeems tokens
 //! 5. Recipient creates kind:7376 history with "redeemed" tag
-#![allow(dead_code)]
 use super::internal::{collect_p2pk_signing_keys, create_ephemeral_wallet};
 use super::nutzap_signals::*;
 use super::proofs::cdk_proof_to_proof_data;

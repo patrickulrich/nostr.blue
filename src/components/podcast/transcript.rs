@@ -230,7 +230,7 @@ fn TranscriptView(props: TranscriptViewProps) -> Element {
                                 search_query.set(String::new());
                             }
                         },
-                        dangerous_inner_html: icons::SEARCH,
+                        icons::SearchIcon { class: "w-4 h-4" }
                     }
                     if *show_search.read() {
                         div { class: "flex-1 flex items-center gap-2",
@@ -398,7 +398,7 @@ fn TranscriptCueItem(props: TranscriptCueItemProps) -> Element {
             if props.is_current {
                 div {
                     class: "text-primary shrink-0",
-                    dangerous_inner_html: icons::VOLUME_2,
+                    icons::VolumeIcon { class: "w-5 h-5" }
                 }
             }
         }

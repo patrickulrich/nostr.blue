@@ -1,15 +1,9 @@
+use crate::components::deflock::filter_bar::DeflockFilterBar;
+use crate::platform::map::{self, MapInitConfig, TilePreset};
 use crate::services::deflock;
 use crate::stores::{deflock_store, places_store};
-use crate::utils::leaflet_shared::{
-    DIRECTIONS_HELPERS_JS, LEAFLET_LOAD_JS, MARKERCLUSTER_LOAD_JS, POPUP_STYLE_JS,
-};
-use crate::components::deflock::filter_bar::DeflockFilterBar;
 use dioxus::prelude::*;
-use dioxus_core::use_drop;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static DEFLOCK_MAP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Below this zoom, render simple circle markers (cheap, no overlap).
 /// At or above, render 60×60 divIcon with DeFlock-style direction cones.
@@ -145,167 +139,65 @@ fn build_camera_markers_js(id_json: &str, cameras_json: &str, zoom: f64) -> Stri
 
 #[component]
 pub fn DeflockMapContainer() -> Element {
-    let container_id = use_signal(|| {
-        format!(
-            "deflock-map-{}-{}",
-            crate::platform::timestamp::now_millis(),
-            DEFLOCK_MAP_COUNTER.fetch_add(1, Ordering::Relaxed),
-        )
-    });
+    let map_handle = map::use_leaflet_map(
+        "deflock-map",
+        Some("if (window.__deflockCameraLayer) { window.__deflockCameraLayer = null; }"),
+    );
+    let container_id = map_handle.container_id;
+    let unmounted = map_handle.unmounted;
 
     let mut leaflet_loaded = use_signal(|| false);
-    let mut markercluster_loaded = use_signal(|| false);
     let mut map_initialized = use_signal(|| false);
-    let mut unmounted = use_signal(|| false);
     let mut loc_requested = use_signal(|| false);
     let mut viewport_poll_started = use_signal(|| false);
     let mut route_poll_started = use_signal(|| false);
     let mut cache_warmed = use_signal(|| false);
     let mut last_marker_hash: Signal<Option<u64>> = use_signal(|| None);
 
-    use_drop(move || {
-        unmounted.set(true);
-        let id = container_id.read().clone();
-        let id_json = serde_json::to_string(&id).unwrap_or_default();
-        let _ = dioxus::document::eval(&format!(
-            r#"
-            (() => {{
-                const maps = window.leafletMaps || new Map();
-                if (maps.has({id_json})) {{
-                    maps.get({id_json}).remove();
-                    maps.delete({id_json});
-                }}
-                if (window.__deflockCameraLayer) {{
-                    window.__deflockCameraLayer = null;
-                }}
-            }})()
-            "#
-        ));
-    });
-
     use_effect(move || {
         if *leaflet_loaded.read() {
             return;
         }
         spawn(async move {
-            let mut eval = dioxus::document::eval(LEAFLET_LOAD_JS);
-            let result: String = eval.recv().await.unwrap_or_default();
+            let result = map::ensure_leaflet_loaded(true).await;
             if *unmounted.read() {
                 return;
             }
-            if result.starts_with("error:") {
-                log::error!("Deflock: failed to load Leaflet: {}", result);
-            } else {
-                leaflet_loaded.set(true);
+            match result {
+                Ok(()) => leaflet_loaded.set(true),
+                Err(e) => log::error!("Deflock: failed to load Leaflet/markercluster: {}", e),
             }
         });
     });
 
     use_effect(move || {
-        if *markercluster_loaded.read() || !*leaflet_loaded.read() {
-            return;
-        }
-        spawn(async move {
-            let mut eval = dioxus::document::eval(MARKERCLUSTER_LOAD_JS);
-            let result: String = eval.recv().await.unwrap_or_default();
-            if *unmounted.read() {
-                return;
-            }
-            if result.starts_with("error:") {
-                log::error!("Deflock: failed to load markercluster: {}", result);
-            } else {
-                markercluster_loaded.set(true);
-            }
-        });
-    });
-
-    use_effect(move || {
-        if !*leaflet_loaded.read() || !*markercluster_loaded.read() || *map_initialized.read() {
+        if !*leaflet_loaded.read() || *map_initialized.read() {
             return;
         }
         let id = container_id.read().clone();
-        let id_json = serde_json::to_string(&id).unwrap_or_default();
         spawn(async move {
             crate::platform::timer::sleep(std::time::Duration::from_millis(100)).await;
             if *unmounted.read() {
                 return;
             }
-
-            let result: String = dioxus::document::eval(&format!(
-                r#"
-                if (!window.L) {{ return "false"; }}
-                {popup_style}
-                const maps = window.leafletMaps || new Map();
-                if (maps.has({id_json})) {{ maps.get({id_json}).remove(); }}
-                const container = document.getElementById({id_json});
-                if (!container) {{ return "false"; }}
-                const map = L.map({id_json}, {{
-                    center: [39.5, -98.35],
-                    zoom: 4,
-                    minZoom: 3,
-                    maxZoom: 19,
-                    zoomControl: false,
-                    attributionControl: false
-                }});
-                L.tileLayer('https://{{s}}.basemaps.cartocdn.com/dark_all/{{z}}/{{x}}/{{y}}{{r}}.png', {{
-                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/">CARTO</a>',
-                    subdomains: 'abcd',
-                    maxZoom: 19
-                }}).addTo(map);
-                L.control.attribution({{ position: 'bottomright', prefix: false }}).addTo(map);
-                window.leafletMaps = maps;
-                maps.set({id_json}, map);
-                window.__deflockViewport = null;
-                window.__deflockCameraLayer = null;
-                window.__deflockCurrentZoom = map.getZoom();
-
-                map.on('moveend', () => {{
-                    const c = map.getCenter();
-                    const b = map.getBounds();
-                    const ne = b.getNorthEast();
-                    const radiusM = L.latLng(c.lat, c.lng).distanceTo(L.latLng(ne.lat, ne.lng));
-                    const z = map.getZoom();
-                    window.__deflockCurrentZoom = z;
-                    window.__deflockViewport = {{
-                        lat: c.lat,
-                        lng: c.lng,
-                        radius_km: radiusM / 1000,
-                        zoom: z
-                    }};
-                }});
-
-                if (!window.__placesEscapeHtml) {{
-                    window.__placesEscapeHtml = function(str) {{
-                        if (!str) return '';
-                        return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
-                    }};
-                }}
-                {directions_helpers}
-
-                const c = map.getCenter();
-                const b = map.getBounds();
-                const ne = b.getNorthEast();
-                const radiusM = L.latLng(c.lat, c.lng).distanceTo(L.latLng(ne.lat, ne.lng));
-                window.__deflockViewport = {{
-                    lat: c.lat, lng: c.lng,
-                    radius_km: radiusM / 1000,
-                    zoom: map.getZoom()
-                }};
-
-                return "true";
-                "#,
-                popup_style = POPUP_STYLE_JS,
-                directions_helpers = DIRECTIONS_HELPERS_JS,
-                id_json = id_json,
-            ))
-            .join()
-            .await
-            .unwrap_or_default();
-
-            if result == "true" {
-                map_initialized.set(true);
-            } else {
-                log::error!("Deflock: failed to initialize map");
+            let cfg = MapInitConfig {
+                lat: 39.5,
+                lng: -98.35,
+                zoom: 4,
+                min_zoom: Some(3),
+                max_zoom: Some(19),
+                zoom_control: false,
+                attribution_control: false,
+                tile_preset: TilePreset::CartoDark,
+                dark_popups: true,
+                enable_directions: true,
+                viewport_key: Some("__deflockViewport"),
+                seed_initial_viewport: true,
+                extra_init_js: Some("window.__deflockCameraLayer = null;".to_string()),
+            };
+            match map::init_map(&id, &cfg).await {
+                Ok(()) => map_initialized.set(true),
+                Err(e) => log::error!("Deflock: failed to initialize map: {}", e),
             }
         });
     });
@@ -355,16 +247,7 @@ pub fn DeflockMapContainer() -> Element {
             match crate::platform::geolocation::get_current_position().await {
                 Ok((lat, lon)) => {
                     let id = container_id.read().clone();
-                    let id_json = serde_json::to_string(&id).unwrap_or_default();
-                    let _ = dioxus::document::eval(&format!(
-                        r#"
-                        const maps = window.leafletMaps || new Map();
-                        const map = maps.get({id_json});
-                        if (map) {{ map.setView([{lat}, {lon}], 12); }}
-                        window.__placesUserLocation = {{ lat: {lat}, lng: {lon} }};
-                        "#,
-                        id_json = id_json, lat = lat, lon = lon
-                    ));
+                    map::set_view(&id, lat, lon, 12, true);
                 }
                 Err(e) => {
                     log::warn!("Deflock: geolocation failed: {}", e);
@@ -386,24 +269,10 @@ pub fn DeflockMapContainer() -> Element {
                     return;
                 }
 
-                let viewport_str: String = dioxus::document::eval(
-                    "var v = window.__deflockViewport; window.__deflockViewport = null; return v ? JSON.stringify(v) : 'null';"
-                )
-                .join()
-                .await
-                .unwrap_or_default();
-
-                if viewport_str == "null" || viewport_str.is_empty() {
-                    continue;
-                }
-
-                let Ok(viewport) = serde_json::from_str::<serde_json::Value>(&viewport_str) else {
+                let Some(vp) = map::poll_viewport("__deflockViewport", true).await else {
                     continue;
                 };
-                let Some(lat) = viewport["lat"].as_f64() else { continue; };
-                let Some(lng) = viewport["lng"].as_f64() else { continue; };
-                let Some(radius_km) = viewport["radius_km"].as_f64() else { continue; };
-                let zoom = viewport["zoom"].as_f64().unwrap_or(4.0);
+                let (lat, lng, radius_km, zoom) = (vp.lat, vp.lng, vp.radius_km, vp.zoom);
 
                 *deflock_store::VIEWPORT.write() = Some((lat, lng, radius_km, zoom));
 
@@ -529,25 +398,14 @@ pub fn DeflockMapContainer() -> Element {
                 if *unmounted.read() {
                     return;
                 }
-                let result: String = dioxus::document::eval(
-                    "return window.__placesRouteInfo ? JSON.stringify(window.__placesRouteInfo) : 'null'"
-                )
-                .join()
-                .await
-                .unwrap_or_default();
-
-                if result != "null" && !result.is_empty() {
-                    if let Ok(info) = serde_json::from_str::<serde_json::Value>(&result) {
-                        let dir_info = places_store::DirectionsInfo {
-                            distance_km: info["distance_km"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0),
-                            duration_min: info["duration_min"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0),
-                            dest_name: info["dest_name"].as_str().unwrap_or("").to_string(),
-                            dest_lat: info["dest_lat"].as_f64().unwrap_or(0.0),
-                            dest_lng: info["dest_lng"].as_f64().unwrap_or(0.0),
-                        };
-                        *places_store::DIRECTIONS.write() = Some(dir_info);
-                        let _ = dioxus::document::eval("window.__placesRouteInfo = null").await;
-                    }
+                if let Some(info) = map::poll_route_info().await {
+                    *places_store::DIRECTIONS.write() = Some(places_store::DirectionsInfo {
+                        distance_km: info.distance_km,
+                        duration_min: info.duration_min,
+                        dest_name: info.dest_name,
+                        dest_lat: info.dest_lat,
+                        dest_lng: info.dest_lng,
+                    });
                 }
             }
         });
@@ -638,12 +496,7 @@ pub fn DeflockMapContainer() -> Element {
                             class: "text-white/40 hover:text-white text-xs",
                             onclick: move |_| {
                                 *places_store::DIRECTIONS.write() = None;
-                                let id_json =
-                                    serde_json::to_string(&container_id.read().clone())
-                                        .unwrap_or_default();
-                                let _ = dioxus::document::eval(&format!(
-                                    "window.__clearRouteFor({id_json})"
-                                ));
+                                map::clear_route(&container_id.read());
                             },
                             "✕"
                         }

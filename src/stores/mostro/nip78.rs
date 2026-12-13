@@ -39,14 +39,11 @@ pub const P2P_TERMS_VERSION: u32 = 1;
 const CACHE_KEY_VERSION: &str = "p2p_terms_accepted_version";
 
 /// `None` = not yet checked, `Some(true)` = accepted (current version), `Some(false)` = not accepted.
-#[allow(dead_code)]
 pub static P2P_TERMS_ACCEPTED: GlobalSignal<Option<bool>> = Signal::global(|| None);
 /// Last accepted terms version found in the blob, on relays or in cache.
-#[allow(dead_code)]
 pub static P2P_TERMS_VERSION_ACCEPTED: GlobalSignal<Option<u32>> = Signal::global(|| None);
 
 /// Payload of the legacy standalone event. Still parsed when one is read.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct P2PTermsAcceptance {
     pub accepted_at: u64,
@@ -72,7 +69,6 @@ fn write_cache(version: u32) -> Result<(), String> {
 /// upgrade), via `private_app_data::decrypt_from_self_or_legacy`.
 ///
 /// Returns `Some(version)` on success, `None` on any failure.
-#[allow(dead_code)]
 fn evaluate_event(event: &NostrEvent, user_pubkey: &PublicKey) -> Option<u32> {
     if event.pubkey != *user_pubkey {
         return None;

@@ -2,7 +2,6 @@
 //!
 //! Handles keyset rotation detection, proof migration, and keyset state tracking.
 //! Implements CDK patterns for keyset lifecycle management.
-#![allow(dead_code)]
 use super::cache::{CachedKeyset, MINT_CACHE};
 use super::signals::WALLET_TOKENS;
 use super::types::{ProofData, WalletTokensStoreStoreExt};

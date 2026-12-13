@@ -113,7 +113,6 @@ pub mod transaction_history;
 pub mod trending_notes;
 pub mod translation_picker_modal;
 pub mod video_card;
-pub mod virtual_list;
 #[cfg(feature = "cashu")]
 pub mod wallet_balance_card;
 pub mod webbookmark_card;
@@ -198,9 +197,12 @@ pub use publish_confirm_dialog::{PublishConfig, PublishConfirmDialog};
 pub mod markdown_toolbar;
 #[allow(unused_imports)]
 pub use markdown_toolbar::{
-    apply_markdown_format, get_textarea_cursor, set_textarea_cursor, MarkdownFormat,
+    apply_markdown_format, get_textarea_cursor, MarkdownFormat,
     MarkdownToolbar,
 };
+#[cfg(feature = "web")]
+#[allow(unused_imports)]
+pub use markdown_toolbar::set_textarea_cursor;
 pub mod nostr_mention_dialog;
 #[allow(unused_imports)]
 pub use nostr_mention_dialog::{MentionSelection, MentionType, NostrMentionDialog};

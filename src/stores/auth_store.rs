@@ -75,7 +75,7 @@ fn write_auth_state(state: AuthState) {
 /// Kept as the thread-safe reader for code that runs on SDK relay threads:
 /// the read-side NIP-70 check that used it moved to the publish side, so it
 /// currently has no production caller.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn mirrored_pubkey() -> Option<String> {
     pubkey_mirror()
         .read()
@@ -871,12 +871,6 @@ pub async fn login_with_browser_extension() -> Result<(), String> {
         Err("Browser extension login is only available in browser".to_string())
     }
 }
-/// Deprecated: Use login_with_browser_extension instead
-#[deprecated(note = "Use login_with_browser_extension instead")]
-#[allow(dead_code)]
-pub async fn login_with_nip07() -> Result<(), String> {
-    login_with_browser_extension().await
-}
 /// Check if browser extension (NIP-07) is available
 pub fn is_browser_extension_available() -> bool {
     #[cfg(target_family = "wasm")]
@@ -887,12 +881,6 @@ pub fn is_browser_extension_available() -> bool {
     {
         false
     }
-}
-/// Deprecated: Use is_browser_extension_available instead
-#[deprecated(note = "Use is_browser_extension_available instead")]
-#[allow(dead_code)]
-pub fn is_nip07_available() -> bool {
-    is_browser_extension_available()
 }
 /// Get or create app keys for NIP-46 connection
 /// These keys are used by the app to authenticate to the remote signer
@@ -1704,12 +1692,6 @@ pub fn cancel_password_prompt() {
         log::error!("Failed to delete auto password: {}", e);
     }
 }
-/// Sign a message with current keys
-#[allow(dead_code)]
-pub fn sign_message(message: &str) -> Result<String, String> {
-    let _keys = get_keys().ok_or("Not logged in with private key")?;
-    Ok(format!("signed_{}", message))
-}
 /// Export private key as nsec
 pub fn export_nsec() -> Result<String, String> {
     let keys = get_keys().ok_or("Not logged in with private key")?;
@@ -1722,8 +1704,8 @@ pub fn export_npub() -> Result<String, String> {
     pubkey.to_bech32().map_err(|e| e.to_string())
 }
 /// Result of the auto-detection flow for Android signer login.
+#[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Variants used on mobile but not on desktop/WASM targets
 pub enum AndroidSignerAutoResult {
     /// Successfully logged in; contains the signer package name.
     LoggedIn(String),
@@ -1746,7 +1728,7 @@ pub fn is_android_signer_available() -> bool {
 ///
 /// `npub` can be bech32 npub or hex public key.
 /// `signer_package` overrides the default Amber package if provided.
-#[allow(dead_code)] // Called on mobile but not on desktop/WASM targets
+#[cfg(feature = "mobile_platform")]
 pub async fn login_with_android_signer(
     npub: &str,
     signer_package: Option<&str>,

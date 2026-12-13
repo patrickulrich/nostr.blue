@@ -61,7 +61,6 @@ fn spawn_dispatched_listener(
     });
 }
 
-#[allow(dead_code)]
 pub fn use_relay_subscription(
     filter: Option<Filter>,
     on_event: impl FnMut(&nostr::event::Event) + 'static,
@@ -69,7 +68,7 @@ pub fn use_relay_subscription(
     use_relay_subscription_inner(filter, None, None, on_event);
 }
 
-#[allow(dead_code, clippy::arc_with_non_send_sync)]
+#[allow(clippy::arc_with_non_send_sync)]
 pub fn use_relay_subscription_opts(
     filter: Option<Filter>,
     close_opts: Option<SubscribeAutoCloseOptions>,

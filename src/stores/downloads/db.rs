@@ -267,33 +267,6 @@ pub async fn mark_episode_downloaded(episode_key: &str, downloaded: bool) -> Res
     .map_err(|e| e.to_string())?
 }
 
-/// Episodes cached for a show (offline browse API).
-#[allow(dead_code)]
-pub async fn get_episodes(show_key: &str) -> Result<Vec<MusicTrack>, String> {
-    let show_key = show_key.to_string();
-    let path = db_path();
-    tokio::task::spawn_blocking(move || {
-        let conn = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT track_json FROM episode_cache WHERE show_key = ?1 \
-                 ORDER BY COALESCE(published_at, 0) DESC LIMIT 200",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(rusqlite::params![show_key], |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(rows
-            .filter_map(|r| r.ok())
-            .filter_map(|json| serde_json::from_str(&json).ok())
-            .collect())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 pub async fn save_position(
     track_id: &str,
     position_secs: f64,
@@ -337,37 +310,6 @@ pub async fn get_position(track_id: &str) -> Result<Option<PlaybackPosition>, St
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
             other => Err(other.to_string()),
         })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// Most recently updated positions, newest first. Reserved for
-/// continue-listening surfaces beyond the current resume-on-play behavior.
-#[allow(dead_code)]
-pub async fn recent_positions(limit: u32) -> Result<Vec<(String, PlaybackPosition)>, String> {
-    let path = db_path();
-    tokio::task::spawn_blocking(move || {
-        let conn = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT track_id, position_secs, duration_secs, updated_at FROM playback_positions \
-                 ORDER BY updated_at DESC LIMIT ?1",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(rusqlite::params![limit], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    PlaybackPosition {
-                        position_secs: row.get(1)?,
-                        duration_secs: row.get(2)?,
-                        updated_at: row.get::<_, i64>(3)?.max(0) as u64,
-                    },
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
     })
     .await
     .map_err(|e| e.to_string())?

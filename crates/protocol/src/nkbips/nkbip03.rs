@@ -420,7 +420,6 @@ fn truncate_identifier(identifier: &str) -> String {
 ///
 /// Note: For full citation rendering with resolved data, use `render_citations_with_data()`.
 /// This is a convenience wrapper for cases where citation data isn't needed.
-#[allow(dead_code)]
 pub fn render_citations(content: &str, _citations: &[Citation]) -> String {
     render_citations_with_data(content, &HashMap::new())
 }
@@ -556,7 +555,6 @@ use crate::format::html_escape;
 ///
 /// Renders footnote-style citations at the bottom of sections.
 /// For full resolved citation data, use `generate_footnotes_html_with_data()`.
-#[allow(dead_code)]
 pub fn generate_footnotes_html(citations: &[CitationReference]) -> String {
     generate_footnotes_html_with_data(citations, &HashMap::new())
 }
@@ -621,7 +619,6 @@ pub fn generate_footnotes_html_with_data(
 ///
 /// Renders endnote-style citations as a references section at the end.
 /// For full resolved citation data, use `generate_endnotes_html_with_data()`.
-#[allow(dead_code)]
 pub fn generate_endnotes_html(citations: &[CitationReference]) -> String {
     generate_endnotes_html_with_data(citations, &HashMap::new())
 }
@@ -804,7 +801,6 @@ fn parse_citation_base(event: &Event) -> Result<CitationBase, String> {
 /// Note: For high-level fetching with caching and parsing, use the
 /// `citation_store::fetch_citations_by_author()` function instead.
 /// This function returns a single Filter combining all citation kinds.
-#[allow(dead_code)]
 pub fn citations_filter(author: &PublicKey, limit: usize) -> Filter {
     Filter::new()
         .kinds(vec![
@@ -820,7 +816,6 @@ pub fn citations_filter(author: &PublicKey, limit: usize) -> Filter {
 ///
 /// Note: For high-level fetching with caching, use
 /// `citation_store::fetch_citations_by_type()` instead.
-#[allow(dead_code)]
 pub fn citation_type_filter(citation_type: CitationType, limit: usize) -> Filter {
     Filter::new()
         .kind(Kind::Custom(citation_type.kind()))

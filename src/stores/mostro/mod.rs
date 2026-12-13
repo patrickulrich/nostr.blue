@@ -83,7 +83,7 @@ pub use dedup::{is_seen, mark_seen};
 #[allow(unused_imports)]
 pub use helpers::{cant_do_message, parse_node_pubkey};
 #[allow(unused_imports)]
-pub use admin_keys::{clear as clear_admin_keys, init_from_cache as init_admin_keys_from_cache, load_from_nsec, pubkey_hex as admin_pubkey_hex, try_get as try_get_admin_keys, AdminKeys, ADMIN_KEYS};
+pub use admin_keys::{clear as clear_admin_keys, try_get as try_get_admin_keys, AdminKeys, ADMIN_KEYS};
 #[allow(unused_imports)]
 pub use dispute_store::{clear_all as clear_disputes, filter_for_daemon as disputes_for_daemon, find_by_id as find_dispute, parse_dispute_event, upsert as upsert_dispute, Dispute, DisputeInitiator, DisputeStatus, DISPUTE_EVENT_KIND, DISPUTES};
 #[allow(unused_imports)]
@@ -98,20 +98,20 @@ pub use discovery::{discover_daemons, switch_to_daemon, DiscoveredDaemon};
 #[allow(unused_imports)]
 pub use client::{
     active_trade_backfill_filter, active_trade_filter, apply_mostro_action,
-    backfill_active_trades, build_trade_key_map, check_relay_health,
-    start_background_trade_monitor, ensure_node_relays_connected, node_info_filter,
-    order_live_filter, resolve_effective_pow, send_mostro_message, unwrap_mostro_response,
+    backfill_active_trades, build_trade_key_map,
+    start_background_trade_monitor, ensure_node_relays_connected,
+    resolve_effective_pow, send_mostro_message, unwrap_mostro_response,
 };
 #[allow(unused_imports)]
 pub use flow::{
     accept_cancel, add_bond_invoice, add_invoice, admin_add_solver, cancel, dispute, fiat_sent,
-    last_trade_index, new_order, rate_user, release, request_orders, restore_session, send_dm,
+    last_trade_index, new_order, rate_user, release, request_orders, restore_session,
     take_buy, take_sell, validate_invoice, validate_invoice_with_amount, SolverPermission,
 };
 #[allow(unused_imports)]
 pub use keys::{
     export_mnemonic, import_mnemonic, init, reset, set_privacy_mode, try_get,
-    write_back_trade_index, MostroKeyState, MostroKeys, MostroKeysSnapshot, MOSTRO_KEYS,
+    write_back_trade_index, MostroKeyState, MostroKeys, MOSTRO_KEYS,
     MOSTRO_PRIVACY_MODE,
 };
 #[allow(unused_imports)]
@@ -130,7 +130,7 @@ pub use notification_store::{
 #[allow(unused_imports)]
 pub use node_config::{
     clear_config as clear_node_config, init_from_cache as init_node_config_from_cache,
-    refresh_from_relays as refresh_node_config, save_config as save_node_config,
+    save_config as save_node_config,
     sync_relays_from_nip65, try_get as try_get_node_config, update_pow_from_event,
     update_relays_from_nip65_event, validate_against_node_limits,
     MostroNodeConfig, MostroNodeInfo, MOSTRO_NODE_CONFIG, MOSTRO_NODE_INFO, NODE_CONFIG_D_TAG,
@@ -138,7 +138,7 @@ pub use node_config::{
 };
 #[allow(unused_imports)]
 pub use restore::{
-    handle_restore_event, handle_orders_event, init_from_cache as init_restore_from_cache,
+    handle_restore_event, init_from_cache as init_restore_from_cache,
     is_restore_in_progress, merge_small_orders, recover_order_by_id, request_last_trade_index,
     request_restore, RestoreStage, RestoreState, RESTORE_STATE,
 };
@@ -149,11 +149,11 @@ pub use take::{check_source_tag_daemon_switch, take_order, TakeRequest, TakeResu
 #[allow(unused_imports)]
 pub use reconciliation::reconcile_order_event;
 #[allow(unused_imports)]
-pub use cleanup::{run_all_cleanup_loops, run_cleanup_loop};
+pub use cleanup::run_all_cleanup_loops;
 #[allow(unused_imports)]
 pub use ratings::{
-    clear_ratings, format_stars, get_rating, parse_rating_event,
-    rating_filter, rating_filter_batch, record_peer_reputation, upsert_rating,
+    clear_ratings, format_stars, parse_rating_event,
+    rating_filter, record_peer_reputation, upsert_rating,
     RATINGS, RATING_EVENT_KIND,
 };
 #[allow(unused_imports)]
@@ -163,7 +163,7 @@ pub use trade_store::{
     insert_range_child_placeholder,
     is_status_transition_allowed,
     publish as publish_trades, refresh_from_relays as refresh_trades, remove as remove_trade,
-    upsert as upsert_trade, Trade, TradeRole, TradeStatus, TRADES, TRADES_D_TAG, TRADES_VERSION,
+    upsert as upsert_trade, Trade, TradeRole, TradeStatus, TRADES, TRADES_D_TAG,
 };
 
 /// The in-memory half of the Mostro reset: signal writes and nothing else.
@@ -225,12 +225,4 @@ fn reset_mostro_storage(reset_node_config: bool) {
     restore::reset();
 }
 
-#[allow(dead_code)]
-pub fn increment_trade_unread() {
-    *TRADE_UNREAD.write() += 1;
-}
 
-#[allow(dead_code)]
-pub fn clear_trade_unread() {
-    *TRADE_UNREAD.write() = 0;
-}

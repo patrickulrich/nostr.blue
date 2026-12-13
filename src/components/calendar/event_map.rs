@@ -1,3 +1,5 @@
+use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::platform::map::{self, MapInitConfig, SimpleMarker, TilePreset};
 use crate::services::geocoding::GeoLocation;
 use crate::services::geocoding::{geocode, geohash_to_coords};
 use crate::stores::calendar_store::UnifiedEvent;
@@ -5,24 +7,10 @@ use crate::utils::validation::validate_css_dimension;
 use chrono::{Datelike, Timelike};
 use dioxus::prelude::*;
 use dioxus_core::use_drop;
-use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
-use crate::hooks::use_stale_guard::use_stale_guard;
 
-static EVENT_MAP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct MarkerData {
-    lat: f64,
-    lng: f64,
-    popup: String,
-    event_id: String,
-}
-
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct GeocodedEvent {
     pub event: UnifiedEvent,
@@ -38,36 +26,22 @@ pub struct EventMapProps {
 
 #[component]
 pub fn EventMap(props: EventMapProps) -> Element {
-    let container_id = use_signal(|| {
-        format!(
-            "event-map-{}-{}",
-            crate::platform::timestamp::now_millis(),
-            EVENT_MAP_COUNTER.fetch_add(1, Ordering::Relaxed),
-        )
-    });
-    #[allow(unused_mut)]
+    let map_handle = map::use_leaflet_map("event-map", None);
+    let container_id = map_handle.container_id;
+    let unmounted = map_handle.unmounted;
     let mut leaflet_loaded = use_signal(|| false);
-    #[allow(unused_variables, unused_mut)]
     let mut leaflet_loading = use_signal(|| false);
-    #[allow(unused_mut)]
     let mut leaflet_error = use_signal(|| None::<String>);
-    #[allow(unused_mut)]
     let mut map_initialized = use_signal(|| false);
-    #[allow(unused_mut)]
     let mut geocoded_events = use_signal(Vec::<GeocodedEvent>::new);
-    #[allow(unused_mut)]
     let mut loading_geo = use_signal(|| false);
-    #[allow(unused_mut)]
     let mut geocode_error_message = use_signal(|| None::<String>);
-    #[allow(unused_mut)]
     let mut unresolved_locations = use_signal(Vec::<String>::new);
     let mut processed_event_ids = use_signal(String::new);
     let mut geocode_cancelled = use_signal(|| false);
-    let mut unmounted = use_signal(|| false);
     let geocode_gen = use_stale_guard();
     use_drop(move || {
         geocode_cancelled.set(true);
-        unmounted.set(true);
     });
     let events_key = use_memo(use_reactive((&props.events,), |(events,)| {
         let mut hasher = DefaultHasher::new();
@@ -97,45 +71,18 @@ pub fn EventMap(props: EventMapProps) -> Element {
         }
         leaflet_loading.set(true);
         spawn(async move {
-            let mut eval = dioxus::document::eval(
-                r#"
-                return await new Promise((resolve, reject) => {
-                    if (window.L) { dioxus.send("ok"); return; }
-                    if (window.leafletLoadingPromise) {
-                        window.leafletLoadingPromise.then(() => dioxus.send("ok")).catch(e => dioxus.send("error:" + e));
-                        return;
-                    }
-                    window.leafletLoadingPromise = new Promise((res, rej) => {
-                        let cssLoaded = false, jsLoaded = false, settled = false;
-                        const done = () => { if (!settled && cssLoaded && jsLoaded) { settled = true; res(); } };
-                        const fail = (msg) => { if (!settled) { settled = true; window.leafletLoadingPromise = null; rej(msg); } };
-                        const link = document.createElement('link');
-                        link.rel = 'stylesheet';
-                        link.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
-                        link.onload = () => { cssLoaded = true; done(); };
-                        link.onerror = () => fail('Leaflet CSS failed');
-                        document.head.appendChild(link);
-                        const script = document.createElement('script');
-                        script.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
-                        script.onload = () => { jsLoaded = true; done(); };
-                        script.onerror = () => fail('Leaflet JS failed');
-                        document.head.appendChild(script);
-                    });
-                    window.leafletLoadingPromise.then(() => dioxus.send("ok")).catch(e => dioxus.send("error:" + e));
-                });
-                "#,
-            );
-            let result: String = eval.recv().await.unwrap_or_default();
+            let result = map::ensure_leaflet_loaded(false).await;
             if *unmounted.read() {
                 return;
             }
-            if let Some(err_text) = result.strip_prefix("error:") {
-                log::error!("Failed to load Leaflet: {}", err_text);
-                leaflet_error.set(Some(
-                    "Failed to load map. Please refresh the page.".to_string(),
-                ));
-            } else {
-                leaflet_loaded.set(true);
+            match result {
+                Ok(()) => leaflet_loaded.set(true),
+                Err(err_text) => {
+                    log::error!("Failed to load Leaflet: {}", err_text);
+                    leaflet_error.set(Some(
+                        "Failed to load map. Please refresh the page.".to_string(),
+                    ));
+                }
             }
             leaflet_loading.set(false);
         });
@@ -146,40 +93,37 @@ pub fn EventMap(props: EventMapProps) -> Element {
             return;
         }
         let id = container_id.read().clone();
-        let id_json = serde_json::to_string(&id).unwrap_or_default();
         spawn(async move {
             crate::platform::timer::sleep(std::time::Duration::from_millis(100)).await;
             if *unmounted.read() {
                 return;
             }
-            let result: String = dioxus::document::eval(&format!(
-                r#"
-                if (!window.L) {{ return "false"; }}
-                const maps = window.leafletMaps || new Map();
-                if (maps.has({id_json})) {{ maps.get({id_json}).remove(); }}
-                const container = document.getElementById({id_json});
-                if (!container) {{ return "false"; }}
-                const map = L.map({id_json}).setView([20.0, 0.0], 2);
-                L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
-                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-                    maxZoom: 19
-                }}).addTo(map);
-                window.leafletMaps = maps;
-                maps.set({id_json}, map);
-                return "true";
-                "#
-            ))
-            .join()
-            .await
-            .unwrap_or_default();
-            if result == "true" {
-                map_initialized.set(true);
-                log::info!("Map initialized: {}", id);
-            } else {
-                log::error!("Failed to initialize map container: {}", id);
-                leaflet_error.set(Some(
-                    "Failed to initialize map. Please refresh the page.".to_string(),
-                ));
+            let cfg = MapInitConfig {
+                lat: 20.0,
+                lng: 0.0,
+                zoom: 2,
+                min_zoom: None,
+                max_zoom: None,
+                zoom_control: true,
+                attribution_control: true,
+                tile_preset: TilePreset::OpenStreetMap,
+                dark_popups: false,
+                enable_directions: false,
+                viewport_key: None,
+                seed_initial_viewport: false,
+                extra_init_js: None,
+            };
+            match map::init_map(&id, &cfg).await {
+                Ok(()) => {
+                    map_initialized.set(true);
+                    log::info!("Map initialized: {}", id);
+                }
+                Err(_) => {
+                    log::error!("Failed to initialize map container: {}", id);
+                    leaflet_error.set(Some(
+                        "Failed to initialize map. Please refresh the page.".to_string(),
+                    ));
+                }
             }
         });
     });
@@ -370,81 +314,29 @@ pub fn EventMap(props: EventMapProps) -> Element {
         }
         let events = geocoded_events.read().clone();
         let id = container_id.read().clone();
-        let id_json = serde_json::to_string(&id).unwrap_or_default();
         spawn(async move {
-            let clear_js = format!(
-                r#"
-                (() => {{
-                    const maps = window.leafletMaps || new Map();
-                    const map = maps.get({id_json});
-                    if (!map) return;
-                    map.eachLayer(layer => {{
-                        if (layer instanceof L.Marker) map.removeLayer(layer);
-                    }});
-                }})()
-                "#
-            );
-            let _ = dioxus::document::eval(&clear_js).await;
+            map::clear_markers(&id, false, false).await;
             if events.is_empty() {
                 return;
             }
-            let markers: Vec<MarkerData> = events
+            let markers: Vec<SimpleMarker> = events
                 .iter()
-                .map(|ge| MarkerData {
+                .map(|ge| SimpleMarker {
                     lat: ge.location.lat,
                     lng: ge.location.lon,
                     popup: format_popup(&ge.event, &ge.location),
                     event_id: ge.event.naddr().to_string(),
                 })
                 .collect();
-            match serde_json::to_string(&markers) {
-                Ok(json) => {
-                    let json_escaped = json.replace('\\', "\\\\").replace('\'', "\\'");
-                    let add_js = format!(
-                        r#"
-                        (() => {{
-                            const maps = window.leafletMaps || new Map();
-                            const map = maps.get({id_json});
-                            if (!map) return;
-                            const markers = JSON.parse('{json_escaped}');
-                            if (markers.length === 0) return;
-                            const bounds = L.latLngBounds();
-                            markers.forEach(m => {{
-                                L.marker([m.lat, m.lng]).addTo(map).bindPopup(m.popup);
-                                bounds.extend([m.lat, m.lng]);
-                            }});
-                            map.fitBounds(bounds, {{ padding: [50, 50] }});
-                        }})()
-                        "#
-                    );
-                    let _ = dioxus::document::eval(&add_js).await;
-                }
-                Err(e) => {
-                    log::error!(
-                        "Failed to serialize {} map markers for container {}: {}",
-                        markers.len(),
-                        id,
-                        e
-                    );
-                }
+            if let Err(e) = map::set_simple_markers(&id, &markers, Some(50)).await {
+                log::error!(
+                    "Failed to serialize {} map markers for container {}: {}",
+                    markers.len(),
+                    id,
+                    e
+                );
             }
         });
-    });
-
-    use_drop(move || {
-        let id = container_id.read().clone();
-        let id_json = serde_json::to_string(&id).unwrap_or_default();
-        let _ = dioxus::document::eval(&format!(
-            r#"
-            (() => {{
-                const maps = window.leafletMaps || new Map();
-                if (maps.has({id_json})) {{
-                    maps.get({id_json}).remove();
-                    maps.delete({id_json});
-                }}
-            }})()
-            "#
-        ));
     });
 
     let safe_height = validate_css_dimension(&props.height).unwrap_or("400px");

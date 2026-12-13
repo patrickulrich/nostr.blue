@@ -228,31 +228,6 @@ pub async fn register_token(trade_pubkey_hex: &str, mostro_pubkey_hex: &str) {
     }
 }
 
-/// Phase 10.2: unregister a trade pubkey's push token.
-#[allow(dead_code)]
-pub async fn unregister_token(trade_pubkey_hex: &str) {
-    let token = match storage::get::<Option<String>>(PUSH_TOKEN_KEY).ok().flatten() {
-        Some(t) => t,
-        None => return,
-    };
-    let server_url = match push_server_url() {
-        Some(u) => u,
-        None => return,
-    };
-
-    let url = format!("{server_url}/api/unregister");
-    let body = serde_json::json!({
-        "trade_pubkey": trade_pubkey_hex,
-        "token": token,
-    });
-
-    let client = match crate::platform::http::http_client() {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    let _ = client.post(&url).json(&body).send().await;
-    unmark_registered(trade_pubkey_hex);
-}
 
 /// Phase 10.4: notify the peer's device to wake up after sending a P2P
 /// chat message. The push server looks up the peer's trade pubkey in its
@@ -324,16 +299,4 @@ fn mark_registered(trade_pubkey_hex: &str) {
     }
 }
 
-#[allow(dead_code)]
-fn unmark_registered(trade_pubkey_hex: &str) {
-    let mut keys = storage::get::<Vec<String>>(PUSH_REGISTERED_TRADE_KEYS).unwrap_or_default();
-    keys.retain(|k| k != trade_pubkey_hex);
-    let _ = storage::set(PUSH_REGISTERED_TRADE_KEYS, &keys);
-}
 
-/// Clear all push registration state (e.g., on logout).
-#[allow(dead_code)]
-pub fn clear_push_state() {
-    let _ = storage::delete(PUSH_TOKEN_KEY);
-    let _ = storage::delete(PUSH_REGISTERED_TRADE_KEYS);
-}

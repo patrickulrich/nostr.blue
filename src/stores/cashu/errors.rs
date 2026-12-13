@@ -2,7 +2,6 @@
 //!
 //! Typed error handling for better context preservation and error matching.
 //! Includes NUT error codes per NIP-00 specification.
-#![allow(dead_code)]
 use cdk::Error as CdkError;
 use std::fmt;
 /// NUT error codes from the Cashu specification

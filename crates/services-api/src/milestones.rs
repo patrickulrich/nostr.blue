@@ -17,7 +17,6 @@ pub struct Milestone {
 }
 
 /// Parse milestones from repository event tags
-#[allow(dead_code)]
 pub fn parse_milestones(tags: &[Vec<String>]) -> Vec<Milestone> {
     tags.iter()
         .filter(|t| t.first().map(|s| s.as_str()) == Some("milestone") && t.len() >= 3)

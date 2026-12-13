@@ -49,7 +49,6 @@ pub fn prune_waiters_for_order(order_id: &str) {
 /// never arrive (relay downtime, daemon outage, etc.). Without this, the
 /// 15-second timeout drops only the `oneshot::Receiver`; the `Sender`
 /// side (inside `WaiterEntry`) and the HashMap entry would leak.
-#[allow(dead_code)]
 pub fn prune_waiter(order_id: &str, request_id: u64) {
     let key = format!("{order_id}:{request_id}");
     WAITERS.write().remove(&key);

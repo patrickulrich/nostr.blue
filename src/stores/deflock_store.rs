@@ -82,10 +82,6 @@ pub fn record_bbox(bbox: BoundingBox) {
     bboxes.push(bbox);
 }
 
-#[allow(dead_code)]
-pub fn merge_camera(camera: AlprCamera) {
-    CAMERAS.write().insert(camera.osm_id, camera);
-}
 
 pub fn merge_cameras(new_cameras: Vec<AlprCamera>) {
     let mut cameras = CAMERAS.write();
@@ -107,19 +103,6 @@ pub fn get_unique_operators() -> Vec<String> {
     result
 }
 
-#[allow(dead_code)]
-pub fn get_unique_brands() -> Vec<String> {
-    let cameras = CAMERAS.read();
-    let mut brands: HashSet<String> = HashSet::new();
-    for cam in cameras.values() {
-        if let Some(brand) = &cam.brand {
-            brands.insert(brand.clone());
-        }
-    }
-    let mut result: Vec<String> = brands.into_iter().collect();
-    result.sort();
-    result
-}
 
 pub fn get_filtered_cameras() -> Vec<AlprCamera> {
     let cameras = CAMERAS.read();
@@ -127,12 +110,6 @@ pub fn get_filtered_cameras() -> Vec<AlprCamera> {
     cameras.values().filter(|c| filters.matches(c)).cloned().collect()
 }
 
-#[allow(dead_code)]
-pub fn clear_cameras() {
-    CAMERAS.write().clear();
-    FETCHED_BBOXES.write().clear();
-    LAST_ERROR.write().take();
-}
 
 #[cfg(test)]
 mod tests {

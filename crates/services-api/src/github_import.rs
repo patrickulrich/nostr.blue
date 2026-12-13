@@ -1,7 +1,6 @@
 //! GitHub Import Service
 //!
 //! Fetches repository metadata from GitHub for import wizard.
-#![allow(dead_code)]
 use serde::Deserialize;
 
 /// GitHub repository metadata

@@ -153,7 +153,7 @@ pub fn clear_auth_in_flight(relay_url: &RelayUrl) {
 }
 
 /// R9: is an authentication for `relay_url` in flight (mark not expired)?
-#[allow(dead_code)] // diagnostics; wired from notification_dispatcher
+#[cfg(test)]
 pub fn is_auth_in_flight(relay_url: &RelayUrl) -> bool {
     auth_in_flight_at(relay_url, clock_now_ms())
 }
@@ -177,7 +177,6 @@ pub fn clear_refusals() {
 /// Session boundary hook (R9): forget the previous account's relay refusals
 /// and mirror the new signer state. `true` when a signer just attached
 /// (login), `false` when it detached (logout / read-only).
-#[allow(dead_code)] // wired from nostr_client::{set_signer, set_read_only}
 pub fn reset_for_session(has_signer: bool) {
     clear_refusals();
     set_auth_available(has_signer);
@@ -189,7 +188,6 @@ const TRANSIENT_REFUSAL_STRIKES: u8 = 2;
 
 struct RefusalEntry {
     stamp_ms: u64,
-    #[allow(dead_code)] // kept for future diagnostics; equality via stamp
     reason: String,
     /// Hits within this entry's lifetime (resets when the entry prunes).
     strikes: u8,

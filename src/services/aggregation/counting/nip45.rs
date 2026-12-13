@@ -1,0 +1,202 @@
+use super::super::*;
+use super::fetch::fetch_zap_receipt_counts;
+use crate::stores::nostr_client::get_client;
+use futures::join;
+use instant::{Duration, Instant};
+use nostr::prelude::{EventId, Filter, Kind};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct Nip45CacheKey {
+    relay_url: String,
+    kind: u16,
+}
+
+/// NIP-45 support status for a relay
+#[derive(Clone)]
+struct Nip45SupportStatus {
+    /// Whether relay supports COUNT
+    supported: bool,
+    /// When this status was recorded
+    checked_at: Instant,
+}
+
+impl Nip45SupportStatus {
+    fn new(supported: bool) -> Self {
+        Self {
+            supported,
+            checked_at: Instant::now(),
+        }
+    }
+
+    /// Negative results expire after 10 minutes (relay may have been updated)
+    /// Positive results don't expire (once confirmed, unlikely to change)
+    fn is_valid(&self) -> bool {
+        if self.supported {
+            true
+        } else {
+            self.checked_at.elapsed() < Duration::from_secs(600)
+        }
+    }
+}
+
+/// Cache for tracking which relays support NIP-45 COUNT
+///
+/// - `Nip45SupportStatus { supported: true }`: Relay supports COUNT (permanent)
+/// - `Nip45SupportStatus { supported: false }`: Relay failed COUNT (TTL: 10 minutes)
+/// - Not present: Unknown, needs testing
+static NIP45_SUPPORT: OnceLock<Mutex<HashMap<Nip45CacheKey, Nip45SupportStatus>>> = OnceLock::new();
+
+/// Get or initialize the NIP-45 support cache
+fn get_nip45_cache() -> &'static Mutex<HashMap<Nip45CacheKey, Nip45SupportStatus>> {
+    NIP45_SUPPORT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Attempt to get COUNT from relays that support NIP-45
+///
+/// This is a best-effort optimization - if no relays support COUNT or
+/// all COUNT requests fail, returns None and caller should fall back
+/// to full event fetch.
+///
+/// # Arguments
+/// * `event_id` - The event to count interactions for
+/// * `kind` - The interaction kind to count (Reaction, Repost, etc.)
+/// * `timeout` - Short timeout for COUNT request (should be quick)
+///
+/// # Returns
+/// * `Some(count)` - COUNT succeeded on at least one relay
+/// * `None` - COUNT not supported or failed on all relays
+async fn try_count_from_relays(event_id: &EventId, kind: Kind, timeout: Duration) -> Option<usize> {
+    let client = get_client()?;
+    let filter = Filter::new().kind(kind).event(*event_id);
+    let relays = client.relays().await;
+    for (url, relay) in relays.iter() {
+        let url_str = url.to_string();
+        let cache_key = Nip45CacheKey {
+            relay_url: url_str.clone(),
+            kind: kind.as_u16(),
+        };
+        let should_try = {
+            let cache = get_nip45_cache().lock().unwrap_or_else(|poisoned| {
+                log::warn!("NIP-45 cache mutex was poisoned, recovering");
+                poisoned.into_inner()
+            });
+            match cache.get(&cache_key) {
+                Some(status) if status.is_valid() => status.supported,
+                Some(_) => true,
+                None => true,
+            }
+        };
+        if !should_try {
+            continue;
+        }
+        let count_timeout = Duration::from_millis(timeout.as_millis().min(2000) as u64);
+        match relay.count_events(filter.clone(), count_timeout).await {
+            Ok(count) => {
+                {
+                    let mut cache = get_nip45_cache().lock().unwrap_or_else(|poisoned| {
+                        log::warn!("NIP-45 cache mutex was poisoned, recovering");
+                        poisoned.into_inner()
+                    });
+                    cache.insert(cache_key.clone(), Nip45SupportStatus::new(true));
+                }
+                log::debug!("COUNT from {}: {} events", url, count);
+                return Some(count);
+            }
+            Err(e) => {
+                {
+                    let mut cache = get_nip45_cache().lock().unwrap_or_else(|poisoned| {
+                        log::warn!("NIP-45 cache mutex was poisoned, recovering");
+                        poisoned.into_inner()
+                    });
+                    cache.insert(cache_key.clone(), Nip45SupportStatus::new(false));
+                }
+                log::debug!("COUNT failed on {}: {}", url, e);
+            }
+        }
+    }
+    None
+}
+
+/// Get interaction counts using COUNT when available, with fallback to full fetch
+///
+/// This is the COUNT-first strategy with silent fallback:
+/// 1. Try COUNT on supporting relays (fast, low bandwidth)
+/// 2. If COUNT unavailable, fall back to full event fetch
+///
+/// Note: COUNT only returns totals, not user's own reaction state.
+/// User reaction state is determined separately via full fetch or cache.
+pub async fn get_counts_with_count_fallback(
+    event_id: &EventId,
+    timeout: Duration,
+) -> InteractionCounts {
+    let mut counts = InteractionCounts::default();
+    let mut zap_receipts_materialized = false;
+    let (reactions, reposts, replies, zaps) = join!(
+        try_count_from_relays(event_id, Kind::Reaction, timeout),
+        try_count_from_relays(event_id, Kind::Repost, timeout),
+        async {
+            let (text_notes, comments) = join!(
+                try_count_from_relays(event_id, Kind::TextNote, timeout),
+                try_count_from_relays(event_id, Kind::Comment, timeout)
+            );
+            match (text_notes, comments) {
+                (Some(text_notes), Some(comments)) => Some(text_notes + comments),
+                _ => None,
+            }
+        },
+        try_count_from_relays(event_id, Kind::ZapReceipt, timeout),
+    );
+    let mut missing_reactions = false;
+    let mut missing_reposts = false;
+    let mut missing_replies = false;
+    let mut missing_zaps = false;
+    if let Some(count) = reactions {
+        counts.likes = count;
+    } else {
+        missing_reactions = true;
+    }
+    if let Some(count) = reposts {
+        counts.reposts = count;
+    } else {
+        missing_reposts = true;
+    }
+    if let Some(count) = replies {
+        counts.replies = count;
+    } else {
+        missing_replies = true;
+    }
+    if let Some(count) = zaps {
+        counts.zaps = count;
+    } else {
+        missing_zaps = true;
+    }
+    let needs_fallback = missing_reactions || missing_reposts || missing_replies;
+    if needs_fallback {
+        log::debug!(
+            "COUNT incomplete for {}, using full fetch",
+            event_id.to_hex()
+        );
+        if let Ok(batch_counts) = fetch_interaction_counts_batch(vec![*event_id], timeout).await {
+            if let Some(fetched) = batch_counts.get(&event_id.to_hex()) {
+                counts = fetched.clone();
+                zap_receipts_materialized = true;
+            }
+        }
+    }
+
+    let needs_zap_details = !zap_receipts_materialized
+        && (missing_zaps
+            || (counts.zaps > 0 && (counts.user_zapped.is_none() || counts.zap_amount_sats == 0)));
+    if needs_zap_details {
+        log::debug!("Fetching zap receipt details for {}", event_id.to_hex());
+        if let Ok(fetched) = fetch_zap_receipt_counts(event_id, timeout).await {
+            counts.zaps = fetched.zaps;
+            counts.zap_amount_sats = fetched.zap_amount_sats;
+            counts.user_zapped = fetched.user_zapped;
+        }
+    }
+    counts
+}
+

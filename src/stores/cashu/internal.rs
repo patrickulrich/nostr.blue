@@ -8,7 +8,6 @@
 //! - Error detection helpers
 //! - Proof validation
 //! - P2PK key collection
-#![allow(dead_code)]
 use super::proofs::proof_data_to_cdk_proof;
 use super::signals::{SHARED_LOCALSTORE, WALLET_STATE, WALLET_TOKENS};
 use super::types::{ProofData, WalletTokensStoreStoreExt};

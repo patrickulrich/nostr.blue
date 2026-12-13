@@ -5,19 +5,20 @@ use rschess::Color;
 use super::game_state::GameState;
 use super::jester::{JesterContent, JESTER_CONTENT_KIND_START, JESTER_CONTENT_KIND_MOVE};
 use super::types::ViewerRole;
-use crate::utils::nips::chess::JESTER_START_POSITION_HASH;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct ReconstructedGameState {
+    #[expect(dead_code)]
     pub game_id: EventId,
     pub start_event_id: EventId,
     pub white_pubkey: PublicKey,
     pub black_pubkey: Option<PublicKey>,
     pub viewer_role: ViewerRole,
     pub game_state: GameState,
+    #[expect(dead_code)]
     pub move_history: Vec<String>,
     pub result: Option<String>,
+    #[expect(dead_code)]
     pub termination: Option<String>,
     pub is_game_over: bool,
 }
@@ -151,52 +152,6 @@ pub fn reconstruct(
     })
 }
 
-#[allow(dead_code)]
-pub fn is_jester_start_event(event: &Event) -> bool {
-    if event.kind.as_u16() != 30 {
-        return false;
-    }
-    let content = match JesterContent::parse(&event.content) {
-        Some(c) => c,
-        None => return false,
-    };
-    content.kind == JESTER_CONTENT_KIND_START
-        && content.history.is_empty()
-        && event
-            .tags
-            .iter()
-            .any(|t| t.kind() == "e"
-                && t.content() == Some(JESTER_START_POSITION_HASH))
-}
 
-#[allow(dead_code)]
-pub fn is_jester_move_event(event: &Event) -> bool {
-    if event.kind.as_u16() != 30 {
-        return false;
-    }
-    let content = match JesterContent::parse(&event.content) {
-        Some(c) => c,
-        None => return false,
-    };
-    content.kind == JESTER_CONTENT_KIND_MOVE
-}
 
-#[allow(dead_code)]
-pub fn get_start_event_id(event: &Event) -> Option<EventId> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.kind() == "e")
-        .and_then(|t| t.content())
-        .and_then(|id| EventId::from_hex(id).ok())
-}
 
-#[allow(dead_code)]
-pub fn get_opponent_pubkey(event: &Event) -> Option<PublicKey> {
-    event
-        .tags
-        .iter()
-        .find(|t| t.kind() == "p")
-        .and_then(|t| t.content())
-        .and_then(|pk| PublicKey::from_hex(pk).ok())
-}

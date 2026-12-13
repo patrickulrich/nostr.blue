@@ -1,10 +1,8 @@
 use dioxus::prelude::*;
 
-use crate::services::weather::rainviewer::{self, RainviewerMaps};
-use std::sync::atomic::{AtomicU64, Ordering};
 use crate::hooks::use_stale_guard::use_stale_guard;
-
-static RADAR_MAP_COUNTER: AtomicU64 = AtomicU64::new(0);
+use crate::platform::map::{self, MapInitConfig, TilePreset};
+use crate::services::weather::rainviewer::{self, RainviewerMaps};
 
 #[derive(Props, Clone, PartialEq)]
 pub struct WeatherRadarProps {
@@ -14,88 +12,36 @@ pub struct WeatherRadarProps {
 
 #[component]
 pub fn WeatherRadar(props: WeatherRadarProps) -> Element {
-    let container_id = use_signal(|| {
-        format!(
-            "radar-map-{}-{}",
-            crate::platform::timestamp::now_millis(),
-            RADAR_MAP_COUNTER.fetch_add(1, Ordering::Relaxed),
-        )
-    });
-    #[allow(unused_mut)]
+    let map_handle = map::use_leaflet_map(
+        "radar-map",
+        Some("const layers = window.leafletRadarLayers || new Map(); layers.delete(mapId);"),
+    );
+    let container_id = map_handle.container_id;
+    let unmounted = map_handle.unmounted;
     let mut leaflet_loaded = use_signal(|| false);
-    #[allow(unused_mut)]
     let mut map_initialized = use_signal(|| false);
     let mut radar_maps = use_signal(|| None::<RainviewerMaps>);
     let mut current_frame = use_signal(|| 0usize);
     let mut playing = use_signal(|| false);
     let mut loading_maps = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
-    let mut unmounted = use_signal(|| false);
     let anim_gen = use_stale_guard();
 
     let lat = props.lat;
     let lon = props.lon;
-
-    use_drop(move || {
-        unmounted.set(true);
-        let id = container_id.read().clone();
-        let id_json = serde_json::to_string(&id).unwrap_or_default();
-        let _ = dioxus::document::eval(&format!(
-            r#"
-            (() => {{
-                const maps = window.leafletMaps || new Map();
-                if (maps.has({id_json})) {{
-                    maps.get({id_json}).remove();
-                    maps.delete({id_json});
-                }}
-                const layers = window.leafletRadarLayers || new Map();
-                layers.delete({id_json});
-            }})()
-            "#
-        ));
-    });
 
     use_effect(move || {
         if *leaflet_loaded.read() {
             return;
         }
         spawn(async move {
-            let mut eval = dioxus::document::eval(
-                r#"
-                return await new Promise((resolve, reject) => {
-                    if (window.L) { dioxus.send("ok"); return; }
-                    if (window.leafletLoadingPromise) {
-                        window.leafletLoadingPromise.then(() => dioxus.send("ok")).catch(e => dioxus.send("error:" + e));
-                        return;
-                    }
-                    window.leafletLoadingPromise = new Promise((res, rej) => {
-                        let cssLoaded = false, jsLoaded = false, settled = false;
-                        const done = () => { if (!settled && cssLoaded && jsLoaded) { settled = true; res(); } };
-                        const fail = (msg) => { if (!settled) { settled = true; window.leafletLoadingPromise = null; rej(msg); } };
-                        const link = document.createElement('link');
-                        link.rel = 'stylesheet';
-                        link.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
-                        link.onload = () => { cssLoaded = true; done(); };
-                        link.onerror = () => fail('Leaflet CSS failed');
-                        document.head.appendChild(link);
-                        const script = document.createElement('script');
-                        script.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
-                        script.onload = () => { jsLoaded = true; done(); };
-                        script.onerror = () => fail('Leaflet JS failed');
-                        document.head.appendChild(script);
-                    });
-                    window.leafletLoadingPromise.then(() => dioxus.send("ok")).catch(e => dioxus.send("error:" + e));
-                });
-                "#,
-            );
-            let result: String = eval.recv().await.unwrap_or_default();
+            let result = map::ensure_leaflet_loaded(false).await;
             if *unmounted.read() {
                 return;
             }
-            if let Some(err_text) = result.strip_prefix("error:") {
-                error_msg.set(Some(err_text.to_string()));
-            } else {
-                leaflet_loaded.set(true);
+            match result {
+                Ok(()) => leaflet_loaded.set(true),
+                Err(err_text) => error_msg.set(Some(err_text)),
             }
         });
     });
@@ -127,52 +73,40 @@ pub fn WeatherRadar(props: WeatherRadarProps) -> Element {
             return;
         }
         let id = container_id.read().clone();
-        let maps = radar_maps.read().clone().unwrap();
+        let Some(maps) = radar_maps.read().clone() else {
+            return;
+        };
         let path = maps
             .radar
             .past
             .first()
             .map(|f| f.path.clone())
             .unwrap_or_default();
-        let host = maps.host.clone();
-        let id_json = serde_json::to_string(&id).unwrap_or_default();
-        let lat_json = serde_json::to_string(&lat).unwrap_or_default();
-        let lon_json = serde_json::to_string(&lon).unwrap_or_default();
-        let host_json = serde_json::to_string(&host).unwrap_or_default();
-        let path_json = serde_json::to_string(&path).unwrap_or_default();
+        let radar_url = format!("{}{}/256/{{z}}/{{x}}/{{y}}/2/1_1.png", maps.host, path);
         spawn(async move {
             crate::platform::timer::sleep_ms(100).await;
             if *unmounted.read() {
                 return;
             }
-            let _ = dioxus::document::eval(&format!(
-                r#"
-                (() => {{
-                    const container = document.getElementById({id_json});
-                    if (!container) return;
-                    const map = L.map({id_json}, {{
-                        zoomControl: true,
-                        attributionControl: false,
-                        minZoom: 2,
-                        maxZoom: 7
-                    }}).setView([{lat_json}, {lon_json}], 7);
-                    L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
-                        maxZoom: 19
-                    }}).addTo(map);
-                    const radarUrl = {host_json} + {path_json} + '/256/{{z}}/{{x}}/{{y}}/2/1_1.png';
-                    const radar = L.tileLayer(radarUrl, {{
-                        opacity: 0.65,
-                        zIndex: 10
-                    }}).addTo(map);
-                    window.leafletMaps = window.leafletMaps || new Map();
-                    window.leafletMaps.set({id_json}, map);
-                    window.leafletRadarLayers = window.leafletRadarLayers || new Map();
-                    window.leafletRadarLayers.set({id_json}, radar);
-                }})()
-                "#
-            )).await;
-            map_initialized.set(true);
-            let _ = (host_json, path_json);
+            let cfg = MapInitConfig {
+                lat,
+                lng: lon,
+                zoom: 7,
+                min_zoom: Some(2),
+                max_zoom: Some(7),
+                zoom_control: true,
+                attribution_control: false,
+                tile_preset: TilePreset::OpenStreetMapNoAttribution,
+                dark_popups: false,
+                enable_directions: false,
+                viewport_key: None,
+                seed_initial_viewport: false,
+                extra_init_js: None,
+            };
+            if map::init_map(&id, &cfg).await.is_ok() {
+                map::set_radar_tile_layer(&id, &radar_url, 0.65).await;
+                map_initialized.set(true);
+            }
         });
     });
 
@@ -180,17 +114,16 @@ pub fn WeatherRadar(props: WeatherRadarProps) -> Element {
         if !*playing.read() || !*map_initialized.read() {
             return;
         }
-        let maps = radar_maps.read().clone();
-        if maps.is_none() {
+        let Some(maps) = radar_maps.read().clone() else {
             return;
-        }
-        let frames = maps.unwrap().radar.past;
+        };
+        let frames = maps.radar.past;
         if frames.is_empty() {
             return;
         }
         let this_gen = anim_gen.bump();
         let id = container_id.read().clone();
-        let host = radar_maps.read().as_ref().map(|m| m.host.clone()).unwrap_or_default();
+        let host = maps.host;
         spawn(async move {
             loop {
                 crate::platform::timer::sleep_ms(600).await;
@@ -199,28 +132,8 @@ pub fn WeatherRadar(props: WeatherRadarProps) -> Element {
                 }
                 let next = (*current_frame.read() + 1) % frames.len();
                 current_frame.set(next);
-                let path = &frames[next].path;
-                let id_json = serde_json::to_string(&id).unwrap_or_default();
-                let host_json = serde_json::to_string(&host).unwrap_or_default();
-                let path_json = serde_json::to_string(path).unwrap_or_default();
-                let _ = dioxus::document::eval(&format!(
-                    r#"
-                    (() => {{
-                        const maps = window.leafletMaps || new Map();
-                        const layers = window.leafletRadarLayers || new Map();
-                        const map = maps.get({id_json});
-                        const old = layers.get({id_json});
-                        if (old && map) map.removeLayer(old);
-                        if (!map) return;
-                        const radarUrl = {host_json} + {path_json} + '/256/{{z}}/{{x}}/{{y}}/2/1_1.png';
-                        const radar = L.tileLayer(radarUrl, {{
-                            opacity: 0.65,
-                            zIndex: 10
-                        }}).addTo(map);
-                        layers.set({id_json}, radar);
-                    }})()
-                    "#
-                )).await;
+                let radar_url = format!("{}{}/256/{{z}}/{{x}}/{{y}}/2/1_1.png", host, frames[next].path);
+                map::set_radar_tile_layer(&id, &radar_url, 0.65).await;
             }
         });
     });

@@ -26,22 +26,10 @@ pub struct AdminKeys {
 /// Global reactive state. `None` when no admin keys are loaded.
 pub static ADMIN_KEYS: GlobalSignal<Option<AdminKeys>> = Signal::global(|| None);
 
-#[allow(dead_code)]
 pub fn try_get() -> Option<AdminKeys> {
     ADMIN_KEYS.read().clone()
 }
 
-/// Load admin keys from a plaintext nsec string. Validates the nsec format
-/// and persists to `platform::storage`.
-#[allow(dead_code)]
-pub fn load_from_nsec(nsec: &str) -> Result<(), String> {
-    let trimmed = nsec.trim();
-    let keys = Keys::parse(trimmed).map_err(|e| format!("Invalid nsec: {e}"))?;
-    crate::platform::storage::set_string(ADMIN_NSEC_KEY, trimmed)
-        .map_err(|e| format!("Failed to persist admin keys: {e}"))?;
-    *ADMIN_KEYS.write() = Some(AdminKeys { keys });
-    Ok(())
-}
 
 /// Clear admin keys from storage and state.
 pub fn clear() {
@@ -49,20 +37,4 @@ pub fn clear() {
     *ADMIN_KEYS.write() = None;
 }
 
-/// Load from local cache at app startup.
-#[allow(dead_code)]
-pub fn init_from_cache() {
-    if let Some(nsec) = crate::platform::storage::get_string(ADMIN_NSEC_KEY) {
-        if !nsec.is_empty() {
-            if let Err(e) = load_from_nsec(&nsec) {
-                log::warn!("Failed to load cached admin keys: {e}");
-            }
-        }
-    }
-}
 
-/// The admin's public key as hex (convenience accessor).
-#[allow(dead_code)]
-pub fn pubkey_hex() -> Option<String> {
-    ADMIN_KEYS.read().as_ref().map(|ak| ak.keys.public_key().to_hex())
-}

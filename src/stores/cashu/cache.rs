@@ -2,7 +2,6 @@
 //!
 //! Provides caching for mint keysets and info to avoid redundant network calls.
 //! Follows CDK's MintMetadataCache pattern adapted for WASM environment.
-#![allow(dead_code)]
 use crate::platform::timestamp::now_secs;
 use super::utils::normalize_mint_url;
 use dioxus::prelude::*;

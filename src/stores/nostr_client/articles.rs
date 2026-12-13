@@ -53,27 +53,6 @@ pub async fn fetch_articles(
         }
     }
 }
-/// Fetch a specific article by coordinate (kind:pubkey:identifier)
-/// Legacy function - use fetch_event_by_coordinate for new code
-#[deprecated(since = "0.7.7", note = "Use fetch_event_by_coordinate instead")]
-#[allow(dead_code)]
-pub async fn fetch_article_by_coordinate(
-    pubkey: String,
-    identifier: String,
-) -> std::result::Result<Option<nostr::event::Event>, String> {
-    fetch_event_by_coordinate(30023, pubkey, identifier).await
-}
-/// Fetch any addressable event by coordinate (kind:pubkey:identifier)
-/// Works for articles (30023), livestreams (30311), and other addressable events
-/// Fetch addressable event by coordinate with two-phase loading (DB first, then relay)
-/// Optionally uses relay hints for faster fetching
-pub async fn fetch_event_by_coordinate(
-    kind: u16,
-    pubkey: String,
-    identifier: String,
-) -> std::result::Result<Option<nostr::event::Event>, String> {
-    fetch_event_by_coordinate_with_relays(kind, pubkey, identifier, Vec::new()).await
-}
 /// Fetch addressable event by coordinate with relay hints
 /// Two-phase loading: DB first (instant), then relay (if not found or for freshness)
 /// Delegates to relay::connection::fetch_event_by_coordinate_with_relays

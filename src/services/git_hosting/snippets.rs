@@ -1,7 +1,6 @@
 //! Code Snippets Service
 //!
 //! Handles fetching and publishing NIP-C0 Code Snippet events (Kind 1337).
-#![allow(dead_code)]
 use crate::stores::code_store::{cache_snippet_events, get_cached_snippet};
 use crate::stores::nostr_client::{fetch_events_aggregated, get_client, HAS_SIGNER};
 use crate::utils::nip34::{decode_event_id, DisplaySnippet};

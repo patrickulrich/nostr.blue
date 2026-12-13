@@ -12,8 +12,6 @@
 //! `dead_code` stays allowed module-wide: WebSocket support is web-only, so
 //! the native stubs leave the teardown chain unreferenced there, and
 //! `cashu/mod.rs` re-exports `mint_supports_websocket`, which has no caller.
-#![allow(dead_code)]
-
 use crate::platform::http::http_client;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -50,13 +48,9 @@ thread_local! {
 /// Stored closures for a WebSocket connection
 #[cfg(feature = "web")]
 struct WsClosures {
-    #[allow(dead_code)]
     onopen: Closure<dyn FnMut(web_sys::Event)>,
-    #[allow(dead_code)]
     onmessage: Closure<dyn FnMut(MessageEvent)>,
-    #[allow(dead_code)]
     onerror: Closure<dyn FnMut(ErrorEvent)>,
-    #[allow(dead_code)]
     onclose: Closure<dyn FnMut(CloseEvent)>,
 }
 /// State of a WebSocket connection
@@ -301,7 +295,6 @@ pub struct QuoteNotification {
     pub payload: QuotePayload,
 }
 /// Quote status payload
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct QuotePayload {
     #[serde(default)]
@@ -313,7 +306,6 @@ pub struct QuotePayload {
     pub paid: Option<bool>,
 }
 /// JSON-RPC message types
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum WsMessage {

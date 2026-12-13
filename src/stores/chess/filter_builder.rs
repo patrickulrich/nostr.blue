@@ -4,7 +4,7 @@ use nostr::key::{PublicKey};
 use nostr::types::time::{Timestamp};
 
 use crate::utils::nips::chess::{
-    KIND_JESTER, JESTER_START_POSITION_HASH, CHALLENGE_WINDOW_SECS, GAME_EVENT_WINDOW_SECS,
+    KIND_JESTER, JESTER_START_POSITION_HASH, CHALLENGE_WINDOW_SECS,
 };
 
 pub fn start_event_filter() -> Filter {
@@ -71,14 +71,6 @@ pub fn active_game_filters(game_ids: &[EventId]) -> Vec<Filter> {
     ]
 }
 
-#[allow(dead_code)]
-pub fn recent_games_filter() -> Filter {
-    let since = Timestamp::now() - GAME_EVENT_WINDOW_SECS;
-    Filter::new()
-        .kind(Kind::Custom(KIND_JESTER))
-        .since(since)
-        .limit(100)
-}
 
 pub fn pgn_games_filter() -> Filter {
     Filter::new()

@@ -5,6 +5,7 @@
 //!
 //! Based on Phase 3.2 of performance.md — a context-object pattern that
 //! eliminates prop drilling and creates cleaner component interfaces.
+#![allow(dead_code)] // Public AppContext facade (AGENTS.md)
 use crate::stores::{auth_store, bookmarks, nostr_client, profiles, signer, theme_store};
 use dioxus::signals::ReadableExt;
 use nostr_sdk::client::Client;
@@ -31,10 +32,8 @@ use std::sync::Arc;
 ///     // ...
 /// }
 /// ```
-#[allow(dead_code)]
 #[derive(Clone)]
 pub struct AppContext;
-#[allow(dead_code)]
 impl AppContext {
     /// Create a new AppContext
     ///
@@ -100,7 +99,7 @@ impl AppContext {
     }
     /// Get current theme
     pub fn get_theme(&self) -> theme_store::Theme {
-        theme_store::get_theme()
+        *theme_store::THEME.read()
     }
     /// Set theme
     pub fn set_theme(&self, theme: theme_store::Theme) {
@@ -108,7 +107,11 @@ impl AppContext {
     }
     /// Toggle between light and dark theme
     pub fn toggle_theme(&self) {
-        theme_store::toggle_theme();
+        let next = match *theme_store::THEME.read() {
+            theme_store::Theme::Dark => theme_store::Theme::Light,
+            _ => theme_store::Theme::Dark,
+        };
+        theme_store::set_theme(next);
     }
 }
 impl Default for AppContext {

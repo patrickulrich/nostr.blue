@@ -25,38 +25,9 @@ impl Default for VoicePlaybackState {
         }
     }
 }
-/// Voice recording state
-#[derive(Clone, Debug, PartialEq, Default)]
-#[allow(dead_code)]
-pub enum RecordingState {
-    #[default]
-    Idle,
-    Recording {
-        started_at: f64,
-        duration: f64,
-    },
-    Paused {
-        duration: f64,
-    },
-    Completed {
-        blob_url: String,
-        duration: f64,
-        waveform: Vec<u8>,
-    },
-}
 /// Global playback state signal
 pub static VOICE_PLAYBACK: GlobalSignal<VoicePlaybackState> =
     Signal::global(VoicePlaybackState::default);
-/// Global recording state signal
-#[allow(dead_code)]
-pub static RECORDING_STATE: GlobalSignal<RecordingState> = Signal::global(RecordingState::default);
-/// Play a voice message (pauses any currently playing)
-#[allow(dead_code)]
-pub fn play_voice_message(event_id: EventId) {
-    let mut state = VOICE_PLAYBACK.write();
-    state.currently_playing = Some(event_id);
-    state.current_time = 0.0;
-}
 /// Pause the currently playing voice message
 pub fn pause_voice_message() {
     let mut state = VOICE_PLAYBACK.write();
@@ -73,94 +44,17 @@ pub fn toggle_voice_message(event_id: EventId) {
     }
 }
 /// Check if a specific voice message is currently playing
-#[allow(dead_code)]
+#[cfg(feature = "web")]
 pub fn is_playing(event_id: &EventId) -> bool {
     VOICE_PLAYBACK.read().currently_playing.as_ref() == Some(event_id)
 }
 /// Update current playback time
-#[allow(dead_code)]
 pub fn set_current_time(time: f64) {
     VOICE_PLAYBACK.write().current_time = time;
 }
 /// Update duration
-#[allow(dead_code)]
 pub fn set_duration(duration: f64) {
     VOICE_PLAYBACK.write().duration = duration;
-}
-/// Set volume
-#[allow(dead_code)]
-pub fn set_volume(volume: f64) {
-    let mut state = VOICE_PLAYBACK.write();
-    state.volume = volume.clamp(0.0, 1.0);
-    state.is_muted = false;
-}
-/// Toggle mute
-#[allow(dead_code)]
-pub fn toggle_mute() {
-    let mut state = VOICE_PLAYBACK.write();
-    state.is_muted = !state.is_muted;
-}
-/// Start recording
-#[allow(dead_code)]
-pub fn start_recording() {
-    let now = crate::platform::timestamp::now_secs() as f64;
-    RECORDING_STATE
-        .write()
-        .clone_from(&RecordingState::Recording {
-            started_at: now,
-            duration: 0.0,
-        });
-}
-/// Stop recording
-#[allow(dead_code)]
-pub fn stop_recording(blob_url: String, duration: f64, waveform: Vec<u8>) {
-    RECORDING_STATE
-        .write()
-        .clone_from(&RecordingState::Completed {
-            blob_url,
-            duration,
-            waveform,
-        });
-}
-/// Cancel recording
-#[allow(dead_code)]
-pub fn cancel_recording() {
-    RECORDING_STATE.write().clone_from(&RecordingState::Idle);
-}
-/// Update recording duration
-#[allow(dead_code)]
-pub fn update_recording_duration(duration: f64) {
-    let state = &mut *RECORDING_STATE.write();
-    if let RecordingState::Recording { duration: d, .. } = state {
-        *d = duration;
-    }
-}
-/// Generate waveform data from audio samples
-/// Returns a vector of amplitude values (0-100) suitable for NIP-92 imeta tag
-#[allow(dead_code)]
-pub fn generate_waveform(samples: &[f32], target_points: usize) -> Vec<u8> {
-    if target_points == 0 {
-        return Vec::new();
-    }
-    if samples.is_empty() {
-        return vec![0; target_points];
-    }
-    let chunk_size = samples.len().div_ceil(target_points).max(1);
-    let mut waveform = Vec::with_capacity(target_points);
-    for i in 0..target_points {
-        let start = i * chunk_size;
-        let end = ((i + 1) * chunk_size).min(samples.len());
-        if start >= samples.len() {
-            waveform.push(0);
-            continue;
-        }
-        let chunk = &samples[start..end];
-        let sum_squares: f32 = chunk.iter().map(|&s| s * s).sum();
-        let rms = (sum_squares / chunk.len() as f32).sqrt();
-        let amplitude = (rms * 100.0).min(100.0) as u8;
-        waveform.push(amplitude);
-    }
-    waveform
 }
 /// Format time as M:SS
 pub fn format_time(seconds: f64) -> String {

@@ -103,9 +103,6 @@ struct ContentStream {
 #[derive(Clone, Debug, Deserialize)]
 struct StationContent {
     #[serde(default)]
-    #[allow(dead_code)]
-    description: String,
-    #[serde(default)]
     streams: Vec<ContentStream>,
 }
 /// Individual stream URL with format and quality info
@@ -181,7 +178,7 @@ pub struct NowPlaying {
 }
 impl NowPlaying {
     /// Check if any metadata is available
-    #[allow(dead_code)]
+    #[cfg(not(feature = "mobile_platform"))]
     pub fn has_data(&self) -> bool {
         self.title.is_some() || self.artist.is_some()
     }

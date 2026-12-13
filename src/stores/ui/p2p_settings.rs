@@ -253,15 +253,6 @@ pub async fn publish() -> Result<(), String> {
     crate::stores::user_prefs::sidecar::publish_mostro_now().await
 }
 
-/// Update a single field and publish + cache.
-#[allow(dead_code)]
-pub async fn update_and_publish<F: FnOnce(&mut MostroSettings)>(f: F) -> Result<(), String> {
-    {
-        let mut settings = MOSTRO_SETTINGS.write();
-        f(&mut settings);
-    }
-    publish().await
-}
 
 fn write_cache(settings: &MostroSettings) {
     if let Ok(json) = serde_json::to_string(settings) {
@@ -303,7 +294,6 @@ pub fn trade_history_expiration_days() -> u32 {
 ///   AdminSettled, CooperativeCancel*
 /// - `Chat`: SendDm, TradePubkey
 /// - `Rate`: Rate, RateReceived
-#[allow(dead_code)]
 pub fn should_notify(action: &mostro_core::prelude::Action) -> bool {
     use mostro_core::prelude::Action as A;
     let settings = MOSTRO_SETTINGS.read();

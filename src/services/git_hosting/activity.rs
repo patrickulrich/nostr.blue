@@ -3,7 +3,6 @@
 //! Tracks user activity in the code section by querying their authored events.
 //! Queries existing Nostr events authored by a user to build an activity timeline
 //! across repos created, issues filed, PRs submitted, reviews given, etc.
-#![allow(dead_code)]
 use nostr_sdk::prelude::*;
 use std::collections::HashMap;
 use std::fmt;

@@ -19,31 +19,6 @@ pub enum BondSlashChoice {
 }
 
 impl BondSlashChoice {
-    /// Convert to the mostro-core `BondResolution` payload.
-    #[allow(dead_code)]
-    pub fn to_payload(self) -> Option<mostro_core::prelude::Payload> {
-        match self {
-            BondSlashChoice::None => None,
-            BondSlashChoice::SlashSeller => Some(mostro_core::prelude::Payload::BondResolution(
-                mostro_core::prelude::BondResolution {
-                    slash_seller: true,
-                    slash_buyer: false,
-                },
-            )),
-            BondSlashChoice::SlashBuyer => Some(mostro_core::prelude::Payload::BondResolution(
-                mostro_core::prelude::BondResolution {
-                    slash_seller: false,
-                    slash_buyer: true,
-                },
-            )),
-            BondSlashChoice::SlashBoth => Some(mostro_core::prelude::Payload::BondResolution(
-                mostro_core::prelude::BondResolution {
-                    slash_seller: true,
-                    slash_buyer: true,
-                },
-            )),
-        }
-    }
 }
 
 #[derive(Props, Clone, PartialEq)]

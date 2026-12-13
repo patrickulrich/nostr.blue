@@ -22,6 +22,7 @@
 
 use dioxus::prelude::*;
 use nostr::key::Keys;
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
 
 use crate::platform::storage;
@@ -37,7 +38,6 @@ const KEY_TRADE_INDEX: &str = "mostro_trade_index";
 const KEY_PRIVACY_MODE: &str = "mostro_privacy_mode";
 
 /// State of the Mostro key store.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum MostroKeyState {
     /// No keys have been generated or loaded yet. `init` should be called.
@@ -51,7 +51,6 @@ pub enum MostroKeyState {
 }
 
 /// Mostro key material plus the persistent state needed to derive per-trade keys.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct MostroKeys {
     /// 12-word BIP-39 mnemonic. Zeroized on drop to avoid lingering in
@@ -68,11 +67,6 @@ pub struct MostroKeys {
 }
 
 impl MostroKeys {
-    /// Get a reference to the identity key (used for seal signing + reputation).
-    #[allow(dead_code)]
-    pub fn get_identity_key(&self) -> &Keys {
-        &self.identity_keys
-    }
 
     /// Derive a trade key at a specific index without mutating state.
     /// Used to re-derive keys for session restore.
@@ -80,7 +74,6 @@ impl MostroKeys {
     /// In privacy mode, always returns the identity key regardless of index,
     /// because the daemon requires `identity == sender` when `trade_index` is
     /// `None` on the wire (see mostro `take_sell.rs:168-177`).
-    #[allow(dead_code)]
     pub fn get_trade_key_by_index(&self, index: u32) -> Result<Keys, String> {
         if self.privacy_mode {
             Ok(self.identity_keys.clone())
@@ -91,7 +84,6 @@ impl MostroKeys {
 
     /// Derive the NEXT trade key, persist the incremented index, and return the key.
     /// Trade index is monotonic — never reuses an index even on cancel/expire.
-    #[allow(dead_code)]
     pub fn get_next_trade_key(&mut self) -> Result<Keys, String> {
         let n = self.trade_index;
         let key = self.get_trade_key_by_index(n)?;
@@ -107,7 +99,6 @@ impl MostroKeys {
     /// Get the trade keys for a new protocol action (create/take order).
     /// In privacy mode returns the identity key without incrementing the counter.
     /// In normal mode derives and increments as `get_next_trade_key` does.
-    #[allow(dead_code)]
     pub fn next_protocol_trade_keys(&mut self) -> Result<Keys, String> {
         if self.privacy_mode {
             Ok(self.identity_keys.clone())
@@ -119,7 +110,6 @@ impl MostroKeys {
     /// Mostro daemon's `users.last_trade_index` is monotonic. When a remote
     /// restore discovers a higher index, call this to advance the local counter
     /// past the highest known index.
-    #[allow(dead_code)]
     pub fn sync_trade_index(&mut self, remote: u32) -> Result<(), String> {
         if remote >= self.trade_index {
             self.trade_index = remote.saturating_add(1);
@@ -131,19 +121,16 @@ impl MostroKeys {
 }
 
 /// Global reactive state. Read with `MOSTRO_KEYS()`, write via `*MOSTRO_KEYS.write()`.
-#[allow(dead_code)]
 pub static MOSTRO_KEYS: GlobalSignal<MostroKeyState> =
     Signal::global(|| MostroKeyState::NotInitialized);
 
 /// Persisted privacy-mode toggle (independent of `MOSTRO_KEYS` for snappy UI reads).
-#[allow(dead_code)]
 pub static MOSTRO_PRIVACY_MODE: GlobalSignal<bool> = Signal::global(|| false);
 
 /// Monotonic version bumped on every keys mutation (init/import/generate/
 /// reset), so reactive consumers (the app-shell main-blob persistence
 /// watcher) can subscribe without cloning the keys. Mirrors
 /// `creation_ledger::CREATION_LEDGER_VERSION`.
-#[allow(dead_code)]
 pub static MOSTRO_KEYS_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
 fn bump_version() {
@@ -154,7 +141,6 @@ fn bump_version() {
 /// Load Mostro keys from localStorage if present. Does NOT generate — a
 /// brand-new user has no keys until they accept the Mostro ToS (see
 /// [`ensure_generated`]). Safe to call multiple times.
-#[allow(dead_code)]
 pub fn init() {
     if matches!(*MOSTRO_KEYS.read(), MostroKeyState::Ready(_)) {
         return;
@@ -177,7 +163,6 @@ pub fn init() {
 /// mnemonic if none exists yet (first ToS acceptance). Sets the global
 /// signal to `Ready`. Idempotent. This is the entry point that creates the
 /// Mostro identity for a new user — called from `accept_p2p_terms`.
-#[allow(dead_code)]
 pub fn ensure_generated() {
     if matches!(*MOSTRO_KEYS.read(), MostroKeyState::Ready(_)) {
         return;
@@ -234,7 +219,6 @@ fn materialize(mnemonic: &str) -> Result<MostroKeys, String> {
 }
 
 /// Convenience accessor. Returns `None` if keys are not yet ready.
-#[allow(dead_code)]
 pub fn try_get() -> Option<MostroKeys> {
     match &*MOSTRO_KEYS.read() {
         MostroKeyState::Ready(k) => Some(k.clone()),
@@ -245,7 +229,6 @@ pub fn try_get() -> Option<MostroKeys> {
 /// Write back a new trade_index to the global signal (single-lock update).
 /// Call after `get_next_trade_key()` or `sync_trade_index()` on a cloned `MostroKeys`
 /// — those methods persist to storage but do NOT update the reactive signal.
-#[allow(dead_code)]
 pub fn write_back_trade_index(new_index: u32) {
     MOSTRO_KEYS.with_mut(|state| {
         if let MostroKeyState::Ready(k) = state {
@@ -255,7 +238,6 @@ pub fn write_back_trade_index(new_index: u32) {
 }
 
 /// Set privacy mode and persist. Idempotent.
-#[allow(dead_code)]
 pub fn set_privacy_mode(enabled: bool) -> Result<(), String> {
     storage::set(KEY_PRIVACY_MODE, &enabled)
         .map_err(|e| format!("failed to persist privacy mode: {e}"))?;
@@ -278,7 +260,6 @@ pub fn set_privacy_mode(enabled: bool) -> Result<(), String> {
 /// author the rumor — see `mostro_core::nip59::wrap_message`).
 ///
 /// Returns an error if the mnemonic is invalid (wrong word count, bad checksum).
-#[allow(dead_code)]
 pub fn import_mnemonic(words: &str) -> Result<(), String> {
     let trimmed = words.trim();
     let word_count = trimmed.split_whitespace().count();
@@ -304,7 +285,6 @@ pub fn import_mnemonic(words: &str) -> Result<(), String> {
 }
 
 /// Wipe all Mostro state from disk and in-memory. Use for "Reset Mostro".
-#[allow(dead_code)]
 pub fn reset() {
     let _ = storage::delete(KEY_MNEMONIC);
     let _ = storage::delete(KEY_TRADE_INDEX);
@@ -316,7 +296,6 @@ pub fn reset() {
 
 /// Read the persisted mnemonic from storage (without touching the keys
 /// signal). Used to diff against a remote backup before restoring.
-#[allow(dead_code)]
 pub fn stored_mnemonic() -> Option<String> {
     storage::get_string(KEY_MNEMONIC).filter(|m| !m.is_empty())
 }
@@ -327,7 +306,6 @@ pub fn stored_mnemonic() -> Option<String> {
 /// index is recovered separately from the daemon's `LastTradeIndex` during
 /// the session restore (`sync_trade_index`). Only the mnemonic is
 /// persisted; keys are re-materialized reading the existing trade index.
-#[allow(dead_code)]
 pub fn restore_mnemonic(words: &str) -> Result<(), String> {
     let trimmed = words.trim();
     let word_count = trimmed.split_whitespace().count();
@@ -348,14 +326,13 @@ pub fn restore_mnemonic(words: &str) -> Result<(), String> {
 /// Returns a plain `String` so callers don't need to depend on `ZeroizeString`.
 /// The returned string is NOT automatically zeroized — callers should wrap
 /// or use it immediately.
-#[allow(dead_code)]
 pub fn export_mnemonic() -> Option<String> {
     try_get().map(|k| k.mnemonic.0.clone())
 }
 
 /// Serializable snapshot of the keys for persistence layers beyond `platform::storage`
 /// (e.g. NIP-78 app data).
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MostroKeysSnapshot {
     pub mnemonic: crate::utils::zeroize_string::ZeroizeString,
@@ -363,7 +340,7 @@ pub struct MostroKeysSnapshot {
     pub privacy_mode: bool,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl From<&MostroKeys> for MostroKeysSnapshot {
     fn from(k: &MostroKeys) -> Self {
         Self {

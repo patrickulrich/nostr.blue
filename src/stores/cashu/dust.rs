@@ -2,7 +2,6 @@
 //!
 //! Automatic consolidation of small proofs ("dust") to reduce wallet overhead.
 //! Small proofs increase storage, fee costs, and transaction complexity.
-#![allow(dead_code)]
 use super::internal::get_or_create_wallet;
 use super::proofs::proof_data_to_cdk_proof;
 use super::signals::{try_acquire_mint_lock, WALLET_TOKENS};

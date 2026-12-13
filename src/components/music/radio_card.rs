@@ -124,7 +124,11 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
                         onclick: handle_play.clone(),
                         div {
                             class: "w-12 h-12 rounded-full bg-primary flex items-center justify-center text-primary-foreground",
-                            dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY },
+                            if *is_playing.read() {
+                                icons::PauseIcon { class: "w-5 h-5" }
+                            } else {
+                                icons::PlayIcon { class: "w-5 h-5" }
+                            }
                         }
                     }
                     div { class: "absolute top-2 right-2 z-20",
@@ -142,10 +146,7 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
                     div { class: "flex items-center gap-2 mt-1 flex-wrap",
                         if let Some(location) = station.display_location() {
                             span { class: "inline-flex items-center gap-0.5 text-[10px] text-muted-foreground",
-                                span {
-                                    class: "w-3 h-3 opacity-60",
-                                    dangerous_inner_html: icons::MAP_PIN,
-                                }
+                                icons::MapPinIcon { class: "w-3 h-3 opacity-60" }
                                 "{location}"
                             }
                         }
@@ -186,7 +187,11 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
                     button {
                         class: "absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 transition rounded",
                         onclick: handle_play.clone(),
-                        dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY },
+                        if *is_playing.read() {
+                            icons::PauseIcon { class: "w-5 h-5" }
+                        } else {
+                            icons::PlayIcon { class: "w-5 h-5" }
+                        }
                     }
                 }
                 div { class: "flex-1 min-w-0",
@@ -232,7 +237,7 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
                                 music_player::show_zap_dialog_for_track(Some(music_track));
                             }
                         },
-                        dangerous_inner_html: icons::ZAP,
+                        icons::ZapIcon { class: "w-5 h-5" }
                     }
                 }
             }

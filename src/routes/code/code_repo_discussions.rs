@@ -103,7 +103,7 @@ pub fn CodeRepoDiscussions(naddr: String) -> Element {
                             },
                             class: "text-muted-foreground hover:text-foreground",
                             aria_label: "Back to repository",
-                            dangerous_inner_html: icons::ARROW_LEFT,
+                            icons::ArrowLeftIcon { class: "w-5 h-5" }
                         }
                         div {
                             h1 { class: "text-xl font-bold flex items-center gap-2",
@@ -122,7 +122,7 @@ pub fn CodeRepoDiscussions(naddr: String) -> Element {
                             naddr: naddr.clone(),
                         },
                         class: "px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded-lg hover:opacity-90 transition flex items-center gap-1",
-                        span { class: "w-4 h-4", dangerous_inner_html: icons::PLUS }
+                        icons::PlusIcon { class: "w-4 h-4" }
                         "New Discussion"
                     }
                 }

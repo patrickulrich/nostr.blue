@@ -50,13 +50,11 @@ pub struct CreationLedgerEntry {
 
 /// Global reactive ledger. Read with `CREATION_LEDGER()`. Bounded to
 /// [`MAX_LEDGER_ENTRIES`] (newest first).
-#[allow(dead_code)]
 pub static CREATION_LEDGER: GlobalSignal<Vec<CreationLedgerEntry>> = Signal::global(Vec::new);
 
 /// Monotonic version bumped on every mutation, so reactive consumers (the
 /// app-shell persistence watcher) can subscribe without cloning the Vec.
 /// Mirrors `trade_store::TRADES_VERSION`.
-#[allow(dead_code)]
 pub static CREATION_LEDGER_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
 fn bump_version() {
@@ -80,7 +78,6 @@ pub fn reset() {
 /// the index is known (so a placeholder `maker-{N}` is migrated in-place to
 /// its real UUID on ACK), otherwise by `(order_id, role)`. Newest first;
 /// bounded to [`MAX_LEDGER_ENTRIES`].
-#[allow(dead_code)]
 pub fn append(entry: CreationLedgerEntry) {
     let mut list = CREATION_LEDGER.write();
     let role = entry.role;
@@ -106,36 +103,8 @@ pub fn append(entry: CreationLedgerEntry) {
     bump_version();
 }
 
-/// Mark a (real-UUID) order as confirmed by the daemon. Migrates a matching
-/// placeholder entry's `order_id` to the real UUID and sets `confirmed`.
-#[allow(dead_code)]
-pub fn confirm(real_order_id: &str, trade_index: Option<u32>, role: TradeRole) {
-    let mut list = CREATION_LEDGER.write();
-    // Match by (trade_index, role) when the index is known; otherwise by
-    // (order_id, role). Avoids the cross-index overwrite of the OR form.
-    let found = list.iter_mut().find(|e| {
-        if trade_index.is_some() {
-            e.trade_index == trade_index && e.role == role
-        } else {
-            e.order_id == real_order_id && e.role == role
-        }
-    });
-    let mut changed = false;
-    if let Some(existing) = found {
-        if !existing.confirmed || existing.order_id != real_order_id {
-            existing.order_id = real_order_id.to_string();
-            existing.confirmed = true;
-            changed = true;
-        }
-    }
-    drop(list);
-    if changed {
-        bump_version();
-    }
-}
 
 /// All ledger entries for a given order id (any role).
-#[allow(dead_code)]
 pub fn entries_for_order(order_id: &str) -> Vec<CreationLedgerEntry> {
     CREATION_LEDGER
         .read()

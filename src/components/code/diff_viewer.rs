@@ -27,8 +27,6 @@ enum DiffViewMode {
 struct HunkHeader {
     old_start: usize,
     new_start: usize,
-    #[allow(dead_code)]
-    text: String,
 }
 
 /// Parse a hunk header like "@@ -1,5 +1,7 @@ fn main()"
@@ -47,15 +45,9 @@ fn parse_hunk_header(line: &str) -> Option<HunkHeader> {
         .trim_end_matches(" @@")
         .parse::<usize>()
         .ok()?;
-    let text = if parts.len() > 2 {
-        parts[2].trim_start_matches("@@ ").to_string()
-    } else {
-        String::new()
-    };
     Some(HunkHeader {
         old_start,
         new_start,
-        text,
     })
 }
 

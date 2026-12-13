@@ -107,24 +107,7 @@ pub fn apply_theme() {
         });
     }
 }
-/// Get current theme
-#[allow(dead_code)]
-pub fn get_theme() -> Theme {
-    *THEME.read()
-}
-/// Toggle between light and dark themes
-#[allow(dead_code)]
-pub fn toggle_theme() {
-    let current = *THEME.read();
-    let new_theme = match current {
-        Theme::Light => Theme::Dark,
-        Theme::Dark => Theme::Light,
-        Theme::System => Theme::Dark,
-    };
-    set_theme(new_theme);
-}
 /// Check if dark mode is active
-#[allow(dead_code)]
 pub fn is_dark_mode() -> bool {
     match *THEME.read() {
         Theme::Dark => true,

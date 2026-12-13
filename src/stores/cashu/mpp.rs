@@ -47,7 +47,6 @@ pub struct MppQuoteInfo {
 }
 /// Result of MPP melt operation
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct MppMeltResult {
     pub paid: bool,
     pub preimage: Option<String>,

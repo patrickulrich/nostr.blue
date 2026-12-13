@@ -2,6 +2,7 @@
 //!
 //! Service layer for NIP-34 (Git stuff) and NIP-C0 (Code Snippets).
 //! Handles fetching, publishing, and caching of git-related events.
+#![allow(dead_code)] // NIP-34 git hosting service API surface
 pub mod activity;
 pub mod bounties;
 pub mod conflict_detection;

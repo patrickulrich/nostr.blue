@@ -2,7 +2,6 @@
 //!
 //! Functions for adding, removing, and managing mints.
 //! Includes counter backup/restore for mint re-addition.
-#![allow(dead_code)]
 use super::errors::CashuResult;
 use super::internal::create_ephemeral_wallet;
 use super::proofs::{cdk_proof_to_proof_data, proof_data_to_cdk_proof};

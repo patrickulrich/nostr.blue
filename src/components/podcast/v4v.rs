@@ -29,10 +29,7 @@ pub fn V4VInfo(props: V4VInfoProps) -> Element {
         div { class: "space-y-3",
             div { class: "flex items-center gap-2",
                 div { class: "flex items-center gap-1.5 px-2 py-1 rounded-full bg-amber-500/10 text-amber-600 text-xs font-medium",
-                    span {
-                        class: "w-3.5 h-3.5",
-                        dangerous_inner_html: icons::ZAP,
-                    }
+                    icons::ZapIcon { class: "w-3.5 h-3.5".to_string() }
                     "Value 4 Value"
                 }
                 if suggested > 0.0 {
@@ -120,17 +117,19 @@ fn RecipientRow(props: RecipientRowProps) -> Element {
             addr.clone()
         }
     });
-    let type_icon = if recipient.recipient_type == "lnaddress" {
-        icons::AT_SIGN
-    } else {
-        icons::ZAP
-    };
+    let is_lnaddress = recipient.recipient_type == "lnaddress";
     let is_fee = recipient.fee.unwrap_or(false);
+    let icon_class = if is_fee {
+        "w-4 h-4 text-muted-foreground"
+    } else {
+        "w-4 h-4 text-amber-500"
+    };
     rsx! {
         div { class: "flex items-center gap-2 p-2 rounded-lg bg-muted/50",
-            span {
-                class: if is_fee { "w-4 h-4 text-muted-foreground" } else { "w-4 h-4 text-amber-500" },
-                dangerous_inner_html: type_icon,
+            if is_lnaddress {
+                icons::AtSignIcon { class: icon_class.to_string() }
+            } else {
+                icons::ZapIcon { class: icon_class.to_string() }
             }
             div { class: "flex-1 min-w-0",
                 span { class: if is_fee { "text-sm text-muted-foreground truncate block" } else { "text-sm font-medium truncate block" },
@@ -185,12 +184,9 @@ pub fn V4VBoostButton(props: V4VBoostButtonProps) -> Element {
                     show_menu.set(!current);
                 },
                 if *is_sending.read() {
-                    span {
-                        class: "w-4 h-4 animate-spin",
-                        dangerous_inner_html: icons::LOADER,
-                    }
+                    icons::LoaderIcon { class: "w-4 h-4 animate-spin".to_string() }
                 } else {
-                    span { class: "w-4 h-4", dangerous_inner_html: icons::ZAP }
+                    icons::ZapIcon { class: "w-4 h-4".to_string() }
                 }
                 "Boost"
             }
@@ -338,10 +334,7 @@ fn CustomBoostInput(props: CustomBoostInputProps) -> Element {
                 disabled: *is_sending.read() || amount.read().parse::<u64>().unwrap_or(0) == 0,
                 onclick: handle_send,
                 if *is_sending.read() {
-                    span {
-                        class: "w-4 h-4 animate-spin",
-                        dangerous_inner_html: icons::LOADER,
-                    }
+                    icons::LoaderIcon { class: "w-4 h-4 animate-spin".to_string() }
                 } else {
                     "Send"
                 }
@@ -370,7 +363,7 @@ pub fn V4VBadge(props: V4VBadgeProps) -> Element {
         div {
             class: "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs bg-amber-500/10 text-amber-600",
             title: "Supports Value 4 Value payments",
-            span { class: "w-3 h-3", dangerous_inner_html: icons::ZAP }
+            icons::ZapIcon { class: "w-3 h-3".to_string() }
             "V4V"
         }
     }

@@ -67,21 +67,21 @@ pub fn PodcastPersons(props: PodcastPersonsProps) -> Element {
                     PersonGroup {
                         title: "Hosts",
                         persons: hosts.clone(),
-                        icon: icons::MIC,
+                        icon: PersonGroupIcon::Mic,
                     }
                 }
                 if !guests.is_empty() {
                     PersonGroup {
                         title: "Guests",
                         persons: guests.clone(),
-                        icon: icons::USER,
+                        icon: PersonGroupIcon::User,
                     }
                 }
                 if !crew.is_empty() {
                     PersonGroup {
                         title: "Crew",
                         persons: crew.clone(),
-                        icon: icons::SETTINGS,
+                        icon: PersonGroupIcon::Settings,
                     }
                 }
             }
@@ -109,18 +109,28 @@ fn categorize_persons(persons: Vec<Person>) -> (Vec<Person>, Vec<Person>, Vec<Pe
     }
     (hosts, guests, crew)
 }
+#[derive(Clone, Copy, PartialEq)]
+enum PersonGroupIcon {
+    Mic,
+    User,
+    Settings,
+}
 #[derive(Props, Clone, PartialEq)]
 struct PersonGroupProps {
     title: &'static str,
     persons: Vec<Person>,
-    icon: &'static str,
+    icon: PersonGroupIcon,
 }
 #[component]
 fn PersonGroup(props: PersonGroupProps) -> Element {
     rsx! {
         div { class: "space-y-2",
             div { class: "flex items-center gap-2 text-xs font-medium text-muted-foreground uppercase tracking-wide",
-                span { class: "w-4 h-4", dangerous_inner_html: props.icon }
+                match props.icon {
+                    PersonGroupIcon::Mic => rsx! { icons::MicrophoneIcon { class: "w-4 h-4".to_string() } },
+                    PersonGroupIcon::User => rsx! { icons::UserIcon { class: "w-4 h-4".to_string() } },
+                    PersonGroupIcon::Settings => rsx! { icons::SettingsIcon { class: "w-4 h-4".to_string() } },
+                }
                 "{props.title}"
             }
             div { class: "grid grid-cols-1 sm:grid-cols-2 gap-2",
@@ -186,7 +196,7 @@ pub fn PersonCard(props: PersonCardProps) -> Element {
                         target: "_blank",
                         rel: "noopener noreferrer",
                         class: "text-muted-foreground hover:text-foreground",
-                        dangerous_inner_html: icons::EXTERNAL_LINK,
+                        icons::ExternalLinkIcon { class: "w-4 h-4".to_string() }
                     }
                 }
             }
@@ -197,7 +207,7 @@ pub fn PersonCard(props: PersonCardProps) -> Element {
 pub enum AvatarSize {
     Small,
     Medium,
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     Large,
 }
 impl AvatarSize {
@@ -331,10 +341,7 @@ pub fn FeaturedPerson(props: FeaturedPersonProps) -> Element {
                         rel: "noopener noreferrer",
                         class: "flex items-center gap-1 text-sm text-primary hover:underline",
                         "View Profile"
-                        span {
-                            class: "w-3 h-3",
-                            dangerous_inner_html: icons::EXTERNAL_LINK,
-                        }
+                        icons::ExternalLinkIcon { class: "w-3 h-3".to_string() }
                     }
                 }
             }
@@ -368,7 +375,7 @@ pub fn InlineCredits(props: InlineCreditsProps) -> Element {
     let display = names.join(" & ");
     rsx! {
         div { class: "flex items-center gap-2 text-xs text-muted-foreground",
-            span { class: "w-3 h-3", dangerous_inner_html: icons::MIC }
+            icons::MicrophoneIcon { class: "w-3 h-3".to_string() }
             span { class: "truncate", "with {display}" }
         }
     }

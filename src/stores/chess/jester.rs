@@ -24,8 +24,6 @@ pub struct JesterContent {
 
 pub const JESTER_CONTENT_KIND_START: u8 = 0;
 pub const JESTER_CONTENT_KIND_MOVE: u8 = 1;
-#[allow(dead_code)]
-pub const JESTER_CONTENT_KIND_CHAT: u8 = 2;
 
 impl JesterContent {
     pub fn new_start(player_color: rschess::Color) -> Self {

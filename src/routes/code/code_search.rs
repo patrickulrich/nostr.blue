@@ -336,7 +336,7 @@ pub fn CodeSearch(q: String) -> Element {
                     Link {
                         to: Route::CodeHome {},
                         class: "text-muted-foreground hover:text-foreground",
-                        dangerous_inner_html: icons::ARROW_LEFT,
+                        icons::ArrowLeftIcon { class: "w-5 h-5" }
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         crate::components::icons::MagnifierAltIcon { class: "w-5 h-5".to_string() }

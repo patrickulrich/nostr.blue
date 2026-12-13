@@ -10,9 +10,9 @@
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum MostroToastKind {
     Info,
+    #[expect(dead_code)]
     Success,
     Warning,
     Error,
@@ -36,15 +36,6 @@ impl MostroToast {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn success(title: impl Into<String>) -> Self {
-        Self {
-            kind: MostroToastKind::Success,
-            title: title.into(),
-            body: None,
-            duration: None,
-        }
-    }
 
     pub fn warning(title: impl Into<String>) -> Self {
         Self {

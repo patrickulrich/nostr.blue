@@ -2,7 +2,6 @@
 //!
 //! Helper functions for working with Cashu tokens (V3 and V4 formats).
 //! CDK handles both formats automatically, this module provides additional utilities.
-#![allow(dead_code)]
 use std::str::FromStr;
 /// Token format version
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

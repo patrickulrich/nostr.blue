@@ -136,7 +136,7 @@ fn dirty_transition(current_hash: u64, saved_hash: Option<u64>) -> DirtyState {
 }
 /// Calculate hash for arbitrary content
 /// Kept for future single-field hash calculations
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn calculate_hash<T: Hash>(content: &T) -> u64 {
     let mut hasher = DefaultHasher::new();
     content.hash(&mut hasher);
@@ -193,7 +193,6 @@ fn register_beforeunload(is_dirty: Signal<bool>) -> u32 {
     closure_id
 }
 /// Unregister a specific beforeunload handler by its ID
-#[allow(dead_code)]
 #[cfg(target_arch = "wasm32")]
 pub fn unregister_beforeunload_id(closure_id: u32) {
     let window = match web_sys::window() {
@@ -210,48 +209,6 @@ pub fn unregister_beforeunload_id(closure_id: u32) {
             );
         }
     });
-}
-/// Unregister the beforeunload handler (call on component unmount if needed)
-/// Kept for backward compatibility - unregisters all handlers
-#[allow(dead_code)]
-#[cfg(target_arch = "wasm32")]
-pub fn unregister_beforeunload() {
-    let window = match web_sys::window() {
-        Some(w) => w,
-        None => return,
-    };
-    BEFOREUNLOAD_CLOSURES.with(|cell| {
-        let mut vec = cell.borrow_mut();
-        for (_id, closure) in vec.drain(..) {
-            let _ = window.remove_event_listener_with_callback(
-                "beforeunload",
-                closure.as_ref().unchecked_ref(),
-            );
-        }
-    });
-}
-#[allow(dead_code)]
-#[cfg(not(target_arch = "wasm32"))]
-pub fn unregister_beforeunload() {}
-/// State for showing a leave confirmation dialog
-/// Kept for future in-app navigation warning implementation
-#[allow(dead_code)]
-#[derive(Clone, Debug, Default)]
-pub struct LeaveConfirmation {
-    /// Whether to show the confirmation dialog
-    pub show: bool,
-    /// The intended navigation destination (for programmatic navigation)
-    pub destination: Option<String>,
-}
-/// Hook for managing leave confirmation dialogs
-///
-/// Use this alongside `use_unsaved_changes` for in-app navigation warnings.
-/// The browser's beforeunload handles browser close/refresh, while this
-/// handles in-app route changes.
-/// Kept for future in-app navigation warning implementation
-#[allow(dead_code)]
-pub fn use_leave_confirmation() -> Signal<LeaveConfirmation> {
-    use_signal(LeaveConfirmation::default)
 }
 #[cfg(test)]
 mod tests {

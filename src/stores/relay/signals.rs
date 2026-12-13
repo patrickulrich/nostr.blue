@@ -10,13 +10,12 @@ pub use nostr_sdk::relay::RelayStatus;
 pub enum RelaySource {
     Default,
     UserNip65,
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     UserNip17,
     Manual,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub struct RelayInfo {
     pub url: String,
     pub status: RelayStatus,

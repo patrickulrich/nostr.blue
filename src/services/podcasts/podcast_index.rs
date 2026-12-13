@@ -56,11 +56,6 @@ async fn authenticated_get<T: for<'de> Deserialize<'de>>(url: &str) -> Result<T,
 /// Generic API response wrapper
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiResponse<T> {
-    #[allow(dead_code)]
-    status: String,
-    #[allow(dead_code)]
-    #[serde(default)]
-    count: Option<u32>,
     #[serde(flatten)]
     pub data: T,
 }
@@ -131,14 +126,8 @@ impl PodcastFeed {
         self.artwork.as_deref().or(self.image.as_deref())
     }
     /// Check if this podcast has V4V support
-    #[allow(dead_code)]
     pub fn has_v4v(&self) -> bool {
         self.value.is_some()
-    }
-    /// Get RSS feed URL
-    #[allow(dead_code)]
-    pub fn feed_url(&self) -> &str {
-        self.original_url.as_deref().unwrap_or(&self.url)
     }
 }
 /// Value block for V4V payments
@@ -220,11 +209,6 @@ impl Episode {
     pub fn get_image(&self) -> Option<&str> {
         self.image.as_deref().or(self.feed_image.as_deref())
     }
-    /// Check if this episode has V4V support
-    #[allow(dead_code)]
-    pub fn has_v4v(&self) -> bool {
-        self.value.is_some()
-    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TranscriptInfo {
@@ -244,8 +228,6 @@ pub struct SoundbiteInfo {
 pub struct V4VMusicChartItem {
     pub rank: u32,
     pub boosts: String,
-    #[allow(dead_code)]
-    pub title: String,
     #[serde(default)]
     pub author: Option<String>,
     #[serde(default)]
@@ -257,12 +239,6 @@ pub struct V4VMusicChartItem {
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct V4VMusicChart {
-    #[allow(dead_code)]
-    pub title: String,
-    #[allow(dead_code)]
-    pub description: String,
-    #[allow(dead_code)]
-    pub timestamp: i64,
     pub items: Vec<V4VMusicChartItem>,
 }
 /// Search podcasts by term
@@ -458,22 +434,6 @@ pub async fn get_episode_by_guid(
     };
     Ok((episode, podcast))
 }
-/// Get episodes by podcast GUID
-#[allow(dead_code)]
-pub async fn get_episodes_by_podcast_guid(
-    podcast_guid: &str,
-    max: Option<u32>,
-) -> Result<Vec<Episode>, String> {
-    let max = max.unwrap_or(20);
-    let url = format!(
-        "{}/episodes/bypodcastguid?guid={}&max={}&fulltext",
-        API_BASE,
-        urlencoding::encode(podcast_guid),
-        max,
-    );
-    let data: ApiResponse<EpisodesData> = authenticated_get(&url).await?;
-    Ok(data.data.items)
-}
 /// Get episodes by feed ID
 ///
 /// # Arguments
@@ -523,7 +483,6 @@ pub async fn get_live_episodes(max: Option<u32>) -> Result<Vec<Episode>, String>
     Ok(data.data.items)
 }
 /// Get podcasts by medium type (podcast, music, video, film, etc.)
-#[allow(dead_code)]
 pub async fn get_podcasts_by_medium(
     medium: &str,
     max: Option<u32>,
@@ -539,7 +498,6 @@ pub async fn get_podcasts_by_medium(
     Ok(data.data.feeds)
 }
 /// Get music albums from Podcast Index (medium="music")
-#[allow(dead_code)]
 pub async fn get_music_albums(max: Option<u32>) -> Result<Vec<PodcastFeed>, String> {
     get_podcasts_by_medium("music", max).await
 }

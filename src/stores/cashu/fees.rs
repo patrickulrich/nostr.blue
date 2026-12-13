@@ -2,7 +2,6 @@
 //!
 //! Comprehensive fee estimation including P2PK witness overhead.
 //! Provides accurate fee quotes for all transaction types.
-#![allow(dead_code)]
 use super::internal::get_or_create_wallet;
 use super::signals::WALLET_TOKENS;
 use super::types::{ProofData, WalletTokensStoreStoreExt};

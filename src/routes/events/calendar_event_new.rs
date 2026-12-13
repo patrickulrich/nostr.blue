@@ -1404,13 +1404,3 @@ fn clear_file_input(input_id: &str) {
         }
     }
 }
-
-#[cfg(not(feature = "web"))]
-#[allow(dead_code)]
-fn clear_file_input(_input_id: &str) {}
-
-#[cfg(not(feature = "web"))]
-#[allow(dead_code)]
-async fn read_ics_file_content(_element_id: &str) -> Result<String, String> {
-    Err("ICS file reading requires web platform".to_string())
-}

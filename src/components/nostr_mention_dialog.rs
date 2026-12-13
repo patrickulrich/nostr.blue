@@ -20,10 +20,10 @@ pub struct MentionSelection {
     /// The nostr: URI to insert (e.g., "nostr:npub1...")
     pub uri: String,
     /// Display text (for preview purposes) - kept for future mention preview feature
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     pub display_text: String,
     /// Type of mention - kept for future mention type differentiation in UI
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     pub mention_type: MentionType,
 }
 /// Type of Nostr mention

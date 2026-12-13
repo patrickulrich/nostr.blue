@@ -341,7 +341,6 @@ mod native {
         }
         // Off the web the JSON helpers answer for themselves, so the two
         // primitives they are built on go uncalled.
-        #[allow(dead_code)]
         pub async fn get(&self, _store: &str, _key: &str) -> IdbResult<Option<String>> {
             failed()
         }
@@ -359,7 +358,6 @@ mod native {
         ) -> IdbResult<Option<T>> {
             failed()
         }
-        #[allow(dead_code)]
         pub async fn put(&self, _store: &str, _key: &str, _value: &str) -> IdbResult<()> {
             failed()
         }

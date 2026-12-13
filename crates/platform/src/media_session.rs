@@ -39,7 +39,6 @@ pub async fn set_playback_state(playing: bool) {
 }
 
 #[cfg(feature = "web")]
-#[allow(dead_code)]
 pub async fn set_position_state(duration: f64, position: f64, playback_rate: f64) {
     if duration <= 0.0 || duration.is_infinite() {
         return;
@@ -80,7 +79,6 @@ pub async fn update_metadata(_: &str, _: &str, _: &str, _: Option<&str>) {}
 #[cfg(not(feature = "web"))]
 pub async fn set_playback_state(_: bool) {}
 #[cfg(not(feature = "web"))]
-#[allow(dead_code)]
 pub async fn set_position_state(_: f64, _: f64, _: f64) {}
 #[cfg(not(feature = "web"))]
 pub async fn setup_action_handlers(_: &str) {}

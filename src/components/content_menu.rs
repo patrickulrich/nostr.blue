@@ -12,8 +12,8 @@ use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr::nips::nip19::ToBech32;
 use std::time::Duration;
 /// Content type for the menu - determines labels and behavior
+#[expect(dead_code)]
 #[derive(Clone, Copy, PartialEq, Debug)]
-#[allow(dead_code)]
 pub enum ContentMenuType {
     Wiki,
     Recipe,

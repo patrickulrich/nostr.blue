@@ -5,7 +5,6 @@
 //! - Swap details (source/destination keysets)
 //! - Error details for failed transactions
 //! - Transaction descriptions from quotes
-#![allow(dead_code)]
 use super::types::HistoryItem;
 use nostr::nips::nip60::TransactionDirection;
 use serde::{Deserialize, Serialize};

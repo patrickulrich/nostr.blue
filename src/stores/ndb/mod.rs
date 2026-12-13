@@ -1,17 +1,16 @@
+#![cfg_attr(feature = "native", allow(dead_code))] // Native nostrdb worker API surface
+
 #[cfg(feature = "native")]
-#[allow(dead_code, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 pub mod commands;
 #[cfg(feature = "native")]
-#[allow(dead_code)]
 pub mod queries;
 #[cfg(feature = "native")]
-#[allow(dead_code)]
 pub mod subscriptions;
 #[cfg(feature = "native")]
-#[allow(dead_code)]
 pub mod unknown_ids;
 #[cfg(feature = "native")]
-#[allow(dead_code, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 pub mod worker;
 
 #[cfg(feature = "native")]
@@ -102,7 +101,6 @@ pub fn start_ndb_event_processor() {
 }
 
 #[cfg(feature = "native")]
-#[allow(dead_code)]
 pub fn drain_ndb_live_events() -> Vec<nostr::event::Event> {
     let mut live = NDB_LIVE_EVENTS.write();
     std::mem::take(&mut *live)

@@ -66,7 +66,6 @@ pub static NOTIFICATIONS_CHECKED_AT: GlobalSignal<i64> = Signal::global(|| 0);
 /// Track when we last published a NIP-78 event (for throttling)
 pub static LAST_PUBLISHED_AT: GlobalSignal<i64> = Signal::global(|| 0);
 /// Set the unread notification count
-#[allow(dead_code)]
 pub fn set_unread_count(count: usize) {
     *UNREAD_COUNT.write() = count;
 }
@@ -79,7 +78,6 @@ pub fn clear_unread_count() {
     *UNREAD_COUNT.write() = 0;
 }
 /// Increment unread count
-#[allow(dead_code)]
 pub fn increment_unread_count() {
     *UNREAD_COUNT.write() += 1;
 }

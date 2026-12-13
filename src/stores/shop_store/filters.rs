@@ -176,15 +176,6 @@ pub fn sort_products(products: &mut [Product], sort_by: ProductSortBy) {
     }
 }
 
-/// Build filter for fetching products with pagination (cursor-based using `until`)
-#[allow(dead_code)]
-pub fn products_filter_paginated(limit: usize, until: Option<u64>) -> Filter {
-    let mut filter = Filter::new().kind(Kind::Custom(KIND_PRODUCT)).limit(limit);
-    if let Some(ts) = until {
-        filter = filter.until(Timestamp::from(ts));
-    }
-    filter
-}
 
 /// Build filter for fetching products by author (merchant)
 pub fn products_filter_by_author(pubkey: PublicKey, limit: usize) -> Filter {

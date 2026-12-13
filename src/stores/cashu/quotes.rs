@@ -2,7 +2,6 @@
 //!
 //! Handles quote lifecycle, expiry detection, and cleanup.
 //! Implements proactive quote management to prevent stale quotes.
-#![allow(dead_code)]
 use super::signals::{PENDING_MELT_QUOTES, PENDING_MINT_QUOTES};
 use super::types::{
     MeltQuoteInfo, MintQuoteInfo, PendingMeltQuotesStoreStoreExt, PendingMintQuotesStoreStoreExt,

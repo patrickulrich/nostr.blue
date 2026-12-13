@@ -42,7 +42,6 @@ use std::time::Duration;
 /// until `try_get_mostro_keys()` and `try_get_node_config()` both return
 /// `Some` AND the node config names at least one relay (see
 /// [`session_filter_ready`]).
-#[allow(dead_code)]
 pub fn use_mostro_session() {
     // Dedup buffer for events we've already processed. A persistent signal
     // (not a local) so it survives re-subscriptions triggered by filter

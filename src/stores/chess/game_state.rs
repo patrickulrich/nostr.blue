@@ -1,7 +1,5 @@
 use rschess::{Board, Move, Color, Piece, PieceType, GameResult};
 
-use super::types::{ViewerRole, ChessGameStatus};
-
 #[derive(Debug, Clone)]
 pub struct HistoryStep {
     pub board: Board,
@@ -171,34 +169,6 @@ impl GameState {
             .collect()
     }
 
-    #[allow(dead_code)]
-    pub fn legal_moves_to_san_from(&self, file: char, rank: char) -> Vec<String> {
-        let board = self.current_board();
-        let idx = match rschess::sq_to_idx(file, rank) {
-            Ok(i) => i,
-            Err(_) => return vec![],
-        };
-        board
-            .gen_legal_moves()
-            .into_iter()
-            .filter(|m| {
-                let (f, _r) = m.from_square();
-                f == file && m.from_square() == rschess::idx_to_sq(idx).unwrap()
-            })
-            .filter_map(|m| board.move_to_san(m).ok())
-            .collect()
-    }
-
-    #[allow(dead_code)]
-    pub fn is_legal_move(&self, from_file: char, from_rank: char, to_file: char, to_rank: char) -> bool {
-        let board = self.current_board();
-        board.gen_legal_moves().iter().any(|m| {
-            let (ff, fr) = m.from_square();
-            let (tf, tr) = m.to_square();
-            ff == from_file && fr == from_rank && tf == to_file && tr == to_rank
-        })
-    }
-
     pub fn get_legal_move(&self, from_file: char, from_rank: char, to_file: char, to_rank: char) -> Option<Move> {
         let board = self.current_board();
         board
@@ -296,36 +266,6 @@ impl GameState {
 
     pub fn movetext(&self) -> String {
         self.current_board().gen_movetext()
-    }
-
-    #[allow(dead_code)]
-    pub fn status(&self, _viewer: &ViewerRole) -> ChessGameStatus {
-        let board = self.current_board();
-        if board.is_checkmate() {
-            let winner = match board.checkmated_side() {
-                Some(Color::White) => "0-1",
-                Some(Color::Black) => "1-0",
-                None => "*",
-            };
-            ChessGameStatus::Completed(winner.to_string())
-        } else if board.is_stalemate() {
-            ChessGameStatus::Completed("1/2-1/2".to_string())
-        } else if board.game_result().is_some() {
-            let r = format!("{}", board.game_result().unwrap());
-            ChessGameStatus::Completed(r)
-        } else {
-            ChessGameStatus::Active
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn is_my_turn(&self, viewer: &ViewerRole) -> bool {
-        let my_color = match viewer {
-            ViewerRole::WhitePlayer => Color::White,
-            ViewerRole::BlackPlayer => Color::Black,
-            ViewerRole::Spectator => return false,
-        };
-        !self.is_game_over() && self.side_to_move() == my_color
     }
 
     pub fn snapshot(&self) -> BoardSnapshot {

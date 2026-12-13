@@ -7,31 +7,25 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 // Regex patterns for AsciiDoc to Markdown conversion
-#[allow(dead_code)]
 static ASCIIDOC_HEADING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^(={1,6})\s+(.+?)(?:\s+=+)?$").expect("Invalid heading regex")
 });
 
-#[allow(dead_code)]
 static ASCIIDOC_BOLD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\*([^*\n]+?)\*").expect("Invalid bold regex"));
 
-#[allow(dead_code)]
 static ASCIIDOC_LINK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"link:(https?://[^\s\[]+)\[([^\]]*)\]").expect("Invalid link regex")
 });
 
-#[allow(dead_code)]
 static ASCIIDOC_IMAGE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"image::?([^\s\[]+)\[([^\]]*)\]").expect("Invalid image regex"));
 
-#[allow(dead_code)]
 static ASCIIDOC_CODE_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)\[source(?:,([^\]]*))?\]\s*\n----\n(.*?)\n----")
         .expect("Invalid code block regex")
 });
 
-#[allow(dead_code)]
 static WIKILINK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]").expect("Invalid wikilink regex")
 });
@@ -45,7 +39,6 @@ static WIKILINK: LazyLock<Regex> = LazyLock::new(|| {
 /// - Images: image::url[alt] -> ![alt](url)
 /// - Code blocks: [source,lang]\n----\ncode\n---- -> ```lang\ncode\n```
 /// - Wikilinks: [[page]] -> [page](/wiki/page)
-#[allow(dead_code)]
 pub fn asciidoc_to_markdown(title: &str, content: &str) -> String {
     let mut markdown = String::new();
 

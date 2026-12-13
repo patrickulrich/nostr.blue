@@ -19,7 +19,6 @@
 use nostr::prelude::*;
 
 /// Routing metadata extracted from a Mostro `source` tag.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct ParsedSourceTag {
     /// Order UUID (also the NIP-33 `d` tag for the kind 38383 event).
@@ -33,7 +32,7 @@ pub struct ParsedSourceTag {
 
 impl ParsedSourceTag {
     /// Format back to the canonical source-tag string.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn to_source_string(&self) -> String {
         let relays = self.relays.join(",");
         format!(
@@ -50,7 +49,6 @@ impl ParsedSourceTag {
 /// Returns `None` for any structural problem (missing scheme, malformed
 /// UUID, missing or invalid node pubkey, etc.). Missing `relays=` is allowed
 /// (returns an empty relay list) since some daemons may omit it.
-#[allow(dead_code)]
 pub fn parse_source_tag(source: &str) -> Option<ParsedSourceTag> {
     let source = source.trim();
     if !source.starts_with("mostro:") {

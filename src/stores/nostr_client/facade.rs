@@ -61,7 +61,6 @@ pub enum FetchProfile {
     /// these kinds, so fast-EOSE empty relays must not satisfy the quorum
     /// before the content-heavy ones finish streaming. `Backfill`'s floor
     /// without its 30s window.
-    #[allow(dead_code)] // constructed in the cashu-gated mint discovery (mint_mgmt.rs)
     Discovery,
 }
 
@@ -271,10 +270,10 @@ pub struct LocatedEvent {
     pub event: Event,
     /// Relays known to have served the event. Currently best-effort (empty
     /// until the underlying fetch ladder grows provenance plumbing).
-    #[allow(dead_code)] // consumed by Phase 2 provenance/observability work
+    #[expect(dead_code)]
     pub seen_on: Vec<String>,
     /// `"ladder"` (store-first multi-phase id lookup) or `"coordinate"`.
-    #[allow(dead_code)] // consumed by Phase 2 provenance/observability work
+    #[expect(dead_code)]
     pub source: &'static str,
 }
 

@@ -454,15 +454,7 @@ pub fn is_loading() -> bool {
     PODCAST_SUBS.read().loading
 }
 
-#[allow(dead_code)]
-pub fn is_loaded() -> bool {
-    PODCAST_SUBS.read().loaded
-}
 
-#[allow(dead_code)]
-pub fn get_error() -> Option<String> {
-    PODCAST_SUBS.read().error.clone()
-}
 
 #[cfg(test)]
 mod tests {

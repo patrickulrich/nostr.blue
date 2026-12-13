@@ -131,7 +131,6 @@ fn prune_geo_cache(cache: &mut GeoCache) {
     }
 }
 /// Normalize query for cache key
-#[allow(dead_code)]
 fn normalize_query(query: &str) -> String {
     query.trim().to_lowercase()
 }
@@ -383,7 +382,6 @@ pub async fn geocode_suggestions(query: &str, limit: u8) -> Result<Vec<GeoLocati
 }
 
 /// Decode a geohash to coordinates (center point)
-#[allow(dead_code)]
 pub fn geohash_to_coords(geohash: &str) -> Option<(f64, f64)> {
     if geohash.is_empty() {
         return None;

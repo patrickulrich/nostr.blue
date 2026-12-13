@@ -272,7 +272,6 @@ impl CountsCache {
     /// Invalidate (remove) cached counts for an event
     ///
     /// Useful when user publishes a new interaction (like, repost, etc.)
-    #[allow(dead_code)]
     pub(crate) fn invalidate(&mut self, event_id: &str) {
         self.cache.pop(event_id);
     }
@@ -281,7 +280,7 @@ impl CountsCache {
     ///
     /// Updates an existing cache entry with new interaction data.
     /// If the event isn't cached, this is a no-op.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn increment(
         &mut self,
         event_id: &str,
@@ -329,23 +328,6 @@ impl CountsCache {
             }
         }
     }
-
-    /// Get mutable counts for incremental update during sync
-    #[allow(dead_code)]
-    pub(crate) fn get_or_create_mut(&mut self, event_id: &str) -> &mut InteractionCounts {
-        let needs_create = self
-            .cache
-            .get(event_id)
-            .map(|c| !c.is_valid(self.ttl))
-            .unwrap_or(true);
-        if needs_create {
-            self.cache.put(
-                event_id.to_string(),
-                CachedCounts::new(InteractionCounts::default()),
-            );
-        }
-        &mut self.cache.get_mut(event_id).unwrap().counts
-    }
 }
 
 /// Cache configuration:
@@ -373,7 +355,6 @@ pub(crate) fn is_reply_kind(kind: Kind) -> bool {
 /// publish_reaction(event_id, content).await?;
 /// invalidate_interaction_counts(&event_id);
 /// ```
-#[allow(dead_code)]
 pub fn invalidate_interaction_counts(event_id: &str) {
     {
         let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {

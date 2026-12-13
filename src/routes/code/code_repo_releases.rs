@@ -112,7 +112,7 @@ pub fn CodeRepoReleases(naddr: String) -> Element {
                             },
                             class: "text-muted-foreground hover:text-foreground",
                             aria_label: "Back to repository",
-                            dangerous_inner_html: icons::ARROW_LEFT,
+                            icons::ArrowLeftIcon { class: "w-5 h-5" }
                         }
                         div {
                             h1 { class: "text-xl font-bold flex items-center gap-2",

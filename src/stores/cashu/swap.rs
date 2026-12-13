@@ -28,7 +28,6 @@
 //! any proofs that exist in CDK but not in WALLET_TOKENS.
 //!
 //! Currently marked as dead_code - functions not yet wired to UI.
-#![allow(dead_code)]
 use super::denomination::DenominationStrategy;
 use super::events::update_token_event_id;
 use super::internal::get_or_create_wallet;

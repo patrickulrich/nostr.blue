@@ -348,27 +348,6 @@ pub async fn query_products_db_cache() -> Result<Vec<Product>> {
     Ok(all)
 }
 
-/// Fetch products with pagination support
-#[allow(dead_code)]
-pub async fn fetch_products_paginated(limit: usize, until: Option<u64>) -> Result<Vec<Product>> {
-    crate::stores::relay::wait_for_user_relays(Duration::from_secs(5), "shop::fetch_products_paginated")
-        .await;
-    let filter = products_filter_paginated(limit, until);
-    let result =
-        crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await;
-    match result {
-        Ok(events) => {
-            cache_product_events(&events);
-            let products: Vec<Product> = events
-                .iter()
-                .filter_map(|e| parse_product(e).ok())
-                .collect();
-            Ok(products)
-        }
-        Err(e) => Err(e),
-    }
-}
-
 /// Fetch products by merchant
 pub async fn fetch_products_by_merchant(pubkey: &str, limit: usize) -> Result<Vec<Product>> {
     let pk = PublicKey::from_hex(pubkey)
@@ -1312,22 +1291,6 @@ pub fn resolve_merchant_payment(merchant_pubkey: &str) -> MerchantPaymentPrefere
         }
     }
     MerchantPaymentPreference::Manual
-}
-
-/// Send ecash to a merchant, locked to their pubkey (NUT-11 P2PK), for the ecash payment
-/// mode (N-C). Returns a Cashu token string to embed in the order message.
-///
-/// Cashu is web + desktop only (not available on `mobile`/`playstore` builds); callers
-/// must feature-gate any UI that offers this path.
-#[cfg(feature = "cashu")]
-#[allow(dead_code)]
-pub async fn send_ecash_to_merchant(
-    mint_url: String,
-    amount_sats: u64,
-    merchant_pubkey: String,
-) -> Result<String> {
-    crate::stores::cashu::send::send_tokens_p2pk(mint_url, amount_sats, merchant_pubkey, None, false)
-        .await
 }
 
 #[cfg(test)]

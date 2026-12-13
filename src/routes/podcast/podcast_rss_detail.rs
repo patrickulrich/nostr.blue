@@ -65,7 +65,7 @@ pub fn PodcastRssFeedDetail(props: PodcastRssFeedDetailProps) -> Element {
                     Link {
                         to: Route::PodcastHome {},
                         class: "p-2 hover:bg-muted rounded-full transition",
-                        dangerous_inner_html: icons::ARROW_LEFT,
+                        icons::ArrowLeftIcon { class: "w-5 h-5" }
                     }
                     h1 { class: "text-xl font-bold", "Podcast" }
                 }
@@ -257,7 +257,7 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                                 if has_v4v {
                                     span {
                                         class: "px-2 py-1 text-xs bg-amber-500/20 text-amber-400 rounded-full font-medium flex items-center gap-1",
-                                        dangerous_inner_html: icons::ZAP,
+                                        icons::ZapIcon { class: "w-5 h-5" }
                                         "V4V Enabled"
                                     }
                                 }
@@ -334,7 +334,7 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                             button {
                                 class: "px-4 py-2 text-sm font-medium bg-amber-500 text-white rounded-full hover:bg-amber-600 transition flex items-center gap-2",
                                 title: "Send sats",
-                                dangerous_inner_html: icons::ZAP,
+                                icons::ZapIcon { class: "w-5 h-5" }
                                 "Boost"
                             }
                         }
@@ -355,7 +355,7 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                                     rel: "noopener noreferrer",
                                     class: "p-2 hover:bg-muted rounded-full transition",
                                     title: "Visit website",
-                                    dangerous_inner_html: icons::EXTERNAL_LINK,
+                                    icons::ExternalLinkIcon { class: "w-4 h-4" }
                                 }
                             }
                         }
@@ -363,7 +363,7 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
                             class: "p-2 hover:bg-muted rounded-full transition",
                             title: "Share",
                             onclick: move |_| show_share_modal.set(true),
-                            dangerous_inner_html: icons::SHARE,
+                            icons::ShareIcon { class: "w-5 h-5" }
                         }
                         crate::components::downloads::ShowAutoDownloadButton {
                             feed_url: feed_url.clone(),

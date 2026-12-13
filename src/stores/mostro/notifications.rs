@@ -219,7 +219,6 @@ fn trade_short_id(order_id: &str) -> String {
 ///
 /// Returns `None` for actions that don't warrant a persisted notification
 /// (same allow-list as `map_action_to_notification`).
-#[allow(dead_code)]
 pub fn build_notification(
     action: mostro_core::prelude::Action,
     trade: &Trade,
@@ -251,52 +250,6 @@ pub fn build_notification(
     })
 }
 
-/// Build a chat-message notification (P2P or dispute). Used by the chat
-/// receive handlers when the chat panel isn't focused.
-#[allow(dead_code)]
-pub fn build_chat_notification(
-    is_dispute: bool,
-    order_id: &str,
-    dispute_id: Option<&str>,
-    daemon_pubkey: &str,
-    preview: &str,
-) -> super::notification_store::MostroNotification {
-    let action_str = if is_dispute {
-        "dispute-chat-message"
-    } else {
-        "chat-message"
-    };
-    let title = if is_dispute {
-        "Dispute message".to_string()
-    } else {
-        "Trade chat message".to_string()
-    };
-    let body = if preview.is_empty() {
-        format!("New message on order {}", trade_short_id(order_id))
-    } else {
-        // Truncate preview to keep notifications list scannable.
-        let max = 120;
-        let preview = if preview.chars().count() > max {
-            let cutoff: String = preview.chars().take(max).collect();
-            format!("{cutoff}…")
-        } else {
-            preview.to_string()
-        };
-        format!("{}: {}", trade_short_id(order_id), preview)
-    };
-    let now = crate::platform::timestamp::now_secs() as i64;
-    super::notification_store::MostroNotification {
-        id: format!("{action_str}-{order_id}-{now}"),
-        order_id: Some(order_id.to_string()),
-        dispute_id: dispute_id.map(|s| s.to_string()),
-        daemon_pubkey: daemon_pubkey.to_string(),
-        action_str: action_str.to_string(),
-        title,
-        body,
-        created_at: now,
-        read_at: None,
-    }
-}
 
 /// Convert a PascalCase / Debug enum name to kebab-case.
 fn to_kebab_case(s: &str) -> String {

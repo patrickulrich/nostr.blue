@@ -119,7 +119,6 @@ pub async fn delete_webbookmark(event: &Event) -> Result<(), String> {
 }
 /// The `t` tags that mark a bookmark as a favorite, or as archived.
 const FAVORITE_HASHTAG: &str = "favorite";
-const ARCHIVED_HASHTAG: &str = "archived";
 
 /// The change that puts one hashtag on a bookmark, or takes it off.
 fn set_hashtag(hashtag: &str, present: bool) -> ListMutation {
@@ -158,12 +157,6 @@ pub async fn toggle_favorite(event: &Event, is_favorite: bool) -> Result<(), Str
     set_bookmark_hashtag(&url, FAVORITE_HASHTAG, is_favorite).await
 }
 
-/// Set a bookmark's archived status (the `archived` hashtag).
-#[allow(dead_code)]
-pub async fn toggle_archived(event: &Event, is_archived: bool) -> Result<(), String> {
-    let url = get_url(event).ok_or("Bookmark missing URL")?;
-    set_bookmark_hashtag(&url, ARCHIVED_HASHTAG, is_archived).await
-}
 /// Check if a bookmark is favorited
 pub fn is_favorite(event: &Event) -> bool {
     get_hashtags(event).contains(&"favorite".to_string())

@@ -3,14 +3,12 @@
 use chrono::{Datelike, Local, NaiveDate, Utc};
 
 /// Check if a year is a leap year
-#[allow(dead_code)]
 pub fn is_leap_year(year: i32) -> bool {
     year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
 }
 
 /// Get the number of days in a month (1-indexed months)
 /// Returns 0 for invalid month values (outside 1-12 range)
-#[allow(dead_code)]
 pub fn days_in_month(year: i32, month: i32) -> i32 {
     match month {
         2 => {
@@ -66,7 +64,6 @@ pub fn unix_days_from_civil(y: i32, m: i32, d: i32) -> i32 {
 }
 
 /// Convert days since the civil epoch (0000-03-01) back to date (Hinnant algorithm)
-#[allow(dead_code)]
 pub fn civil_from_days(g: i32) -> (i32, i32, i32) {
     let y = (10000 * (g as i64) + 14780) / 3652425;
     let mut y = y as i32;

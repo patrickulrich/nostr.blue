@@ -148,7 +148,6 @@ impl ZapPoll {
     }
 
     /// Whether a vote of `amount_sats` is strictly positive and within bounds.
-    #[allow(dead_code)]
     pub fn accepts(&self, amount_sats: u64) -> bool {
         if amount_sats == 0 {
             return false;

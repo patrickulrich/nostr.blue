@@ -1,7 +1,6 @@
 //! Cashu wallet global signals
 //!
 //! All Dioxus GlobalSignal definitions for wallet state management.
-#![allow(dead_code)]
 use super::types::*;
 use dioxus::prelude::*;
 use dioxus_stores::Store;

@@ -422,7 +422,7 @@ fn BookCard(props: BookCardProps) -> Element {
                 target: "_blank",
                 rel: "noopener noreferrer",
                 class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-full hover:bg-amber-500/20 transition",
-                span { class: "w-3.5 h-3.5", dangerous_inner_html: icons::BOOK }
+                icons::BookIcon { class: "w-3.5 h-3.5" }
                 "ISBN: {isbn}"
             }
         };
@@ -479,10 +479,7 @@ fn PaperCard(props: PaperCardProps) -> Element {
                 target: "_blank",
                 rel: "noopener noreferrer",
                 class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-blue-500/10 text-blue-600 dark:text-blue-400 rounded-full hover:bg-blue-500/20 transition",
-                span {
-                    class: "w-3.5 h-3.5",
-                    dangerous_inner_html: icons::FILE_TEXT,
-                }
+                icons::FileTextIcon { class: "w-3.5 h-3.5" }
                 "DOI: {props.doi}"
             }
         };
@@ -494,10 +491,7 @@ fn PaperCard(props: PaperCardProps) -> Element {
             rel: "noopener noreferrer",
             class: "flex items-center gap-3 p-3 rounded-lg border border-border bg-card hover:bg-muted/50 transition max-w-sm",
             div { class: "w-10 h-10 rounded bg-blue-500/10 flex items-center justify-center shrink-0",
-                span {
-                    class: "w-5 h-5 text-blue-500",
-                    dangerous_inner_html: icons::FILE_TEXT,
-                }
+                icons::FileTextIcon { class: "w-5 h-5 text-blue-500" }
             }
             div { class: "flex flex-col min-w-0",
                 h4 { class: "font-semibold text-sm", "Academic Paper" }
@@ -558,10 +552,7 @@ fn BitcoinTxCard(props: BitcoinTxCardProps) -> Element {
                 target: "_blank",
                 rel: "noopener noreferrer",
                 class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-orange-500/10 text-orange-600 dark:text-orange-400 rounded-full hover:bg-orange-500/20 transition font-mono",
-                span {
-                    class: "w-3.5 h-3.5",
-                    dangerous_inner_html: icons::BITCOIN,
-                }
+                icons::BitcoinIcon { class: "w-3.5 h-3.5" }
                 "{short_txid}"
             }
         };
@@ -572,10 +563,7 @@ fn BitcoinTxCard(props: BitcoinTxCardProps) -> Element {
                 class: "w-full flex items-center gap-3 p-3 hover:bg-muted/50 transition text-left",
                 onclick: fetch_tx,
                 div { class: "w-10 h-10 rounded bg-orange-500/10 flex items-center justify-center shrink-0",
-                    span {
-                        class: "w-5 h-5 text-orange-500",
-                        dangerous_inner_html: icons::BITCOIN,
-                    }
+                    icons::BitcoinIcon { class: "w-5 h-5 text-orange-500" }
                 }
                 div { class: "flex flex-col min-w-0 flex-1",
                     h4 { class: "font-semibold text-sm", "Bitcoin Transaction" }
@@ -585,7 +573,11 @@ fn BitcoinTxCard(props: BitcoinTxCardProps) -> Element {
                 }
                 span {
                     class: "text-muted-foreground",
-                    dangerous_inner_html: if *expanded.read() { icons::CHEVRON_UP } else { icons::CHEVRON_DOWN },
+                    if *expanded.read() {
+                        icons::ChevronUpIcon { class: "w-4 h-4" }
+                    } else {
+                        icons::ChevronDownIcon { class: "w-4 h-4" }
+                    }
                 }
             }
             if *expanded.read() {
@@ -623,7 +615,7 @@ fn BitcoinTxCard(props: BitcoinTxCardProps) -> Element {
                                     rel: "noopener noreferrer",
                                     class: "flex items-center gap-1 text-primary hover:underline mt-2",
                                     "View on Mempool"
-                                    span { class: "w-3 h-3", dangerous_inner_html: icons::EXTERNAL_LINK }
+                                    icons::ExternalLinkIcon { class: "w-3 h-3" }
                                 }
                             }
                         },
@@ -635,7 +627,7 @@ fn BitcoinTxCard(props: BitcoinTxCardProps) -> Element {
                                 rel: "noopener noreferrer",
                                 class: "flex items-center gap-1 text-primary hover:underline text-sm mt-2",
                                 "View on Mempool"
-                                span { class: "w-3 h-3", dangerous_inner_html: icons::EXTERNAL_LINK }
+                                icons::ExternalLinkIcon { class: "w-3 h-3" }
                             }
                         },
                         None => rsx! {
@@ -705,10 +697,7 @@ fn BitcoinAddressCard(props: BitcoinAddressCardProps) -> Element {
                 target: "_blank",
                 rel: "noopener noreferrer",
                 class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-orange-500/10 text-orange-600 dark:text-orange-400 rounded-full hover:bg-orange-500/20 transition font-mono",
-                span {
-                    class: "w-3.5 h-3.5",
-                    dangerous_inner_html: icons::BITCOIN,
-                }
+                icons::BitcoinIcon { class: "w-3.5 h-3.5" }
                 "{short_addr}"
             }
         };
@@ -719,10 +708,7 @@ fn BitcoinAddressCard(props: BitcoinAddressCardProps) -> Element {
                 class: "w-full flex items-center gap-3 p-3 hover:bg-muted/50 transition text-left",
                 onclick: fetch_addr,
                 div { class: "w-10 h-10 rounded bg-orange-500/10 flex items-center justify-center shrink-0",
-                    span {
-                        class: "w-5 h-5 text-orange-500",
-                        dangerous_inner_html: icons::BITCOIN,
-                    }
+                    icons::BitcoinIcon { class: "w-5 h-5 text-orange-500" }
                 }
                 div { class: "flex flex-col min-w-0 flex-1",
                     h4 { class: "font-semibold text-sm", "Bitcoin Address" }
@@ -732,7 +718,11 @@ fn BitcoinAddressCard(props: BitcoinAddressCardProps) -> Element {
                 }
                 span {
                     class: "text-muted-foreground",
-                    dangerous_inner_html: if *expanded.read() { icons::CHEVRON_UP } else { icons::CHEVRON_DOWN },
+                    if *expanded.read() {
+                        icons::ChevronUpIcon { class: "w-4 h-4" }
+                    } else {
+                        icons::ChevronDownIcon { class: "w-4 h-4" }
+                    }
                 }
             }
             if *expanded.read() {
@@ -766,7 +756,7 @@ fn BitcoinAddressCard(props: BitcoinAddressCardProps) -> Element {
                                         rel: "noopener noreferrer",
                                         class: "flex items-center gap-1 text-primary hover:underline mt-2",
                                         "View on Mempool"
-                                        span { class: "w-3 h-3", dangerous_inner_html: icons::EXTERNAL_LINK }
+                                        icons::ExternalLinkIcon { class: "w-3 h-3" }
                                     }
                                 }
                             }
@@ -779,7 +769,7 @@ fn BitcoinAddressCard(props: BitcoinAddressCardProps) -> Element {
                                 rel: "noopener noreferrer",
                                 class: "flex items-center gap-1 text-primary hover:underline text-sm mt-2",
                                 "View on Mempool"
-                                span { class: "w-3 h-3", dangerous_inner_html: icons::EXTERNAL_LINK }
+                                icons::ExternalLinkIcon { class: "w-3 h-3" }
                             }
                         },
                         None => rsx! {
@@ -937,10 +927,7 @@ fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
                 target: "_blank",
                 rel: "noopener noreferrer",
                 class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-purple-500/10 text-purple-600 dark:text-purple-400 rounded-full hover:bg-purple-500/20 transition",
-                span {
-                    class: "w-3.5 h-3.5",
-                    dangerous_inner_html: icons::PODCAST,
-                }
+                icons::PodcastIcon { class: "w-3.5 h-3.5" }
                 "Episode"
             }
         };
@@ -990,7 +977,11 @@ fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
                         aria_label: if *is_playing.read() { "Pause audio" } else { "Play audio" },
                         span {
                             class: "w-4 h-4 text-white",
-                            dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY },
+                            if *is_playing.read() {
+                                icons::PauseIcon { class: "w-5 h-5" }
+                            } else {
+                                icons::PlayIcon { class: "w-5 h-5" }
+                            }
                         }
                     }
                 }
@@ -1011,7 +1002,7 @@ fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
                         span {
                             class: "text-amber-500",
                             title: "Value 4 Value enabled",
-                            dangerous_inner_html: icons::ZAP,
+                            icons::ZapIcon { class: "w-5 h-5" }
                         }
                     }
                     span { "{duration_str}" }
@@ -1036,7 +1027,11 @@ fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
                     aria_label: if *is_playing.read() { "Pause audio" } else { "Play audio" },
                     span {
                         class: "w-6 h-6 text-white",
-                        dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY },
+                        if *is_playing.read() {
+                            icons::PauseIcon { class: "w-5 h-5" }
+                        } else {
+                            icons::PlayIcon { class: "w-5 h-5" }
+                        }
                     }
                 }
             }
@@ -1057,7 +1052,7 @@ fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
                         span {
                             class: "text-amber-500",
                             title: "Value 4 Value enabled",
-                            dangerous_inner_html: icons::ZAP,
+                            icons::ZapIcon { class: "w-5 h-5" }
                         }
                     }
                     if let Some(ref date) = pub_date {
@@ -1140,10 +1135,7 @@ fn PodcastGuidCard(props: PodcastGuidCardProps) -> Element {
                 target: "_blank",
                 rel: "noopener noreferrer",
                 class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-purple-500/10 text-purple-600 dark:text-purple-400 rounded-full hover:bg-purple-500/20 transition",
-                span {
-                    class: "w-3.5 h-3.5",
-                    dangerous_inner_html: icons::PODCAST,
-                }
+                icons::PodcastIcon { class: "w-3.5 h-3.5" }
                 "Podcast"
             }
         };
@@ -1192,7 +1184,7 @@ fn PodcastGuidCard(props: PodcastGuidCardProps) -> Element {
                         span {
                             class: "text-amber-500 shrink-0",
                             title: "Value 4 Value enabled",
-                            dangerous_inner_html: icons::ZAP,
+                            icons::ZapIcon { class: "w-5 h-5" }
                         }
                     }
                 }
@@ -1228,7 +1220,7 @@ fn PodcastGuidCard(props: PodcastGuidCardProps) -> Element {
                             span {
                                 class: "text-amber-500",
                                 title: "Value 4 Value enabled",
-                                dangerous_inner_html: icons::ZAP,
+                                icons::ZapIcon { class: "w-5 h-5" }
                             }
                         }
                     }
@@ -1258,10 +1250,7 @@ fn GeohashCard(props: GeohashCardProps) -> Element {
                 target: "_blank",
                 rel: "noopener noreferrer",
                 class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-green-500/10 text-green-600 dark:text-green-400 rounded-full hover:bg-green-500/20 transition",
-                span {
-                    class: "w-3.5 h-3.5",
-                    dangerous_inner_html: icons::MAP_PIN,
-                }
+                icons::MapPinIcon { class: "w-3.5 h-3.5" }
                 "{props.geohash}"
             }
         };
@@ -1273,10 +1262,7 @@ fn GeohashCard(props: GeohashCardProps) -> Element {
             rel: "noopener noreferrer",
             class: "flex items-center gap-3 p-3 rounded-lg border border-border bg-card hover:bg-muted/50 transition max-w-sm",
             div { class: "w-10 h-10 rounded bg-green-500/10 flex items-center justify-center shrink-0",
-                span {
-                    class: "w-5 h-5 text-green-500",
-                    dangerous_inner_html: icons::MAP_PIN,
-                }
+                icons::MapPinIcon { class: "w-5 h-5 text-green-500" }
             }
             div { class: "flex flex-col min-w-0",
                 h4 { class: "font-semibold text-sm", "Location" }
@@ -1303,7 +1289,7 @@ fn MovieCard(props: MovieCardProps) -> Element {
                 target: "_blank",
                 rel: "noopener noreferrer",
                 class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-pink-500/10 text-pink-600 dark:text-pink-400 rounded-full hover:bg-pink-500/20 transition",
-                span { class: "w-3.5 h-3.5", dangerous_inner_html: icons::FILM }
+                icons::FilmIcon { class: "w-3.5 h-3.5" }
                 "ISAN"
             }
         };
@@ -1315,10 +1301,7 @@ fn MovieCard(props: MovieCardProps) -> Element {
             rel: "noopener noreferrer",
             class: "flex items-center gap-3 p-3 rounded-lg border border-border bg-card hover:bg-muted/50 transition max-w-sm",
             div { class: "w-10 h-10 rounded bg-pink-500/10 flex items-center justify-center shrink-0",
-                span {
-                    class: "w-5 h-5 text-pink-500",
-                    dangerous_inner_html: icons::FILM,
-                }
+                icons::FilmIcon { class: "w-5 h-5 text-pink-500" }
             }
             div { class: "flex flex-col min-w-0",
                 h4 { class: "font-semibold text-sm", "Movie/Video" }
@@ -1353,19 +1336,13 @@ fn GenericContentCard(props: GenericContentCardProps) -> Element {
                     target: "_blank",
                     rel: "noopener noreferrer",
                     class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-muted text-muted-foreground rounded-full hover:bg-muted/80 transition",
-                    span {
-                        class: "w-3.5 h-3.5",
-                        dangerous_inner_html: icons::EXTERNAL_LINK,
-                    }
+                    icons::ExternalLinkIcon { class: "w-3.5 h-3.5" }
                     "{display_name}"
                 }
             } else {
                 span {
                     class: "inline-flex items-center gap-1.5 px-2 py-1 text-xs bg-muted text-muted-foreground rounded-full transition",
-                    span {
-                        class: "w-3.5 h-3.5",
-                        dangerous_inner_html: icons::EXTERNAL_LINK,
-                    }
+                    icons::ExternalLinkIcon { class: "w-3.5 h-3.5" }
                     "{display_name}"
                 }
             }
@@ -1379,10 +1356,7 @@ fn GenericContentCard(props: GenericContentCardProps) -> Element {
                 rel: "noopener noreferrer",
                 class: "flex items-center gap-3 p-3 rounded-lg border border-border bg-card hover:bg-muted/50 transition max-w-sm",
                 div { class: "w-10 h-10 rounded bg-muted flex items-center justify-center shrink-0",
-                    span {
-                        class: "w-5 h-5 text-muted-foreground",
-                        dangerous_inner_html: icons::EXTERNAL_LINK,
-                    }
+                    icons::ExternalLinkIcon { class: "w-5 h-5 text-muted-foreground" }
                 }
                 div { class: "flex flex-col min-w-0",
                     h4 { class: "font-semibold text-sm truncate", "{display_name}" }
@@ -1393,10 +1367,7 @@ fn GenericContentCard(props: GenericContentCardProps) -> Element {
             span {
                 class: "flex items-center gap-3 p-3 rounded-lg border border-border bg-card transition max-w-sm",
                 div { class: "w-10 h-10 rounded bg-muted flex items-center justify-center shrink-0",
-                    span {
-                        class: "w-5 h-5 text-muted-foreground",
-                        dangerous_inner_html: icons::EXTERNAL_LINK,
-                    }
+                    icons::ExternalLinkIcon { class: "w-5 h-5 text-muted-foreground" }
                 }
                 div { class: "flex flex-col min-w-0",
                     h4 { class: "font-semibold text-sm truncate", "{display_name}" }

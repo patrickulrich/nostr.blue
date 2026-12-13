@@ -90,13 +90,6 @@ pub static DVM_PROVIDERS_LOADING: GlobalSignal<bool> = Signal::global(|| false);
 pub static DVM_FEED_ERROR: GlobalSignal<Option<String>> = Signal::global(|| None);
 /// Last request event ID (for response matching)
 pub static DVM_LAST_REQUEST_ID: GlobalSignal<Option<EventId>> = Signal::global(|| None);
-/// Get the effective DVM provider pubkey (selected or default)
-#[allow(dead_code)]
-pub fn get_effective_provider() -> PublicKey {
-    SELECTED_DVM_PROVIDER.read().unwrap_or_else(|| {
-        PublicKey::from_hex(DEFAULT_CONTENT_DVM).expect("Invalid DEFAULT_CONTENT_DVM constant")
-    })
-}
 /// Discover content discovery DVM providers (kind 31990 with #k=5300)
 pub async fn discover_content_dvms() -> Result<Vec<DvmProvider>, String> {
     {

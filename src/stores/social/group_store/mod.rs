@@ -77,12 +77,13 @@ pub fn share_uri(group: &Group) -> Option<String> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub enum SystemMessageType {
     UserJoined { pubkey: String },
     UserLeft { pubkey: String },
+    #[expect(dead_code)]
     StatusChanged { by: String, details: String },
     MessageDeleted { by: String },
+    #[expect(dead_code)]
     GroupDeleted { by: String },
 }
 
@@ -167,7 +168,6 @@ impl GroupAdminPermission {
         }
     }
 
-    #[allow(dead_code)]
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::AddUser => "add-user",
@@ -281,21 +281,6 @@ pub fn group_id_from_parts(relay_url: &str, group_id: &str) -> String {
     format!("{}'{}", relay_url, group_id)
 }
 
-#[allow(dead_code)]
-pub fn parse_group_identifier(id: &str) -> (String, String) {
-    if let Some(pos) = id.find('\'') {
-        let relay_url = &id[..pos];
-        let group_id = &id[pos + 1..];
-        let relay_url = if relay_url.starts_with("wss://") || relay_url.starts_with("ws://") {
-            relay_url.to_string()
-        } else {
-            format!("wss://{}", relay_url)
-        };
-        (relay_url, group_id.to_string())
-    } else {
-        (id.to_string(), String::new())
-    }
-}
 
 pub fn cache_group(group: &Group) {
     let key = group_id_from_parts(&group.relay_url, &group.id);
@@ -315,19 +300,7 @@ pub fn get_cached_group(relay_url: &str, group_id: &str) -> Option<Group> {
     GROUPS_CACHE.read().peek(&key).cloned()
 }
 
-#[allow(dead_code)]
-pub fn get_all_cached_groups() -> Vec<Group> {
-    GROUPS_CACHE
-        .read()
-        .iter()
-        .map(|(_, g)| g.clone())
-        .collect()
-}
 
-#[allow(dead_code)]
-pub fn cache_message(msg: &GroupMessage) {
-    MESSAGES_CACHE.write().put(msg.id.clone(), msg.clone());
-}
 
 pub fn cache_messages(msgs: &[GroupMessage]) {
     let mut cache = MESSAGES_CACHE.write();
@@ -369,15 +342,6 @@ pub fn cache_membership(relay_url: &str, group_id: &str, status: GroupMembership
     GROUP_MEMBERSHIP_CACHE.write().insert(key, status);
 }
 
-#[allow(dead_code)]
-pub fn get_cached_membership(relay_url: &str, group_id: &str) -> GroupMembershipStatus {
-    let key = group_id_from_parts(relay_url, group_id);
-    GROUP_MEMBERSHIP_CACHE
-        .read()
-        .get(&key)
-        .cloned()
-        .unwrap_or(GroupMembershipStatus::NotInGroup)
-}
 
 pub fn is_group_admin(relay_url: &str, group_id: &str, user_pubkey: &str) -> bool {
     let admins = get_cached_admins(relay_url, group_id);
@@ -552,7 +516,6 @@ pub fn cache_roles(relay_url: &str, group_id: &str, roles: Vec<GroupRole>) {
     GROUP_ROLES_CACHE.write().insert(key, roles);
 }
 
-#[allow(dead_code)]
 pub fn get_cached_roles(relay_url: &str, group_id: &str) -> Vec<GroupRole> {
     let key = group_id_from_parts(relay_url, group_id);
     GROUP_ROLES_CACHE.read().get(&key).cloned().unwrap_or_default()
@@ -758,17 +721,6 @@ pub fn group_subscription_filter(group_id: &str) -> Filter {
         .limit(0)
 }
 
-#[allow(dead_code)]
-pub fn membership_check_filter(group_id: &str, user_pubkey: &str) -> Filter {
-    Filter::new()
-        .kinds(vec![
-            Kind::Custom(KIND_PUT_USER),
-            Kind::Custom(KIND_REMOVE_USER),
-        ])
-        .custom_tag(SingleLetterTag::from_char('h').unwrap(), group_id)
-        .custom_tag(SingleLetterTag::from_char('p').unwrap(), user_pubkey)
-        .limit(2)
-}
 
 #[cfg(test)]
 mod parse_group_admins_tests {

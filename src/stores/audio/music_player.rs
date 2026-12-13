@@ -1204,10 +1204,6 @@ pub fn toggle_loop() {
     mark_queue_dirty();
 }
 
-#[allow(dead_code)]
-pub fn set_loop_mode(mode: LoopMode) {
-    MUSIC_PLAYER.write().loop_mode = mode;
-}
 
 fn rebuild_shuffle_order(playlist_len: usize, current_index: usize) -> Vec<usize> {
     use rand::seq::SliceRandom;
@@ -1234,21 +1230,6 @@ pub fn toggle_shuffle() {
     mark_queue_dirty();
 }
 
-#[allow(dead_code)]
-pub fn play_next_track(track: MusicTrack) {
-    let mut state = MUSIC_PLAYER.write();
-    if state.playlist.is_empty() {
-        drop(state);
-        play_track(track, None, None);
-        return;
-    }
-    let insert_at = state.current_index + 1;
-    state.playlist.insert(insert_at, track);
-    if state.shuffle_enabled {
-        state.shuffle_order = rebuild_shuffle_order(state.playlist.len(), state.current_index);
-    }
-    mark_queue_dirty();
-}
 /// Set current time
 #[cfg(not(feature = "mobile_platform"))]
 pub fn set_current_time(time: f64) {

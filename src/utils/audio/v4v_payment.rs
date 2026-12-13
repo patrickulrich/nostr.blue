@@ -228,20 +228,6 @@ pub async fn pay_recipient_via_nwc(
     }
 }
 
-#[allow(dead_code)]
-pub async fn generate_recipient_invoice(split: &RecipientSplit) -> Result<String, String> {
-    match split.recipient.recipient_type.as_str() {
-        "lnaddress" => resolve_lnurl_invoice(&split.recipient.address, split.amount_sats).await,
-        "node" => Err(format!(
-            "Keysend to node {} requires a wallet connection (NWC)",
-            split.recipient.address
-        )),
-        _ => Err(format!(
-            "Unknown recipient type: {}",
-            split.recipient.recipient_type
-        )),
-    }
-}
 
 pub async fn execute_v4v_boost(
     value_block: &ValueBlock,

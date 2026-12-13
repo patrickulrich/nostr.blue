@@ -1,7 +1,7 @@
 use crate::utils::event::{build_naddr, tag_value};
 use chrono::Datelike;
 use crate::stores::nostr_client;
-use nostr_sdk::prelude::{Event, Filter, Kind, SingleLetterTag, Tag, Timestamp};
+use nostr_sdk::prelude::{Event, Filter, Kind, SingleLetterTag, Tag};
 
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -226,17 +226,6 @@ pub struct OsmEnrichment {
 }
 
 impl OsmEnrichment {
-    #[allow(dead_code)]
-    pub fn is_any_set(&self) -> bool {
-        self.name.is_some()
-            || self.phone.is_some()
-            || self.website.is_some()
-            || self.opening_hours.is_some()
-            || self.street.is_some()
-            || self.city.is_some()
-            || self.state.is_some()
-            || self.amenity.is_some()
-    }
 }
 
 static OSM_CACHE: Lazy<Mutex<HashMap<String, (OsmEnrichment, Instant)>>> =
@@ -374,14 +363,6 @@ struct GeoJsonGeometry {
     coordinates: Option<serde_json::Value>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-struct BtcMapSnapshotPlace {
-    id: u64,
-    lat: Option<f64>,
-    lon: Option<f64>,
-    name: Option<String>,
-    icon: Option<String>,
-}
 
 pub fn parse_place(event: &Event) -> Option<Place> {
     let content = &event.content;
@@ -554,21 +535,6 @@ fn get_tag_value_with_third(event: &Event, key: &str, _third: &str) -> Option<St
         .and_then(|t| t.as_slice().get(1).cloned())
 }
 
-#[allow(dead_code)]
-pub async fn fetch_places() -> Result<Vec<Place>, String> {
-    let client = nostr_client::get_client().ok_or("Client not initialized")?;
-    let filter = Filter::new().kind(Kind::Custom(PLACES_KIND)).limit(5000);
-    let events = nostr_client::fetch_with_client(
-        &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Backfill,
-    )
-    .await
-    .map_err(|e| format!("Failed to fetch places: {}", e))?;
-
-    let places: Vec<Place> = events.into_iter().filter_map(|e| parse_place(&e)).collect();
-    Ok(dedup_places(places))
-}
 
 pub async fn fetch_places_for_geohash(prefix: &str) -> Result<Vec<Place>, String> {
     let client = nostr_client::get_client().ok_or("Client not initialized")?;
@@ -595,24 +561,8 @@ pub async fn fetch_places_for_geohash(prefix: &str) -> Result<Vec<Place>, String
     Ok(dedup_places(places))
 }
 
-#[allow(dead_code)]
-pub async fn fetch_geochat_messages(geohash: &str, since: Timestamp) -> Result<Vec<Event>, String> {
-    let client = nostr_client::get_client().ok_or("Client not initialized")?;
-    let filter = Filter::new()
-        .kind(Kind::TextNote)
-        .custom_tag(SingleLetterTag::from_char('g').unwrap(), geohash)
-        .since(since)
-        .limit(100);
-    nostr_client::fetch_with_client(
-        &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Std,
-    )
-    .await
-    .map_err(|e| format!("Failed to fetch geochat: {}", e))
-}
 
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub fn build_place_event_builder(
     d_tag: &str,
     name: &str,
@@ -686,63 +636,8 @@ pub fn build_place_event_builder(
     nostr::event::EventBuilder::new(Kind::Custom(PLACES_KIND), &geojson).tags(tags)
 }
 
-#[allow(dead_code)]
-pub async fn fetch_btcmap_snapshot() -> Result<Vec<BtcMapPlace>, String> {
-    let url = "https://cdn.static.btcmap.org/api/v4/places.json";
-    let client = crate::platform::http::http_client()
-        .map_err(|e| format!("HTTP client error: {}", e))?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("BTCMap snapshot fetch failed: {}", e))?;
 
-    let snapshot: Vec<BtcMapSnapshotPlace> = response
-        .json()
-        .await
-        .map_err(|e| format!("BTCMap snapshot parse failed: {}", e))?;
 
-    Ok(snapshot
-        .into_iter()
-        .filter_map(|s| {
-            Some(BtcMapPlace {
-                id: s.id,
-                lat: s.lat?,
-                lon: s.lon?,
-                name: s.name,
-                icon: s.icon,
-                address: None,
-                opening_hours: None,
-                phone: None,
-                website: None,
-                osm_id: None,
-                comments: None,
-                verified_at: None,
-                boosted_until: None,
-                deleted_at: None,
-            })
-        })
-        .collect())
-}
-
-#[allow(dead_code)]
-pub async fn fetch_btcmap_place_detail(id: u64) -> Result<BtcMapPlace, String> {
-    let url = format!(
-        "https://api.btcmap.org/v4/places/{}?fields=id,lat,lon,name,address,phone,website,opening_hours,osm_id,icon,verified_at,boosted_until,comments",
-        id
-    );
-    let client = crate::platform::http::http_client()
-        .map_err(|e| format!("HTTP client error: {}", e))?;
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("BTCMap detail fetch failed: {}", e))?;
-
-    response.json::<BtcMapPlace>().await.map_err(|e| format!("BTCMap detail parse failed: {}", e))
-}
-
-#[allow(dead_code)]
 pub async fn fetch_btcmap_places_in_viewport(lat: f64, lon: f64, radius_km: f64) -> Result<Vec<BtcMapPlace>, String> {
     let url = format!(
         "https://api.btcmap.org/v4/places/search?lat={}&lon={}&radius_km={}&fields=id,lat,lon,name,address,phone,website,opening_hours,osm_id,icon,verified_at",

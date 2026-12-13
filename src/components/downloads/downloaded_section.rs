@@ -31,7 +31,7 @@ pub fn DownloadedFilterChip(
                 class: "{class}",
                 onclick: move |_| ontoggle.call(()),
                 span { class: "inline-flex items-center gap-1",
-                    span { class: "inline-flex", dangerous_inner_html: icons::DOWNLOAD }
+                    icons::DownloadIcon { class: "w-5 h-5 inline-flex" }
                     if label.is_empty() { "Downloaded" } else { "{label}" }
                 }
             }

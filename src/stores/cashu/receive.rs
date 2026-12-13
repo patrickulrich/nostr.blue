@@ -16,7 +16,6 @@ use crate::stores::cashu_cdk_bridge;
 use dioxus::prelude::*;
 /// P2PK lock info extracted from token preview
 #[derive(Clone, Debug, Default)]
-#[allow(dead_code)]
 pub struct P2PKLockInfo {
     pub lock_pubkey_hex: String,
     pub is_ours: bool,
@@ -34,7 +33,6 @@ pub struct TokenPreview {
     /// Optional memo from sender
     pub memo: Option<String>,
     /// Estimated fee to redeem (if known, from CDK TokenData)
-    #[allow(dead_code)]
     pub redeem_fee: Option<u64>,
     /// Number of proofs in token
     pub proof_count: usize,
@@ -151,7 +149,6 @@ pub async fn preview_token(token_string: String) -> Result<TokenPreview, String>
     })
 }
 /// Receive ecash from a token string (default options - no DLEQ verification)
-#[allow(dead_code)]
 pub async fn receive_tokens(token_string: String) -> Result<u64, String> {
     receive_tokens_with_options(token_string, ReceiveTokensOptions::default()).await
 }

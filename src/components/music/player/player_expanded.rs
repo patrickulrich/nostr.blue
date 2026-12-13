@@ -61,7 +61,7 @@ pub fn PlayerExpanded() -> Element {
                 button {
                     class: "h-10 w-10 p-0 inline-flex items-center justify-center rounded-full hover:bg-accent transition-colors",
                     onclick: move |_| music_player::set_view_mode(PlayerViewMode::Bar),
-                    dangerous_inner_html: icons::CHEVRON_DOWN,
+                    icons::ChevronDownIcon { class: "w-4 h-4" }
                 }
             }
 
@@ -153,10 +153,10 @@ pub fn PlayerExpanded() -> Element {
                                     LoopMode::Track => "Repeat track",
                                 },
                                 onclick: move |_| music_player::toggle_loop(),
-                                dangerous_inner_html: match *loop_mode.read() {
-                                    LoopMode::Track => icons::REPEAT_ONE,
-                                    _ => icons::REPEAT,
-                                },
+                                match *loop_mode.read() {
+                                    LoopMode::Track => rsx! { icons::RepeatOneIcon { class: "w-[18px] h-[18px]" } },
+                                    _ => rsx! { icons::Repeat2Icon { class: "w-[18px] h-[18px]" } },
+                                }
                             }
                         }
                     }
@@ -165,32 +165,36 @@ pub fn PlayerExpanded() -> Element {
                             class: "h-12 w-12 p-0 inline-flex items-center justify-center rounded-full hover:bg-accent transition-colors",
                             title: "Rewind 15 seconds",
                             onclick: move |_| music_player::skip_backward(15.0),
-                            dangerous_inner_html: icons::REWIND_15,
+                            icons::Rewind15Icon { class: "w-5 h-5" }
                         }
                     } else if !track.is_live_stream {
                         button {
                             class: "h-12 w-12 p-0 inline-flex items-center justify-center rounded-full hover:bg-accent transition-colors",
                             onclick: move |_| music_player::previous_track(),
-                            dangerous_inner_html: icons::SKIP_BACK,
+                            icons::SkipBackIcon { class: "w-5 h-5" }
                         }
                     }
                     button {
                         class: "h-16 w-16 p-0 inline-flex items-center justify-center rounded-full bg-primary hover:bg-primary/90 text-primary-foreground transition-colors shadow-lg",
                         onclick: move |_| music_player::toggle_play(),
-                        dangerous_inner_html: if is_playing { icons::PAUSE } else { icons::PLAY },
+                        if is_playing {
+                            icons::PauseIcon { class: "w-5 h-5" }
+                        } else {
+                            icons::PlayIcon { class: "w-5 h-5" }
+                        }
                     }
                     if track.is_podcast && !track.is_live_stream {
                         button {
                             class: "h-12 w-12 p-0 inline-flex items-center justify-center rounded-full hover:bg-accent transition-colors",
                             title: "Forward 15 seconds",
                             onclick: move |_| music_player::skip_forward(15.0),
-                            dangerous_inner_html: icons::FORWARD_15,
+                            icons::Forward15Icon { class: "w-5 h-5" }
                         }
                     } else if !track.is_live_stream {
                         button {
                             class: "h-12 w-12 p-0 inline-flex items-center justify-center rounded-full hover:bg-accent transition-colors",
                             onclick: move |_| music_player::next_track(),
-                            dangerous_inner_html: icons::SKIP_FORWARD,
+                            icons::SkipForwardIcon { class: "w-5 h-5" }
                         }
                     }
                     {
@@ -200,7 +204,7 @@ pub fn PlayerExpanded() -> Element {
                                 class: format!("h-10 w-10 p-0 inline-flex items-center justify-center rounded-full transition-colors {}", if shuffle_active { "text-primary bg-primary/10" } else { "hover:bg-accent" }),
                                 title: if shuffle_active { "Shuffle on" } else { "Shuffle off" },
                                 onclick: move |_| music_player::toggle_shuffle(),
-                                dangerous_inner_html: icons::SHUFFLE,
+                                icons::ShuffleIcon { class: "w-[18px] h-[18px]" }
                             }
                         }
                     }
@@ -212,7 +216,11 @@ pub fn PlayerExpanded() -> Element {
                         button {
                             class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent transition-colors",
                             onclick: move |_| music_player::toggle_mute(),
-                            dangerous_inner_html: if is_muted { icons::VOLUME_X } else { icons::VOLUME_2 },
+                            if is_muted {
+                                icons::VolumeXIcon { class: "w-5 h-5" }
+                            } else {
+                                icons::VolumeIcon { class: "w-5 h-5" }
+                            }
                         }
                         div { class: "flex-1 relative",
                             input {
@@ -263,19 +271,19 @@ pub fn PlayerExpanded() -> Element {
                     button {
                         class: "h-10 px-4 inline-flex items-center justify-center gap-2 rounded-lg hover:bg-accent transition-colors text-sm",
                         onclick: move |_| show_share_modal.set(true),
-                        dangerous_inner_html: icons::SHARE,
+                        icons::ShareIcon { class: "w-5 h-5" }
                         "Share"
                     }
                     button {
                         class: "h-10 px-4 inline-flex items-center justify-center gap-2 rounded-lg hover:bg-accent transition-colors text-sm",
                         onclick: move |_| music_player::show_zap_dialog(),
-                        dangerous_inner_html: icons::ZAP,
+                        icons::ZapIcon { class: "w-5 h-5" }
                         "Zap"
                     }
                     button {
                         class: "h-10 px-4 inline-flex items-center justify-center gap-2 rounded-lg hover:bg-accent transition-colors text-sm text-destructive",
                         onclick: move |_| music_player::close_player(),
-                        dangerous_inner_html: icons::X,
+                        icons::XIcon { class: "w-5 h-5" }
                         "Close"
                     }
                 }

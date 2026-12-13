@@ -31,17 +31,6 @@ pub struct ArticleDraft {
     pub updated_at: u64,
 }
 impl ArticleDraft {
-    /// Create a new draft with current timestamp
-    /// Kept for future programmatic draft creation
-    #[allow(dead_code)]
-    pub fn new() -> Self {
-        let now = current_timestamp();
-        Self {
-            created_at: now,
-            updated_at: now,
-            ..Default::default()
-        }
-    }
     /// Check if draft has any content worth saving
     pub fn has_content(&self) -> bool {
         !self.title.trim().is_empty() || !self.content.trim().is_empty()
@@ -134,10 +123,10 @@ pub enum DraftStatus {
 pub struct LoadedDraft {
     pub draft: ArticleDraft,
     /// Event ID of the draft wrap - kept for future draft deletion by event ID
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     pub event_id: String,
     /// Identifier for direct access - kept for future deep linking to drafts
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     pub identifier: String,
 }
 /// Cached private relay URLs (Kind 10013)
@@ -352,49 +341,6 @@ pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
     log::info!("Loaded {} drafts", drafts.len());
     Ok(drafts)
 }
-/// Load a specific draft by identifier
-/// Kept for future deep linking to specific drafts via URL parameter
-#[allow(dead_code)]
-pub async fn load_draft(identifier: &str) -> Result<Option<ArticleDraft>, String> {
-    let client = nostr_client::get_client().ok_or("Client not initialized")?;
-    let signer = crate::stores::signer::get_signer()
-        .ok_or("No signer available")?
-        .as_nostr_signer();
-    let pubkey = nostr_client::get_cached_pubkey()?;
-    let private_relays = get_private_relays()
-        .await
-        .unwrap_or_else(|_| default_private_relays());
-    for relay_url in &private_relays {
-        if let Err(e) = client.add_relay(relay_url.as_str()).await {
-            log::debug!("Could not add private relay {}: {}", relay_url, e);
-        }
-    }
-    let filter = Filter::new()
-        .author(pubkey)
-        .kind(Kind::from(KIND_DRAFT))
-        .identifier(identifier)
-        .limit(1);
-    let events = nostr_client::fetch_with_client(
-        &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
-        nostr_client::FetchProfile::Ui,
-    )
-    .await
-    .map_err(|e| format!("Failed to fetch draft: {}", e))?;
-    // An addressable event: when relays disagree, the newest version wins.
-    let Some(event) = events.into_iter().max_by_key(|event| event.created_at) else {
-        return Ok(None);
-    };
-    if event.content.is_empty() {
-        return Ok(None);
-    }
-    let decrypted = signer
-        .nip44_decrypt(&event.pubkey, &event.content)
-        .await
-        .map_err(|e| format!("Failed to decrypt draft: {}", e))?;
-    let draft = ArticleDraft::from_unsigned_event_json(&decrypted)?;
-    Ok(Some(draft))
-}
 /// Delete a draft by publishing with empty content
 pub async fn delete_draft(identifier: &str) -> Result<(), String> {
     let private_relays = get_private_relays()
@@ -426,7 +372,7 @@ fn current_timestamp() -> u64 {
 }
 /// Calculate content hash for dirty state tracking
 /// Kept for future draft-level change detection
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn calculate_draft_hash(draft: &ArticleDraft) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};

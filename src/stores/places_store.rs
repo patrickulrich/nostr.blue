@@ -5,17 +5,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Debug, PartialEq)]
 pub enum MapMode {
     View,
-    #[allow(dead_code)]
     Add,
-    #[allow(dead_code)]
-    Chat,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
-pub enum FeedType {
-    Global,
-    Following,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -30,32 +20,17 @@ pub struct DirectionsInfo {
 pub static PLACES: GlobalSignal<Vec<Place>> = Signal::global(Vec::new);
 pub static BTCMAP_PLACES: GlobalSignal<Vec<BtcMapPlace>> = Signal::global(Vec::new);
 pub static MAP_MODE: GlobalSignal<MapMode> = Signal::global(|| MapMode::View);
-#[allow(dead_code)]
-pub static PLACES_FEED_TYPE: GlobalSignal<FeedType> = Signal::global(|| FeedType::Global);
-#[allow(dead_code)]
-pub static SELECTED_PLACE: GlobalSignal<Option<usize>> = Signal::global(|| None);
-#[allow(dead_code)]
-pub static PLACES_LOADING: GlobalSignal<bool> = Signal::global(|| false);
 pub static BTCMAP_LOADING: GlobalSignal<bool> = Signal::global(|| false);
 pub static LOC_LOADING: GlobalSignal<bool> = Signal::global(|| true);
 pub static SHOW_BTCMAP: GlobalSignal<bool> = Signal::global(|| true);
 pub static USER_LOCATION: GlobalSignal<Option<(f64, f64)>> = Signal::global(|| None);
 pub static DIRECTIONS: GlobalSignal<Option<DirectionsInfo>> = Signal::global(|| None);
-#[allow(dead_code)]
-pub static GEOCHAT_HASH: GlobalSignal<Option<String>> = Signal::global(|| None);
 
 pub static VIEWPORT: GlobalSignal<Option<(f64, f64, f64)>> = Signal::global(|| None);
 pub static VIEWPORT_ZOOM: GlobalSignal<Option<f64>> = Signal::global(|| None);
 pub static LAST_BTCMAP_FETCH: GlobalSignal<Option<(f64, f64, f64)>> = Signal::global(|| None);
 pub static FETCHED_GEOHASHES: GlobalSignal<HashSet<String>> = Signal::global(HashSet::new);
 pub static PENDING_PLACE_COORDS: GlobalSignal<Option<(f64, f64)>> = Signal::global(|| None);
-
-#[allow(dead_code)]
-pub fn get_selected_place() -> Option<Place> {
-    let idx = SELECTED_PLACE.read();
-    let places = PLACES.read();
-    idx.and_then(|i| places.get(i).cloned())
-}
 
 pub fn merge_place(place: Place) {
     let mut places = PLACES.write();

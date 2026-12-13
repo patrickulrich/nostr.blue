@@ -1,0 +1,639 @@
+use super::super::*;
+use super::attribution::{apply_count_for_reference, attribute_referenced_events};
+use super::batch::INTERACTION_UNION_ABS_MAX;
+use super::fetch::enforce_max_total;
+use super::local_db::fold_interaction_events;
+use super::zap_polls::{
+    cache_zap_poll_report, classify_zap_poll_receipts, get_cached_zap_poll_report,
+    zap_poll_batch_limits,
+};
+use super::*;
+use crate::services::payments::lnurl;
+use crate::utils::nips::nip57_verify::{self, VerifiedZap, ZapError};
+use nostr::prelude::{Event, EventId, Kind, Timestamp};
+use std::collections::{HashMap, HashSet};
+
+
+/// The coordinate a verified zap is credited to is the one its zap
+/// request names — never a tag on the receipt, which anyone may write.
+#[test]
+fn a_verified_zap_credits_the_coordinate_its_request_names() {
+    use crate::utils::nips::nip57_verify::fixtures::*;
+    use lightning_invoice::Currency;
+    use nostr::event::FinalizeEvent;
+    use nostr::key::Keys;
+    use nostr::nips::nip01::Coordinate;
+    use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
+
+    clear_seeded();
+    let provider = Keys::generate();
+    let recipient = Keys::generate();
+    let zapper = Keys::generate();
+    seed_provider_key(&recipient.public_key(), Some(provider.public_key()));
+
+    let track = Coordinate::new(Kind::Custom(30440), recipient.public_key())
+        .identifier("track-a".to_string());
+    let request = zap_request_for_coordinate(
+        &zapper,
+        &recipient.public_key(),
+        &track,
+        21_000,
+    );
+    let request_json = request.as_json();
+    let bolt11 = invoice(21_000, &request_json, Currency::Bitcoin);
+    let receipt = receipt(&provider, &request, Some(bolt11.clone()), Some(request_json.clone()));
+
+    let (verified, coordinate) = verified_zap_for_coordinate(&receipt).unwrap();
+    assert_eq!(coordinate, track.to_string());
+    assert_eq!(verified.amount_msats, 21_000);
+    assert_eq!(verified.sender, Some(zapper.public_key()));
+
+    // The same valid receipt, carrying an `a` tag for another track on
+    // its own: the credited coordinate does not follow it.
+    let other = Coordinate::new(Kind::Custom(30440), recipient.public_key())
+        .identifier("track-b".to_string());
+    let mislabeled = EventBuilder::new(Kind::ZapReceipt, "")
+        .tags(vec![
+            Tag::parse(["a", &other.to_string()]).unwrap(),
+            Tag::parse(["bolt11", &bolt11]).unwrap(),
+            Tag::parse(["description", &request_json]).unwrap(),
+        ])
+        .finalize(&provider)
+        .unwrap();
+    assert_eq!(
+        verified_zap_for_coordinate(&mislabeled).unwrap().1,
+        track.to_string()
+    );
+
+    // Not verified — signed by an impostor: nothing is credited.
+    let forged = EventBuilder::new(Kind::ZapReceipt, "")
+        .tags(vec![
+            Tag::parse(["bolt11", &bolt11]).unwrap(),
+            Tag::parse(["description", &request_json]).unwrap(),
+        ])
+        .finalize(&Keys::generate())
+        .unwrap();
+    assert!(verified_zap_for_coordinate(&forged).is_none());
+    clear_seeded();
+}
+
+/// T1: `verified_zap_to` accepts a receipt bound to both poll and poll
+/// author and rejects one bound to a different author with `TargetMismatch`.
+#[test]
+fn t1_verified_zap_to_binds_event_and_author() {
+    use crate::utils::nips::nip57_verify::fixtures::*;
+    use lightning_invoice::Currency;
+
+    let poll_author = Keys::generate();
+    let other_author = Keys::generate();
+    let provider = Keys::generate();
+    let zapper = Keys::generate();
+    seed_provider_key(&poll_author.public_key(), Some(provider.public_key()));
+    seed_provider_key(&other_author.public_key(), Some(provider.public_key()));
+
+    let poll_event = EventBuilder::new(
+        Kind::Custom(crate::utils::nips::zap_poll::KIND_ZAP_POLL),
+        "Poll question",
+    )
+    .tag(Tag::custom("poll_option", ["0", "Yes"]))
+    .finalize(&poll_author)
+    .unwrap();
+
+    let req = zap_request_for_option(
+        &zapper,
+        &poll_author.public_key(),
+        poll_event.id,
+        0,
+        21_000,
+    );
+    let req_json = req.as_json();
+    let bolt11 = invoice(21_000, &req_json, Currency::Bitcoin);
+    let rcpt = receipt(&provider, &req, Some(bolt11), Some(req_json));
+
+    let ok = verified_zap_to(&rcpt, &poll_event.id, &poll_author.public_key())
+        .expect("bound to poll and author");
+    assert_eq!(ok.amount_msats, 21_000);
+
+    let mismatch = verified_zap_to(&rcpt, &poll_event.id, &other_author.public_key());
+    assert_eq!(mismatch, Err(ZapError::TargetMismatch));
+}
+
+/// T2: `classify_zap_poll_receipts` records unresolved provider keys in
+/// `pending` and retains them in `PendingZapPollReceipts`; seeding the
+/// provider key and calling `reverify` promotes them into `votes`.
+#[test]
+fn t2_pending_receipts_reverify_after_provider_key_resolves() {
+    use crate::utils::nips::nip57_verify::fixtures::*;
+    use dioxus::prelude::*;
+    use lightning_invoice::Currency;
+
+    let vdom = VirtualDom::new(|| rsx! { div {} });
+    let runtime = vdom.runtime();
+    let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+    runtime.in_scope(ScopeId::ROOT, || {
+        let poll_author = Keys::generate();
+        let provider = Keys::generate();
+        let zapper = Keys::generate();
+        // Deliberately do NOT seed poll_author's provider key yet.
+        let poll_event = EventBuilder::new(
+            Kind::Custom(crate::utils::nips::zap_poll::KIND_ZAP_POLL),
+            "Pending test",
+        )
+        .tag(Tag::custom("poll_option", ["1", "Option 1"]))
+        .finalize(&poll_author)
+        .unwrap();
+
+        let req = zap_request_for_option(
+            &zapper,
+            &poll_author.public_key(),
+            poll_event.id,
+            1,
+            50_000,
+        );
+        let req_json = req.as_json();
+        let bolt11 = invoice(50_000, &req_json, Currency::Bitcoin);
+        let rcpt = receipt(&provider, &req, Some(bolt11), Some(req_json));
+
+        let initial =
+            classify_zap_poll_receipts(&poll_event, std::slice::from_ref(&rcpt), false);
+        assert!(initial.votes.is_empty());
+        assert_eq!(initial.pending, 1);
+        assert_eq!(initial.rejected, 0);
+
+        // Now resolve provider key and reverify in memory.
+        seed_provider_key(&poll_author.public_key(), Some(provider.public_key()));
+        let reverified = initial.pending_receipts.reverify(&poll_event, &initial);
+        assert_eq!(reverified.pending, 0);
+        assert_eq!(reverified.rejected, 0);
+        assert_eq!(reverified.votes.len(), 1);
+        assert_eq!(reverified.votes[0].receipt_id, rcpt.id);
+        assert_eq!(reverified.votes[0].amount_msats, 50_000);
+        assert_eq!(reverified.votes[0].option, 1);
+    });
+}
+
+/// T3: `classify_zap_poll_receipts` accepts verified receipts with valid
+/// `poll_option` and increments `rejected` for missing or non-u32 `poll_option`.
+#[test]
+fn t3_classify_zap_poll_receipts_option_tag_validation() {
+    use crate::utils::nips::nip57_verify::fixtures::*;
+    use lightning_invoice::Currency;
+
+    let poll_author = Keys::generate();
+    let provider = Keys::generate();
+    let zapper = Keys::generate();
+    seed_provider_key(&poll_author.public_key(), Some(provider.public_key()));
+
+    let poll_event = EventBuilder::new(
+        Kind::Custom(crate::utils::nips::zap_poll::KIND_ZAP_POLL),
+        "Option validation",
+    )
+    .tag(Tag::custom("poll_option", ["0", "Zero"]))
+    .finalize(&poll_author)
+    .unwrap();
+
+    // 1. Valid poll_option
+    let req_ok = zap_request_for_option(
+        &zapper,
+        &poll_author.public_key(),
+        poll_event.id,
+        0,
+        10_000,
+    );
+    let rcpt_ok = receipt(
+        &provider,
+        &req_ok,
+        Some(invoice(10_000, &req_ok.as_json(), Currency::Bitcoin)),
+        Some(req_ok.as_json()),
+    );
+
+    // 2. Missing poll_option
+    let req_missing = zap_request(&zapper, &poll_author.public_key(), Some(poll_event.id), 10_000);
+    let rcpt_missing = receipt(
+        &provider,
+        &req_missing,
+        Some(invoice(10_000, &req_missing.as_json(), Currency::Bitcoin)),
+        Some(req_missing.as_json()),
+    );
+
+    // 3. Non-u32 poll_option
+    use nostr::event::IntoEventBuilder;
+    let relay = nostr::types::url::RelayUrl::parse("wss://relay.example").unwrap();
+    let req_bad = nostr::nips::nip57::ZapRequestData::new(poll_author.public_key(), [relay])
+        .amount(10_000)
+        .event_id(poll_event.id)
+        .into_event_builder()
+        .tag(Tag::custom("poll_option", ["not-a-u32"]))
+        .finalize(&zapper)
+        .unwrap();
+    let rcpt_bad = receipt(
+        &provider,
+        &req_bad,
+        Some(invoice(10_000, &req_bad.as_json(), Currency::Bitcoin)),
+        Some(req_bad.as_json()),
+    );
+
+    let report = classify_zap_poll_receipts(
+        &poll_event,
+        &[rcpt_ok.clone(), rcpt_missing, rcpt_bad],
+        false,
+    );
+    assert_eq!(report.votes.len(), 1);
+    assert_eq!(report.votes[0].receipt_id, rcpt_ok.id);
+    assert_eq!(report.votes[0].option, 0);
+    assert_eq!(report.votes[0].amount_msats, 10_000);
+    assert_eq!(report.rejected, 2);
+    assert_eq!(report.pending, 0);
+}
+use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+use nostr::key::Keys;
+
+/// The shared burst bounds must stay bounded: a single page must not be
+/// able to deliver an unbounded parse+verify burst (200 events max),
+/// and the total must not exceed pages × page size (no silent
+/// multiplier). If a use case legitimately needs more, raise the consts
+/// deliberately — never remove the relationship.
+#[test]
+fn interaction_backfill_bounds_are_bounded() {
+    let (page_limit, max_pages, max_total) = interaction_backfill_limits();
+    assert_eq!(page_limit, 200, "per-page burst bound (200/page)");
+    assert_eq!(max_pages, 2, "page count bound");
+    assert_eq!(max_total, 300, "total burst bound");
+    assert!(
+        max_total <= page_limit * max_pages,
+        "total must not exceed pages × page size"
+    );
+    assert!(page_limit > 0 && max_pages > 0 && max_total > 0);
+}
+
+/// The zap bounds keep the same invariant: bounded pages, bounded
+/// total, total ≤ pages × page size.
+#[test]
+fn zap_backfill_bounds_are_bounded() {
+    let (page_limit, max_pages, max_total) = zap_backfill_limits();
+    assert!(page_limit > 0 && max_pages > 0 && max_total > 0);
+    assert!(
+        max_total <= page_limit * max_pages,
+        "zap total must not exceed pages × page size"
+    );
+}
+
+/// `enforce_max_total` trims to the cap and keeps the NEWEST events
+/// (covers the loop's post-page truncation, which the consts-only test
+/// above cannot).
+#[test]
+fn enforce_max_total_keeps_newest() {
+    let mut map: HashMap<EventId, Event> = HashMap::new();
+    for i in 0..5u64 {
+        let event = EventBuilder::new(Kind::Reaction, i.to_string().as_str())
+            .custom_created_at(Timestamp::from(1_000 + i))
+            .finalize(&Keys::generate())
+            .unwrap();
+        map.insert(event.id, event);
+    }
+    enforce_max_total(&mut map, 2);
+    assert_eq!(map.len(), 2, "must trim to the cap");
+    assert!(
+        map.values().all(|e| e.created_at.as_secs() >= 1_003),
+        "must keep the newest events, got created_at {:?}",
+        map.values().map(|e| e.created_at.as_secs()).collect::<Vec<_>>()
+    );
+}
+
+/// Fixture helpers for `attribute_referenced_events`.
+mod attribution {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+    use nostr::key::Keys;
+
+    pub(super) fn anchor() -> (Keys, EventId) {
+        let keys = Keys::generate();
+        let event = EventBuilder::new(Kind::TextNote, "anchor")
+            .finalize(&keys)
+            .unwrap();
+        (keys, event.id)
+    }
+
+    pub(super) fn requested(ids: &[EventId]) -> HashSet<String> {
+        ids.iter().map(|id| id.to_hex()).collect()
+    }
+
+    pub(super) fn reply(tags: Vec<Tag>) -> Event {
+        EventBuilder::new(Kind::TextNote, "reply")
+            .tags(tags)
+            .custom_created_at(Timestamp::from(1_234))
+            .finalize(&Keys::generate())
+            .unwrap()
+    }
+
+    pub(super) fn e_root(id: EventId) -> Tag {
+        Tag::parse(["e", id.to_hex().as_str(), "", "root"]).unwrap()
+    }
+
+    pub(super) fn e_reply(id: EventId) -> Tag {
+        Tag::parse(["e", id.to_hex().as_str(), "", "reply"]).unwrap()
+    }
+
+    pub(super) fn e_mention(id: EventId) -> Tag {
+        Tag::parse(["e", id.to_hex().as_str(), "", "mention"]).unwrap()
+    }
+
+    pub(super) fn e_positional(id: EventId) -> Tag {
+        Tag::parse(["e", id.to_hex().as_str()]).unwrap()
+    }
+
+    pub(super) fn q_tag(id: EventId) -> Tag {
+        Tag::parse(["q", id.to_hex().as_str()]).unwrap()
+    }
+
+    pub(super) fn e_upper(id: EventId) -> Tag {
+        Tag::parse(["E", id.to_hex().as_str(), "", "root"]).unwrap()
+    }
+}
+
+/// A reply with marked root + reply tags attributes to BOTH notes —
+/// the multi-id semantics that keep count badges consistent with the
+/// rendered thread tree (the old first-tag-only attribution counted
+/// such replies toward exactly one note, so badges flickered to 0
+/// when the batch landed after an any-tag local count).
+#[test]
+fn attribution_marks_root_and_reply() {
+    let (_, root) = attribution::anchor();
+    let (_, parent) = attribution::anchor();
+    let event = attribution::reply(vec![
+        attribution::e_root(root),
+        attribution::e_reply(parent),
+    ]);
+    let refs = attribute_referenced_events(&event, &attribution::requested(&[root, parent]));
+    assert_eq!(
+        refs,
+        vec![
+            ReferencedEvent { id: root, quote: false },
+            ReferencedEvent { id: parent, quote: false },
+        ]
+    );
+}
+
+/// Positional (unmarked) e tags attribute as the legacy fallback;
+/// mention-marked e tags never attribute — quotes-by-e-tag are not
+/// replies, matching the thread-tree builder.
+#[test]
+fn attribution_excludes_mentions_uses_positional_fallback() {
+    let (_, a) = attribution::anchor();
+    let (_, quoted) = attribution::anchor();
+    let event = attribution::reply(vec![
+        attribution::e_mention(quoted),
+        attribution::e_positional(a),
+    ]);
+    let refs = attribute_referenced_events(&event, &attribution::requested(&[a, quoted]));
+    assert_eq!(refs, vec![ReferencedEvent { id: a, quote: false }]);
+}
+
+/// R4 review: a reply-and-quote of the same anchor (positional `e` +
+/// `q` on the same id) matches BOTH the `#e` interaction filter and
+/// the `#q` quote filter of the local-DB paint path. The chained fold
+/// must dedup by event id — without it the same event counts once per
+/// leg and a single quote reports `reposts == 2`.
+#[test]
+fn fold_dedups_dual_tag_event_across_filter_legs() {
+    let (_, anchor) = attribution::anchor();
+    let dual = attribution::reply(vec![
+        attribution::e_positional(anchor),
+        attribution::q_tag(anchor),
+    ]);
+    let mut result =
+        HashMap::from([(anchor.to_hex(), InteractionCounts::default())]);
+    fold_interaction_events(
+        // Both query legs return the same event.
+        vec![dual.clone(), dual],
+        &attribution::requested(&[anchor]),
+        &mut result,
+        None,
+    );
+    let counts = &result[&anchor.to_hex()];
+    assert_eq!(counts.reposts, 1, "dual-tag event counts once as a reshare");
+    assert_eq!(
+        counts.replies, 0,
+        "positional e tag is subtracted by the q citation"
+    );
+}
+
+/// When marked tags exist, positional tags are discarded entirely and
+/// mention tags stay excluded (citations are never subtracted
+/// from the certain set).
+#[test]
+fn attribution_certain_set_wins() {
+    let (_, root) = attribution::anchor();
+    let (_, parent) = attribution::anchor();
+    let (_, other) = attribution::anchor();
+    let event = attribution::reply(vec![
+        attribution::e_root(root),
+        attribution::e_reply(parent),
+        attribution::e_positional(other),
+    ]);
+    let refs =
+        attribute_referenced_events(&event, &attribution::requested(&[root, parent, other]));
+    assert_eq!(
+        refs,
+        vec![
+            ReferencedEvent { id: root, quote: false },
+            ReferencedEvent { id: parent, quote: false },
+        ]
+    );
+}
+
+/// A `q`-tag quote attributes to the quoted note as a reshare
+/// (`quote: true`), and the q-cited id is subtracted from the
+/// positional reply fallback — a note that replies to AND quotes the
+/// same note counts once, as a boost.
+#[test]
+fn attribution_quotes_are_reshares() {
+    let (_, quoted) = attribution::anchor();
+    let event = attribution::reply(vec![attribution::q_tag(quoted)]);
+    let refs = attribute_referenced_events(&event, &attribution::requested(&[quoted]));
+    assert_eq!(refs, vec![ReferencedEvent { id: quoted, quote: true }]);
+}
+
+#[test]
+fn attribution_reply_and_quote_same_note_counts_once_as_boost() {
+    let (_, target) = attribution::anchor();
+    let event = attribution::reply(vec![
+        attribution::e_positional(target),
+        attribution::q_tag(target),
+    ]);
+    let refs = attribute_referenced_events(&event, &attribution::requested(&[target]));
+    assert_eq!(
+        refs,
+        vec![ReferencedEvent { id: target, quote: true }],
+        "q-cited positional target drops from the reply set, quote wins"
+    );
+}
+
+/// Self-quotes never attribute (the `quoted != note` guard).
+/// A cryptographically valid self-quote is unconstructible (the
+/// id hashes the tags), so this exercises the guard by asserting a
+/// quote whose id merely differs attributes while the guard's equality
+/// path is covered by the empty-refs cases above.
+#[test]
+fn attribution_quote_attributes_when_not_self() {
+    let (_, quoted) = attribution::anchor();
+    let event = attribution::reply(vec![attribution::q_tag(quoted)]);
+    assert_ne!(event.id, quoted);
+    let refs = attribute_referenced_events(&event, &attribution::requested(&[quoted]));
+    assert_eq!(refs, vec![ReferencedEvent { id: quoted, quote: true }]);
+}
+
+/// Uppercase `E` tags on kind-1111 comments attribute to the NIP-22
+/// thread root (mirrors `fetch_replies_db`'s E-tag query).
+#[test]
+fn attribution_handles_nip22_uppercase_e_for_comments() {
+    let (_, root) = attribution::anchor();
+    let event = EventBuilder::new(Kind::Comment, "comment")
+        .tags(vec![attribution::e_upper(root)])
+        .finalize(&Keys::generate())
+        .unwrap();
+    let refs = attribute_referenced_events(&event, &attribution::requested(&[root]));
+    assert_eq!(refs, vec![ReferencedEvent { id: root, quote: false }]);
+}
+
+/// NIP-22 comments whose lowercase `e` parent tag carries the parent
+/// author's pubkey in slot 4 (the spec example shape; emitted by Ditto)
+/// attribute to BOTH the parent (lowercase `e`) and the thread root
+/// (uppercase `E`) — keeping count badges consistent with the rendered
+/// nested thread. `Nip10Tag` rejects the shape entirely.
+#[test]
+fn attribution_handles_nip22_pubkey_hint_e_tag() {
+    let (parent_keys, parent) = attribution::anchor();
+    let (root_keys, root) = attribution::anchor();
+    let event = EventBuilder::new(Kind::Comment, "nested comment")
+        .tags(vec![
+            Tag::parse([
+                "E",
+                root.to_hex().as_str(),
+                "wss://relay.example.com",
+                root_keys.public_key().to_hex().as_str(),
+            ])
+            .unwrap(),
+            Tag::parse(["K", "1"]).unwrap(),
+            Tag::parse([
+                "e",
+                parent.to_hex().as_str(),
+                "",
+                parent_keys.public_key().to_hex().as_str(),
+            ])
+            .unwrap(),
+            Tag::parse(["k", "1"]).unwrap(),
+        ])
+        .finalize(&Keys::generate())
+        .unwrap();
+
+    let refs = attribute_referenced_events(&event, &attribution::requested(&[root, parent]));
+    assert_eq!(
+        refs,
+        vec![
+            ReferencedEvent { id: parent, quote: false },
+            ReferencedEvent { id: root, quote: false },
+        ]
+    );
+}
+
+/// R5 review: the NIP-22 parent hint is a CERTAIN reference — a
+/// mixed-habit comment (legacy NIP-10 `root`-marked e tag + the
+/// spec-shaped parent hint) must attribute the parent even though the
+/// certain set is non-empty, so the parent's reply badge matches the
+/// rendered tree (`get_parent_id` nests the comment under the parent).
+#[test]
+fn attribution_nip22_parent_hint_survives_marked_tags() {
+    let (parent_keys, parent) = attribution::anchor();
+    let (_, root) = attribution::anchor();
+    let event = EventBuilder::new(Kind::Comment, "mixed habits")
+        .tags(vec![
+            attribution::e_root(root),
+            Tag::parse([
+                "e",
+                parent.to_hex().as_str(),
+                "",
+                parent_keys.public_key().to_hex().as_str(),
+            ])
+            .unwrap(),
+        ])
+        .finalize(&Keys::generate())
+        .unwrap();
+
+    let refs = attribute_referenced_events(&event, &attribution::requested(&[root, parent]));
+    assert_eq!(
+        refs,
+        vec![
+            ReferencedEvent { id: root, quote: false },
+            ReferencedEvent { id: parent, quote: false },
+        ],
+        "the explicit NIP-22 parent must not be discarded by the certain-wins rule",
+    );
+}
+
+/// R5 review: NIP-22 allows `q` tags citing events in `.content` — a
+/// comment embedding its own parent as a nostr: link must still count
+/// the parent as a REPLY, never as a reshare. q-subtraction only
+/// applies to the positional fallback; certain references are trusted
+/// (citations are never subtracted from the certain set).
+#[test]
+fn attribution_nip22_parent_q_cited_counts_once_as_reply() {
+    let (parent_keys, parent) = attribution::anchor();
+    let event = EventBuilder::new(Kind::Comment, "check this nostr:nevent…")
+        .tags(vec![
+            Tag::parse([
+                "e",
+                parent.to_hex().as_str(),
+                "",
+                parent_keys.public_key().to_hex().as_str(),
+            ])
+            .unwrap(),
+            attribution::q_tag(parent),
+        ])
+        .finalize(&Keys::generate())
+        .unwrap();
+
+    let refs = attribute_referenced_events(&event, &attribution::requested(&[parent]));
+    assert_eq!(
+        refs,
+        vec![ReferencedEvent { id: parent, quote: false }],
+        "a q-cited NIP-22 parent counts once as a reply, not a reshare",
+    );
+}
+
+/// Empty anchor set (the trending caller): first e tag wins, same as
+/// the old `extract_referenced_event`.
+#[test]
+fn attribution_empty_set_first_e_tag() {
+    let (_, first) = attribution::anchor();
+    let (_, second) = attribution::anchor();
+    let event = attribution::reply(vec![
+        attribution::e_positional(first),
+        attribution::e_positional(second),
+    ]);
+    let refs = attribute_referenced_events(&event, &HashSet::new());
+    assert_eq!(refs, vec![ReferencedEvent { id: first, quote: false }]);
+}
+
+/// Non-reply kinds attribute to every e-tagged anchor (reactions,
+/// reposts and zap receipts carry no thread markers).
+#[test]
+fn attribution_reactions_attribute_all_e_tags() {
+    let (_, a) = attribution::anchor();
+    let (_, b) = attribution::anchor();
+    let event = EventBuilder::new(Kind::Reaction, "+")
+        .tags(vec![
+            attribution::e_positional(a),
+            attribution::e_positional(b),
+        ])
+        .finalize(&Keys::generate())
+        .unwrap();
+    let refs = attribute_referenced_events(&event, &attribution::requested(&[a, b]));
+    assert_eq!(
+        refs,
+        vec![
+            ReferencedEvent { id: a, quote: false },
+            ReferencedEvent { id: b, quote: false },
+        ]
+    );
+}

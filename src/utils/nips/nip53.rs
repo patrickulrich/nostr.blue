@@ -24,10 +24,6 @@ const PRESENCE_LIVE_THRESHOLD_SECS: u64 = 600;
 /// freshly-created room surfaces as Live before its first speaker heartbeat
 /// arrives (ecosystem convention).
 const ROOM_STALE_THRESHOLD_SECS: u64 = 600;
-/// Live streaming event (audio/video streams, audio spaces)
-/// Note: Used at /videos/live via nostr-sdk's LiveEvent parser
-#[allow(dead_code)]
-pub const KIND_LIVE_STREAM: u16 = 30311;
 /// Meeting space event (container/venue for meetings)
 pub const KIND_MEETING_SPACE: u16 = 30312;
 /// Meeting room event (individual scheduled meeting)
@@ -514,10 +510,10 @@ pub struct ParsedLiveHost {
     /// Host's public key (hex string)
     pub public_key: String,
     /// Relay URL hint for the host
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     pub relay_url: Option<String>,
     /// Proof signature (hex string) - used during verification, stored for display/debugging
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     pub proof: Option<String>,
     /// Whether the proof signature is valid per NIP-53
     pub is_verified: bool,
@@ -622,12 +618,6 @@ fn verify_host_proof(event: &Event, host_pubkey: &PublicKey, proof: Option<&Sign
         Err(_) => false,
     }
 }
-/// Kind 10112: Nests server list (replaceable)
-#[allow(dead_code)]
-pub const KIND_NESTS_SERVERS: u16 = 10112;
-/// Kind 4312: Admin commands (ephemeral)
-#[allow(dead_code)]
-pub const KIND_NESTS_ADMIN: u16 = 4312;
 /// Build tags for a Kind 30312 Meeting Space event
 pub fn build_meeting_space_tags(
     d_tag: &str,
@@ -818,7 +808,6 @@ pub fn add_meeting_space_optional_tags(
     );
 }
 /// Build tags for a Kind 10312 Room Presence event
-#[allow(dead_code)]
 pub fn build_room_presence_tags(
     room_coordinate: &str,
     hand: bool,
@@ -843,7 +832,6 @@ pub fn build_room_presence_tags(
     ]
 }
 /// Build tags for a Kind 10112 Nests server list event
-#[allow(dead_code)]
 pub fn build_nests_servers_tags(servers: &[NestsServer]) -> Vec<Tag> {
     let mut tags: Vec<Tag> = vec![Tag::identifier("nests-servers")];
     for server in servers {
@@ -906,7 +894,6 @@ pub fn derive_auth_url(relay_url: &str) -> Option<String> {
     Some(format!("https://{}", auth_host))
 }
 /// Build tags for a Kind 4312 admin command event
-#[allow(dead_code)]
 pub fn build_admin_command_tags(
     room_coordinate: &str,
     target_pubkey: &str,
@@ -1008,10 +995,6 @@ pub enum AdminAction {
 // can be unit-tested without a relay connection.
 // ---------------------------------------------------------------------------
 
-/// Presence freshness window for "is this room still live?". Matches
-/// 3× the 60s presence heartbeat.
-#[allow(dead_code)]
-pub const PRESENCE_FRESHNESS_WINDOW_SECS: u64 = 180;
 
 /// A room is considered joinable only if it carries the minimum field set
 /// the ecosystem requires (rule 2): `room_name`, `status`, `service_url`,
@@ -1034,24 +1017,6 @@ pub fn is_joinable(ms: &MeetingSpace) -> bool {
             .is_some_and(crate::utils::validation::is_public_media_url)
 }
 
-/// A "stale-live" room: status says open/private but no presence has been
-/// seen in the last 3 minutes. Used to demote rooms in the feed and route
-/// taps to the read-only lobby instead of joining a dead room's audio.
-/// Fresh-speakers gate for feed eligibility.
-#[allow(dead_code)]
-pub fn is_stale_live(ms: &MeetingSpace, last_presence: Option<u64>) -> bool {
-    if matches!(ms.status, RoomStatus::Closed) {
-        return false;
-    }
-    let now = crate::platform::timestamp::now_secs();
-    match last_presence {
-        Some(ts) => now.saturating_sub(ts) > PRESENCE_FRESHNESS_WINDOW_SECS,
-        // No presence ever seen — stale unless the room was just created
-        // (A created-at grace lets new rooms surface before
-        // the first speaker heartbeat arrives).
-        None => now.saturating_sub(ms.created_at) > PRESENCE_FRESHNESS_WINDOW_SECS,
-    }
-}
 
 /// Planned rooms whose `starts` is more than 1h in the past (host never
 /// opened) or more than 30d in the future (likely spam) are dropped from

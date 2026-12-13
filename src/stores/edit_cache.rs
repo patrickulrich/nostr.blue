@@ -25,11 +25,11 @@ pub struct EditInfo {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct EditHistoryEntry {
     pub content: String,
     pub timestamp: u64,
     pub event_id: String,
+    #[expect(dead_code)]
     pub author: PublicKey,
 }
 

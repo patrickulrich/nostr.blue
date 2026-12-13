@@ -124,7 +124,7 @@ pub fn compute_scroll_window(
 
 /// Adjust a window start index after `prepended` items are inserted at index 0
 /// so the user's current viewport items remain anchored without jumping.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn adjust_start_on_prepend(prev_start: usize, prepended: usize, new_total: usize) -> usize {
     if prev_start == 0 {
         0

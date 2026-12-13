@@ -201,26 +201,8 @@ pub async fn unpin_event(event_id: String) -> Result<(), String> {
     ListSync::apply(ListChange::Remove(event_id)).await
 }
 
-/// Undo, in the signal, every change whose publish failed (they were undone
-/// as they failed) and clear the failure.
-#[allow(dead_code)]
-pub fn rollback_pinned_notes() {
-    ListSync::rollback()
-}
 
-/// Retry the changes whose publish failed, in order. Each is applied
-/// optimistically again and undone again if it still fails; the changes
-/// after a failing one stay queued for the next retry.
-#[allow(dead_code)]
-pub async fn retry_pinned_publish() {
-    ListSync::retry().await
-}
 
-/// Dismiss the failure: the failed changes stay undone and are forgotten.
-#[allow(dead_code)]
-pub fn dismiss_pinned_error() {
-    ListSync::dismiss()
-}
 
 /// Reset the in-memory list for the logout registry
 /// (`stores::account_reset`): the list, the sync status and the failed
@@ -232,7 +214,7 @@ pub fn reset_pinned_notes() {
     ListSync::dismiss()
 }
 /// Get the total number of pinned notes
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn get_pinned_count() -> usize {
     PINNED_EVENTS.peek().data().peek().len()
 }

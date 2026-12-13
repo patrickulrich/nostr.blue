@@ -154,15 +154,6 @@ pub struct NostrTrack {
     pub created_at: u64,
 }
 impl NostrTrack {
-    /// Get the track source for this nostr track
-    #[allow(dead_code)]
-    pub fn get_source(&self) -> TrackSource {
-        TrackSource::Nostr {
-            coordinate: self.coordinate.clone(),
-            pubkey: self.pubkey.clone(),
-            d_tag: self.d_tag.clone(),
-        }
-    }
 }
 /// Parsed music playlist event — kind 34139 (NIP-WW), or a playlist-shaped
 /// NIP-51 bookmark set (kind 30003 with `t: playlist` and `a` tags resolving
@@ -224,8 +215,8 @@ pub static NOSTR_TRACK_CACHE: GlobalSignal<LruCache<String, CachedTrack>> =
 pub static NOSTR_PLAYLIST_CACHE: GlobalSignal<LruCache<String, NostrPlaylist>> =
     Signal::global(|| LruCache::new(NonZeroUsize::new(PLAYLIST_CACHE_CAPACITY).unwrap()));
 /// Filter for music feed source selection
+#[expect(dead_code)]
 #[derive(Clone, Debug, PartialEq, Default)]
-#[allow(dead_code)]
 pub enum MusicFeedFilter {
     #[default]
     All,
@@ -424,10 +415,6 @@ pub fn parse_playlist_event(event: &Event) -> Result<NostrPlaylist, String> {
     })
 }
 
-/// Backwards-compatible wrapper for kind-34139 playlists.
-#[allow(dead_code)]
-pub fn build_playlist_naddr(pubkey: &str, d_tag: &str) -> Option<String> {    build_naddr(KIND_PLAYLIST, pubkey, d_tag)
-}
 
 /// Build a bech32 share id for a Nostr podcast EPISODE.
 ///
@@ -867,15 +854,6 @@ pub async fn fetch_playlists(
             .put(playlist.coordinate.clone(), playlist.clone());
     }
     Ok(playlists)
-}
-/// Fetch a single playlist by author pubkey and d-tag (more efficient than fetching all and filtering)
-#[allow(dead_code)]
-pub async fn fetch_playlist_by_coordinate(
-    author: &str,
-    d_tag: &str,
-    relay_hints: Vec<String>,
-) -> Result<Option<NostrPlaylist>, String> {
-    fetch_playlist_by_coordinate_with_kind(KIND_PLAYLIST, author, d_tag, relay_hints).await
 }
 
 /// Fetch a playlist of any supported kind (34139 or playlist-shaped 30003)
@@ -1391,32 +1369,6 @@ pub async fn delete_playlist(playlist: &NostrPlaylist) -> Result<String, String>
     Ok(event_id)
 }
 
-/// Get a cached track if available and not expired
-#[allow(dead_code)]
-pub fn get_cached_track(coordinate: &str) -> Option<NostrTrack> {
-    NOSTR_TRACK_CACHE
-        .read()
-        .peek(coordinate)
-        .and_then(|cached| {
-            let age = Utc::now().signed_duration_since(cached.fetched_at);
-            if age.num_seconds() < CACHE_TTL_SECONDS {
-                Some(cached.track.clone())
-            } else {
-                None
-            }
-        })
-}
-/// Get a cached playlist if available
-#[allow(dead_code)]
-pub fn get_cached_playlist(coordinate: &str) -> Option<NostrPlaylist> {
-    NOSTR_PLAYLIST_CACHE.read().peek(coordinate).cloned()
-}
-/// Clear all caches (useful for logout)
-#[allow(dead_code)]
-pub fn clear_caches() {
-    NOSTR_TRACK_CACHE.write().clear();
-    NOSTR_PLAYLIST_CACHE.write().clear();
-}
 
 #[cfg(test)]
 mod tests {

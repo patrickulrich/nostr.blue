@@ -333,36 +333,6 @@ fn parse_groups_list_from_event(event: &NostrEvent) -> Vec<(String, String)> {
         .collect()
 }
 
-#[allow(dead_code)]
-pub async fn search_groups(
-    relay_urls: &[&str],
-    query: &str,
-) -> std::result::Result<Vec<Group>, String> {
-    let query_lower = query.to_lowercase();
-    let mut all_groups = Vec::new();
-    for relay_url in relay_urls {
-        if let Ok(groups) = fetch_groups_from_relay(relay_url).await {
-            all_groups.extend(groups);
-        }
-    }
-    let filtered: Vec<Group> = all_groups
-        .into_iter()
-        .filter(|g| {
-            g.name
-                .as_ref()
-                .map(|n| n.to_lowercase().contains(&query_lower))
-                .unwrap_or(false)
-                || g.about
-                    .as_ref()
-                    .map(|a| a.to_lowercase().contains(&query_lower))
-                    .unwrap_or(false)
-                || g.id.to_lowercase().contains(&query_lower)
-        })
-        .collect();
-    cache_groups(&filtered);
-    log::info!("Search '{}' found {} groups", query, filtered.len());
-    Ok(filtered)
-}
 
 pub async fn fetch_join_requests(
     relay_url: &str,

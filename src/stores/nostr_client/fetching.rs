@@ -1197,39 +1197,6 @@ pub async fn fetch_profile_events_from_relays(
     }
 }
 
-/// Fetch profile events from pre-resolved relay URLs, skipping relay discovery.
-/// Falls back to generic relay fetch if targeted fetch returns empty.
-#[allow(dead_code)]
-pub async fn fetch_profile_events_from_relays_direct(
-    client: &std::sync::Arc<Client>,
-    filter: Filter,
-    relay_urls: &[String],
-    timeout: Duration,
-) -> std::result::Result<Vec<nostr::event::Event>, String> {
-    if relay_urls.is_empty() {
-        return fetch_profile_events_from_relays(filter, timeout).await;
-    }
-    let ephemeral = relay::coverage::connect_ephemeral_relays(client, relay_urls).await;
-    if !ephemeral.connected.is_empty() {
-        let result = relay::connection::fetch_events_from_relays(
-            client,
-            filter.clone(),
-            ephemeral.connected.clone(),
-            timeout,
-            )
-            .await;
-            // NOTE: ephemeral relays are NOT cleaned up here. They share the
-            // same dedup pool as the profile tab-events stream, so cleaning up
-            // here could remove relays the stream is still using. Relays have
-            // `sleep_when_idle(300s)` and are cleaned up on profile change.
-            if let Ok(events) = result {
-            if !events.is_empty() {
-                return Ok(events);
-            }
-        }
-    }
-    fetch_profile_events_from_relays(filter, timeout).await
-}
 
 /// Fetch events from connected relays only (bypasses gossip discovery)
 ///

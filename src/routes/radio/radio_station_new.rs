@@ -94,10 +94,7 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
             div { class: "min-h-screen flex items-center justify-center",
                 div { class: "text-center space-y-4",
                     div { class: "w-16 h-16 rounded-full bg-muted flex items-center justify-center mx-auto",
-                        span {
-                            class: "text-muted-foreground",
-                            dangerous_inner_html: icons::LOCK,
-                        }
+                        icons::LockIcon { class: "w-5 h-5 text-muted-foreground" }
                     }
                     h1 { class: "text-xl font-bold", "Authentication Required" }
                     p { class: "text-muted-foreground", "Please log in to add a radio station" }
@@ -168,7 +165,7 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
                     Link {
                         to: Route::RadioHome {},
                         class: "p-2 hover:bg-muted rounded-lg transition",
-                        dangerous_inner_html: icons::ARROW_LEFT,
+                        icons::ArrowLeftIcon { class: "w-5 h-5" }
                     }
                     h1 { class: "text-lg font-bold", {if is_edit { "Edit Radio Station" } else { "Add Radio Station" }} }
                 }
@@ -344,7 +341,7 @@ pub fn RadioStationNew(edit_naddr: Option<String>) -> Element {
                                                 current.remove(idx);
                                                 streams.set(current);
                                             },
-                                            dangerous_inner_html: icons::TRASH,
+                                            icons::TrashIcon { class: "w-4 h-4" }
                                         }
                                     }
                                 }

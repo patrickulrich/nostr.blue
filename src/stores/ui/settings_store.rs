@@ -316,7 +316,7 @@ pub async fn update_and_publish(label: &str, change: impl FnOnce(&mut AppSetting
 }
 
 /// Update theme and save to Nostr
-#[allow(dead_code)]
+#[cfg(feature = "web")]
 pub async fn update_theme(theme: theme_store::Theme) {
     theme_store::set_theme_internal(theme);
     update_and_publish("the theme setting", |settings| {

@@ -2,7 +2,6 @@
 //!
 //! Manages SSH public keys stored as Kind 52 events on Nostr.
 //! Used for git authentication operations.
-#![allow(dead_code)]
 use crate::stores::nostr_client::{fetch_events_aggregated, get_client, HAS_SIGNER};
 use dioxus::signals::ReadableExt;
 use nostr_sdk::prelude::*;

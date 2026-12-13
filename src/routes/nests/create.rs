@@ -164,10 +164,7 @@ pub fn NestCreate(naddr: Option<String>) -> Element {
             div { class: "min-h-screen flex items-center justify-center",
                 div { class: "text-center space-y-4",
                     div { class: "w-16 h-16 rounded-full bg-muted flex items-center justify-center mx-auto",
-                        span {
-                            class: "text-muted-foreground",
-                            dangerous_inner_html: icons::LOCK,
-                        }
+                        icons::LockIcon { class: "w-5 h-5 text-muted-foreground" }
                     }
                     h1 { class: "text-xl font-bold", "Authentication Required" }
                     p { class: "text-muted-foreground", "Please log in to create a nest" }
@@ -503,9 +500,7 @@ pub fn NestCreate(naddr: Option<String>) -> Element {
                             Route::NestsHome {}
                         },
                         class: "p-2 hover:bg-muted rounded-lg transition",
-                        span {
-                            dangerous_inner_html: icons::ARROW_LEFT,
-                        }
+                        icons::ArrowLeftIcon { class: "w-5 h-5" }
                     }
                     h1 { class: "text-lg font-bold", "{page_title}" }
                 }

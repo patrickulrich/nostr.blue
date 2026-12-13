@@ -1,7 +1,6 @@
 //! Repository Service
 //!
 //! Handles fetching and publishing NIP-34 Git repository events (Kind 30617).
-#![allow(dead_code)]
 use crate::stores::code_store::{cache_repo_events, get_cached_repo};
 use crate::stores::nostr_client::{fetch_events_aggregated, get_client, HAS_SIGNER};
 use crate::utils::nip34::Repository;

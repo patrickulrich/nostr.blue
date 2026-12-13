@@ -44,14 +44,6 @@ enum SortOrder {
     Title,
 }
 impl SortOrder {
-    #[allow(dead_code)]
-    fn label(&self) -> &'static str {
-        match self {
-            SortOrder::DateAdded => "Date Added",
-            SortOrder::DatePublished => "Date Published",
-            SortOrder::Title => "Title",
-        }
-    }
 }
 #[component]
 pub fn WebBookmarks() -> Element {

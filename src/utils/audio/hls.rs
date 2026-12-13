@@ -28,7 +28,6 @@ const HLS_MANAGER_INJECT_SCRIPT: &str = concat!(
 );
 
 /// Ensure `window.hlsManager` is loaded and ready in the page/WebView.
-#[allow(dead_code)]
 pub(crate) async fn ensure_hls_manager() -> Result<(), String> {
     #[cfg(feature = "web")]
     {

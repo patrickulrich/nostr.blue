@@ -302,7 +302,11 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
                 }
                 button {
                     class: "absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 group-hover:opacity-100 pointer-coarse:opacity-100 transition rounded",
-                    dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY },
+                    if *is_playing.read() {
+                        icons::PauseIcon { class: "w-5 h-5" }
+                    } else {
+                        icons::PlayIcon { class: "w-5 h-5" }
+                    }
                 }
             }
             div { class: "flex-1 min-w-0",
@@ -358,7 +362,7 @@ pub fn TrackCard(props: TrackCardProps) -> Element {
                 if let Some(sats) = sats_earned.as_deref() {
                     div {
                         class: "flex items-center gap-1 text-xs font-medium text-amber-500 shrink-0",
-                        dangerous_inner_html: icons::ZAP,
+                        icons::ZapIcon { class: "w-5 h-5" }
                         span { "{sats}" }
                     }
                 }
@@ -447,7 +451,11 @@ pub fn ExploreTrackCard(props: ExploreTrackCardProps) -> Element {
                 div {
                     class: "absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center",
                     div { class: "w-12 h-12 bg-primary rounded-full flex items-center justify-center shadow-lg",
-                        dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY },
+                        if *is_playing.read() {
+                            icons::PauseIcon { class: "w-5 h-5" }
+                        } else {
+                            icons::PlayIcon { class: "w-5 h-5" }
+                        }
                     }
                 }
                 div {
@@ -470,7 +478,7 @@ pub fn ExploreTrackCard(props: ExploreTrackCardProps) -> Element {
                             e.stop_propagation();
                             music_player::show_zap_dialog_for_track(Some(track_for_zap.clone()));
                         },
-                        dangerous_inner_html: icons::ZAP,
+                        icons::ZapIcon { class: "w-5 h-5" }
                     }
                     button {
                         class: "p-1.5 bg-black/60 backdrop-blur-sm rounded-full text-white hover:bg-black/80 transition",
@@ -484,7 +492,7 @@ pub fn ExploreTrackCard(props: ExploreTrackCardProps) -> Element {
                                 }
                             });
                         },
-                        dangerous_inner_html: icons::HEART,
+                        icons::HeartIcon { class: "w-5 h-5" }
                     }
                 }
             }
@@ -533,7 +541,11 @@ fn SaveToLibraryButton(props: SaveToLibraryButtonProps) -> Element {
             class: "{props.class}",
             title: if props.saved { "Remove from Library" } else { "Save to Library" },
             onclick: move |e: MouseEvent| props.on_toggle.call(e),
-            dangerous_inner_html: if props.saved { icons::CHECK } else { icons::PLUS },
+            if props.saved {
+                icons::CheckIcon { class: "w-5 h-5" }
+            } else {
+                icons::PlusIcon { class: "w-4 h-4" }
+            }
         }
     }
 }

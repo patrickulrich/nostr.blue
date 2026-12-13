@@ -53,4 +53,5 @@ pub mod android_media;
 pub mod pip;
 
 pub mod geolocation;
+pub mod map;
 pub mod mpris;

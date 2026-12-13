@@ -775,6 +775,7 @@ impl<E> ListSyncCell<E> {
     }
 
     /// Take every failed change back, for a retry.
+    #[cfg(test)]
     pub fn take_failed(&self) -> Vec<(ListChange<E>, Applied)> {
         std::mem::take(&mut *self.failed())
     }
@@ -934,35 +935,6 @@ impl<L: OptimisticList> OptimisticListSync<L> {
             }),
         }
         result
-    }
-
-    /// Undo, in the signal, every change whose publish failed (they were
-    /// undone as they failed, so this is for an undo that a later change
-    /// moved again) and clear the failure.
-    pub fn rollback() {
-        let mut list = L::read();
-        for (change, applied) in L::cell().take_failed() {
-            change.undo(&mut list, applied);
-        }
-        L::write(list);
-        L::set_status(ListSyncStatus::Idle);
-    }
-
-    /// Retry the changes whose publish failed, in order. Each is applied
-    /// optimistically again and undone again if it still fails; the changes
-    /// after a failing one stay queued for the next retry.
-    pub async fn retry() {
-        let mut pending = L::cell().take_failed();
-        while let Some((change, _)) = pending.first().cloned() {
-            pending.remove(0);
-            if Self::apply(change).await.is_err() {
-                // `apply` queued the failing change again; keep the rest with it.
-                for failed in pending {
-                    L::cell().record(failed.0, failed.1);
-                }
-                return;
-            }
-        }
     }
 
     /// Dismiss the failure: the failed changes stay undone and are

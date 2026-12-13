@@ -1,5 +1,4 @@
 pub mod board;
-pub mod board_history;
 pub mod card;
 pub mod game_card;
 pub mod move_builder;

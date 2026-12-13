@@ -1,3 +1,9 @@
+mod account_section;
+mod bitcoin_section;
+mod cloud_backup_section;
+mod negentropy_section;
+mod nwc_section;
+mod vanish_modal;
 pub mod home;
 pub mod mostro;
 pub mod relay_explainers;

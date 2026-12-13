@@ -52,9 +52,9 @@
 //! data ([`migration`] has the order and the reason it matters). Every
 //! save writes the unified blob.
 
+#![allow(dead_code)]
 // Phase 0: foundational infrastructure not yet wired into the app.
 // These items become live in Phase 1 (dual-read migration).
-#![allow(dead_code)]
 
 pub mod apply;
 pub mod blob;

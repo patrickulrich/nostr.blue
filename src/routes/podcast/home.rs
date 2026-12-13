@@ -65,7 +65,7 @@ pub fn PodcastHome() -> Element {
                         }
                         div {
                             class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground",
-                            dangerous_inner_html: icons::SEARCH,
+                            icons::SearchIcon { class: "w-4 h-4" }
                         }
                     }
                 }
@@ -1779,7 +1779,7 @@ fn SubscribedFeedCard(props: SubscribedFeedCardProps) -> Element {
                 } else {
                     div {
                         class: "w-full h-full flex items-center justify-center text-muted-foreground",
-                        dangerous_inner_html: icons::PODCAST,
+                        icons::PodcastIcon { class: "w-5 h-5" }
                     }
                 }
             }

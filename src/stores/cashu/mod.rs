@@ -13,6 +13,7 @@
 //! - Adaptive proof pagination
 //! - Fee estimation including P2PK overhead
 //! - Dust consolidation
+#![allow(dead_code)] // Cashu wallet subsystem API surface
 pub mod address;
 pub mod auth;
 pub mod auth_cache;

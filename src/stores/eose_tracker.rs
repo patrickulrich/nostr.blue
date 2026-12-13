@@ -162,17 +162,6 @@ let mut notifications = client.notifications();
         })
     }
 
-    #[allow(dead_code)]
-    pub fn get_since(relay_url: &str) -> Option<u64> {
-        EOSE_TRACKER.get().and_then(|t| {
-            t.inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .eose_map
-                .get(relay_url)
-                .map(|ts| ts.saturating_sub(SINCE_BUFFER_SECS))
-        })
-    }
 
     /// Last-heard-from time (unix secs) for a relay — its most recent EOSE
     /// or received event — if the tracker has ever recorded one.

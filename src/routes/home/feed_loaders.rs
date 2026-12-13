@@ -4,7 +4,9 @@ use crate::hooks::UserList;
 use crate::stores::relay;
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::list_encryption::get_all_list_members;
-use crate::utils::{process_events_to_feed_items, FeedItem};
+#[cfg(feature = "native")]
+use crate::utils::process_events_to_feed_items;
+use crate::utils::FeedItem;
 use dioxus::prelude::*;
 use nostr::types::url::RelayUrl;
 use nostr_sdk::prelude::{Filter, Kind, PublicKey, Timestamp};
@@ -136,7 +138,7 @@ pub fn adaptive_since_window(author_count: usize) -> u64 {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn exclusive_pagination_cursor(item: Option<&FeedItem>) -> Option<u64> {
     item.map(|entry| entry.sort_timestamp().as_secs())
 }
@@ -1072,26 +1074,6 @@ pub async fn load_global_feed(until: Option<u64>, cached_cursor: Option<u64>, _c
     }
 }
 
-#[allow(dead_code)]
-pub async fn fetch_quick_global_posts(
-    limit: usize,
-) -> Result<Vec<FeedItem>, crate::error::NostrBlueError> {
-    log::info!("Fetching {} quick global posts...", limit);
-    let filter = Filter::new()
-        .kinds(feed_kinds())
-        .limit(limit);
-
-    let events = nostr_client::fetch_events_from_connected_relays(
-        filter,
-        Duration::from_secs(3),
-    )
-    .await?;
-
-    let feed_items = process_events_to_feed_items(events);
-
-    log::info!("Got {} quick global posts", feed_items.len());
-    Ok(feed_items)
-}
 
 /// The authors a page puts on screen — a post's, and a repost's both the
 /// original author's and the reposter's — sorted and deduplicated.

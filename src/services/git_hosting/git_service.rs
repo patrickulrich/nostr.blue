@@ -5,7 +5,6 @@
 //!
 //! This service wraps GitWorkerManager and provides Repository-aware methods
 //! that handle clone URL selection.
-#![allow(dead_code)]
 use crate::platform::http::http_client;
 use crate::services::git_types::{CommitEntry, FileEntry};
 #[cfg(feature = "web")]

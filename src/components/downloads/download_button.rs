@@ -42,7 +42,7 @@ pub fn DownloadButton(track: MusicTrack, #[props(default)] class: String) -> Ele
                             crate::stores::downloads::manager::enqueue(&track, false);
                         }
                     },
-                    dangerous_inner_html: icons::DOWNLOAD,
+                    icons::DownloadIcon { class: "w-5 h-5".to_string() }
                 }
             },
             Some(DownloadStatus::Queued) => rsx! {
@@ -57,7 +57,7 @@ pub fn DownloadButton(track: MusicTrack, #[props(default)] class: String) -> Ele
                         }
                     },
                     span { class: "animate-pulse inline-flex",
-                        dangerous_inner_html: icons::DOWNLOAD,
+                        icons::DownloadIcon { class: "w-5 h-5".to_string() }
                     }
                 }
             },
@@ -92,7 +92,7 @@ pub fn DownloadButton(track: MusicTrack, #[props(default)] class: String) -> Ele
                             crate::stores::downloads::manager::resume(&id);
                         }
                     },
-                    dangerous_inner_html: icons::DOWNLOAD,
+                    icons::DownloadIcon { class: "w-5 h-5".to_string() }
                 }
             },
             Some(DownloadStatus::Completed) => rsx! {
@@ -106,7 +106,7 @@ pub fn DownloadButton(track: MusicTrack, #[props(default)] class: String) -> Ele
                             crate::stores::downloads::manager::delete(&id);
                         }
                     },
-                    dangerous_inner_html: icons::CHECK_CIRCLE,
+                    icons::CheckCircleIcon { class: "w-5 h-5".to_string() }
                 }
             },
             Some(DownloadStatus::Failed) => rsx! {
@@ -123,7 +123,7 @@ pub fn DownloadButton(track: MusicTrack, #[props(default)] class: String) -> Ele
                             crate::stores::downloads::manager::retry(&id);
                         }
                     },
-                    dangerous_inner_html: icons::ROTATE_CW,
+                    icons::RotateCwIcon { class: "w-5 h-5".to_string() }
                 }
             },
         }

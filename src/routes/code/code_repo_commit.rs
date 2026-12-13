@@ -32,10 +32,8 @@ struct CommitDetail {
 }
 
 /// GitHub single-commit API response
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct GitHubCommitResponse {
-    sha: String,
     commit: GitHubCommitMeta,
     author: Option<GitHubOwner>,
     stats: Option<GitHubCommitStats>,
@@ -48,21 +46,16 @@ struct GitHubCommitMeta {
     author: GitHubCommitAuthor,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct GitHubCommitStats {
     additions: u32,
     deletions: u32,
-    total: u32,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct GitHubCommitFile {
     filename: String,
     status: String,
-    additions: u32,
-    deletions: u32,
     patch: Option<String>,
     previous_filename: Option<String>,
 }
@@ -149,7 +142,7 @@ pub fn CodeRepoCommit(naddr: String, sha: String) -> Element {
                         },
                         class: "text-muted-foreground hover:text-foreground",
                         aria_label: "Go back",
-                        dangerous_inner_html: icons::ARROW_LEFT,
+                        icons::ArrowLeftIcon { class: "w-5 h-5" }
                     }
                     div {
                         h1 { class: "text-xl font-bold flex items-center gap-2",

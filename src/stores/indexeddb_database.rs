@@ -1096,7 +1096,6 @@ impl IndexedDbDatabase {
         Ok(results)
     }
     /// Store a pending Nostr event
-    #[allow(dead_code)]
     pub async fn add_pending_event(
         &self,
         event: &crate::stores::cashu::types::PendingNostrEvent,
@@ -1105,7 +1104,6 @@ impl IndexedDbDatabase {
         self.put_value(STORE_PENDING_EVENTS, &key, event).await
     }
     /// Get a pending event by ID
-    #[allow(dead_code)]
     pub async fn get_pending_event(
         &self,
         event_id: &str,
@@ -1113,19 +1111,16 @@ impl IndexedDbDatabase {
         self.get_value(STORE_PENDING_EVENTS, event_id).await
     }
     /// Get all pending events
-    #[allow(dead_code)]
     pub async fn get_all_pending_events(
         &self,
     ) -> Result<Vec<crate::stores::cashu::types::PendingNostrEvent>, database::Error> {
         self.get_all_values(STORE_PENDING_EVENTS).await
     }
     /// Remove a pending event
-    #[allow(dead_code)]
     pub async fn remove_pending_event(&self, event_id: &str) -> Result<(), database::Error> {
         self.delete_value(STORE_PENDING_EVENTS, event_id).await
     }
     /// Update a pending event (for retry count increments)
-    #[allow(dead_code)]
     pub async fn update_pending_event(
         &self,
         event: &crate::stores::cashu::types::PendingNostrEvent,
@@ -1133,7 +1128,6 @@ impl IndexedDbDatabase {
         let key = event.id.clone();
         self.put_value(STORE_PENDING_EVENTS, &key, event).await
     }
-    #[allow(dead_code)]
     pub async fn add_queued_event(
         &self,
         event: &crate::stores::publish_queue::types::QueuedEvent,
@@ -1141,17 +1135,14 @@ impl IndexedDbDatabase {
         let key = event.id.clone();
         self.put_value(STORE_PUBLISH_QUEUE, &key, event).await
     }
-    #[allow(dead_code)]
     pub async fn get_all_queued_events(
         &self,
     ) -> Result<Vec<crate::stores::publish_queue::types::QueuedEvent>, database::Error> {
         self.get_all_values(STORE_PUBLISH_QUEUE).await
     }
-    #[allow(dead_code)]
     pub async fn remove_queued_event(&self, event_id: &str) -> Result<(), database::Error> {
         self.delete_value(STORE_PUBLISH_QUEUE, event_id).await
     }
-    #[allow(dead_code)]
     pub async fn update_queued_event(
         &self,
         event: &crate::stores::publish_queue::types::QueuedEvent,
@@ -1173,7 +1164,6 @@ impl IndexedDbDatabase {
         self.get_value(STORE_SYNC_STATE, "current").await
     }
     /// Clear sync state (forces full resync on next fetch)
-    #[allow(dead_code)]
     pub async fn clear_sync_state(&self) -> Result<(), database::Error> {
         self.delete_value(STORE_SYNC_STATE, "current").await
     }
@@ -1198,7 +1188,6 @@ impl IndexedDbDatabase {
         self.get_value(STORE_PENDING_SECRETS, "current").await
     }
     /// Clear pending mint secrets
-    #[allow(dead_code)]
     pub async fn clear_pending_mint_secrets(&self) -> Result<(), database::Error> {
         self.delete_value(STORE_PENDING_SECRETS, "current").await
     }
@@ -1225,7 +1214,6 @@ impl IndexedDbDatabase {
         self.get_value(STORE_IN_FLIGHT_MELTS, "current").await
     }
     /// Clear in-flight melt requests after recovery is complete
-    #[allow(dead_code)]
     pub async fn clear_in_flight_melt_requests(&self) -> Result<(), database::Error> {
         self.delete_value(STORE_IN_FLIGHT_MELTS, "current").await
     }

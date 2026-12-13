@@ -159,7 +159,6 @@ pub fn format_wind_speed(ms: f64, unit: WindSpeedUnit) -> String {
     }
 }
 
-#[allow(dead_code)]
 pub fn format_pressure(hpa: f64, unit: PressureUnit) -> String {
     match unit {
         PressureUnit::Hpa => format!("{:.0} hPa", hpa),
@@ -213,7 +212,6 @@ impl AqiLevel {
         }
     }
 
-    #[allow(dead_code)]
     pub fn color(&self) -> &'static str {
         match self {
             Self::Good => "#4CAF50",
@@ -316,7 +314,6 @@ impl UvLevel {
         }
     }
 
-    #[allow(dead_code)]
     pub fn color(&self) -> &'static str {
         match self {
             Self::Low => "#4CAF50",
@@ -328,7 +325,6 @@ impl UvLevel {
     }
 }
 
-#[allow(dead_code)]
 pub fn visibility_description(m: f64) -> &'static str {
     if m < 50.0 {
         "Dense fog"
@@ -349,7 +345,6 @@ pub fn visibility_description(m: f64) -> &'static str {
     }
 }
 
-#[allow(dead_code)]
 pub fn humidity_description(h: i32) -> &'static str {
     if h < 25 {
         "Very dry"

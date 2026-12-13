@@ -1,7 +1,6 @@
 use nostr::prelude::*;
 
 pub const KIND_RELAY_DISCOVERY: u16 = 30166;
-#[allow(dead_code)]
 pub const KIND_RELAY_MONITOR: u16 = 10166;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,7 +22,6 @@ pub struct RelayDiscoveryData {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub struct RelayMonitorAnnouncement {
     pub pubkey: PublicKey,
     pub frequency: Option<u64>,
@@ -143,7 +141,6 @@ pub fn parse_relay_discovery(event: &Event) -> Option<RelayDiscoveryData> {
     })
 }
 
-#[allow(dead_code)]
 pub fn parse_monitor_announcement(event: &Event) -> RelayMonitorAnnouncement {
     let frequency = event
         .tags
@@ -187,7 +184,6 @@ pub fn discovery_filter_for_relay(relay_url: &str) -> Filter {
         .limit(10)
 }
 
-#[allow(dead_code)]
 pub fn monitor_announcement_filter() -> Filter {
     Filter::new()
         .kind(Kind::Custom(KIND_RELAY_MONITOR))

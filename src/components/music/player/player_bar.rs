@@ -291,41 +291,53 @@ pub fn PlayerBar() -> Element {
                             button {
                                 class: "h-10 w-10 p-0 inline-flex items-center justify-center rounded-md bg-primary hover:bg-primary/90 text-primary-foreground transition-colors",
                                 onclick: move |evt| { evt.stop_propagation(); music_player::toggle_play(); },
-                                dangerous_inner_html: if is_playing { icons::PAUSE } else { icons::PLAY },
+                                if is_playing {
+                                    icons::PauseIcon { class: "w-5 h-5" }
+                                } else {
+                                    icons::PlayIcon { class: "w-5 h-5" }
+                                }
                             }
                         } else if track.is_podcast {
                             button {
                                 class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground transition-colors",
                                 title: "Rewind 15 seconds",
                                 onclick: move |evt| { evt.stop_propagation(); music_player::skip_backward(15.0); },
-                                dangerous_inner_html: icons::REWIND_15,
+                                icons::Rewind15Icon { class: "w-5 h-5" }
                             }
                             button {
                                 class: "h-10 w-10 p-0 inline-flex items-center justify-center rounded-md bg-primary hover:bg-primary/90 text-primary-foreground transition-colors",
                                 onclick: move |evt| { evt.stop_propagation(); music_player::toggle_play(); },
-                                dangerous_inner_html: if is_playing { icons::PAUSE } else { icons::PLAY },
+                                if is_playing {
+                                    icons::PauseIcon { class: "w-5 h-5" }
+                                } else {
+                                    icons::PlayIcon { class: "w-5 h-5" }
+                                }
                             }
                             button {
                                 class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground transition-colors",
                                 title: "Forward 15 seconds",
                                 onclick: move |evt| { evt.stop_propagation(); music_player::skip_forward(15.0); },
-                                dangerous_inner_html: icons::FORWARD_15,
+                                icons::Forward15Icon { class: "w-5 h-5" }
                             }
                         } else {
                             button {
                                 class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground transition-colors",
                                 onclick: move |evt| { evt.stop_propagation(); music_player::previous_track(); },
-                                dangerous_inner_html: icons::SKIP_BACK,
+                                icons::SkipBackIcon { class: "w-5 h-5" }
                             }
                             button {
                                 class: "h-10 w-10 p-0 inline-flex items-center justify-center rounded-md bg-primary hover:bg-primary/90 text-primary-foreground transition-colors",
                                 onclick: move |evt| { evt.stop_propagation(); music_player::toggle_play(); },
-                                dangerous_inner_html: if is_playing { icons::PAUSE } else { icons::PLAY },
+                                if is_playing {
+                                    icons::PauseIcon { class: "w-5 h-5" }
+                                } else {
+                                    icons::PlayIcon { class: "w-5 h-5" }
+                                }
                             }
                             button {
                                 class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground transition-colors",
                                 onclick: move |evt| { evt.stop_propagation(); music_player::next_track(); },
-                                dangerous_inner_html: icons::SKIP_FORWARD,
+                                icons::SkipForwardIcon { class: "w-5 h-5" }
                             }
                         }
                     }
@@ -352,7 +364,11 @@ pub fn PlayerBar() -> Element {
                         button {
                             class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground transition-colors",
                             onclick: move |evt| { evt.stop_propagation(); music_player::toggle_mute(); },
-                            dangerous_inner_html: if is_muted { icons::VOLUME_X } else { icons::VOLUME_2 },
+                            if is_muted {
+                                icons::VolumeXIcon { class: "w-5 h-5" }
+                            } else {
+                                icons::VolumeIcon { class: "w-5 h-5" }
+                            }
                         }
                         div { class: "relative w-16",
                             input {
@@ -374,10 +390,7 @@ pub fn PlayerBar() -> Element {
                         div {
                             class: "flex items-center gap-1",
                             title: "Playback speed",
-                            span {
-                                class: "w-4 h-4 text-muted-foreground",
-                                dangerous_inner_html: icons::GAUGE,
-                            }
+                            icons::GaugeIcon { class: "w-4 h-4 text-muted-foreground" }
                             select {
                                 class: "bg-transparent text-xs text-muted-foreground cursor-pointer hover:text-foreground border-none focus:outline-hidden appearance-none pr-4",
                                 value: "{playback_speed}",
@@ -407,39 +420,51 @@ pub fn PlayerBar() -> Element {
                         button {
                             class: "h-10 w-10 p-0 inline-flex items-center justify-center rounded-md bg-primary hover:bg-primary/90 text-primary-foreground transition-colors",
                             onclick: move |evt| { evt.stop_propagation(); music_player::toggle_play(); },
-                            dangerous_inner_html: if is_playing { icons::PAUSE } else { icons::PLAY },
+                            if is_playing {
+                                icons::PauseIcon { class: "w-5 h-5" }
+                            } else {
+                                icons::PlayIcon { class: "w-5 h-5" }
+                            }
                         }
                     } else if track.is_podcast {
                         button {
                             class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground transition-colors",
                             onclick: move |evt| { evt.stop_propagation(); music_player::skip_backward(15.0); },
-                            dangerous_inner_html: icons::REWIND_15,
+                            icons::Rewind15Icon { class: "w-5 h-5" }
                         }
                         button {
                             class: "h-10 w-10 p-0 inline-flex items-center justify-center rounded-md bg-primary hover:bg-primary/90 text-primary-foreground transition-colors",
                             onclick: move |evt| { evt.stop_propagation(); music_player::toggle_play(); },
-                            dangerous_inner_html: if is_playing { icons::PAUSE } else { icons::PLAY },
+                            if is_playing {
+                                icons::PauseIcon { class: "w-5 h-5" }
+                            } else {
+                                icons::PlayIcon { class: "w-5 h-5" }
+                            }
                         }
                         button {
                             class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground transition-colors",
                             onclick: move |evt| { evt.stop_propagation(); music_player::skip_forward(15.0); },
-                            dangerous_inner_html: icons::FORWARD_15,
+                            icons::Forward15Icon { class: "w-5 h-5" }
                         }
                     } else {
                         button {
                             class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground transition-colors",
                             onclick: move |evt| { evt.stop_propagation(); music_player::previous_track(); },
-                            dangerous_inner_html: icons::SKIP_BACK,
+                            icons::SkipBackIcon { class: "w-5 h-5" }
                         }
                         button {
                             class: "h-10 w-10 p-0 inline-flex items-center justify-center rounded-md bg-primary hover:bg-primary/90 text-primary-foreground transition-colors",
                             onclick: move |evt| { evt.stop_propagation(); music_player::toggle_play(); },
-                            dangerous_inner_html: if is_playing { icons::PAUSE } else { icons::PLAY },
+                            if is_playing {
+                                icons::PauseIcon { class: "w-5 h-5" }
+                            } else {
+                                icons::PlayIcon { class: "w-5 h-5" }
+                            }
                         }
                         button {
                             class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground transition-colors",
                             onclick: move |evt| { evt.stop_propagation(); music_player::next_track(); },
-                            dangerous_inner_html: icons::SKIP_FORWARD,
+                            icons::SkipForwardIcon { class: "w-5 h-5" }
                         }
                     }
                 }
@@ -450,24 +475,24 @@ pub fn PlayerBar() -> Element {
                         class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground transition-colors",
                         title: "Minimize to floating",
                         onclick: move |evt| { evt.stop_propagation(); music_player::minimize_to_floating(); },
-                        dangerous_inner_html: icons::MINIMIZE,
+                        icons::MinimizeIcon { class: "w-4 h-4" }
                     }
                     button {
                         class: "h-8 w-8 p-0 items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground transition-colors hidden md:inline-flex",
                         title: "Share",
                         onclick: move |evt| { evt.stop_propagation(); show_share_modal.set(true); },
-                        dangerous_inner_html: icons::SHARE,
+                        icons::ShareIcon { class: "w-5 h-5" }
                     }
                     button {
                         class: "h-8 w-8 p-0 items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground transition-colors hidden md:inline-flex",
                         title: "Zap the artist",
                         onclick: move |evt| { evt.stop_propagation(); music_player::show_zap_dialog(); },
-                        dangerous_inner_html: icons::ZAP,
+                        icons::ZapIcon { class: "w-5 h-5" }
                     }
                     button {
                         class: "h-8 w-8 p-0 inline-flex items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground transition-colors",
                         onclick: move |evt| { evt.stop_propagation(); music_player::close_player(); },
-                        dangerous_inner_html: icons::X,
+                        icons::XIcon { class: "w-5 h-5" }
                     }
                 }
             }

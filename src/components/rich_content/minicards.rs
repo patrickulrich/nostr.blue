@@ -639,7 +639,7 @@ pub(super) fn render_radio_station_minicard(station: &RadioStation, naddr: &str)
                 button {
                     class: "shrink-0 w-9 h-9 rounded-full bg-primary text-primary-foreground flex items-center justify-center hover:bg-primary/90 transition",
                     onclick: handle_play,
-                    span { class: "w-4 h-4", dangerous_inner_html: icons::PLAY }
+                    icons::PlayIcon { class: "w-4 h-4" }
                 }
             }
         }

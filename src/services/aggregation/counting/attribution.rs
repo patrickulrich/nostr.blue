@@ -1,0 +1,241 @@
+use super::super::*;
+use super::zap_verify::verified_zap;
+use crate::services::payments::lnurl;
+use crate::utils::nips::nip57_verify;
+use nostr::nips::nip10::Nip10Tag;
+use nostr::prelude::{Event, EventId, Kind, SingleLetterTag};
+use std::collections::{HashMap, HashSet};
+
+
+/// A requested anchor event referenced by an interaction event, and how it
+/// was referenced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReferencedEvent {
+    pub id: EventId,
+    /// The reference came from a NIP-18 `q` tag (a quote) — it counts as a
+    /// reshare, never a reply (the NIP-18 quote rule).
+    pub quote: bool,
+}
+
+/// Marker-aware, multi-id attribution of an interaction event to a set of
+/// requested anchor ids — the counting twin of the thread-tree builder
+/// (`get_parent_id`), so count badges and rendered comments finally agree.
+/// The rule set (reply attribution, citation exclusion, quote-as-boost):
+///
+/// * Reply attribution: every marked `root`/`reply` e tag (the "certain"
+///   set) — or, when none are marked, the positional (unmarked) e tags
+///   (the legacy fallback). When the certain set is non-empty, positional
+///   tags are discarded entirely.
+/// * Mention-marked e tags never attribute (quotes-by-e-tag are not
+///   replies). Detected via the raw tag slice because nostr 0.45's
+///   `Nip10Tag` parses `"mention"` markers as `None`.
+/// * Ids also cited via `q` tags are subtracted from the positional
+///   fallback (a note that replies to AND quotes the same note counts
+///   once — as a boost). Marked tags are trusted and not subtracted.
+/// * Uppercase `E` tags on kind-1111 comments attribute to the NIP-22
+///   thread root (mirrors `fetch_replies_db`'s E-tag query).
+/// * Lowercase `e` tags on kind-1111 comments that carry the NIP-22 parent
+///   pubkey hint in slot 4 (`["e", <id>, <relay>, <pubkey>]`) attribute to
+///   that parent as a CERTAIN reference (R5 review) — per the spec the
+///   parent `e` MUST point at the parent, an explicit reference rather
+///   than a positional guess, so it survives the certain-wins discard and
+///   is exempt from q-subtraction (marked reply-tos are the root +
+///   parent ids, and there are no unmarked ones). `Nip10Tag` rejects the shape as an
+///   invalid marker (see `thread_tree::nip22_parent_e_tag_id`), so without
+///   this the parent would miss the reply count entirely.
+/// * `q`-tag citations attribute to every requested id they cite as
+///   `quote: true` (counted as reshares), skipping ids already in the
+///   reply set and the event itself (self-quote guard).
+///
+/// When `requested_ids` is empty the first e tag is returned with
+/// `quote: false` (the `fetch_trending_interactions` caller).
+pub(crate) fn attribute_referenced_events(
+    event: &Event,
+    requested_ids: &HashSet<String>,
+) -> Vec<ReferencedEvent> {
+    let mut certain: Vec<EventId> = Vec::new();
+    let mut uncertain: Vec<EventId> = Vec::new();
+    let mut upper_e: Vec<EventId> = Vec::new();
+    let mut quotes: Vec<EventId> = Vec::new();
+    let mut first_e: Option<EventId> = None;
+
+    for tag in event.tags.iter() {
+        if let Ok(Nip10Tag::Event { id, marker, .. }) = Nip10Tag::try_from(tag) {
+            if first_e.is_none() {
+                first_e = Some(id);
+            }
+            // Pure mentions are neither replies nor roots.
+            if crate::utils::parsing::thread_tree::tag_marker_is_mention(tag) {
+                continue;
+            }
+            match marker {
+                Some(_) => certain.push(id),
+                None => uncertain.push(id),
+            }
+            continue;
+        }
+        let slice = tag.as_slice();
+        match slice.first().map(|s| s.as_str()) {
+            // NIP-22: kind-1111 comments may anchor the thread root via an
+            // uppercase `E` tag when no lowercase `e` parent is present.
+            Some("E") if event.kind == Kind::Comment => {
+                if let Some(id) = slice
+                    .get(1)
+                    .and_then(|v| EventId::from_hex(v.as_str()).ok())
+                {
+                    upper_e.push(id);
+                }
+            }
+            // NIP-22: the lowercase `e` parent tag may carry the parent
+            // author's pubkey in slot 4 (`["e", <id>, <relay>, <pubkey>]`),
+            // which `Nip10Tag` rejects as an invalid marker. Resolve it via
+            // the NIP-22 codec so the parent — not just the `E` root —
+            // gets the reply count. CERTAIN (R5 review): the parent is an
+            // explicit reference per NIP-22, so it survives the
+            // certain-wins discard, is exempt from q-subtraction, and only
+            // a comment that q-cites its own parent still counts it once —
+            // as a reply (the `seen` dedup below makes reply win over
+            // quote — the certain set is never subtracted).
+            Some("e") if event.kind == Kind::Comment => {
+                if let Some(id) =
+                    crate::utils::parsing::thread_tree::nip22_parent_e_tag_id(tag)
+                {
+                    certain.push(id);
+                }
+            }
+            // NIP-18 quote citations.
+            Some("q") => {
+                if let Some(id) = slice
+                    .get(1)
+                    .and_then(|v| EventId::from_hex(v.as_str()).ok())
+                {
+                    quotes.push(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Trending-style caller passes an empty anchor set: first e tag wins
+    // (same behavior as `extract_referenced_event`).
+    if requested_ids.is_empty() {
+        return first_e
+            .map(|id| vec![ReferencedEvent { id, quote: false }])
+            .unwrap_or_default();
+    }
+
+    let requested = |id: &EventId| requested_ids.contains(&id.to_hex());
+    certain.retain(|id| requested(id));
+    uncertain.retain(|id| requested(id));
+    upper_e.retain(|id| requested(id));
+    let quoted: Vec<EventId> = quotes.iter().filter(|id| requested(id)).copied().collect();
+
+    let mut reply_set = if !certain.is_empty() {
+        certain
+    } else {
+        // q-citations subtract only from the positional fallback.
+        uncertain
+            .into_iter()
+            .filter(|id| !quoted.contains(id))
+            .collect()
+    };
+    reply_set.extend(upper_e);
+
+    let mut out: Vec<ReferencedEvent> = Vec::new();
+    let mut seen: HashSet<EventId> = HashSet::new();
+    for id in reply_set {
+        if seen.insert(id) {
+            out.push(ReferencedEvent { id, quote: false });
+        }
+    }
+    for id in quoted {
+        if id == event.id || !seen.insert(id) {
+            continue;
+        }
+        out.push(ReferencedEvent { id, quote: true });
+    }
+    out
+}
+
+/// Apply one interaction event's effect on a single attributed anchor's
+/// counts row. Shared by the batch backfill, the negentropy sync and the
+/// local-DB count paths so their semantics cannot drift.
+pub(super) fn apply_count_for_reference(
+    event: &Event,
+    is_quote: bool,
+    counts: &mut InteractionCounts,
+    user_reactions_seen: &mut HashSet<String>,
+    event_key: &str,
+    current_user_pk: Option<nostr::key::PublicKey>,
+) {
+    let is_current_user = current_user_pk.is_some_and(|pk| event.pubkey == pk);
+    if is_quote {
+        // NIP-18 q-tag quote: a reshare, never a reply (the
+        // quote rule). No user-state: undoing a quote means deleting the note.
+        counts.reposts += 1;
+        return;
+    }
+    match event.kind {
+        kind if is_reply_kind(kind) => counts.replies += 1,
+        Kind::Reaction => {
+            let content = event.content.trim();
+            if content != "-" {
+                counts.likes += 1;
+            }
+            if is_current_user && !user_reactions_seen.contains(event_key) {
+                user_reactions_seen.insert(event_key.to_string());
+                if content == "-" {
+                    counts.user_liked = Some(false);
+                    counts.user_reaction = None;
+                    counts.user_reaction_url = None;
+                } else {
+                    counts.user_liked = Some(true);
+                    counts.user_reaction = Some(content.to_string());
+                    if content.starts_with(':') && content.ends_with(':') && content.len() > 2 {
+                        let shortcode = &content[1..content.len() - 1];
+                        let emoji_url = event.tags.iter().find_map(|tag| {
+                            let tag_slice = tag.as_slice();
+                            if tag_slice.len() >= 3
+                                && tag_slice.first().map(|s| s.as_str()) == Some("emoji")
+                                && tag_slice.get(1).map(|s| s.as_str()) == Some(shortcode)
+                            {
+                                tag_slice.get(2).map(|s| s.to_string())
+                            } else {
+                                None
+                            }
+                        });
+                        counts.user_reaction_url = emoji_url;
+                    } else {
+                        counts.user_reaction_url = None;
+                    }
+                }
+            }
+        }
+        Kind::Repost | Kind::GenericRepost => {
+            counts.reposts += 1;
+            if is_current_user {
+                counts.user_reposted = Some(true);
+                counts.user_repost_id = Some(event.id.to_hex());
+            }
+        }
+        Kind::ZapReceipt => {
+            counts.zaps += 1;
+            // The receipt's zap request must reference the note being counted.
+            let target = EventId::parse(event_key).ok();
+            if let Some(zap) = verified_zap(event, target.as_ref()) {
+                counts.zap_amount_sats += zap.amount_sats();
+                if zap.sender.is_some_and(|sender| current_user_pk == Some(sender)) {
+                    counts.user_zapped = Some(true);
+                }
+            } else {
+                // Still warm the recipient's provider key so the next
+                // evaluation can count this receipt.
+                if let Some(recipient) = nip57_verify::zap_receipt_recipient(event) {
+                    lnurl::request_lnurl_pubkey_resolution(&recipient);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+

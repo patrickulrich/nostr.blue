@@ -231,13 +231,7 @@ fn parse_minutely(raw: &OpenMeteoResponse) -> Vec<MinutelyForecast> {
 
 #[derive(Debug, Deserialize)]
 struct OpenMeteoResponse {
-    #[allow(dead_code)]
-    latitude: f64,
-    #[allow(dead_code)]
-    longitude: f64,
     timezone: String,
-    #[allow(dead_code)]
-    timezone_abbreviation: Option<String>,
     utc_offset_seconds: i32,
     current: Option<OpenMeteoCurrent>,
     hourly: Option<OpenMeteoHourly>,

@@ -2,7 +2,6 @@
 //!
 //! Dynamic batch sizing based on mint's input limits.
 //! Prevents errors from exceeding mint constraints.
-#![allow(dead_code)]
 use super::capabilities::get_mint_capabilities;
 use super::types::ProofData;
 use std::collections::HashMap;

@@ -573,9 +573,6 @@ pub fn apply_markdown_format(
 pub fn set_textarea_cursor(textarea_id: &str, position: usize, content: &str) {
     crate::platform::editor_dom::place_caret_sync(textarea_id, content, position);
 }
-#[cfg(not(feature = "web"))]
-#[allow(dead_code)]
-pub fn set_textarea_cursor(_textarea_id: &str, _position: usize, _content: &str) {}
 /// Get the current UTF-8 cursor/selection range for a textarea when the platform exposes it.
 #[cfg(feature = "web")]
 pub fn get_textarea_cursor(textarea_id: &str, content: &str) -> Option<(usize, usize)> {

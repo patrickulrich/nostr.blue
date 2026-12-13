@@ -13,7 +13,6 @@
 //!
 //! - **Clear Auth (NUT-21)**: JWT-based auth using OIDC providers
 //! - **Blind Auth (NUT-22)**: Blind signature-based tokens for privacy
-#![allow(dead_code)]
 pub use cdk_common::{
     AuthProof, AuthRequired, AuthToken, BlindAuthSettings, BlindAuthToken, ClearAuthSettings,
     Method as HttpMethod, ProtectedEndpoint, RoutePath,

@@ -2,7 +2,6 @@
 //!
 //! Implements CDK's SplitTarget strategies for optimizing proof denominations.
 //! Different strategies optimize for different use cases.
-#![allow(dead_code)]
 use cdk::amount::SplitTarget;
 /// Strategy for splitting amounts into denominations
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

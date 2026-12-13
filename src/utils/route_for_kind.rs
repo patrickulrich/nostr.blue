@@ -1,7 +1,7 @@
 use crate::routes::Route;
 use crate::stores::ui::settings_store::get_canonical_external_origin;
 use crate::utils::nips::nip19_urls::note_route_id_with_kind;
-use nostr::nips::nip19::{Nip19, ToBech32};
+use nostr::nips::nip19::ToBech32;
 use nostr_sdk::prelude::*;
 
 pub fn route_for_naddr(
@@ -113,68 +113,5 @@ pub fn content_label_for_kind(kind: u16) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)]
-pub enum ContentSection {
-    Home,
-    Dms,
-    Videos,
-    CashuWallet,
-    Music,
-    Podcast,
-    Radio,
-    Nips,
-    Badges,
-    Packs,
-    Code,
-    P2P,
-    Chats,
-    Community,
-    Groups,
-    Topics,
-    Events,
-    Recipes,
-    Pinboards,
-    Wiki,
-    Publications,
-    Shop,
-    Blossom,
-    Bible,
-}
 
-#[allow(dead_code)]
-pub fn section_from_address(address: &str) -> Option<ContentSection> {
-    let nip19 = Nip19::from_bech32(address).ok()?;
-    let kind = match &nip19 {
-        Nip19::Event(nevent) => nevent.kind?,
-        Nip19::Coordinate(naddr) => naddr.coordinate.kind,
-        _ => return None,
-    };
-    section_from_kind(kind.as_u16())
-}
 
-#[allow(dead_code)]
-pub fn section_from_kind(kind: u16) -> Option<ContentSection> {
-    match kind {
-        21 | 22 | 34235 | 34236 => Some(ContentSection::Videos),
-        30311 => Some(ContentSection::Videos),
-        30009 => Some(ContentSection::Badges),
-        30023 => None,
-        30040 => Some(ContentSection::Publications),
-        54 | 30054 | 30078 | 10154 => Some(ContentSection::Podcast),
-        30402 | 30405 => Some(ContentSection::Shop),
-        30617 | 1621 | 1622 | 1617 => Some(ContentSection::Code),
-        30818 => Some(ContentSection::Wiki),
-        30312 | 30313 | 31922 | 31923 => Some(ContentSection::Events),
-        31237 => Some(ContentSection::Radio),
-        34139 | 36787 => Some(ContentSection::Music),
-        30067 => Some(ContentSection::Pinboards),
-        34550 => Some(ContentSection::Community),
-        38383 => Some(ContentSection::P2P),
-        39089 => Some(ContentSection::Packs),
-        1 | 6 | 1059 | 1068 | 1111 | crate::utils::nips::zap_poll::KIND_ZAP_POLL => None,
-        20 => None,
-        1040 => None,
-        _ => None,
-    }
-}

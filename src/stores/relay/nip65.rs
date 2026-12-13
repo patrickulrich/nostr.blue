@@ -102,18 +102,6 @@ pub const DEFAULT_FAVORITE_RELAYS: &[&str] = &[
 pub fn default_indexer_relays() -> Vec<String> {
     DEFAULT_INDEXER_RELAYS.iter().map(|s| s.to_string()).collect()
 }
-#[allow(dead_code)]
-pub fn default_outbox_relays() -> Vec<String> {
-    vec![]
-}
-#[allow(dead_code)]
-pub fn default_proxy_relays() -> Vec<String> {
-    vec![]
-}
-#[allow(dead_code)]
-pub fn default_trusted_relays() -> Vec<String> {
-    vec![]
-}
 pub fn default_favorite_relays() -> Vec<String> {
     DEFAULT_FAVORITE_RELAYS.iter().map(|s| s.to_string()).collect()
 }
@@ -172,30 +160,9 @@ pub fn reset_dm_relays_to_default() {
         }
     }
 }
-#[allow(dead_code)]
-pub fn reset_indexer_relays_to_default() {
-    *INDEXER_RELAYS.write() = default_indexer_relays();
-}
-#[allow(dead_code)]
-pub fn reset_outbox_relays_to_default() {
-    *OUTBOX_RELAYS.write() = vec![];
-}
-#[allow(dead_code)]
-pub fn reset_proxy_relays_to_default() {
-    *PROXY_RELAYS.write() = vec![];
-}
-#[allow(dead_code)]
-pub fn reset_trusted_relays_to_default() {
-    *TRUSTED_RELAYS.write() = vec![];
-}
-#[allow(dead_code)]
-pub fn reset_favorite_relays_to_default() {
-    *FAVORITE_RELAYS.write() = default_favorite_relays();
-}
 /// Get the user's read-enabled relays (for discovering content)
 /// Returns relays from kind 10002 with read flag set, or defaults if none configured
 /// Reserved for future outbox model optimization
-#[allow(dead_code)]
 pub fn get_read_relays() -> Vec<String> {
     let metadata = USER_RELAY_METADATA.read();
     match metadata.as_ref() {
@@ -220,16 +187,6 @@ pub fn get_write_relays() -> Vec<String> {
             .map(|r| r.url.clone())
             .collect(),
         None => DEFAULT_NIP65_RELAYS.iter().map(|s| s.to_string()).collect(),
-    }
-}
-/// Get the user's DM inbox relays (for private messages)
-/// Returns relays from kind 10050, or defaults if none configured
-#[allow(dead_code)]
-pub fn get_dm_relays() -> Vec<String> {
-    let metadata = USER_RELAY_METADATA.read();
-    match metadata.as_ref() {
-        Some(m) if !m.dm_relays.is_empty() => m.dm_relays.clone(),
-        _ => DEFAULT_DM_RELAYS.iter().map(|s| s.to_string()).collect(),
     }
 }
 

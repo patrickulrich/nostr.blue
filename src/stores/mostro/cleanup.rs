@@ -38,10 +38,9 @@ use crate::stores::mostro::creation_ledger;
 /// Default terminal-trade age limit (30 days). Phase 7.5: overridden at
 /// runtime by `MostroSettings::trade_history_expiration_days` (see
 /// `cleanup_expired` which reads the live setting).
-#[allow(dead_code)]
+#[cfg(test)]
 const DEFAULT_MAX_AGE_SECS: u64 = 720 * 3600;
 /// Terminal-GC loop tick interval.
-#[allow(dead_code)]
 const INTERVAL_SECS: u64 = 30 * 60;
 
 /// Phase 7.5: returns the effective `MAX_AGE_SECS` — either from the
@@ -100,7 +99,6 @@ static CLEANUP_LOOPS_FLIGHT: crate::stores::payto_targets_cache::SingleFlight =
 /// running returns at once: the guard lives in this future, so the latch is
 /// released only when the loops are dropped (never, unless the task is
 /// cancelled).
-#[allow(dead_code)]
 pub async fn run_all_cleanup_loops() {
     let Some(_flight) = CLEANUP_LOOPS_FLIGHT.acquire() else {
         log::debug!("mostro: cleanup loops already running; not starting another");
@@ -117,22 +115,7 @@ pub async fn run_all_cleanup_loops() {
     }
 }
 
-/// Loop that periodically removes terminal trades older than `MAX_AGE_SECS`.
-/// Kept as a standalone function for backwards compat with the original
-/// `run_cleanup_loop` API and for callers that want only terminal GC.
-#[allow(dead_code)]
-pub async fn run_cleanup_loop() {
-    loop {
-        crate::platform::timer::sleep(std::time::Duration::from_secs(INTERVAL_SECS)).await;
-        let removed = cleanup_expired();
-        if removed > 0 {
-            log::info!("Cleaned up {removed} expired terminal trades");
-            let _ = trade_store::publish().await;
-        }
-    }
-}
 
-#[allow(dead_code)]
 async fn run_terminal_gc_once() {
     // Terminal GC runs on the longer 30-min cadence; this helper is a
     // no-op on most ticks and only fires when the interval has elapsed.
@@ -157,7 +140,6 @@ async fn run_terminal_gc_once() {
     }
 }
 
-#[allow(dead_code)]
 async fn run_orphan_cleanup_once() {
     let removed = cleanup_orphans();
     if removed > 0 {

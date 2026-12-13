@@ -290,7 +290,7 @@ pub fn build_badge_naddr(pubkey: &str, badge_id: &str) -> Option<String> {
     build_naddr(KIND_BADGE_DEFINITION, pubkey, badge_id)
 }
 /// Parse a badge naddr back to (pubkey, badge_id)
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn parse_badge_naddr(naddr: &str) -> Result<(String, String), String> {
     let nip19 = Nip19Coordinate::from_bech32(naddr).map_err(|e| format!("Invalid naddr: {}", e))?;
     if nip19.coordinate.kind.as_u16() != KIND_BADGE_DEFINITION {
@@ -600,44 +600,6 @@ pub async fn create_badge_definition(
     }
     use nostr::event::IntoEventBuilder;
     let builder = badge.into_event_builder();
-    let event = crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("badge".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
-    let event_id = event.id.to_hex();
-    Ok(event_id)
-}
-/// Award a badge to one or more users (kind 8)
-///
-/// Only the badge's issuer can award it: the signed-in key must be the pubkey
-/// the badge coordinate names, or every client will (rightly) treat the
-/// award as a forgery.
-#[allow(dead_code)]
-pub async fn award_badge(
-    definition_coordinate: &str,
-    awardees: Vec<&str>,
-) -> Result<String, String> {
-    let _client = nostr_client::get_client().ok_or("Client not initialized")?;
-    if !nostr_client::has_signer() {
-        return Err("No signer available".to_string());
-    }
-    let issuer = badge_definition_issuer(definition_coordinate)
-        .ok_or_else(|| format!("Invalid badge coordinate: {}", definition_coordinate))?;
-    if issuer != nostr_client::get_cached_pubkey()? {
-        return Err("Only the badge's issuer can award it".to_string());
-    }
-    let mut tags = vec![Tag::custom("a",
-        vec![definition_coordinate.to_string()],
-    )];
-    for awardee in awardees {
-        let pk = PublicKey::from_hex(awardee)
-            .or_else(|_| PublicKey::from_bech32(awardee))
-            .map_err(|e| format!("Invalid awardee pubkey {}: {}", awardee, e))?;
-        tags.push(Tag::public_key(pk));
-    }
-    let builder = EventBuilder::new(Kind::Custom(KIND_BADGE_AWARD), "").tags(tags);
     let event = crate::stores::publish_queue::enqueue_builder(
         builder,
         crate::stores::publish_queue::types::QueueEventType::Other("badge".to_string()),

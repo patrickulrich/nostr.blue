@@ -2,7 +2,6 @@
 //!
 //! Functions for managing proof states, proof-to-event mapping,
 //! and transaction lifecycle.
-#![allow(dead_code)]
 use super::signals::*;
 use super::types::*;
 use super::utils::mint_matches;

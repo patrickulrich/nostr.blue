@@ -465,7 +465,6 @@ fn current_timestamp() -> u64 {
 }
 
 #[cfg(feature = "web")]
-#[allow(dead_code)]
 pub async fn load_feed_cursor(key: &FeedCacheKey) -> Option<u64> {
     let db = get_db()?;
     let feed_key = key.to_string_key();
@@ -477,7 +476,6 @@ pub async fn load_feed_cursor(key: &FeedCacheKey) -> Option<u64> {
 }
 
 #[cfg(feature = "web")]
-#[allow(dead_code)]
 pub async fn get_cached_item_count(key: &FeedCacheKey) -> usize {
     match get_db() {
         Some(db) => {
@@ -494,13 +492,11 @@ pub async fn get_cached_item_count(key: &FeedCacheKey) -> usize {
 }
 
 #[cfg(not(feature = "web"))]
-#[allow(dead_code)]
 pub async fn load_feed_cursor(_key: &FeedCacheKey) -> Option<u64> {
     None
 }
 
 #[cfg(not(feature = "web"))]
-#[allow(dead_code)]
 pub async fn get_cached_item_count(_key: &FeedCacheKey) -> usize {
     0
 }

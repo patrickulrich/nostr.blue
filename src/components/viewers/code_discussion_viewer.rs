@@ -53,7 +53,7 @@ pub fn CodeDiscussionViewer(note_id: String) -> Element {
                             let nav = navigator();
                             nav.go_back();
                         },
-                        dangerous_inner_html: icons::ARROW_LEFT,
+                        icons::ArrowLeftIcon { class: "w-5 h-5" }
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         crate::components::icons::CommentIcon { class: "w-5 h-5".to_string() }

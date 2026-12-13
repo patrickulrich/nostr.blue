@@ -30,10 +30,8 @@ pub struct TrackedProofState {
     /// Current state
     pub state: ProofState,
     /// Timestamp when state was set (available for debugging/external use)
-    #[allow(dead_code)]
     pub state_set_at: u64,
     /// Associated transaction ID (if any, available for debugging/external use)
-    #[allow(dead_code)]
     pub transaction_id: Option<u64>,
     /// Mint URL
     pub mint_url: String,
@@ -67,7 +65,6 @@ pub fn detect_stuck_proofs(timeout_secs: u64) -> Vec<TrackedProofState> {
     stuck_proofs
 }
 /// Find proofs in Reserved state (available for debugging/external use)
-#[allow(dead_code)]
 pub fn find_reserved_proofs() -> Vec<(String, ProofData)> {
     let store = WALLET_TOKENS();
     let data = store.data();
@@ -419,7 +416,6 @@ pub async fn run_full_recovery() -> ProofRecoveryResult {
     }
 }
 /// Get recovery stats without performing recovery (available for debugging/external use)
-#[allow(dead_code)]
 pub fn get_recovery_stats() -> (usize, u64, usize, u64) {
     let reserved = find_reserved_proofs();
     let pending_spent = find_pending_spent_proofs();

@@ -15,8 +15,8 @@
 //!
 //! When the last owner drops, the runtime unsubscribes.
 
-// Phase 3 infrastructure — no consumers yet within the crate.
 #![allow(dead_code)]
+// Phase 3 infrastructure — no consumers yet within the crate.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};

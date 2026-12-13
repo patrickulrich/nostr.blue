@@ -162,7 +162,11 @@ pub fn PodcastEpisodeCard(props: PodcastEpisodeCardProps) -> Element {
                             music_player::play_or_toggle_track(track, playlist_vec, None);
                         }
                     },
-                    dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY },
+                    if *is_playing.read() {
+                        icons::PauseIcon { class: "w-5 h-5" }
+                    } else {
+                        icons::PlayIcon { class: "w-5 h-5" }
+                    }
                 }
             }
             div { class: "flex-1 min-w-0",
@@ -228,7 +232,7 @@ pub fn PodcastEpisodeCard(props: PodcastEpisodeCardProps) -> Element {
                             span {
                                 class: "text-amber-500",
                                 title: "Supports Value4Value",
-                                dangerous_inner_html: icons::ZAP,
+                                icons::ZapIcon { class: "w-5 h-5" }
                             }
                         }
                     }
@@ -248,7 +252,11 @@ pub fn PodcastEpisodeCard(props: PodcastEpisodeCardProps) -> Element {
                             music_player::play_or_toggle_track(track, playlist_vec, None);
                         }
                     },
-                    dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY },
+                    if *is_playing.read() {
+                        icons::PauseIcon { class: "w-5 h-5" }
+                    } else {
+                        icons::PlayIcon { class: "w-5 h-5" }
+                    }
                 }
                 if !episode.is_live {
                     crate::components::downloads::DownloadButton {

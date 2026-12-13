@@ -53,13 +53,6 @@ pub enum ViewerRole {
     Spectator,
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, PartialEq)]
-pub enum ChessGameStatus {
-    WaitingForOpponent,
-    Active,
-    Completed(String),
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ChessColor {

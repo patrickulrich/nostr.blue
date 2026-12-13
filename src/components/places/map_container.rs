@@ -1,41 +1,54 @@
+use crate::components::modal::DialogTitle;
+use crate::components::modal::ModalSize;
+use crate::components::Modal;
+use crate::platform::map::{self, MapInitConfig, TilePreset};
 use crate::services::places;
 use crate::stores::nostr_client;
 use crate::stores::places_store;
 use crate::stores::places_store::MapMode;
-use crate::utils::leaflet_shared::{
-    DIRECTIONS_HELPERS_JS, LEAFLET_LOAD_JS, POPUP_STYLE_JS,
-};
 use dioxus::prelude::*;
 use dioxus_core::use_drop;
-use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
 use nostr::nips::nip01::Coordinate;
 use nostr_sdk::prelude::*;
+use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
+use serde::Serialize;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use crate::components::Modal;
-use crate::components::modal::DialogTitle;
-use crate::components::modal::ModalSize;
 
-static PLACES_MAP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-
-// Leaflet loader + popup CSS constants imported from `utils::leaflet_shared`.
-
-/// Delegated Directions dispatch: popups render inside the map container,
-/// so one bubbling listener serves every `.dir-btn` — including future
-/// popups — without interpolating place names into inline JS (attribute
-/// escaping on data-name is the correct and sufficient context; the
-/// browser hands us the decoded value via `dataset`).
-fn delegated_directions_listener_js(id_json: &str) -> String {
-    format!(
-        r#"map.getContainer().addEventListener('click', function(e) {{
-            const btn = e.target.closest('.dir-btn');
-            if (btn) {{
-                window.__requestDirectionsFor({id_json}, parseFloat(btn.dataset.lat), parseFloat(btn.dataset.lng), btn.dataset.name, '#7c3aed');
-            }}
-        }});"#
-    )
+#[derive(Serialize)]
+#[serde(untagged)]
+enum PlaceMarkerPayload {
+    Nostr {
+        lat: f64,
+        lng: f64,
+        #[serde(rename = "type")]
+        marker_type: &'static str,
+        name: String,
+        desc: String,
+        amenity: String,
+        idx: usize,
+        phone: String,
+        website: String,
+        hours: String,
+        street: String,
+        city: String,
+        state: String,
+        btcmap: bool,
+        pubkey: String,
+        naddr: String,
+    },
+    Btcmap {
+        lat: f64,
+        lng: f64,
+        #[serde(rename = "type")]
+        marker_type: &'static str,
+        name: String,
+        btcmap_id: u64,
+        address: String,
+        phone: String,
+        website: String,
+        hours: String,
+    },
 }
 
 fn build_markers_js(id_json: &str, markers_json: &str) -> String {
@@ -139,17 +152,12 @@ fn build_markers_js(id_json: &str, markers_json: &str) -> String {
 
 #[component]
 pub fn PlacesMapContainer() -> Element {
-    let container_id = use_signal(|| {
-        format!(
-            "places-map-{}-{}",
-            crate::platform::timestamp::now_millis(),
-            PLACES_MAP_COUNTER.fetch_add(1, Ordering::Relaxed),
-        )
-    });
+    let map_handle = map::use_leaflet_map("places-map", None);
+    let container_id = map_handle.container_id;
+    let unmounted = map_handle.unmounted;
 
     let mut leaflet_loaded = use_signal(|| false);
     let mut map_initialized = use_signal(|| false);
-    let mut unmounted = use_signal(|| false);
     let mut loc_requested = use_signal(|| false);
     let mut viewport_poll_started = use_signal(|| false);
     let mut click_poll_started = use_signal(|| false);
@@ -158,23 +166,6 @@ pub fn PlacesMapContainer() -> Element {
         Option<crate::stores::subscription_manager::SpawnedSubscription>,
     > = use_signal(|| None);
     let mut last_marker_hash: Signal<Option<u64>> = use_signal(|| None);
-
-    use_drop(move || {
-        unmounted.set(true);
-        let id = container_id.read().clone();
-        let id_json = serde_json::to_string(&id).unwrap_or_default();
-        let _ = dioxus::document::eval(&format!(
-            r#"
-            (() => {{
-                const maps = window.leafletMaps || new Map();
-                if (maps.has({id_json})) {{
-                    maps.get({id_json}).remove();
-                    maps.delete({id_json});
-                }}
-            }})()
-            "#
-        ));
-    });
 
     use_drop(move || {
         if let Some(sub) = places_sub_state.write().take() {
@@ -190,15 +181,13 @@ pub fn PlacesMapContainer() -> Element {
             return;
         }
         spawn(async move {
-            let mut eval = dioxus::document::eval(LEAFLET_LOAD_JS);
-            let result: String = eval.recv().await.unwrap_or_default();
+            let result = map::ensure_leaflet_loaded(false).await;
             if *unmounted.read() {
                 return;
             }
-            if result.starts_with("error:") {
-                log::error!("Failed to load Leaflet: {}", result);
-            } else {
-                leaflet_loaded.set(true);
+            match result {
+                Ok(()) => leaflet_loaded.set(true),
+                Err(e) => log::error!("Failed to load Leaflet: {}", e),
             }
         });
     });
@@ -209,139 +198,104 @@ pub fn PlacesMapContainer() -> Element {
         }
         let id = container_id.read().clone();
         let id_json = serde_json::to_string(&id).unwrap_or_default();
+        let listener_js = map::delegated_directions_listener_js(&id_json, "#7c3aed");
+        let extra_init = format!(
+            r#"
+            window.__placesRouteInfo = null;
+            window.__placesAddMode = false;
+            window.__placesTempMarker = null;
+            window.__placesClickCoords = null;
+            map.on('click', function(e) {{
+                if (!window.__placesAddMode) return;
+                if (window.__placesTempMarker) {{
+                    window.__placesTempMarker.setLatLng(e.latlng);
+                }} else {{
+                    window.__placesTempMarker = L.marker(e.latlng, {{
+                        draggable: true,
+                        icon: L.divIcon({{
+                            className: '',
+                            html: '<div style="width:24px;height:24px;background:#7c3aed;border:3px solid #fff;border-radius:50%;box-shadow:0 2px 8px rgba(0,0,0,0.4);"></div>',
+                            iconSize: [24, 24],
+                            iconAnchor: [12, 12]
+                        }})
+                    }}).addTo(map);
+                }}
+                var pos = window.__placesTempMarker.getLatLng();
+                window.__placesClickCoords = {{lat: pos.lat, lng: pos.lng}};
+            }});
+            {listener_js}
+            window.__placesIsOpenNow = function(hoursStr) {{
+                if (!hoursStr) return null;
+                try {{
+                    const dayAbbr = {{ Sunday: 'Su', Monday: 'Mo', Tuesday: 'Tu', Wednesday: 'We', Thursday: 'Th', Friday: 'Fr', Saturday: 'Sa' }};
+                    const days = ['Su','Mo','Tu','We','Th','Fr','Sa'];
+                    const now = new Date();
+                    const dayName = now.toLocaleDateString('en-US', {{ weekday: 'long' }});
+                    const today = dayAbbr[dayName] || dayName.slice(0,2);
+                    const time = now.getHours() + now.getMinutes() / 60;
+                    const groups = hoursStr.split(/;\s*/);
+                    for (const g of groups) {{
+                        const parts = g.trim().split(/\s+/);
+                        if (parts.length < 2) continue;
+                        const dayRange = parts[0];
+                        const timeRange = parts.slice(1).join('');
+                        if (dayRange === today || dayRange.toLowerCase() === '24/7') return true;
+                        const dashIdx = dayRange.indexOf('-');
+                        let match = false;
+                        if (dashIdx !== -1) {{
+                            const startD = dayRange.slice(0, dashIdx);
+                            const endD = dayRange.slice(dashIdx + 1);
+                            const si = days.indexOf(startD);
+                            const ei = days.indexOf(endD);
+                            const ti = days.indexOf(today);
+                            if (si <= ei) match = ti >= si && ti <= ei;
+                            else match = ti >= si || ti <= ei;
+                        }}
+                        if (!match) continue;
+                        if (timeRange.toLowerCase() === '24/7' || timeRange === 'off' || timeRange === 'closed') return timeRange !== 'off' && timeRange !== 'closed';
+                        const times = timeRange.split('-');
+                        if (times.length === 2) {{
+                            const o = times[0].split(':');
+                            const c = times[1].split(':');
+                            const openT = parseInt(o[0]) + (o.length > 1 ? parseInt(o[1]) / 60 : 0);
+                            const closeT = parseInt(c[0]) + (c.length > 1 ? parseInt(c[1]) / 60 : 0);
+                            return time >= openT && time < closeT;
+                        }}
+                    }}
+                }} catch(e) {{}}
+                return null;
+            }};
+            window.__placesFormatHours = function(hoursStr) {{
+                if (!hoursStr) return '';
+                return hoursStr.replace(/\b(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b/g, (m) => {{
+                    return {{Monday:'Mo',Tuesday:'Tu',Wednesday:'We',Thursday:'Th',Friday:'Fr',Saturday:'Sa',Sunday:'Su'}}[m] || m.slice(0,2);
+                }});
+            }};
+            "#
+        );
         spawn(async move {
             crate::platform::timer::sleep(std::time::Duration::from_millis(100)).await;
             if *unmounted.read() {
                 return;
             }
-            let result: String = dioxus::document::eval(&format!(
-                r#"
-                if (!window.L) {{ return "false"; }}
-                {popup_style}
-                const maps = window.leafletMaps || new Map();
-                if (maps.has({id_json})) {{ maps.get({id_json}).remove(); }}
-                const container = document.getElementById({id_json});
-                if (!container) {{ return "false"; }}
-                const map = L.map({id_json}, {{
-                    center: [40.0, -95.0],
-                    zoom: 8,
-                    minZoom: 8,
-                    maxZoom: 19,
-                    zoomControl: false,
-                    attributionControl: false
-                }});
-                L.tileLayer('https://{{s}}.basemaps.cartocdn.com/dark_all/{{z}}/{{x}}/{{y}}{{r}}.png', {{
-                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/">CARTO</a>',
-                    subdomains: 'abcd',
-                    maxZoom: 19
-                }}).addTo(map);
-                L.control.attribution({{ position: 'bottomright', prefix: false }}).addTo(map);
-                window.leafletMaps = maps;
-                maps.set({id_json}, map);
-                window.__placesRouteInfo = null;
-                window.__placesViewport = null;
-                map.on('moveend', () => {{
-                    const c = map.getCenter();
-                    const b = map.getBounds();
-                    const ne = b.getNorthEast();
-                    const radiusM = L.latLng(c.lat, c.lng).distanceTo(L.latLng(ne.lat, ne.lng));
-                    window.__placesViewport = {{
-                        lat: c.lat,
-                        lng: c.lng,
-                        radius_km: radiusM / 1000,
-                        zoom: map.getZoom()
-                    }};
-                }});
-                window.__placesAddMode = false;
-                window.__placesTempMarker = null;
-                window.__placesClickCoords = null;
-                map.on('click', function(e) {{
-                    if (!window.__placesAddMode) return;
-                    if (window.__placesTempMarker) {{
-                        window.__placesTempMarker.setLatLng(e.latlng);
-                    }} else {{
-                        window.__placesTempMarker = L.marker(e.latlng, {{
-                            draggable: true,
-                            icon: L.divIcon({{
-                                className: '',
-                                html: '<div style="width:24px;height:24px;background:#7c3aed;border:3px solid #fff;border-radius:50%;box-shadow:0 2px 8px rgba(0,0,0,0.4);"></div>',
-                                iconSize: [24, 24],
-                                iconAnchor: [12, 12]
-                            }})
-                        }}).addTo(map);
-                    }}
-                    var pos = window.__placesTempMarker.getLatLng();
-                    window.__placesClickCoords = {{lat: pos.lat, lng: pos.lng}};
-                }});
-                {directions_helpers}
-                {listener_js}
-                window.__placesClearRoute = function() {{
-                    window.__clearRouteFor({id_json});
-                }};
-                window.__placesIsOpenNow = function(hoursStr) {{
-                    if (!hoursStr) return null;
-                    try {{
-                        const dayAbbr = {{ Sunday: 'Su', Monday: 'Mo', Tuesday: 'Tu', Wednesday: 'We', Thursday: 'Th', Friday: 'Fr', Saturday: 'Sa' }};
-                        const days = ['Su','Mo','Tu','We','Th','Fr','Sa'];
-                        const now = new Date();
-                        const dayName = now.toLocaleDateString('en-US', {{ weekday: 'long' }});
-                        const today = dayAbbr[dayName] || dayName.slice(0,2);
-                        const time = now.getHours() + now.getMinutes() / 60;
-                        const groups = hoursStr.split(/;\s*/);
-                        for (const g of groups) {{
-                            const parts = g.trim().split(/\s+/);
-                            if (parts.length < 2) continue;
-                            const dayRange = parts[0];
-                            const timeRange = parts.slice(1).join('');
-                            if (dayRange === today || dayRange.toLowerCase() === '24/7') return true;
-                            const dashIdx = dayRange.indexOf('-');
-                            let match = false;
-                            if (dashIdx !== -1) {{
-                                const startD = dayRange.slice(0, dashIdx);
-                                const endD = dayRange.slice(dashIdx + 1);
-                                const si = days.indexOf(startD);
-                                const ei = days.indexOf(endD);
-                                const ti = days.indexOf(today);
-                                if (si <= ei) match = ti >= si && ti <= ei;
-                                else match = ti >= si || ti <= ei;
-                            }}
-                            if (!match) continue;
-                            if (timeRange.toLowerCase() === '24/7' || timeRange === 'off' || timeRange === 'closed') return timeRange !== 'off' && timeRange !== 'closed';
-                            const times = timeRange.split('-');
-                            if (times.length === 2) {{
-                                const o = times[0].split(':');
-                                const c = times[1].split(':');
-                                const openT = parseInt(o[0]) + (o.length > 1 ? parseInt(o[1]) / 60 : 0);
-                                const closeT = parseInt(c[0]) + (c.length > 1 ? parseInt(c[1]) / 60 : 0);
-                                return time >= openT && time < closeT;
-                            }}
-                        }}
-                    }} catch(e) {{}}
-                    return null;
-                }};
-                window.__placesFormatHours = function(hoursStr) {{
-                    if (!hoursStr) return '';
-                    return hoursStr.replace(/\b(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b/g, (m) => {{
-                        return {{Monday:'Mo',Tuesday:'Tu',Wednesday:'We',Thursday:'Th',Friday:'Fr',Saturday:'Sa',Sunday:'Su'}}[m] || m.slice(0,2);
-                    }});
-                }};
-                window.__placesEscapeHtml = function(str) {{
-                    if (!str) return '';
-                    return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
-                }};
-                return "true";
-                "#,
-                popup_style = POPUP_STYLE_JS,
-                directions_helpers = DIRECTIONS_HELPERS_JS,
-                listener_js = delegated_directions_listener_js(&id_json),
-            ))
-            .join()
-            .await
-            .unwrap_or_default();
-            if result == "true" {
-                map_initialized.set(true);
-            } else {
-                log::error!("Failed to initialize places map");
+            let cfg = MapInitConfig {
+                lat: 40.0,
+                lng: -95.0,
+                zoom: 8,
+                min_zoom: Some(8),
+                max_zoom: Some(19),
+                zoom_control: false,
+                attribution_control: false,
+                tile_preset: TilePreset::CartoDark,
+                dark_popups: true,
+                enable_directions: true,
+                viewport_key: Some("__placesViewport"),
+                seed_initial_viewport: false,
+                extra_init_js: Some(extra_init),
+            };
+            match map::init_map(&id, &cfg).await {
+                Ok(()) => map_initialized.set(true),
+                Err(e) => log::error!("Failed to initialize places map: {}", e),
             }
         });
     });
@@ -372,36 +326,13 @@ pub fn PlacesMapContainer() -> Element {
         if user_loc.is_none() || !*map_initialized.read() {
             return;
         }
-        let (lat, lng) = user_loc.unwrap();
+        let Some((lat, lng)) = user_loc else {
+            return;
+        };
         let id = container_id.read().clone();
-        let id_json = serde_json::to_string(&id).unwrap_or_default();
-        let loc_json =
-            serde_json::to_string(&serde_json::json!({"lat": lat, "lng": lng})).unwrap_or_default();
 
         spawn(async move {
-            let _ = dioxus::document::eval(&format!(
-                r#"
-                (() => {{
-                    const maps = window.leafletMaps || new Map();
-                    const map = maps.get({id_json});
-                    if (!map) return;
-                    map.flyTo([{lat}, {lng}], 13, {{ duration: 1.5 }});
-                    window.__placesUserLocation = {loc_json};
-                    if (!window.__placesUserDot) {{
-                        const pulseIcon = L.divIcon({{
-                            html: '<div style="width:20px;height:20px;position:relative;"><div style="position:absolute;inset:0;border-radius:50%;background:rgba(59,130,246,0.3);animation:__pulse 2s infinite;"></div><div style="position:absolute;top:6px;left:6px;width:8px;height:8px;border-radius:50%;background:#3b82f6;border:2px solid #fff;"></div></div><style>@keyframes __pulse{{0%{{transform:scale(1);opacity:1}}100%{{transform:scale(3);opacity:0}}}}</style>',
-                            className: '',
-                            iconSize: [20, 20],
-                            iconAnchor: [10, 10]
-                        }});
-                        window.__placesUserDot = L.marker([{lat}, {lng}], {{ icon: pulseIcon, zIndexOffset: 1000 }}).addTo(map);
-                    }} else {{
-                        window.__placesUserDot.setLatLng([{lat}, {lng}]);
-                    }}
-                }})()
-                "#
-            ))
-            .await;
+            map::fly_to_user_location(&id, lat, lng, 13).await;
         });
     });
 
@@ -429,22 +360,10 @@ pub fn PlacesMapContainer() -> Element {
                     return;
                 }
 
-                let result: String = dioxus::document::eval(
-                    "return window.__placesViewport ? JSON.stringify(window.__placesViewport) : 'null'"
-                )
-                .join()
-                .await
-                .unwrap_or_default();
-                if result == "null" {
-                    continue;
-                }
-                let Ok(info) = serde_json::from_str::<serde_json::Value>(&result) else {
+                let Some(vp) = map::poll_viewport("__placesViewport", false).await else {
                     continue;
                 };
-                let lat = info["lat"].as_f64().unwrap_or(0.0);
-                let lng = info["lng"].as_f64().unwrap_or(0.0);
-                let radius = info["radius_km"].as_f64().unwrap_or(0.0);
-                let zoom = info["zoom"].as_f64().unwrap_or(8.0);
+                let (lat, lng, radius, zoom) = (vp.lat, vp.lng, vp.radius_km, vp.zoom);
                 if lat == 0.0 && lng == 0.0 || radius < 1.0 {
                     continue;
                 }
@@ -622,30 +541,14 @@ pub fn PlacesMapContainer() -> Element {
                 if *unmounted.read() {
                     return;
                 }
-                let result: String = dioxus::document::eval(
-                    "return window.__placesRouteInfo ? JSON.stringify(window.__placesRouteInfo) : 'null'"
-                )
-                .join()
-                .await
-                .unwrap_or_default();
-                if result != "null" {
-                    if let Ok(info) = serde_json::from_str::<serde_json::Value>(&result) {
-                        let dir_info = places_store::DirectionsInfo {
-                            distance_km: info["distance_km"]
-                                .as_str()
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0.0),
-                            duration_min: info["duration_min"]
-                                .as_str()
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(0.0),
-                            dest_name: info["dest_name"].as_str().unwrap_or("").to_string(),
-                            dest_lat: info["dest_lat"].as_f64().unwrap_or(0.0),
-                            dest_lng: info["dest_lng"].as_f64().unwrap_or(0.0),
-                        };
-                        *places_store::DIRECTIONS.write() = Some(dir_info);
-                        let _ = dioxus::document::eval("window.__placesRouteInfo = null").await;
-                    }
+                if let Some(info) = map::poll_route_info().await {
+                    *places_store::DIRECTIONS.write() = Some(places_store::DirectionsInfo {
+                        distance_km: info.distance_km,
+                        duration_min: info.duration_min,
+                        dest_name: info.dest_name,
+                        dest_lat: info.dest_lat,
+                        dest_lng: info.dest_lng,
+                    });
                 }
             }
         });
@@ -698,89 +601,15 @@ pub fn PlacesMapContainer() -> Element {
         }
 
         spawn(async move {
-            let clear_js = format!(
-                r#"
-                (() => {{
-                    const maps = window.leafletMaps || new Map();
-                    const map = maps.get({id_json});
-                    if (!map) return;
-                    map.eachLayer(layer => {{
-                        if (layer instanceof L.Marker && layer !== window.__placesUserDot) map.removeLayer(layer);
-                        if (layer instanceof L.Polyline) map.removeLayer(layer);
-                    }});
-                }})()
-                "#
-            );
-            let _ = dioxus::document::eval(&clear_js).await;
+            map::clear_markers(&id, true, true).await;
 
-            let mut markers_json = String::from("[");
+            let mut payload: Vec<PlaceMarkerPayload> = Vec::with_capacity(
+                nostr_filtered.len() + if show_btcmap { btcmap_data.len() } else { 0 },
+            );
 
             for (i, place) in nostr_filtered.iter().enumerate() {
-                if i > 0 {
-                    markers_json.push(',');
-                }
                 let has_btcmap = place.btcmap_match.is_some();
-                let marker_type = if has_btcmap {
-                    "nostr_btcmap"
-                } else {
-                    "nostr"
-                };
-                let name = place
-                    .name
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                let description = place
-                    .description
-                    .as_deref()
-                    .unwrap_or("")
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                let amenity = place
-                    .amenity
-                    .as_deref()
-                    .unwrap_or("")
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                let phone = place
-                    .phone
-                    .as_deref()
-                    .unwrap_or("")
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                let website = place
-                    .website
-                    .as_deref()
-                    .unwrap_or("")
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                let hours = place
-                    .opening_hours
-                    .as_deref()
-                    .unwrap_or("")
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                let street = place
-                    .address
-                    .as_ref()
-                    .and_then(|a| a.street.as_deref())
-                    .unwrap_or("")
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                let city = place
-                    .address
-                    .as_ref()
-                    .and_then(|a| a.city.as_deref())
-                    .unwrap_or("")
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                let state = place
-                    .address
-                    .as_ref()
-                    .and_then(|a| a.state.as_deref())
-                    .unwrap_or("")
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                let pubkey_short = place.pubkey.chars().take(12).collect::<String>();
+                let marker_type = if has_btcmap { "nostr_btcmap" } else { "nostr" };
                 let place_naddr = PublicKey::from_hex(&place.pubkey)
                     .ok()
                     .map(|pk| {
@@ -789,74 +618,62 @@ pub fn PlacesMapContainer() -> Element {
                             .to_bech32()
                             .unwrap_or_default()
                     })
-                    .unwrap_or_default()
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                markers_json.push_str(&format!(
-                    r#"{{"lat":{},"lng":{},"type":"{}","name":"{}","desc":"{}","amenity":"{}","idx":{},"phone":"{}","website":"{}","hours":"{}","street":"{}","city":"{}","state":"{}","btcmap":{},"pubkey":"{}","naddr":"{}"}}"#,
-                    place.coordinates[1],
-                    place.coordinates[0],
+                    .unwrap_or_default();
+                payload.push(PlaceMarkerPayload::Nostr {
+                    lat: place.coordinates[1],
+                    lng: place.coordinates[0],
                     marker_type,
-                    name,
-                    description,
-                    amenity,
-                    i,
-                    phone,
-                    website,
-                    hours,
-                    street,
-                    city,
-                    state,
-                    has_btcmap,
-                    pubkey_short,
-                    place_naddr,
-                ));
+                    name: place.name.clone(),
+                    desc: place.description.clone().unwrap_or_default(),
+                    amenity: place.amenity.clone().unwrap_or_default(),
+                    idx: i,
+                    phone: place.phone.clone().unwrap_or_default(),
+                    website: place.website.clone().unwrap_or_default(),
+                    hours: place.opening_hours.clone().unwrap_or_default(),
+                    street: place
+                        .address
+                        .as_ref()
+                        .and_then(|a| a.street.clone())
+                        .unwrap_or_default(),
+                    city: place
+                        .address
+                        .as_ref()
+                        .and_then(|a| a.city.clone())
+                        .unwrap_or_default(),
+                    state: place
+                        .address
+                        .as_ref()
+                        .and_then(|a| a.state.clone())
+                        .unwrap_or_default(),
+                    btcmap: has_btcmap,
+                    pubkey: place.pubkey.chars().take(12).collect(),
+                    naddr: place_naddr,
+                });
             }
 
             if show_btcmap {
                 for bp in &btcmap_data {
-                    markers_json.push(',');
-                    let name = bp
-                        .name
-                        .as_deref()
-                        .unwrap_or("Bitcoin Location")
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"");
-                    let address = bp
-                        .address
-                        .as_deref()
-                        .unwrap_or("")
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"");
-                    let phone = bp
-                        .phone
-                        .as_deref()
-                        .unwrap_or("")
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"");
-                    let website = bp
-                        .website
-                        .as_deref()
-                        .unwrap_or("")
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"");
-                    let hours = bp
-                        .opening_hours
-                        .as_deref()
-                        .unwrap_or("")
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"");
-                    markers_json.push_str(&format!(
-                        r#"{{"lat":{},"lng":{},"type":"btcmap","name":"{}","btcmap_id":{},"address":"{}","phone":"{}","website":"{}","hours":"{}"}}"#,
-                        bp.lat, bp.lon, name, bp.id, address, phone, website, hours,
-                    ));
+                    payload.push(PlaceMarkerPayload::Btcmap {
+                        lat: bp.lat,
+                        lng: bp.lon,
+                        marker_type: "btcmap",
+                        name: bp
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| "Bitcoin Location".to_string()),
+                        btcmap_id: bp.id,
+                        address: bp.address.clone().unwrap_or_default(),
+                        phone: bp.phone.clone().unwrap_or_default(),
+                        website: bp.website.clone().unwrap_or_default(),
+                        hours: bp.opening_hours.clone().unwrap_or_default(),
+                    });
                 }
             }
 
-            markers_json.push(']');
-
-            let add_js = build_markers_js(&id_json, &markers_json);
-            let _ = dioxus::document::eval(&add_js).await;
+            if let Ok(markers_json) = serde_json::to_string(&payload) {
+                let add_js = build_markers_js(&id_json, &markers_json);
+                let _ = dioxus::document::eval(&add_js).await;
+            }
         });
     });
 
@@ -1028,9 +845,7 @@ pub fn PlacesMapContainer() -> Element {
                                     class: "ml-3 flex items-center justify-center w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 transition",
                                     onclick: move |_| {
                                         *places_store::DIRECTIONS.write() = None;
-                                        spawn(async move {
-                                            let _ = dioxus::document::eval("window.__placesClearRoute()").await;
-                                        });
+                                        map::clear_route(&container_id.read());
                                     },
                                     crate::components::icons::XMarkAlt2Icon { class: "w-4 h-4 text-white".to_string() }
         }
@@ -1345,7 +1160,10 @@ mod tests {
     /// decoded name from `dataset`, never from a JS literal.
     #[test]
     fn test_delegated_directions_listener_present() {
-        let js = super::delegated_directions_listener_js(r#""places-map-1-0""#);
+        let js = crate::platform::map::delegated_directions_listener_js(
+            r#""places-map-1-0""#,
+            "#7c3aed",
+        );
         assert!(js.contains("map.getContainer().addEventListener('click'"));
         assert!(js.contains("btn.dataset.name"));
         // The map id must be interpolated as a quoted JS string.

@@ -2,7 +2,6 @@
 //!
 //! Caches blind auth tokens per mint to avoid re-authentication.
 //! Implements TTL-based expiry and automatic refresh.
-#![allow(dead_code)]
 use crate::platform::timestamp::now_secs;
 use cdk_common::BlindAuthToken;
 use dioxus::prelude::*;

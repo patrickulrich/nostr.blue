@@ -23,21 +23,14 @@ pub const KIND_WORKOUT: u16 = 1301;
 pub const KIND_EXERCISE_TEMPLATE: u16 = 33401;
 
 /// Known `source` tag values
-#[allow(dead_code)]
 pub const SOURCE_GPS: &str = "gps";
-#[allow(dead_code)]
 pub const SOURCE_MANUAL: &str = "manual";
-#[allow(dead_code)]
 pub const SOURCE_HEALTH_CONNECT: &str = "health_connect";
 
 /// Strength-form `set_type` values on per-set `exercise` tags
-#[allow(dead_code)]
 pub const SET_TYPE_WARMUP: &str = "warmup";
-#[allow(dead_code)]
 pub const SET_TYPE_NORMAL: &str = "normal";
-#[allow(dead_code)]
 pub const SET_TYPE_DROP: &str = "drop";
-#[allow(dead_code)]
 pub const SET_TYPE_FAILURE: &str = "failure";
 
 pub const METERS_PER_MILE: f64 = 1609.344;
@@ -159,7 +152,6 @@ impl Distance {
         }
     }
 
-    #[allow(dead_code)]
     pub fn to_kilometers(&self) -> f64 {
         self.to_meters() / 1000.0
     }
@@ -367,7 +359,6 @@ impl ExerciseGroup {
     }
 
     /// Largest positive per-set weight.
-    #[allow(dead_code)]
     pub fn top_weight_kg(&self) -> Option<f64> {
         self.sets
             .iter()
@@ -421,7 +412,6 @@ pub fn slug_to_title(slug: &str) -> String {
 /// see [WorkoutRecord::activity_type] and
 /// [WorkoutRecord::effective_duration_seconds] for the bridging rules.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct WorkoutRecord {
     pub event_id: String,
     pub pubkey: String,
@@ -457,7 +447,6 @@ pub struct WorkoutRecord {
 }
 
 impl WorkoutRecord {
-    #[allow(dead_code)]
     pub fn is_workout_event(event: &Event) -> bool {
         event.kind == Kind::from(KIND_WORKOUT)
     }
@@ -495,7 +484,6 @@ impl WorkoutRecord {
 
     /// Kind-33401/33402 address coordinates referenced by this workout
     /// (per-set templates + the workout template), with relay hints.
-    #[allow(dead_code)]
     pub fn template_hints(&self) -> Vec<(String, Option<String>)> {
         let mut hints: Vec<(String, Option<String>)> = self
             .exercise_sets
@@ -642,7 +630,6 @@ pub fn parse_workout(event: &Event) -> Result<WorkoutRecord, String> {
 
 /// A parsed kind-33401 exercise template.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct ExerciseTemplate {
     pub event_id: String,
     pub pubkey: String,
@@ -661,7 +648,6 @@ pub struct ExerciseTemplate {
 }
 
 impl ExerciseTemplate {
-    #[allow(dead_code)]
     pub fn is_template_event(event: &Event) -> bool {
         event.kind == Kind::from(KIND_EXERCISE_TEMPLATE)
     }

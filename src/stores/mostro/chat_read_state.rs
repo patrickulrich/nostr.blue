@@ -16,9 +16,7 @@ use crate::platform::storage;
 
 const KEY_PREFIX: &str = "mostro/chat_read_state/";
 
-#[allow(dead_code)]
 const PEER: &str = "peer";
-#[allow(dead_code)]
 const DISPUTE: &str = "dispute";
 
 fn storage_key(order_id: &str, channel: &str) -> String {
@@ -27,23 +25,14 @@ fn storage_key(order_id: &str, channel: &str) -> String {
 
 /// Get the unix-secs timestamp of the last time the user opened the chat
 /// panel for this `(order_id, channel)`. `None` means "never opened".
-#[allow(dead_code)]
 pub fn get_last_read_at(order_id: &str, channel: &str) -> Option<i64> {
     storage::get::<i64>(&storage_key(order_id, channel)).ok()
 }
 
-/// Mark the chat panel as read up to "now". Called when the chat panel
-/// gains focus or receives a message while focused.
-#[allow(dead_code)]
-pub fn mark_read(order_id: &str, channel: &str) {
-    let now = crate::platform::timestamp::now_secs() as i64;
-    let _ = storage::set(&storage_key(order_id, channel), &now);
-}
 
 /// Count unread messages: messages in `messages` whose `timestamp` is
 /// strictly greater than `last_read_at` (or all messages if never read).
 /// Excludes messages sent by the local user (`is_me == true`).
-#[allow(dead_code)]
 pub fn unread_count(
     order_id: &str,
     channel: &str,
@@ -61,7 +50,6 @@ pub fn unread_count(
 /// Iterates `mostro_trades_v1` cache to enumerate orders, then reads
 /// each order's chat messages from storage. Cheap enough for sidebar
 /// rendering (typically <50 trades, <100 messages each).
-#[allow(dead_code)]
 pub fn total_unread_count() -> usize {
     let trades = crate::stores::mostro::trade_store::all_trades_for_daemon();
     let mut total = 0usize;
@@ -89,7 +77,6 @@ fn load_dispute_chat_messages(dispute_id: &str) -> Vec<super::chat_log::ChatMsg>
 }
 
 /// Wipe all read state. Used on logout.
-#[allow(dead_code)]
 pub fn reset_all() {
     // platform::storage doesn't have a "delete by prefix" API, so we
     // iterate the trades list and delete each known key. Best-effort.

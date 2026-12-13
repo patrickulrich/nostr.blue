@@ -61,7 +61,6 @@ pub struct LoadResult {
 pub struct FeedLoader {
     client: Arc<Client>,
     repository: FeedRepository,
-    #[allow(dead_code)]
     outbox: OutboxRouter,
 }
 

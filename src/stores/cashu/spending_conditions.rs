@@ -5,7 +5,6 @@
 //!
 //! SIG_ALL ensures that a signature commits to ALL inputs AND outputs in a transaction,
 //! providing atomicity guarantees for complex spending scenarios.
-#![allow(dead_code)]
 use serde::{Deserialize, Serialize};
 /// Signature flag for spending conditions (NUT-11)
 ///

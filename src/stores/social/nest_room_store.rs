@@ -251,10 +251,6 @@ pub fn set_audio_error(e: Option<String>) {
     *NEST_ROOM.resolve().audio_error().write() = e;
 }
 
-#[allow(dead_code)]
-pub fn set_connection_state(cs: ConnectionState) {
-    *NEST_ROOM.resolve().connection_state().write() = cs;
-}
 
 pub fn set_declined_publish(v: bool) {
     *NEST_ROOM.resolve().declined_publish().write() = v;
@@ -309,11 +305,6 @@ pub fn deny_hand(pk: &str) {
         .insert(pk.to_string());
 }
 
-/// Replace the entire participant list.
-#[allow(dead_code)]
-pub fn set_participants(v: Vec<RoomPresence>) {
-    *NEST_ROOM.resolve().participants().write() = v;
-}
 
 pub fn mark_subscribed(pk: String) {
     NEST_ROOM.resolve().subscribed_pubkeys().write().insert(pk);
@@ -379,10 +370,3 @@ pub fn set_level_poll_task(t: dioxus_core::Task) {
     }
 }
 
-/// Cancel just the heartbeat task (used when leaving audio without unmounting).
-#[allow(dead_code)]
-pub fn cancel_heartbeat() {
-    if let Some(t) = HEARTBEAT_TASK.write().take() {
-        t.cancel();
-    }
-}

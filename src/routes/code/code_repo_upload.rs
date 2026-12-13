@@ -34,8 +34,8 @@ struct SelectedFile {
 
 /// Result of a completed upload
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 struct UploadResult {
+    #[expect(dead_code)]
     id: u64,
     name: String,
     url: String,
@@ -209,7 +209,7 @@ ApiAuthRequiredState {
                             address: naddr.clone(),
                         },
                         class: "text-muted-foreground hover:text-foreground transition",
-                        dangerous_inner_html: icons::ARROW_LEFT,
+                        icons::ArrowLeftIcon { class: "w-5 h-5" }
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         crate::components::icons::UploadIcon { class: "w-5 h-5".to_string() }
@@ -619,10 +619,6 @@ fn trigger_file_input(input_id: &str) {
         }
     }
 }
-
-#[cfg(not(feature = "web"))]
-#[allow(dead_code)]
-fn trigger_file_input(_input_id: &str) {}
 
 /// Clear a file input element's value
 #[cfg(feature = "web")]

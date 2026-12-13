@@ -86,7 +86,7 @@ pub fn RadioViewer(naddr: String) -> Element {
                         Link {
                             to: Route::RadioHome {},
                             class: "p-2 hover:bg-muted rounded-lg transition",
-                            dangerous_inner_html: icons::ARROW_LEFT,
+                            icons::ArrowLeftIcon { class: "w-5 h-5" }
                         }
                         h1 { class: "text-lg font-bold", "Radio Station" }
                     }
@@ -328,7 +328,11 @@ pub fn RadioViewer(naddr: String) -> Element {
                                 },
                                 div {
                                     class: "w-20 h-20 rounded-full bg-primary flex items-center justify-center text-primary-foreground shadow-lg group-hover:scale-110 transition",
-                                    dangerous_inner_html: if *is_playing.read() { icons::PAUSE } else { icons::PLAY },
+                                    if *is_playing.read() {
+                                        icons::PauseIcon { class: "w-5 h-5" }
+                                    } else {
+                                        icons::PlayIcon { class: "w-5 h-5" }
+                                    }
                                 }
                             }
                         }
@@ -389,10 +393,7 @@ pub fn RadioViewer(naddr: String) -> Element {
                                 target: "_blank",
                                 rel: "noopener noreferrer",
                                 class: "flex items-center justify-center gap-2 w-full p-3 bg-muted rounded-lg hover:bg-muted/80 transition",
-                                span {
-                                    class: "w-4 h-4",
-                                    dangerous_inner_html: icons::EXTERNAL_LINK,
-                                }
+                                icons::ExternalLinkIcon { class: "w-4 h-4" }
                                 "Visit Website"
                             }
                         }
@@ -465,10 +466,7 @@ pub fn RadioViewer(naddr: String) -> Element {
                                         music_player::show_zap_dialog_for_track(Some(music_track));
                                     }
                                 },
-                                span {
-                                    class: "w-5 h-5",
-                                    dangerous_inner_html: icons::ZAP,
-                                }
+                                icons::ZapIcon { class: "w-5 h-5" }
                                 "Zap"
                             }
                         }

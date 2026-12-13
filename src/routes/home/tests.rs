@@ -1,0 +1,219 @@
+use super::feed_epoch::{
+    deepest_cursor, effective_cache_top, merge_and_cap, merge_and_cap_with, should_merge_paint,
+    waits_for_signer,
+};
+use super::types::FeedType;
+use super::wake_policy::{
+    poll_drift_indicates_freeze, should_wake_reload, wake_min_interval, WAKE_FEED_STALE_SECS,
+    WAKE_FREEZE_MIN_ELAPSED_MS, WAKE_MIN_INTERVAL_SECS, WAKE_POLL_INTERVAL_MS,
+};
+use crate::utils::FeedItem;
+use nostr::event::{EventBuilder, FinalizeEvent};
+use nostr_sdk::prelude::{Keys, Kind, Timestamp};
+
+/// Normal visible-tab ticks (~30s) and hidden-tab throttle skew
+/// (~60-90s for a 30s sleep) must never fire a freeze wake — only a
+/// genuinely suspended tab exceeds the threshold.
+#[test]
+fn poll_drift_ignores_normal_ticks_and_hidden_throttle() {
+    assert!(!poll_drift_indicates_freeze(WAKE_POLL_INTERVAL_MS as u64));
+    assert!(!poll_drift_indicates_freeze(60_000));
+    assert!(!poll_drift_indicates_freeze(90_000));
+    assert!(!poll_drift_indicates_freeze(150_000));
+}
+
+/// A sleep that took ≥ WAKE_FREEZE_MIN_ELAPSED_MS of wall clock is
+/// proof the tab was frozen (JS timers do not fire while suspended).
+#[test]
+fn poll_drift_wakes_on_frozen_tab() {
+    assert!(poll_drift_indicates_freeze(WAKE_FREEZE_MIN_ELAPSED_MS));
+    assert!(poll_drift_indicates_freeze(WAKE_FREEZE_MIN_ELAPSED_MS + 1));
+    assert!(poll_drift_indicates_freeze(20 * 60_000));
+}
+
+#[test]
+fn wake_reload_skips_hidden_document() {
+    assert!(!should_wake_reload(
+        true,
+        Some(WAKE_FEED_STALE_SECS * 10),
+        10_000,
+        0,
+        WAKE_MIN_INTERVAL_SECS
+    ));
+}
+
+#[test]
+fn wake_reload_skips_fresh_or_missing_feed() {
+    assert!(!should_wake_reload(
+        false,
+        Some(0),
+        10_000,
+        0,
+        WAKE_MIN_INTERVAL_SECS
+    ));
+    assert!(!should_wake_reload(
+        false,
+        Some(WAKE_FEED_STALE_SECS - 1),
+        10_000,
+        0,
+        WAKE_MIN_INTERVAL_SECS
+    ));
+    assert!(!should_wake_reload(
+        false,
+        None,
+        10_000,
+        0,
+        WAKE_MIN_INTERVAL_SECS
+    ));
+}
+
+#[test]
+fn wake_reload_rate_limits_rapid_returns() {
+    let now = 10_000;
+    let first = should_wake_reload(false, Some(600), now, 0, WAKE_MIN_INTERVAL_SECS);
+    assert!(first, "stale feed + never woken must epoch");
+    let second = should_wake_reload(
+        false,
+        Some(600),
+        now + (WAKE_MIN_INTERVAL_SECS - 1),
+        now,
+        WAKE_MIN_INTERVAL_SECS,
+    );
+    assert!(
+        !second,
+        "second wake inside the grace window must be ignored"
+    );
+}
+
+#[test]
+fn wake_reload_accepts_stale_feed_after_grace_window() {
+    let now = 10_000;
+    assert!(should_wake_reload(
+        false,
+        Some(600),
+        now,
+        0,
+        WAKE_MIN_INTERVAL_SECS
+    ));
+    assert!(should_wake_reload(
+        false,
+        Some(600),
+        now + WAKE_MIN_INTERVAL_SECS,
+        now,
+        WAKE_MIN_INTERVAL_SECS
+    ));
+}
+
+#[test]
+fn wake_min_interval_escalates_on_unproductive_streaks() {
+    assert_eq!(wake_min_interval(0), WAKE_MIN_INTERVAL_SECS);
+    assert_eq!(wake_min_interval(1), WAKE_MIN_INTERVAL_SECS);
+    assert_eq!(wake_min_interval(2), 5 * 60);
+    assert_eq!(wake_min_interval(3), 5 * 60);
+    assert_eq!(wake_min_interval(4), 15 * 60);
+    assert_eq!(wake_min_interval(400), 15 * 60);
+}
+
+#[test]
+fn wake_reload_honors_backoff_interval() {
+    let now = 10_000;
+    let interval = wake_min_interval(2);
+    assert!(interval > WAKE_MIN_INTERVAL_SECS);
+    assert!(!should_wake_reload(
+        false,
+        Some(600),
+        now + WAKE_MIN_INTERVAL_SECS,
+        now,
+        interval
+    ));
+    assert!(should_wake_reload(
+        false,
+        Some(600),
+        now + interval,
+        now,
+        interval
+    ));
+}
+
+fn post_at(secs: u64, content: &str) -> FeedItem {
+    let keys = Keys::generate();
+    let event = EventBuilder::new(Kind::TextNote, content)
+        .custom_created_at(Timestamp::from(secs))
+        .finalize(&keys)
+        .expect("signed test note");
+    FeedItem::OriginalPost(event)
+}
+
+#[test]
+fn effective_cache_top_lifts_to_rendered_top() {
+    assert_eq!(effective_cache_top(Some(100), Some(200)), Some(200));
+    assert_eq!(effective_cache_top(Some(300), Some(200)), Some(300));
+    assert_eq!(effective_cache_top(Some(100), None), Some(100));
+    assert_eq!(effective_cache_top(None, Some(200)), Some(200));
+    assert_eq!(effective_cache_top(None, None), None);
+}
+
+#[test]
+fn merge_paint_requires_same_feed_account_and_data() {
+    assert!(should_merge_paint(false, false, true));
+    assert!(!should_merge_paint(true, false, true), "feed switch replaces");
+    assert!(
+        !should_merge_paint(false, true, true),
+        "account switch replaces"
+    );
+    assert!(!should_merge_paint(false, false, false), "nothing rendered");
+}
+
+#[test]
+fn deepest_cursor_never_rewinds() {
+    let rendered = vec![post_at(5000, "a"), post_at(4900, "b")];
+    assert_eq!(deepest_cursor(None, &rendered), Some(4899));
+    assert_eq!(deepest_cursor(Some(4000), &rendered), Some(4000));
+    assert_eq!(deepest_cursor(Some(6000), &rendered), Some(4899));
+    assert_eq!(deepest_cursor(Some(7), &[]), Some(7));
+    assert_eq!(deepest_cursor(None, &[]), None);
+}
+
+#[test]
+fn only_author_scoped_feeds_wait_for_the_signer() {
+    assert!(waits_for_signer(&FeedType::Following));
+    assert!(waits_for_signer(&FeedType::FollowingWithReplies));
+    assert!(!waits_for_signer(&FeedType::Global));
+    assert!(!waits_for_signer(&FeedType::RelayFeed {
+        url: "wss://r.example".to_string(),
+        name: "r".to_string(),
+    }));
+}
+
+#[test]
+fn merge_and_cap_keeps_accepted_items() {
+    let rendered = vec![post_at(300, "accepted"), post_at(100, "rendered old")];
+    let cached = vec![post_at(200, "cached only"), post_at(50, "cached deep")];
+    let ts: Vec<u64> = merge_and_cap(cached, rendered)
+        .iter()
+        .map(|i| i.sort_timestamp().as_secs())
+        .collect();
+    assert_eq!(ts, vec![300, 200, 100, 50]);
+}
+
+#[test]
+fn merge_and_cap_dedups_by_visible_id() {
+    let shared = post_at(200, "same note");
+    let merged = merge_and_cap_with(
+        vec![shared.clone()],
+        vec![shared, post_at(100, "other")],
+        10,
+    );
+    assert_eq!(merged.len(), 2);
+}
+
+#[test]
+fn merge_and_cap_drops_oldest_tail_beyond_cap() {
+    let cached = vec![post_at(30, "c3"), post_at(20, "c2"), post_at(10, "c1")];
+    let rendered = vec![post_at(40, "accepted"), post_at(5, "oldest")];
+    let ts: Vec<u64> = merge_and_cap_with(cached, rendered, 4)
+        .iter()
+        .map(|i| i.sort_timestamp().as_secs())
+        .collect();
+    assert_eq!(ts, vec![40, 30, 20, 10]);
+}

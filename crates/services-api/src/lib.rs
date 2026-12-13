@@ -6,7 +6,6 @@ pub mod bible_api;
 pub mod cloud_backup;
 pub mod geocoding;
 #[cfg(any(feature = "desktop", feature = "mobile_platform"))]
-#[allow(dead_code)]
 pub mod git_native;
 pub mod git_types;
 pub mod github_import;

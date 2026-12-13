@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
 
-#[allow(dead_code)]
+#[cfg(feature = "web")]
 const NOSTR_ARCHIVES_API: &str = "https://api.nostrarchives.com";
 pub const DITTO_RELAY_URL: &str = "wss://relay.ditto.pub/";
 const DITTO_STATS_PUBKEY: &str = "5f68e85ee174102ca8978eef302129f081f03456c884185d5ec1c1224ab633ea";
@@ -76,20 +76,12 @@ pub enum TrendSource {
 }
 
 impl TrendSource {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn from_query(source: &str) -> Option<Self> {
         match source {
             "ditto" => Some(Self::Ditto),
             "nostrarchives" => Some(Self::Nostrarchives),
             _ => None,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn query_value(self) -> &'static str {
-        match self {
-            Self::Ditto => "ditto",
-            Self::Nostrarchives => "nostrarchives",
         }
     }
 
@@ -550,14 +542,8 @@ mod nostrarchives_api_types {
     }
 
     #[derive(Debug, Clone, Deserialize)]
-    #[allow(dead_code)]
     pub struct NostrarchivesNoteResponse {
         pub event: NostrarchivesEventResponse,
-        pub score: i64,
-        pub zap_sats: i64,
-        pub reposts: i64,
-        pub replies: i64,
-        pub reactions: i64,
     }
 
     #[derive(Debug, Clone, Deserialize)]

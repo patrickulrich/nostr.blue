@@ -401,23 +401,7 @@ pub fn compute_page_items(
         .collect()
 }
 
-#[allow(dead_code)]
-pub fn get_sidebar_page_items(page: usize, is_authenticated: bool) -> Vec<SidebarItem> {
-    let slot_count = *SIDEBAR_SLOT_COUNT.read();
-    let visible = compute_visible_items(&SIDEBAR_ITEMS.read(), is_authenticated);
-    compute_page_items(&visible, slot_count, page)
-}
 
-#[allow(dead_code)]
-pub fn get_total_pages(is_authenticated: bool) -> usize {
-    let slot_count = *SIDEBAR_SLOT_COUNT.read();
-    let visible_count = SIDEBAR_ITEMS
-        .read()
-        .iter()
-        .filter(|item| !item.is_hidden() && (!item.requires_auth() || is_authenticated))
-        .count();
-    compute_total_pages(visible_count, slot_count)
-}
 /// Load cached sidebar preferences from localStorage
 fn load_cached_sidebar() -> Option<SidebarPreferencesData> {
     storage::get::<String>(SIDEBAR_LOCAL_STORAGE_KEY)

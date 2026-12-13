@@ -47,7 +47,7 @@ pub fn PlayerFloating() -> Element {
                     style: "{dismiss_scale}",
                     div {
                         class: "text-destructive",
-                        dangerous_inner_html: icons::DISMISS,
+                        icons::DismissIcon { class: "w-6 h-6" }
                     }
                 }
                 span { class: "text-xs text-muted-foreground", "Drag here to close" }
@@ -146,7 +146,7 @@ pub fn PlayerFloating() -> Element {
                         }
                     } else {
                         div { class: "w-full h-full flex items-center justify-center text-muted-foreground",
-                            div { dangerous_inner_html: icons::MUSIC_NOTE }
+                            icons::MusicIcon { class: "w-4 h-4" }
                         }
                     }
                 }
@@ -157,7 +157,11 @@ pub fn PlayerFloating() -> Element {
                         evt.stop_propagation();
                         music_player::toggle_play();
                     },
-                    dangerous_inner_html: if is_playing { icons::PAUSE } else { icons::PLAY },
+                    if is_playing {
+                        icons::PauseIcon { class: "w-5 h-5" }
+                    } else {
+                        icons::PlayIcon { class: "w-5 h-5" }
+                    }
                 }
 
                 button {
@@ -166,7 +170,7 @@ pub fn PlayerFloating() -> Element {
                         evt.stop_propagation();
                         music_player::close_player();
                     },
-                    dangerous_inner_html: icons::X,
+                    icons::XIcon { class: "w-5 h-5" }
                 }
             }
         }

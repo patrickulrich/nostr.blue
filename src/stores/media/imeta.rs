@@ -80,18 +80,6 @@ pub fn register_attachment(attachment: ImetaAttachment) {
     map.insert(attachment.url.clone(), attachment);
 }
 
-/// Drop all pending attachments.
-///
-/// NOT used by composer resets: the registry is process-global and shared
-/// by every coexisting composer (note/reply/edit/topic/community), so a
-/// blanket clear from one composer would wipe another's pending
-/// attachments — composers use [`clear_attachments_except`] instead.
-/// Kept as a hard reset helper (logout, panic recovery); no production
-/// caller remains, hence the allow.
-#[allow(dead_code)]
-pub fn clear_attachments() {
-    IMETA_ATTACHMENTS.write().clear();
-}
 
 /// Remove the pending attachments that belong to `content`, keeping every
 /// other entry.

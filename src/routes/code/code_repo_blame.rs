@@ -139,7 +139,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
                         },
                         class: "text-muted-foreground hover:text-foreground",
                         aria_label: "Back to file",
-                        dangerous_inner_html: icons::ARROW_LEFT,
+                        icons::ArrowLeftIcon { class: "w-5 h-5" }
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         svg {
@@ -220,10 +220,7 @@ pub fn CodeRepoBlame(naddr: String, git_ref: String, path: Vec<String>) -> Eleme
                                 rel: "noopener noreferrer",
                                 class: "inline-flex items-center gap-1.5 px-3 py-1.5 text-sm text-primary hover:text-primary/80 bg-muted hover:bg-accent rounded-lg transition",
                                 "View full blame on GitHub"
-                                span {
-                                    class: "w-3.5 h-3.5",
-                                    dangerous_inner_html: icons::EXTERNAL_LINK,
-                                }
+                                icons::ExternalLinkIcon { class: "w-3.5 h-3.5" }
                             }
                         }
                     }
@@ -341,10 +338,7 @@ fn BlameFileContent(content: String, filename: String) -> Element {
             // File header
             div { class: "px-4 py-2 border-b border-border bg-muted/50 flex items-center justify-between",
                 div { class: "flex items-center gap-2 text-sm",
-                    span {
-                        class: "w-4 h-4 text-muted-foreground",
-                        dangerous_inner_html: icons::FILE_TEXT,
-                    }
+                    icons::FileTextIcon { class: "w-4 h-4 text-muted-foreground" }
                     span { class: "font-medium", "{filename}" }
                 }
                 span { class: "text-xs text-muted-foreground",

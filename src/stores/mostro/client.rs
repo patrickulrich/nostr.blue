@@ -45,7 +45,6 @@ use crate::stores::nostr_client;
 /// daemon protocol traffic, not a user-authored DM). In privacy mode, the
 /// caller passes the SAME `Keys` for both `identity_keys` and `trade_keys`.
 #[allow(deprecated)] // Transport::GiftWrap: v1 must keep working until mostrod 0.19
-#[allow(dead_code)]
 pub async fn send_mostro_message(
     message: &Message,
     identity_keys: &nostr::key::Keys,
@@ -261,7 +260,6 @@ pub async fn unwrap_mostro_response_from(
 /// cannot supply the key explicitly is never left accepting messages from
 /// anyone. Prefer the explicit `*_from` form where the daemon key is
 /// already in scope.
-#[allow(dead_code)]
 pub async fn unwrap_mostro_response(
     event: &Event,
     receiver_keys: &nostr::key::Keys,
@@ -364,7 +362,6 @@ fn dm_backfill_filter(
 /// [`backfill_filter`]). This filter rebuilds reactively when the daemon's
 /// `protocol_version` flips transport (via the `MOSTRO_NODE_CONFIG` signal
 /// read inside [`current_transport_and_daemon`]).
-#[allow(dead_code)]
 pub fn active_trade_filter(trade_pubkeys: &[PublicKey]) -> Filter {
     let (transport, daemon_pk) = current_transport_and_daemon();
     dm_live_filter(transport, daemon_pk, trade_pubkeys)
@@ -377,7 +374,6 @@ pub fn active_trade_filter(trade_pubkeys: &[PublicKey]) -> Filter {
 /// see `mostro/src/app/dispute.rs:252-334`). Without this, the local
 /// `DISPUTES` cache goes stale after the initial `DisputeInitiatedBy*`
 /// action, and the user never sees the dispute resolution status.
-#[allow(dead_code)]
 pub fn dispute_status_filter(daemon_pubkey: PublicKey) -> Filter {
     Filter::new()
         .kind(NostrKind::Custom(
@@ -408,7 +404,6 @@ const BACKFILL_SLACK_SECS: i64 = 3 * 86_400;
 /// `fetch_events` calls (where we tolerate re-processing already-seen events
 /// via the dedup LRU) but NOT for long-lived subscriptions (where it would
 /// drop new events whose randomized `created_at` falls before the cursor).
-#[allow(dead_code)]
 pub fn backfill_filter(
     trade_pubkeys: &[PublicKey],
     last_sync_secs: i64,
@@ -586,7 +581,7 @@ pub async fn backfill_active_trades() {
 
 /// Build a filter for live updates to a specific order (kind 38383, NIP-33).
 /// Safe to use `.since(...)` here — order events are not anonymized.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn order_live_filter(maker_pubkey: PublicKey, d_tag: &str) -> Filter {
     Filter::new()
         .kind(NostrKind::Custom(38383))
@@ -596,7 +591,7 @@ pub fn order_live_filter(maker_pubkey: PublicKey, d_tag: &str) -> Filter {
 }
 
 /// Build a filter for kind 38385 (Mostro node info) discovery.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn node_info_filter() -> Filter {
     Filter::new()
         .kind(NostrKind::Custom(38385))
@@ -607,7 +602,6 @@ pub fn node_info_filter() -> Filter {
 
 /// Fetch the daemon's current PoW requirement from kind 38385 events.
 /// Returns `None` if the info event can't be fetched or has no `pow` tag.
-#[allow(dead_code)]
 pub async fn fetch_daemon_pow(node_pubkey: PublicKey, relays: &[String]) -> Option<u8> {
     let client = crate::stores::nostr_client::get_client()?;
     let filter = Filter::new()
@@ -1328,46 +1322,6 @@ pub fn apply_mostro_action(
     apply_mostro_action_from(trade, action, payload, sender, &expected_daemon, my_pk_hex)
 }
 
-#[allow(dead_code)]
-pub async fn check_relay_health(relays: &[String]) -> (Vec<String>, Vec<String>) {
-    let client = match crate::stores::nostr_client::get_client() {
-        Some(c) => c,
-        None => return (vec![], relays.to_vec()),
-    };
-    let mut healthy = Vec::new();
-    let mut unhealthy = Vec::new();
-    for relay_url in relays {
-        let url = relay_url.clone();
-        match client.add_relay(&url).await {
-            Ok(_) => {}
-            Err(_) => {
-                unhealthy.push(url);
-                continue;
-            }
-        }
-        match client.connect_relay(&url).await {
-            Ok(()) => {
-                // Connectivity probe: a limit(0) REQ is a pure EOSE round-trip.
-                let connected = nostr_client::fetch_with_client(
-                    &client,
-                    nostr_client::FetchTarget::Auto(vec![Filter::new().limit(0)]),
-                    nostr_client::FetchProfile::Fast,
-                )
-                .await;
-                match connected {
-                    Ok(_) => healthy.push(url),
-                    Err(_) => {
-                        unhealthy.push(url);
-                    }
-                }
-            }
-            Err(_) => {
-                unhealthy.push(url);
-            }
-        }
-    }
-    (healthy, unhealthy)
-}
 
 /// Singleton latch for [`start_background_trade_monitor`]: the post-login
 /// init awaits it, and a second login (or a re-run of the init) used to

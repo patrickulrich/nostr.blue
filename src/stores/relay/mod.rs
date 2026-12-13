@@ -42,20 +42,19 @@ pub mod persistence;
 pub mod pool;
 pub mod refusal;
 pub mod room_relays;
-pub mod scoring;
 pub mod scoped_subs;
 pub mod signals;
 pub mod specialty;
 pub mod suggestions;
 pub use connection::{
-    any_user_read_relay_connected, disconnect, ensure_chess_relays_connected,
-    ensure_p2p_relays_connected, ensure_radio_relay_connected, ensure_relays_ready,
+    any_user_read_relay_connected, ensure_chess_relays_connected,
+    ensure_radio_relay_connected, ensure_relays_ready,
     ensure_video_relay_connected, fetch_event_by_coordinate_with_relays, fetch_events_from_relays,
-    reconnect, try_connect_relays, wait_for_user_read_relay_connected,
+    try_connect_relays, wait_for_user_read_relay_connected,
     wait_for_user_read_relays_quorum, wait_for_user_relays, USER_READ_RELAY_QUORUM_FRACTION,
 };
 pub use coverage::{
-    clear_coverage, cleanup_ephemeral_relays, connect_ephemeral_relays, coverage_size,
+    clear_coverage, cleanup_ephemeral_relays, connect_ephemeral_relays,
     get_relays_for_pubkey, prefetch_relay_lists_for_follows, record_provenance,
     record_relay_hint, record_relay_list_from_event, record_relay_list_from_event_by_map,
     record_user_relays, resolve_user_relays, start_provenance_recorder, RelayCoverageMap,
@@ -63,7 +62,7 @@ pub use coverage::{
 };
 pub use display::{get_relay_display_info, RelayDisplayInfo};
 pub use health::{
-    connected_count, poll_relay_health, quarantine_dead_relays, quarantined_count,
+    poll_relay_health, quarantine_dead_relays,
     start_health_poll, sync_ui_signals, RelayHealthEntry, RelayHealthState, RELAY_HEALTH,
 };
 pub use hints::{get_write_relay_hints, make_naddr_with_hints};
@@ -71,7 +70,7 @@ pub use nip65::{
     add_indexer_relays_to_client, apply_local_relays_to_client, default_dm_relays,
     default_favorite_relays, default_indexer_relays, default_relays, default_search_relays,
     fetch_events_from_indexers, fetch_own_lists_from_indexers,
-    fetch_relay_list, get_dm_relays,
+    fetch_relay_list,
     get_indexer_relay_urls, get_read_relays, get_write_relays, init_local_relays_from_cache,
     init_own_relay_lists, init_user_relay_lists,
     load_broadcast_relays, load_local_relays, parse_dm_relay_list, parse_relay_list_event,
@@ -94,7 +93,7 @@ pub use persistence::{
     write_seeded_relay_lists_to_signals, SeededRelays,
 };
 pub use pool::{
-    add_relay, apply_relay_lists_to_client, is_relay_blocked, remove_relay,
+    add_relay, is_relay_blocked,
     reset_pool_to_defaults, DEFAULT_RELAYS,
 };
 pub use room_relays::{
@@ -107,10 +106,10 @@ pub use signals::{
     RELAY_POOL, USER_RELAYS_APPLIED,
 };
 pub use specialty::{
-    add_relays, add_relays_from_strings, ensure_connected, ensure_dm_relays_connected,
-    ensure_favorite_relays_connected, ensure_gif_relay, ensure_indexer_relays_connected,
+    add_relays, ensure_connected, ensure_dm_relays_connected,
+    ensure_gif_relay,
     ensure_radio_relay, ensure_radio_relays_connected_bounded, ensure_search_relays_connected,
-    ensure_video_relay, ensure_video_relay_connected_bounded, get_connected, p2p_urls,
+    ensure_video_relay, ensure_video_relay_connected_bounded, p2p_urls,
     remove_relays, urls as specialty_urls,
     resolve_p2p_relay_urls, specialty_relay_options, p2p_relay_options,
 };

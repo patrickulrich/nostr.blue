@@ -27,18 +27,15 @@ use crate::stores::publish_queue::{self, types::QueueEventType};
 /// NIP-78 d-tag for the trades list event.
 pub const TRADES_D_TAG: &str = "nostr.blue/p2p/trades";
 
-/// NIP-78 d-tag prefix for per-trade events.
-const TRADE_D_TAG_PREFIX: &str = "nostr.blue/p2p/trade/";
 
 /// Local cache key (in `platform::storage`).
 const CACHE_KEY: &str = "mostro_trades_v1";
 
 /// Bumped only if the on-wire `Trade` schema changes.
-#[allow(dead_code)]
+#[cfg(test)]
 pub const TRADES_VERSION: u32 = 1;
 
 /// What side of the trade the user is on.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TradeRole {
@@ -50,7 +47,6 @@ pub enum TradeRole {
 
 /// Phase 3.5 (F15): who initiated a cancel. Drives cleanup timing — see
 /// `Trade::cancel_initiator` doc.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CancelInitiator {
@@ -70,7 +66,6 @@ pub enum CancelInitiator {
 }
 
 impl TradeRole {
-    #[allow(dead_code)]
     pub fn as_str(&self) -> &'static str {
         match self {
             TradeRole::Taker => "taker",
@@ -83,7 +78,6 @@ impl TradeRole {
 ///
 /// This is a derived view of the `Action` + `Status` we have most recently
 /// observed from the daemon. It is not the canonical status.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TradeStatus {
@@ -107,7 +101,6 @@ pub enum TradeStatus {
 }
 
 impl TradeStatus {
-    #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         match self {
             TradeStatus::Pending => "Pending",
@@ -132,7 +125,6 @@ impl TradeStatus {
 
     /// Progress rank for monotonicity guard. Stale relay events that would
     /// regress the status are silently dropped.
-    #[allow(dead_code)]
     pub fn progress_rank(&self) -> u8 {
         match self {
             TradeStatus::Pending => 0,
@@ -151,7 +143,6 @@ impl TradeStatus {
     }
 
     /// Terminal statuses that block all further transitions.
-    #[allow(dead_code)]
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
@@ -165,7 +156,6 @@ impl TradeStatus {
 }
 
 /// A single Mostro trade record persisted to NIP-78.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Trade {
     /// Stable identifier: order id when known, otherwise the `event_id` of
@@ -300,7 +290,6 @@ impl Trade {
         !self.is_buyer()
     }
 
-    #[allow(dead_code)]
     pub fn is_range_order(&self) -> bool {
         self.min_fiat.is_some() && self.max_fiat.is_some()
     }
@@ -324,7 +313,7 @@ impl Trade {
     }
 
     /// Build a new trade record from a take-action context.
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn new_pending(
         order_id: String,
         d_tag: String,
@@ -386,7 +375,8 @@ impl Trade {
 
     /// Build a new trade record with explicit timestamps. Used by tests
     /// and by callers that have already obtained a timestamp.
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn new_pending_at(
         now: i64,
         order_id: String,
@@ -453,7 +443,6 @@ impl Trade {
 /// `CooperativelyCanceled`, and `CanceledByAdmin` statuses are exceptions —
 /// they can be entered from any non-terminal rank because they represent
 /// external events that override normal progression.
-#[allow(dead_code)]
 pub fn apply_status(trade: &Trade, new_status: TradeStatus) -> Trade {
     if !is_status_transition_allowed(&trade.status, &new_status) {
         return trade.clone();
@@ -482,7 +471,6 @@ pub fn apply_status(trade: &Trade, new_status: TradeStatus) -> Trade {
 /// `is_terminal()` so cleanup, active-trades filtering, and the
 /// background monitor's lifecycle continue to treat it as terminal for
 /// their respective purposes.
-#[allow(dead_code)]
 pub fn is_status_transition_allowed(
     current: &TradeStatus,
     new_status: &TradeStatus,
@@ -525,7 +513,7 @@ pub fn is_status_transition_allowed(
 
 /// Set a new status with an explicit timestamp. Pure logic, no platform
 /// dependency — used by tests and by callers that already have a timestamp.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn apply_status_at(trade: &Trade, new_status: TradeStatus, now: i64) -> Trade {
     let mut t = trade.clone();
     t.status = new_status;
@@ -534,7 +522,6 @@ pub fn apply_status_at(trade: &Trade, new_status: TradeStatus, now: i64) -> Trad
 }
 
 /// Global reactive list of all trades.
-#[allow(dead_code)]
 pub static TRADES: GlobalSignal<Vec<Trade>> = Signal::global(Vec::new);
 
 /// Read from local cache. Returns empty Vec if nothing cached.
@@ -553,7 +540,6 @@ fn write_cache(trades: &[Trade]) -> Result<(), String> {
 
 /// Synchronously load the cache into the global signal. Call this at app
 /// init for instant trade list availability.
-#[allow(dead_code)]
 pub fn init_from_cache() {
     if TRADES.read().is_empty() {
         let cached = read_cache();
@@ -564,20 +550,17 @@ pub fn init_from_cache() {
 }
 
 /// Look up a trade by its `order_id`. Returns `None` if no such trade.
-#[allow(dead_code)]
 pub fn find_by_order_id(order_id: &str) -> Option<Trade> {
     TRADES.read().iter().find(|t| t.order_id == order_id).cloned()
 }
 
 /// Return all trades that are not in a terminal state (Success, Canceled, Expired).
-#[allow(dead_code)]
 pub fn active_trades() -> Vec<Trade> {
     TRADES.read().iter().filter(|t| !t.status.is_terminal()).cloned().collect()
 }
 
 /// Return active trades for the currently configured daemon.
 /// Legacy trades (empty daemon_pubkey) are always included.
-#[allow(dead_code)]
 pub fn active_trades_for_daemon() -> Vec<Trade> {
     let daemon_pk = super::node_config::try_get().map(|c| c.pubkey).unwrap_or_default();
     TRADES.read().iter().filter(|t| {
@@ -587,7 +570,6 @@ pub fn active_trades_for_daemon() -> Vec<Trade> {
 
 /// Return all trades for the currently configured daemon (including terminal).
 /// Legacy trades (empty daemon_pubkey) are always included.
-#[allow(dead_code)]
 pub fn all_trades_for_daemon() -> Vec<Trade> {
     let daemon_pk = super::node_config::try_get().map(|c| c.pubkey).unwrap_or_default();
     TRADES.read().iter().filter(|t| {
@@ -609,7 +591,6 @@ pub fn all_trades_for_daemon() -> Vec<Trade> {
 ///
 /// The change is reflected in the global signal and the local cache
 /// immediately. The NIP-78 publish happens separately via [`publish`].
-#[allow(dead_code)]
 pub fn upsert(trade: Trade) {
     let mut list = TRADES.write();
     if let Some(existing) = list.iter_mut().find(|t| {
@@ -636,7 +617,6 @@ pub fn upsert(trade: Trade) {
 }
 
 /// Remove a trade by `order_id`. No-op if not found.
-#[allow(dead_code)]
 pub fn remove(order_id: &str) {
     let mut list = TRADES.write();
     list.retain(|t| t.order_id != order_id);
@@ -646,7 +626,6 @@ pub fn remove(order_id: &str) {
 }
 
 /// Wipe all trades. Used on logout or "Reset Mostro".
-#[allow(dead_code)]
 pub fn clear_all() {
     let _ = storage::delete(CACHE_KEY);
     *TRADES.write() = Vec::new();
@@ -665,7 +644,6 @@ pub fn clear_all() {
 /// with the real child `order_id`, `upsert`'s `my_trade_pubkey` match
 /// (line 610-611) replaces the placeholder `order_id` with the real one —
 /// the standard placeholder→UUID migration path.
-#[allow(dead_code)]
 pub fn insert_range_child_placeholder(
     parent: &Trade,
     next_trade_pubkey: String,
@@ -758,7 +736,6 @@ fn evaluate_event(event: &NostrEvent, user_pubkey: &PublicKey) -> Option<Vec<Tra
 ///   still apply.
 /// - Local trades that aren't in the remote list are preserved (the relay
 ///   event may be older than local state).
-#[allow(dead_code)]
 pub async fn refresh_from_relays() -> Result<usize, String> {
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {e}"))?;
@@ -856,7 +833,6 @@ fn merge_remote_trades(remote_list: Vec<Trade>) -> usize {
 /// solver pubkeys, etc.) is not visible on public relays. When Mostro
 /// keys are unavailable (rare — trades only exist when keys exist), the
 /// publish is skipped and only the local cache is updated.
-#[allow(dead_code)]
 pub async fn publish() -> Result<(), String> {
     if !auth_store::is_authenticated() {
         return Err("Not authenticated".to_string());
@@ -891,44 +867,6 @@ pub async fn publish() -> Result<(), String> {
     Ok(())
 }
 
-/// Publish a single trade as its own NIP-78 event (per-trade persistence).
-/// This avoids the multi-device conflict of the bulk snapshot approach.
-///
-/// Phase 1.2 (C4): the trade JSON is NIP-44-encrypted to self before
-/// publishing. See `publish()` for the full rationale.
-#[allow(dead_code)]
-pub async fn publish_single(order_id: &str) -> Result<(), String> {
-    if !auth_store::is_authenticated() {
-        return Err("Not authenticated".to_string());
-    }
-
-    let trade = TRADES
-        .read()
-        .iter()
-        .find(|t| t.order_id == order_id)
-        .cloned()
-        .ok_or_else(|| format!("Trade {order_id} not found"))?;
-
-    let d_tag = format!("{TRADE_D_TAG_PREFIX}{order_id}");
-    let builder = match crate::stores::private_app_data::build_encrypted_event_builder(
-        &d_tag,
-        &trade,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            log::debug!("Skipping encrypted single-trade publish: {e}");
-            return Ok(());
-        }
-    };
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        QueueEventType::Other("p2p_trade_single".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign trade: {e}"))?;
-
-    Ok(())
-}
 
 #[cfg(test)]
 pub mod tests {

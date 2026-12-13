@@ -255,7 +255,7 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                                 if episode.value.is_some() {
                                     span {
                                         class: "px-2 py-1 text-xs bg-amber-500/20 text-amber-400 rounded-full font-medium flex items-center gap-1",
-                                        dangerous_inner_html: icons::ZAP,
+                                        icons::ZapIcon { class: "w-5 h-5" }
                                         "V4V"
                                     }
                                 }
@@ -274,16 +274,10 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                                         }
                                     },
                                     if is_playing {
-                                        span {
-                                            class: "w-5 h-5",
-                                            dangerous_inner_html: icons::PAUSE,
-                                        }
+                                        icons::PauseIcon { class: "w-5 h-5" }
                                         "Pause"
                                     } else {
-                                        span {
-                                            class: "w-5 h-5",
-                                            dangerous_inner_html: icons::PLAY,
-                                        }
+                                        icons::PlayIcon { class: "w-5 h-5" }
                                         "Play"
                                     }
                                 }
@@ -306,7 +300,7 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                                     class: "p-3 hover:bg-muted rounded-full transition",
                                     title: "Share",
                                     onclick: move |_| show_share_modal.set(true),
-                                    dangerous_inner_html: icons::SHARE,
+                                    icons::ShareIcon { class: "w-5 h-5" }
                                 }
                                 if !episode.is_live {
                                     crate::components::downloads::DownloadButton {
@@ -370,10 +364,7 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                     div { class: "px-6 py-3",
                         if episode.chapters_url.is_some() {
                             div { class: "flex items-center gap-2 text-xs text-muted-foreground mb-2",
-                                span {
-                                    class: "text-primary",
-                                    dangerous_inner_html: icons::MUSIC_NOTE,
-                                }
+                                icons::MusicIcon { class: "w-4 h-4 text-primary" }
                                 span { "See chapters below" }
                             }
                         }
@@ -404,7 +395,7 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
                         span {
                             class: "text-muted-foreground transition-transform",
                             style: if *show_chapters.read() { "" } else { "transform: rotate(180deg)" },
-                            dangerous_inner_html: icons::CHEVRON_UP,
+                            icons::ChevronUpIcon { class: "w-4 h-4" }
                         }
                     }
                     if *show_chapters.read() {

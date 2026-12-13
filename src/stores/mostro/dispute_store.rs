@@ -128,7 +128,6 @@ pub fn upsert(dispute: Dispute) {
 }
 
 /// Look up a dispute by its ID.
-#[allow(dead_code)]
 pub fn find_by_id(id: &str) -> Option<Dispute> {
     DISPUTES.read().iter().find(|d| d.dispute_id == id).cloned()
 }
@@ -161,7 +160,6 @@ pub fn clear_all() {
 /// This helper lets `apply_mostro_action` proactively advance the dispute
 /// store when it sees a `Released` action on a trade that has an open
 /// dispute — closing the gap.
-#[allow(dead_code)]
 pub fn mark_auto_closed_by_release(dispute_id: &str) {
     let mut list = DISPUTES.write();
     let mut changed = false;
@@ -184,7 +182,6 @@ pub fn mark_auto_closed_by_release(dispute_id: &str) {
 /// Mirrors `mark_auto_closed_by_release` but for the cancel path — the
 /// daemon auto-closes to `SellerRefunded` when a cooperative cancel
 /// completes during a dispute.
-#[allow(dead_code)]
 pub fn mark_auto_closed_by_cancel(dispute_id: &str) {
     let mut list = DISPUTES.write();
     let mut changed = false;

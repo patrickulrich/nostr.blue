@@ -17,9 +17,6 @@ pub struct ProfileStats {
 #[derive(Debug, Clone, Deserialize)]
 struct SocialListResponse {
     count: i64,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pubkeys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

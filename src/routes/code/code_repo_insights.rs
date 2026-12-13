@@ -48,7 +48,7 @@ pub fn CodeRepoInsights(naddr: String) -> Element {
                         to: Route::AddressViewer { address: naddr_for_render.clone() },
                         class: "text-muted-foreground hover:text-foreground",
                         aria_label: "Back to repository",
-                        dangerous_inner_html: icons::ARROW_LEFT,
+                        icons::ArrowLeftIcon { class: "w-5 h-5".to_string() }
                     }
                     h1 { class: "text-xl font-bold flex items-center gap-2",
                         // Pie chart icon for insights
@@ -278,7 +278,7 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
                             (Some(o), Some(c)) => format!("{o} open / {c} closed"),
                             _ => "not available".to_string(),
                         },
-                        icon_svg: r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="1"/></svg>"#,
+                        icon: StatIcon::Issues,
                         color: "text-green-500",
                     }
                     StatCard {
@@ -288,7 +288,7 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
                             (Some(o), Some(m)) => format!("{o} open / {m} merged"),
                             _ => "not available".to_string(),
                         },
-                        icon_svg: r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>"#,
+                        icon: StatIcon::PullRequests,
                         color: "text-purple-500",
                     }
                     StatCard {
@@ -298,21 +298,21 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
                             None => "N/A".to_string(),
                         },
                         subtitle: if commit_count.read().is_some() { "latest commits (up to 100)".to_string() } else { "not available".to_string() },
-                        icon_svg: r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><line x1="1.05" y1="12" x2="7" y2="12"/><line x1="17.01" y1="12" x2="22.96" y2="12"/></svg>"#,
+                        icon: StatIcon::Commits,
                         color: "text-blue-500",
                     }
                     StatCard {
                         label: "Maintainers",
                         value: maintainer_count.to_string(),
                         subtitle: "with write access".to_string(),
-                        icon_svg: r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>"#,
+                        icon: StatIcon::Maintainers,
                         color: "text-orange-500",
                     }
                     StatCard {
                         label: "Stars",
                         value: repo.star_count.to_string(),
                         subtitle: "star events".to_string(),
-                        icon_svg: r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>"#,
+                        icon: StatIcon::Stars,
                         color: "text-yellow-500",
                     }
                 }
@@ -342,22 +342,75 @@ fn InsightsContent(repo: Repository, naddr: String) -> Element {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum StatIcon {
+    Issues,
+    PullRequests,
+    Commits,
+    Maintainers,
+    Stars,
+}
+
+impl StatIcon {
+    fn render(self, color: &'static str) -> Element {
+        let cls = format!("w-5 h-5 shrink-0 {color}");
+        match self {
+            Self::Issues => rsx! {
+                svg {
+                    class: "{cls}",
+                    "aria-hidden": "true",
+                    xmlns: "http://www.w3.org/2000/svg",
+                    width: "24",
+                    height: "24",
+                    view_box: "0 0 24 24",
+                    fill: "none",
+                    stroke: "currentColor",
+                    stroke_width: "2",
+                    stroke_linecap: "round",
+                    stroke_linejoin: "round",
+                    circle { cx: "12", cy: "12", r: "10" }
+                    circle { cx: "12", cy: "12", r: "1" }
+                }
+            },
+            Self::PullRequests => rsx! {
+                svg {
+                    class: "{cls}",
+                    "aria-hidden": "true",
+                    xmlns: "http://www.w3.org/2000/svg",
+                    width: "24",
+                    height: "24",
+                    view_box: "0 0 24 24",
+                    fill: "none",
+                    stroke: "currentColor",
+                    stroke_width: "2",
+                    stroke_linecap: "round",
+                    stroke_linejoin: "round",
+                    circle { cx: "18", cy: "18", r: "3" }
+                    circle { cx: "6", cy: "6", r: "3" }
+                    path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
+                    line { x1: "6", y1: "9", x2: "6", y2: "21" }
+                }
+            },
+            Self::Commits => rsx! { icons::GitCommitIcon { class: cls } },
+            Self::Maintainers => rsx! { icons::UsersIcon { class: cls } },
+            Self::Stars => rsx! { icons::StarIcon { class: cls } },
+        }
+    }
+}
+
 /// Single stat card
 #[component]
 fn StatCard(
     label: String,
     value: String,
     subtitle: String,
-    icon_svg: &'static str,
+    icon: StatIcon,
     color: &'static str,
 ) -> Element {
     rsx! {
         div { class: "bg-card border border-border rounded-lg p-3",
             div { class: "flex items-center gap-2 mb-2",
-                span {
-                    class: "w-5 h-5 shrink-0 {color}",
-                    dangerous_inner_html: icon_svg,
-                }
+                {icon.render(color)}
                 span { class: "text-sm text-muted-foreground", "{label}" }
             }
             div { class: "text-2xl font-bold", "{value}" }
@@ -439,15 +492,9 @@ fn TimelineRow(entry: TimelineEntry) -> Element {
         .and_then(|p| p.resolved_name())
         .unwrap_or_else(|| truncate_pubkey(&entry.pubkey));
 
-    let (type_icon, type_label) = match entry.kind {
-        EntryKind::Issue => (
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="1"/></svg>"#,
-            "Issue",
-        ),
-        EntryKind::PullRequest => (
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>"#,
-            "PR",
-        ),
+    let type_label = match entry.kind {
+        EntryKind::Issue => "Issue",
+        EntryKind::PullRequest => "PR",
     };
 
     let status_bg = entry.status.bg_class();
@@ -456,9 +503,43 @@ fn TimelineRow(entry: TimelineEntry) -> Element {
     rsx! {
         div { class: "flex items-center gap-3 p-3 hover:bg-accent/50 transition",
             // Type icon
-            span {
-                class: "w-4 h-4 shrink-0 text-muted-foreground",
-                dangerous_inner_html: type_icon,
+            match entry.kind {
+                EntryKind::Issue => rsx! {
+                    svg {
+                        class: "w-4 h-4 shrink-0 text-muted-foreground",
+                        "aria-hidden": "true",
+                        xmlns: "http://www.w3.org/2000/svg",
+                        width: "24",
+                        height: "24",
+                        view_box: "0 0 24 24",
+                        fill: "none",
+                        stroke: "currentColor",
+                        stroke_width: "2",
+                        stroke_linecap: "round",
+                        stroke_linejoin: "round",
+                        circle { cx: "12", cy: "12", r: "10" }
+                        circle { cx: "12", cy: "12", r: "1" }
+                    }
+                },
+                EntryKind::PullRequest => rsx! {
+                    svg {
+                        class: "w-4 h-4 shrink-0 text-muted-foreground",
+                        "aria-hidden": "true",
+                        xmlns: "http://www.w3.org/2000/svg",
+                        width: "24",
+                        height: "24",
+                        view_box: "0 0 24 24",
+                        fill: "none",
+                        stroke: "currentColor",
+                        stroke_width: "2",
+                        stroke_linecap: "round",
+                        stroke_linejoin: "round",
+                        circle { cx: "18", cy: "18", r: "3" }
+                        circle { cx: "6", cy: "6", r: "3" }
+                        path { d: "M13 6h3a2 2 0 0 1 2 2v7" }
+                        line { x1: "6", y1: "9", x2: "6", y2: "21" }
+                    }
+                },
             }
             // Status dot
             span {

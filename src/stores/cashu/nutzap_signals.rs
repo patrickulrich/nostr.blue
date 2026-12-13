@@ -79,7 +79,6 @@ pub fn get_pending_nutzap_status(event_id: &str) -> Option<super::nutzap::Nutzap
         .map(|n| n.status.clone())
 }
 /// Get count of pending nutzaps (only those with Pending status)
-#[allow(dead_code)]
 pub fn pending_nutzap_count() -> usize {
     PENDING_NUTZAPS
         .read()
@@ -88,7 +87,6 @@ pub fn pending_nutzap_count() -> usize {
         .count()
 }
 /// Get total value of pending nutzaps (only those with Pending status)
-#[allow(dead_code)]
 pub fn pending_nutzap_value() -> u64 {
     PENDING_NUTZAPS
         .read()

@@ -4,7 +4,6 @@
 //! recovering from failures, and handling pending operations.
 //!
 //! Implements patterns for robust recovery.
-#![allow(dead_code)]
 use super::errors::CashuResult;
 use super::events::fetch_tokens;
 use super::history::fetch_history;
@@ -1814,7 +1813,6 @@ pub struct RecoverySummary {
 /// TODO: This is a global consolidation function intended for wallet-wide optimization.
 /// A per-mint version exists in mint_mgmt.rs::consolidate_proofs(mint_url) which is
 /// currently used. Wire this up to UI or remove if per-mint consolidation is sufficient.
-#[allow(dead_code)]
 pub async fn consolidate_proofs() -> Result<ConsolidationSummary, String> {
     use crate::stores::cashu_cdk_bridge;
     if !is_wallet_initialized() {

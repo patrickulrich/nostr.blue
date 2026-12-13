@@ -237,7 +237,6 @@ pub enum GoogleBackupState {
 }
 
 impl GoogleBackupState {
-    #[allow(dead_code)]
     pub fn is_active(&self) -> bool {
         !matches!(self, Self::Idle | Self::Done { .. })
     }

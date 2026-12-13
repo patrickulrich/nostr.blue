@@ -236,7 +236,6 @@ pub fn EventCardSkeleton() -> Element {
     }
 }
 /// Skeleton loader for compact event cards
-#[allow(dead_code)]
 #[component]
 pub fn EventCardCompactSkeleton() -> Element {
     rsx! {

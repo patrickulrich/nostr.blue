@@ -92,7 +92,6 @@ pub enum ContentToken {
     Tidal(String),
     ZapStream(String),
     ZapCookingRecipe(String),
-    #[allow(dead_code)]
     CashuToken(String),
     Isbn(String),
     Doi(String),

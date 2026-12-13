@@ -147,16 +147,6 @@ impl MediaFilter {
             }
         }
     }
-    #[allow(dead_code)]
-    pub fn label(&self) -> &'static str {
-        match self {
-            MediaFilter::All => "All",
-            MediaFilter::Images => "Images",
-            MediaFilter::Videos => "Videos",
-            MediaFilter::Audio => "Audio",
-            MediaFilter::Files => "Files",
-        }
-    }
 }
 /// Blossom page tab selection
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -176,16 +166,6 @@ impl BlossomTab {
             BlossomTab::Audio => "Audio",
             BlossomTab::Files => "Files",
             BlossomTab::Servers => "Servers",
-        }
-    }
-    #[allow(dead_code)]
-    pub fn to_filter(self) -> Option<MediaFilter> {
-        match self {
-            BlossomTab::Images => Some(MediaFilter::Images),
-            BlossomTab::Videos => Some(MediaFilter::Videos),
-            BlossomTab::Audio => Some(MediaFilter::Audio),
-            BlossomTab::Files => Some(MediaFilter::Files),
-            BlossomTab::Servers => None,
         }
     }
 }
@@ -986,30 +966,6 @@ pub async fn upload_file_with_meta(
     result
 }
 
-/// Upload raw bytes (e.g. encrypted attachments) to Blossom.
-/// Returns the URL of the uploaded blob.
-/// Upload a raw blob signed with the primary user identity.
-/// For Mostro chat attachments, use `upload_raw_blob_with_signer` instead
-/// to preserve per-trade key isolation (Phase 5.5 / M17).
-#[allow(dead_code)]
-pub async fn upload_raw_blob(
-    data: Vec<u8>,
-    content_type: String,
-    server_url: Option<String>,
-) -> Result<String, String> {
-    let gen = next_upload_gen();
-    let _progress_guard = UploadProgressGuard::new(gen);
-    upload_blob_with_auth(
-        data,
-        content_type,
-        "Upload encrypted attachment via nostr.blue".to_string(),
-        0.0,
-        server_url,
-        gen,
-    )
-    .await
-    .map(|meta| meta.url)
-}
 
 /// Phase 5.5 (M17): upload a raw blob signed with the trade key instead
 /// of the user's primary identity. This preserves the per-trade key
@@ -1020,7 +976,6 @@ pub async fn upload_raw_blob(
 /// Uses the same `BlossomClient::upload_blob` call as the `SignerType::Keys`
 /// arm of `upload_blob_with_auth`, but bypasses the `nostr_client::get_signer()`
 /// lookup entirely.
-#[allow(dead_code)]
 pub async fn upload_raw_blob_with_signer(
     data: Vec<u8>,
     content_type: String,
@@ -1049,7 +1004,6 @@ pub async fn upload_raw_blob_with_signer(
 }
 
 /// Calculate SHA-256 hash of data
-#[allow(dead_code)]
 pub fn calculate_sha256(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -1064,7 +1018,6 @@ pub fn calculate_sha256(data: &[u8]) -> String {
 /// auth, downloads don't, per BUD-01).
 ///
 /// Works on both WASM (via `reqwest`'s fetch adapter) and native.
-#[allow(dead_code)]
 pub async fn download_blob(url: &str) -> Result<Vec<u8>, String> {
     download_blob_checked(url, None).await
 }
@@ -1785,42 +1738,6 @@ pub fn is_fully_mirrored(item: &MediaItem) -> bool {
         return false;
     }
     configured_origins.is_subset(&file_origins)
-}
-/// Get count of media items by filter type
-#[allow(dead_code)]
-pub fn get_media_counts() -> HashMap<MediaFilter, usize> {
-    let items = MEDIA_ITEMS.read();
-    let mut counts = HashMap::new();
-    counts.insert(MediaFilter::All, items.len());
-    counts.insert(
-        MediaFilter::Images,
-        items
-            .iter()
-            .filter(|i| MediaFilter::Images.matches(&i.mime_type))
-            .count(),
-    );
-    counts.insert(
-        MediaFilter::Videos,
-        items
-            .iter()
-            .filter(|i| MediaFilter::Videos.matches(&i.mime_type))
-            .count(),
-    );
-    counts.insert(
-        MediaFilter::Audio,
-        items
-            .iter()
-            .filter(|i| MediaFilter::Audio.matches(&i.mime_type))
-            .count(),
-    );
-    counts.insert(
-        MediaFilter::Files,
-        items
-            .iter()
-            .filter(|i| MediaFilter::Files.matches(&i.mime_type))
-            .count(),
-    );
-    counts
 }
 /// Get total storage used across all media items
 pub fn get_total_storage() -> u64 {

@@ -26,7 +26,6 @@ use super::keys::MostroKeys;
 ///
 /// In normal mode the caller passes the `trade_index` they used to
 /// derive the `trade_keys` for this trade.
-#[allow(dead_code)]
 pub fn maybe_trade_index(keys: &MostroKeys, trade_index: u32) -> Option<i64> {
     if keys.privacy_mode {
         None
@@ -42,12 +41,10 @@ pub fn maybe_trade_index(keys: &MostroKeys, trade_index: u32) -> Option<i64> {
 /// - `user@domain` Lightning Address patterns
 ///
 /// Returns `Ok(())` if valid, `Err(reason)` otherwise.
-#[allow(dead_code)]
 pub fn validate_invoice(input: &str) -> std::result::Result<(), String> {
     validate_invoice_with_amount(input, None)
 }
 
-#[allow(dead_code)]
 pub fn validate_invoice_with_amount(
     input: &str,
     expected_sats: Option<u64>,
@@ -103,7 +100,6 @@ pub fn validate_invoice_with_amount(
 }
 
 /// Build a request id counter (monotonic per session, just a u64).
-#[allow(dead_code)]
 pub fn next_request_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -127,7 +123,6 @@ pub fn next_request_id() -> u64 {
 /// See `mostro-cli/src/cli/take_order.rs:22-43` for the reference
 /// implementation: amount is `None` unless `-a <fiat>` was passed for a
 /// range-order partial take.
-#[allow(dead_code)]
 pub fn take_sell(
     keys: &MostroKeys,
     order_id: Uuid,
@@ -152,7 +147,6 @@ pub fn take_sell(
 /// Per the daemon (`take_buy.rs`): payload is usually `None` (we want
 /// the full amount). The daemon replies with `PayInvoice(SmallOrder, bolt11)`
 /// to the taker (we are now the seller).
-#[allow(dead_code)]
 pub fn take_buy(
     keys: &MostroKeys,
     order_id: Uuid,
@@ -173,7 +167,6 @@ pub fn take_buy(
 ///
 /// Sent in response to `AddInvoice(SmallOrder)` from the daemon.
 /// Per `add_invoice.rs` the payload is `PaymentRequest(None, bolt11, None)`.
-#[allow(dead_code)]
 pub fn add_invoice(
     keys: &MostroKeys,
     order_id: Uuid,
@@ -191,7 +184,6 @@ pub fn add_invoice(
 
 /// User provides a bond invoice in response to `Action::AddBondInvoice` from
 /// the daemon. Payload is `PaymentRequest(None, bolt11, None)`.
-#[allow(dead_code)]
 pub fn add_bond_invoice(
     keys: &MostroKeys,
     order_id: Uuid,
@@ -217,7 +209,6 @@ pub fn add_bond_invoice(
 /// is a misuse — the daemon's child-order handler requires unique per-
 /// slice trade keys (`mostro/src/app/release.rs:394-444`). In debug builds
 /// we assert; in release we silently drop the payload (treat as None).
-#[allow(dead_code)]
 pub fn fiat_sent(
     keys: &MostroKeys,
     order_id: Uuid,
@@ -241,7 +232,6 @@ pub fn fiat_sent(
 /// invoice and pays the buyer's invoice. Both sides receive `Rate` next.
 ///
 /// E1: same privacy-mode guard as `fiat_sent` — see that function's docs.
-#[allow(dead_code)]
 pub fn release(
     keys: &MostroKeys,
     order_id: Uuid,
@@ -290,7 +280,6 @@ fn sanitize_next_trade(
 ///   cooperative cancel. Daemon sends `CooperativeCancelInitiatedByYou`
 ///   to the user, and waits for the counterparty's `Action::Cancel`.
 ///   When both sides have agreed, both receive `Action::Canceled`.
-#[allow(dead_code)]
 pub fn cancel(keys: &MostroKeys, order_id: Uuid, trade_index: u32) -> Message {
     Message::new_order(
         Some(order_id),
@@ -315,7 +304,6 @@ pub fn cancel(keys: &MostroKeys, order_id: Uuid, trade_index: u32) -> Message {
 /// Note: `Action::CooperativeCancelAccepted` is a server-push action only.
 /// Sending it from the client silently does nothing (the daemon's router
 /// falls through to the `_ => Ok(())` catch-all at `app.rs:258-261`).
-#[allow(dead_code)]
 pub fn accept_cancel(keys: &MostroKeys, order_id: Uuid, trade_index: u32) -> Message {
     Message::new_order(
         Some(order_id),
@@ -333,7 +321,6 @@ pub fn accept_cancel(keys: &MostroKeys, order_id: Uuid, trade_index: u32) -> Mes
 /// order. The daemon replies with `DisputeInitiatedByYou` to the sender
 /// and `DisputeInitiatedByPeer` to the counterparty, each with
 /// `Payload::Dispute(dispute_id, None)`.
-#[allow(dead_code)]
 pub fn dispute(keys: &MostroKeys, order_id: Uuid, trade_index: u32) -> Message {
     Message::new_order(
         Some(order_id),
@@ -345,7 +332,6 @@ pub fn dispute(keys: &MostroKeys, order_id: Uuid, trade_index: u32) -> Message {
 }
 
 /// Submit a rating for a completed trade (1..=5).
-#[allow(dead_code)]
 pub fn rate_user(
     keys: &MostroKeys,
     order_id: Uuid,
@@ -370,7 +356,6 @@ pub fn rate_user(
 /// daemon assigns the final order id and acknowledges with `NewOrder`
 /// (with the same payload, but the order now has its canonical id). On
 /// a taker, the maker receives `BuyerTookOrder(SmallOrder)`.
-#[allow(dead_code)]
 pub fn new_order(
     keys: &MostroKeys,
     order: SmallOrder,
@@ -389,7 +374,6 @@ pub fn new_order(
 ///
 /// Per the daemon (`restore_session.rs`): payload is `None`. Reply is
 /// `Action::RestoreData(RestoreSessionInfo)`.
-#[allow(dead_code)]
 pub fn restore_session() -> Message {
     Message::new_restore(None)
 }
@@ -399,7 +383,6 @@ pub fn restore_session() -> Message {
 /// Built inline because `Message::new_last_trade_index` does not exist
 /// in `mostro-core 0.11.5`. The daemon ignores the payload and replies
 /// with `Message::Restore(MessageKind { action: LastTradeIndex, .. })`.
-#[allow(dead_code)]
 pub fn last_trade_index() -> Message {
     Message::Restore(MessageKind::new(
         None,
@@ -415,7 +398,6 @@ pub fn last_trade_index() -> Message {
 /// The daemon replies with `Action::Orders(Payload::Orders(Vec<SmallOrder>))`
 /// where each `SmallOrder` includes `buyer_trade_pubkey` and
 /// `seller_trade_pubkey` for role derivation during restore Stage 2.
-#[allow(dead_code)]
 pub fn request_orders(order_ids: Vec<Uuid>) -> Message {
     Message::new_order(
         None,
@@ -434,7 +416,7 @@ pub fn request_orders(order_ids: Vec<Uuid>) -> Message {
 /// caller must construct the `SharedKey` via
 /// [`SharedKey::derive`](mostro_core::prelude::SharedKey::derive) and
 /// pass the `trade_keys` used to derive it.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn send_dm(body: String) -> Message {
     Message::new_dm(
         None,
@@ -457,7 +439,7 @@ pub fn send_dm(body: String) -> Message {
 ///   `:write` alias is accepted by the daemon as equivalent — see
 ///   `admin_add_solver.rs:34-37` — but we don't expose it as a separate
 ///   variant because there's no behavioral difference)
-#[allow(dead_code, clippy::enum_variant_names)]
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SolverPermission {
     ReadOnly,
@@ -465,6 +447,7 @@ pub enum SolverPermission {
     /// C3: explicit `:read-write` suffix. Same daemon behavior as
     /// `ReadWrite` (bare npub), but the explicit suffix documents intent
     /// and matches Mobile's `SolverPermission.ReadWrite` UI parity.
+    #[expect(dead_code)]
     ReadWriteExplicit,
 }
 
@@ -474,7 +457,6 @@ pub enum SolverPermission {
 /// `TextMessage` whose content is either a bare npub (defaults to
 /// read-write) or `"npub:read"` for read-only. The `dispute_id` is a
 /// throwaway UUID (there is no real dispute context for this action).
-#[allow(dead_code)]
 pub fn admin_add_solver(solver_npub: String, permission: SolverPermission) -> Message {
     let text = match permission {
         SolverPermission::ReadWrite => solver_npub,
@@ -495,7 +477,7 @@ pub fn admin_add_solver(solver_npub: String, permission: SolverPermission) -> Me
 /// Sent by a solver/admin to the daemon; the daemon responds with
 /// `AdminTookDispute` carrying the `SolverDisputeInfo` (buyer/seller pubkeys).
 /// `dispute_id` is the UUID assigned by the daemon when the dispute was opened.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn admin_take_dispute(dispute_id: Uuid) -> Message {
     Message::new_dispute(
         Some(dispute_id),
@@ -518,7 +500,7 @@ pub fn admin_take_dispute(dispute_id: Uuid) -> Message {
 /// The daemon responds with `AdminSettled`, then settles the trade and
 /// processes any slash (sending `BondSlashed` to the losing side + an
 /// `AddBondInvoice` payout request to the winner).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn admin_settle(dispute_id: Uuid, slash: BondSlash) -> Message {
     Message::new_dispute(
         Some(dispute_id),
@@ -531,7 +513,7 @@ pub fn admin_settle(dispute_id: Uuid, slash: BondSlash) -> Message {
 
 /// Build an `AdminCancel` message, optionally directing a bond slash.
 /// Same `BondSlash` semantics as [`admin_settle`].
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn admin_cancel(dispute_id: Uuid, slash: BondSlash) -> Message {
     Message::new_dispute(
         Some(dispute_id),
@@ -545,7 +527,7 @@ pub fn admin_cancel(dispute_id: Uuid, slash: BondSlash) -> Message {
 /// Which side(s) of a dispute get their anti-abuse bond slashed by an
 /// admin settle/cancel decision. Matches the daemon's `BondResolution`
 /// `{ slash_seller, slash_buyer }` semantics.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BondSlash {
     /// Release both bonds (neither side slashed). `payload: null`.
@@ -561,6 +543,7 @@ pub enum BondSlash {
 /// Build the `BondResolution` payload for an admin settle/cancel, or `None`
 /// for release-by-default. A slash against a side with no active bond is
 /// rejected by the daemon with `CantDo(InvalidPayload)`.
+#[cfg(test)]
 fn bond_resolution_payload(slash: BondSlash) -> Option<Payload> {
     match slash {
         BondSlash::None => None,
@@ -959,6 +942,21 @@ mod tests {
             Some(Payload::BondResolution(br)) => {
                 assert!(br.slash_seller);
                 assert!(!br.slash_buyer);
+            }
+            other => panic!("expected BondResolution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_admin_cancel_slash_buyer_only() {
+        let id = uuid::Uuid::new_v4();
+        let m = admin_cancel(id, BondSlash::Buyer);
+        let kind = m.get_inner_message_kind();
+        assert_eq!(kind.action, Action::AdminCancel);
+        match &kind.payload {
+            Some(Payload::BondResolution(br)) => {
+                assert!(!br.slash_seller);
+                assert!(br.slash_buyer);
             }
             other => panic!("expected BondResolution, got {other:?}"),
         }

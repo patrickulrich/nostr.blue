@@ -34,8 +34,6 @@ pub trait BlueSigner: Send + Sync {
     async fn sign_event(&self, unsigned: UnsignedEvent) -> Result<Event, String>;
     async fn nip44_encrypt(&self, key: &PublicKey, plaintext: &str) -> Result<String, String>;
     async fn nip44_decrypt(&self, key: &PublicKey, payload: &str) -> Result<String, String>;
-    #[allow(dead_code)]
-    async fn nip04_encrypt(&self, key: &PublicKey, plaintext: &str) -> Result<String, String>;
     async fn nip04_decrypt(&self, key: &PublicKey, payload: &str) -> Result<String, String>;
 }
 
@@ -57,11 +55,6 @@ where
     }
     async fn nip44_decrypt(&self, key: &PublicKey, payload: &str) -> Result<String, String> {
         self.nip44_decrypt_async(key, payload)
-            .await
-            .map_err(|e| e.to_string())
-    }
-    async fn nip04_encrypt(&self, key: &PublicKey, plaintext: &str) -> Result<String, String> {
-        self.nip04_encrypt_async(key, plaintext)
             .await
             .map_err(|e| e.to_string())
     }
@@ -216,16 +209,13 @@ pub enum SignerType {
 }
 
 impl SignerType {
-    /// Get the public key for this signer.
-    /// For Keys signers, returns immediately from memory.
-    /// For external signers, falls back to the async call.
+    /// Get the public key for this signer (browser extension login).
+    #[cfg(target_family = "wasm")]
     pub async fn public_key(&self) -> Result<PublicKey, String> {
         match self {
             SignerType::Keys(keys) => Ok(keys.public_key()),
             #[cfg(target_family = "wasm")]
-            SignerType::BrowserExtension(_) => {
-                self.as_nostr_signer().get_public_key().await
-            }
+            SignerType::BrowserExtension(_) => self.as_nostr_signer().get_public_key().await,
             SignerType::NostrConnect(_) => self.as_nostr_signer().get_public_key().await,
             #[cfg(feature = "mobile_platform")]
             SignerType::AndroidSigner(_) => self.as_nostr_signer().get_public_key().await,
@@ -240,18 +230,6 @@ impl SignerType {
             SignerType::NostrConnect(_) => "Remote Signer",
             #[cfg(feature = "mobile_platform")]
             SignerType::AndroidSigner(_) => "Android Signer",
-        }
-    }
-    /// Convert into `Arc<dyn BlueSigner>`
-    #[allow(dead_code)]
-    pub fn into_nostr_signer(self) -> Arc<dyn BlueSigner> {
-        match self {
-            SignerType::Keys(keys) => Arc::new(keys),
-            #[cfg(target_family = "wasm")]
-            SignerType::BrowserExtension(signer) => signer,
-            SignerType::NostrConnect(nostr_connect) => nostr_connect,
-            #[cfg(feature = "mobile_platform")]
-            SignerType::AndroidSigner(signer) => signer,
         }
     }
     /// Get a reference as `Arc<dyn BlueSigner>`
@@ -282,19 +260,6 @@ pub enum SignerBackend {
     #[cfg(feature = "mobile_platform")]
     AndroidSigner,
 }
-impl SignerBackend {
-    #[allow(dead_code)]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            SignerBackend::Keys => "keys",
-            #[cfg(target_family = "wasm")]
-            SignerBackend::BrowserExtension => "browser_extension",
-            SignerBackend::RemoteSigner => "remote_signer",
-            #[cfg(feature = "mobile_platform")]
-            SignerBackend::AndroidSigner => "android_signer",
-        }
-    }
-}
 /// Global signal for the current signer
 pub static CURRENT_SIGNER: GlobalSignal<Option<SignerType>> = Signal::global(|| None);
 /// Global signal for signer info (persisted)
@@ -324,15 +289,6 @@ pub async fn set_signer_with_pubkey(
     Ok(())
 }
 
-/// Set the current signer and persist session info
-///
-/// Prefer `set_signer_with_pubkey` when the public key is already known
-/// to avoid an unnecessary external signer call.
-#[allow(dead_code)]
-pub async fn set_signer(signer: SignerType) -> Result<(), String> {
-    let public_key = signer.public_key().await?;
-    set_signer_with_pubkey(signer, public_key).await
-}
 /// Clear the current signer and remove persisted session
 pub fn clear_signer() {
     let _ = crate::platform::storage::delete("signer_info");
@@ -340,63 +296,10 @@ pub fn clear_signer() {
     *CURRENT_SIGNER.write() = None;
 }
 /// Get the current signer
-#[allow(dead_code)]
 pub fn get_signer() -> Option<SignerType> {
     CURRENT_SIGNER.read().clone()
 }
-/// Get the current signer info
-#[allow(dead_code)]
-pub fn get_signer_info() -> Option<SignerInfo> {
-    SIGNER_INFO.read().clone()
-}
 /// Check if a signer is currently set
-#[allow(dead_code)]
 pub fn has_signer() -> bool {
     CURRENT_SIGNER.read().is_some()
-}
-/// Initialize signer from stored session (call on app startup)
-#[allow(dead_code)]
-pub async fn restore_session() -> Result<(), String> {
-    if let Some(info) = get_signer_info() {
-        match info.backend {
-            #[cfg(target_family = "wasm")]
-            SignerBackend::BrowserExtension => match BrowserSigner::new() {
-                Ok(signer) => {
-                    let signer_type = SignerType::BrowserExtension(Arc::new(signer));
-                    let pk = signer_type.public_key().await?;
-                    if pk.to_string() == info.public_key {
-                        *CURRENT_SIGNER.write() = Some(signer_type);
-                        return Ok(());
-                    } else {
-                        clear_signer();
-                        return Err("Public key mismatch with stored session".to_string());
-                    }
-                }
-                Err(_) => {
-                    clear_signer();
-                    return Err("Browser extension no longer available".to_string());
-                }
-            },
-            SignerBackend::Keys => {
-                clear_signer();
-                return Err("Private key session requires re-login".to_string());
-            }
-            SignerBackend::RemoteSigner => {
-                clear_signer();
-                return Err("Remote signer session requires re-login".to_string());
-            }
-            #[cfg(feature = "mobile_platform")]
-            SignerBackend::AndroidSigner => {
-                let pubkey = PublicKey::parse(&info.public_key)
-                    .map_err(|e| format!("Invalid stored public key: {}", e))?;
-                let package = crate::platform::storage::get::<String>("signer_package")
-                    .unwrap_or_else(|_| Nip55Signer::default_package().to_string());
-                let signer = Nip55Signer::new(pubkey, package);
-                let signer_type = SignerType::AndroidSigner(Arc::new(signer));
-                *CURRENT_SIGNER.write() = Some(signer_type);
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
 }

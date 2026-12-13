@@ -535,10 +535,7 @@ pub fn RadioHome() -> Element {
                     div { class: "flex items-center justify-between",
                         div { class: "flex items-center gap-3",
                             div { class: "w-10 h-10 rounded-full bg-red-500/10 flex items-center justify-center",
-                                span {
-                                    class: "text-red-500",
-                                    dangerous_inner_html: icons::RADIO,
-                                }
+                                icons::RadioIcon { class: "w-5 h-5 text-red-500" }
                             }
                             div {
                                 h1 { class: "text-xl font-bold", "Internet Radio" }
@@ -551,10 +548,7 @@ pub fn RadioHome() -> Element {
                             Link {
                                 to: Route::RadioStationNew { edit_naddr: None },
                                 class: "flex items-center gap-2 px-4 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
-                                span {
-                                    class: "w-4 h-4",
-                                    dangerous_inner_html: icons::PLUS,
-                                }
+                                icons::PlusIcon { class: "w-4 h-4" }
                                 "Add Station"
                             }
                         }
@@ -570,20 +564,14 @@ pub fn RadioHome() -> Element {
                                 value: "{search_input}",
                                 oninput: move |e| search_input.set(e.value()),
                             }
-                            span {
-                                class: "absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground",
-                                dangerous_inner_html: icons::SEARCH,
-                            }
+                            icons::SearchIcon { class: "w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" }
                         }
                         if *is_searching.read() {
                             button {
                                 r#type: "button",
                                 class: "px-3 py-2 bg-muted hover:bg-muted/80 rounded-lg transition flex items-center gap-1",
                                 onclick: clear_search,
-                                span {
-                                    class: "w-4 h-4",
-                                    dangerous_inner_html: icons::X,
-                                }
+                                icons::XIcon { class: "w-4 h-4" }
                                 "Clear"
                             }
                         }
@@ -654,10 +642,7 @@ pub fn RadioHome() -> Element {
                 } else if stations.read().is_empty() {
                     div { class: "flex flex-col items-center justify-center py-12 text-center",
                         div { class: "w-16 h-16 rounded-full bg-muted flex items-center justify-center mb-4",
-                            span {
-                                class: "text-muted-foreground",
-                                dangerous_inner_html: icons::RADIO,
-                            }
+                            icons::RadioIcon { class: "w-5 h-5 text-muted-foreground" }
                         }
                         p { class: "text-lg font-medium", "No stations found" }
                         p { class: "text-sm text-muted-foreground mt-1",

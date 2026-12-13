@@ -406,7 +406,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
         div { class: "flex items-center gap-2",
             div { class: "hidden lg:flex items-center gap-2",
                 ActionButton {
-                    icon: icons::EYE,
+                    icon: ActionIcon::Eye,
                     label: "{watch_text}",
                     count: None,
                     active: *is_watching.read(),
@@ -415,7 +415,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                     onclick: handle_watch.clone(),
                 }
                 ActionButton {
-                    icon: if *is_starred.read() { icons::STAR_FILLED } else { icons::STAR },
+                    icon: if *is_starred.read() { ActionIcon::StarFilled } else { ActionIcon::Star },
                     label: "{star_text}",
                     count: Some(*star_count.read()),
                     active: *is_starred.read(),
@@ -424,7 +424,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                     onclick: handle_star.clone(),
                 }
                 ActionButton {
-                    icon: icons::GIT_FORK,
+                    icon: ActionIcon::GitFork,
                     label: "Fork",
                     count: None,
                     active: false,
@@ -433,7 +433,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                     onclick: handle_fork,
                 }
                 ActionButton {
-                    icon: icons::ZAP,
+                    icon: ActionIcon::Zap,
                     label: "Zap",
                     count: None,
                     active: false,
@@ -442,7 +442,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                     onclick: handle_zap,
                 }
                 ActionButton {
-                    icon: icons::SHARE,
+                    icon: ActionIcon::Share,
                     label: "Share",
                     count: None,
                     active: false,
@@ -467,32 +467,32 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                         class: "absolute right-0 top-full mt-1 w-48 bg-background border border-border rounded-lg shadow-lg z-50",
                         onclick: move |_| show_actions_menu.set(false),
                         MobileMenuItem {
-                            icon: icons::EYE,
+                            icon: ActionIcon::Eye,
                             label: "{watch_text}",
                             onclick: handle_watch,
                         }
                         MobileMenuItem {
-                            icon: if *is_starred.read() { icons::STAR_FILLED } else { icons::STAR },
+                            icon: if *is_starred.read() { ActionIcon::StarFilled } else { ActionIcon::Star },
                             label: "{star_text} ({star_count})",
                             loading: *star_loading.read(),
                             disabled: !*HAS_SIGNER.read(),
                             onclick: handle_star,
                         }
                         MobileMenuItem {
-                            icon: icons::GIT_FORK,
+                            icon: ActionIcon::GitFork,
                             label: "Fork",
                             disabled: !*HAS_SIGNER.read() || *fork_loading.read(),
                             loading: *fork_loading.read(),
                             onclick: handle_fork,
                         }
                         MobileMenuItem {
-                            icon: icons::ZAP,
+                            icon: ActionIcon::Zap,
                             label: "Zap",
                             disabled: !*HAS_SIGNER.read(),
                             onclick: handle_zap,
                         }
                         MobileMenuItem {
-                            icon: icons::SHARE,
+                            icon: ActionIcon::Share,
                             label: "Share",
                             onclick: handle_share,
                         }
@@ -613,7 +613,7 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
                                     crate::components::icons::RepoActionBarIcon { class: "w-4 h-4 animate-spin".to_string() }
                                     "Forking..."
                                 } else {
-                                    span { class: "w-4 h-4", dangerous_inner_html: "{icons::GIT_FORK}" }
+                                    icons::GitForkIcon { class: "w-4 h-4".to_string() }
                                     "Fork Repository"
                                 }
                             }
@@ -634,10 +634,32 @@ pub fn RepoActionBar(repo: Repository, naddr: String) -> Element {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq)]
+enum ActionIcon {
+    Eye,
+    Star,
+    StarFilled,
+    GitFork,
+    Zap,
+    Share,
+}
+impl ActionIcon {
+    fn render(self) -> Element {
+        let cls = "w-4 h-4".to_string();
+        match self {
+            Self::Eye => rsx! { icons::EyeIcon { class: cls } },
+            Self::Star => rsx! { icons::StarIcon { class: cls } },
+            Self::StarFilled => rsx! { icons::StarFilledIcon { class: cls } },
+            Self::GitFork => rsx! { icons::GitForkIcon { class: cls } },
+            Self::Zap => rsx! { icons::ZapIcon { class: cls } },
+            Self::Share => rsx! { icons::ShareIcon { class: cls } },
+        }
+    }
+}
 /// Desktop action button with icon, label, and optional count
 #[component]
 fn ActionButton(
-    icon: &'static str,
+    icon: ActionIcon,
     label: String,
     count: Option<u32>,
     active: bool,
@@ -664,7 +686,7 @@ fn ActionButton(
             if loading {
                 crate::components::icons::RepoActionBarIcon { class: "w-4 h-4 animate-spin".to_string() }
             } else {
-                span { class: "w-4 h-4", dangerous_inner_html: "{icon}" }
+                {icon.render()}
             }
             span { "{label}" }
             if let Some(c) = count {
@@ -678,7 +700,7 @@ fn ActionButton(
 /// Mobile menu item
 #[component]
 fn MobileMenuItem(
-    icon: &'static str,
+    icon: ActionIcon,
     label: String,
     #[props(default = false)] disabled: bool,
     #[props(default = false)] loading: bool,
@@ -702,7 +724,7 @@ fn MobileMenuItem(
             if loading {
                 crate::components::icons::RepoActionBarIcon { class: "w-4 h-4 animate-spin".to_string() }
             } else {
-                span { class: "w-4 h-4", dangerous_inner_html: "{icon}" }
+                {icon.render()}
             }
             span { "{label}" }
         }

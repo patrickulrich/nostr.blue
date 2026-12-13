@@ -27,7 +27,7 @@ pub struct BoundingBox {
 }
 
 impl BoundingBox {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn overlaps(&self, other: &BoundingBox) -> bool {
         self.south <= other.north
             && self.north >= other.south
@@ -275,11 +275,6 @@ out body;"#,
     Err(last_error)
 }
 
-/// Haversine distance in km — re-exported from places service for convenience.
-#[allow(dead_code)]
-pub fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
-    crate::services::places::haversine_km(lat1, lon1, lat2, lon2)
-}
 
 #[cfg(test)]
 mod tests {

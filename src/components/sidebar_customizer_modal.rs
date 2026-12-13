@@ -528,7 +528,7 @@ fn render_sidebar_icon(item: &SidebarItem, class: &str) -> Element {
         }
         SidebarItem::Radio => {
             rsx! {
-                span { class: "{class}", dangerous_inner_html: icons::RADIO }
+                icons::RadioIcon { class: "w-5 h-5 {class}" }
             }
         }
         SidebarItem::Wallet => {

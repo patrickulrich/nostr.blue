@@ -1,8 +1,5 @@
 use super::types::QueuedEvent;
 
-#[allow(dead_code)]
-const STORE_PUBLISH_QUEUE: &str = "publish_queue";
-
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
 use dioxus::prelude::ReadableExt;
 
@@ -59,15 +56,6 @@ pub async fn update_queued_event(event: &QueuedEvent) -> Result<(), String> {
         .clone();
     if let Some(ref db) = db {
         db.update_queued_event(event).await.map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-#[allow(dead_code)]
-pub async fn persist_all(events: &[QueuedEvent]) -> Result<(), String> {
-    for event in events {
-        add_queued_event(event).await?;
     }
     Ok(())
 }
@@ -134,12 +122,6 @@ mod native {
         }
         save_queue(&queue)
     }
-
-    #[allow(dead_code)]
-    pub async fn persist_all(events: &[QueuedEvent]) -> Result<(), String> {
-        let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        save_queue(events)
-    }
 }
 
 #[cfg(feature = "native")]
@@ -165,11 +147,6 @@ mod fallback {
     }
 
     pub async fn update_queued_event(_event: &QueuedEvent) -> Result<(), String> {
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub async fn persist_all(_events: &[QueuedEvent]) -> Result<(), String> {
         Ok(())
     }
 }

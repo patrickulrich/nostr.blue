@@ -25,9 +25,9 @@ pub enum Locale {
     Fr,
 }
 
+#[cfg(test)]
 impl Locale {
     /// Parse a locale string (e.g., "en", "es", "it", "de").
-    #[allow(dead_code)]
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().as_str() {
             "es" => Locale::Es,
@@ -39,7 +39,6 @@ impl Locale {
     }
 
     /// Check if a language code matches this locale.
-    #[allow(dead_code)]
     pub fn matches(&self, lang: &str) -> bool {
         let lang = lang.to_lowercase();
         matches!(

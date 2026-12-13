@@ -18,41 +18,6 @@ use std::time::Duration;
 /// # Returns
 /// Total count of events received
 // TODO: remove dead_code allow when video/article feeds use per-event streaming
-#[allow(dead_code)]
-pub async fn stream_events_with_callback<F>(
-    filter: Filter,
-    timeout: std::time::Duration,
-    mut on_event: F,
-) -> std::result::Result<usize, String>
-where
-    F: FnMut(nostr::event::Event),
-{
-    use futures::StreamExt;
-    let client = get_client().ok_or("Client not initialized")?;
-    crate::stores::relay::wait_for_user_relays(
-        Duration::from_millis(500),
-        "stream_events_with_callback",
-    )
-    .await;
-    ensure_relays_ready(&client).await;
-    let mut stream = client
-        .stream_events(filter)
-        .timeout(timeout)
-        .await
-        .map_err(|e| format!("Failed to create event stream: {}", e))?;
-    let mut count = 0;
-    // 0.45 stream items are `(RelayUrl, Result<Event, Error>)` tuples:
-    // per-relay errors arrive as in-stream Err items and are skipped — a
-    // single failing relay no longer aborts the whole stream.
-    while let Some((_url, result)) = stream.next().await {
-        if let Ok(event) = result {
-            on_event(event);
-            count += 1;
-        }
-    }
-    log::info!("Stream completed: received {} events", count);
-    Ok(count)
-}
 /// Stream one filter's events for `timeout`, as they arrive, handing each
 /// `(relay, event)` to `on_event`. Returns how many were handed over.
 ///
@@ -112,7 +77,6 @@ where
 /// # Returns
 /// Total count of events received
 // TODO: remove dead_code allow when batch streaming is used for feed loading
-#[allow(dead_code)]
 pub async fn stream_events_batched<F>(
     filter: Filter,
     timeout: std::time::Duration,
@@ -627,38 +591,4 @@ where
     let client = get_client().ok_or("Client not initialized")?;
     crate::stores::relay::ensure_video_relay_connected(&client).await;
     stream_events_from_connected_relays_batched(filter, timeout, batch_size, on_batch).await
-}
-/// Stream events and collect them into a Vec
-///
-/// This is a convenience wrapper that collects all streamed events
-/// into a vector with deduplication and sorting.
-/// Uses HashSet for O(1) deduplication during collection (nostr-sdk pattern).
-// TODO: remove dead_code allow when collected stream is used for prefetching
-#[allow(dead_code)]
-pub async fn stream_events_collected(
-    filter: Filter,
-    timeout: std::time::Duration,
-) -> std::result::Result<Vec<nostr::event::Event>, String> {
-    use futures::StreamExt;
-    use std::collections::HashSet;
-    let client = get_client().ok_or("Client not initialized")?;
-    let mut stream = client
-        .stream_events(filter)
-        .timeout(timeout)
-        .await
-        .map_err(|e| format!("Failed to create event stream: {}", e))?;
-    let mut seen_ids: HashSet<nostr::event::EventId> = HashSet::new();
-    let mut events = Vec::new();
-    // 0.45: items are `(RelayUrl, Result<Event, Error>)`; per-relay errors
-    // are skipped.
-    while let Some((_url, result)) = stream.next().await {
-        if let Ok(event) = result {
-            if seen_ids.insert(event.id) {
-                events.push(event);
-            }
-        }
-    }
-    events.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    log::info!("Stream completed: collected {} unique events", events.len());
-    Ok(events)
 }

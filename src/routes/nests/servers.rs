@@ -163,9 +163,7 @@ pub fn NestServers() -> Element {
                     Link {
                         to: Route::NestsHome {},
                         class: "p-2 hover:bg-muted rounded-lg transition",
-                        span {
-                            dangerous_inner_html: icons::ARROW_LEFT,
-                        }
+                        icons::ArrowLeftIcon { class: "w-5 h-5" }
                     }
                     h1 { class: "text-lg font-bold", "Nest Servers" }
                 }

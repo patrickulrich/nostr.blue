@@ -465,104 +465,6 @@ pub async fn wait_for_user_read_relays_quorum(
         .1
 }
 
-/// Reset the RELAY_CONNECTED signal to false
-///
-/// Call this when disconnecting from relays to ensure components
-/// that depend on relay connectivity state are notified.
-#[allow(dead_code)]
-pub fn reset_relay_connected() {
-    *RELAY_CONNECTED.write() = false;
-}
-/// Disconnect from all relays
-///
-/// Resets RELAY_CONNECTED signal to false so components can react
-/// to the disconnection and retry when relays reconnect.
-///
-/// # Arguments
-/// * `client` - The Nostr client instance
-#[allow(dead_code)]
-pub async fn disconnect(client: &Client) {
-    client.disconnect().await;
-    *RELAY_CONNECTED.write() = false;
-    log::info!("Disconnected from all relays");
-}
-/// Reconnect to all relays
-///
-/// Initiates connection and polls for at least one connected relay.
-///
-/// # Arguments
-/// * `client` - The Nostr client instance
-///
-/// # Returns
-/// true if at least one relay connected, false otherwise
-#[allow(dead_code)]
-pub async fn reconnect(client: &Client) -> bool {
-    client.connect().await;
-    const TIMEOUT_MS: u64 = 3000;
-    const POLL_INTERVAL_MS: u64 = 100;
-    #[cfg(feature = "web")]
-    {
-        let start = instant::Instant::now();
-        loop {
-            let relays = client.relays().await;
-            let connected = relays
-                .values()
-                .any(|r| r.status() == PoolRelayStatus::Connected);
-            if connected {
-                log::info!(
-                    "Reconnected to relays successfully after {}ms",
-                    start.elapsed().as_millis()
-                );
-                if !*RELAY_CONNECTED.peek() {
-                    *RELAY_CONNECTED.write() = true;
-                }
-                return true;
-            }
-            if start.elapsed().as_millis() > TIMEOUT_MS as u128 {
-                break;
-            }
-            crate::platform::timer::sleep_ms(POLL_INTERVAL_MS as u32).await;
-        }
-    }
-    #[cfg(not(feature = "web"))]
-    {
-        let start = instant::Instant::now();
-        let timeout = Duration::from_millis(TIMEOUT_MS);
-        loop {
-            let relays = client.relays().await;
-            let connected = relays
-                .values()
-                .any(|r| r.status() == PoolRelayStatus::Connected);
-            if connected {
-                log::info!(
-                    "Reconnected to relays successfully after {:?}",
-                    start.elapsed()
-                );
-                if !*RELAY_CONNECTED.peek() {
-                    *RELAY_CONNECTED.write() = true;
-                }
-                return true;
-            }
-            if start.elapsed() > timeout {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
-        }
-    }
-    let relays = client.relays().await;
-    let connected = relays
-        .values()
-        .any(|r| r.status() == PoolRelayStatus::Connected);
-    if connected {
-        log::info!("Reconnected to relays successfully");
-        if !*RELAY_CONNECTED.peek() {
-            *RELAY_CONNECTED.write() = true;
-        }
-    } else {
-        log::warn!("Reconnect attempt: no relays connected after timeout");
-    }
-    connected
-}
 /// Fetch events from specific relays (for privacy-sensitive queries like DMs)
 /// Uses the SDK's targeted fetch (`fetch_events` with per-URL filter targets)
 ///
@@ -613,10 +515,6 @@ pub async fn fetch_events_from_relays(
             events
         })
         .map_err(|e| format!("Failed to fetch from specific relays: {}", e))
-}
-#[allow(dead_code)]
-pub async fn ensure_p2p_relays_connected(client: &Client) -> Vec<String> {
-    super::specialty::ensure_p2p_relays_connected(client).await
 }
 /// Ensure the video relay is connected
 /// Delegates to specialty::ensure_video_relay

@@ -9,8 +9,10 @@
 //! navigate to `/p2p/trade/:order_id`.
 
 use mostro_core::prelude::*;
-use nostr::prelude::*;
+#[cfg(test)]
 use nostr::nips::nip19::ToBech32;
+#[cfg(test)]
+use nostr::prelude::*;
 use uuid::Uuid;
 
 use super::client::{ensure_node_relays_connected, resolve_effective_pow, send_mostro_message};
@@ -24,23 +26,23 @@ use crate::stores::auth_store;
 use crate::utils::nip69::P2POrder;
 
 /// What the user provided when they hit "Take".
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct TakeRequest {
     pub order: P2POrder,
     pub buyer_invoice: Option<String>,
     pub fiat_amount_override: Option<f64>,
+    #[expect(dead_code)]
     pub pow: u8,
 }
 
 /// Result of a successful take.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct TakeResult {
     /// Stable identifier of the trade record we created.
     pub order_id: String,
     /// The derived trade key (hex pubkey) — exposed so the UI can
     /// display the trade's identity if useful.
+    #[expect(dead_code)]
     pub trade_pubkey: String,
     /// The on-wire `Message` we sent, for debug logging.
     pub sent_action: Action,
@@ -56,7 +58,6 @@ pub struct TakeResult {
 /// 5. Persist a new `Trade` record (status = `Pending`).
 /// 6. Wrap + publish the message via `send_mostro_message`.
 /// 7. Return the trade id for navigation.
-#[allow(dead_code)]
 pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
     // 1. Auth + client
     if !auth_store::is_authenticated() {
@@ -299,7 +300,7 @@ pub async fn take_order(req: TakeRequest) -> Result<TakeResult, String> {
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn trade_pubkey_npub(trade: &super::trade_store::Trade) -> Option<String> {
     trade
         .my_trade_pubkey
@@ -354,7 +355,6 @@ async fn auto_config_from_source(
 /// On user confirmation of a switch, call `node_config::save_config(new_cfg)`
 /// and then `take_order` — `take_order`'s internal `auto_config_from_source`
 /// will see the configs now match and proceed without another prompt.
-#[allow(dead_code)]
 pub fn check_source_tag_daemon_switch(
     order: &P2POrder,
 ) -> Result<Option<MostroNodeConfig>, String> {

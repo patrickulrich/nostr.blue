@@ -106,7 +106,6 @@ pub async fn download_backup(access_token: &str, file_id: &str) -> Result<String
     Ok(result_str)
 }
 
-#[allow(dead_code)]
 pub async fn delete_backup(access_token: &str, file_id: &str) -> Result<(), String> {
     ensure_drive_script().await?;
     let result_js = nostr_drive_delete(access_token, file_id).await;

@@ -10,7 +10,7 @@ const BACKUP_FILE_SUFFIX: &str = ".bin";
 
 
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn backup_filename(npub: &str) -> String {
     format!("{}{}{}", BACKUP_FILE_PREFIX, npub, BACKUP_FILE_SUFFIX)
 }
@@ -131,7 +131,6 @@ pub async fn reencrypt_cloud_backup(
     upload_raw(&auth.access_token, &npub, &payload).await
 }
 
-#[allow(dead_code)]
 pub async fn delete_cloud_backup(file_id: &str, auth: &GoogleAuthResult) -> Result<(), String> {
     delete_raw(&auth.access_token, file_id).await
 }
@@ -209,7 +208,6 @@ async fn download_raw(access_token: &str, file_id: &str) -> Result<String, Strin
     }
 }
 
-#[allow(dead_code)]
 async fn delete_raw(access_token: &str, file_id: &str) -> Result<(), String> {
     #[cfg(target_family = "wasm")]
     {

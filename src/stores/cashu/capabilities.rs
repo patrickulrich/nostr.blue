@@ -2,7 +2,6 @@
 //!
 //! Comprehensive NUT support detection and feature gating.
 //! Checks mint capabilities before attempting operations.
-#![allow(dead_code)]
 use super::internal::get_or_create_wallet;
 /// All known NUT numbers for capability checking
 ///

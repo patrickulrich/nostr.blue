@@ -11,19 +11,6 @@ use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
 use std::collections::HashMap;
 
-/// Per-room presence summary derived from kind 10312 events. Used to sort the
-/// Live bucket by participant count (Phase 3.6, matching the reference
-/// `NestsFeedFilter.sort` and the reference impl's presence-based liveness).
-#[allow(dead_code)]
-#[derive(Clone, Debug, Default)]
-struct PresenceSummary {
-    /// Latest presence event timestamp (unix seconds) for this room.
-    last_seen: u64,
-    /// Count of unique pubkeys with a presence event within the freshness
-    /// window (`PRESENCE_LIVE_THRESHOLD_SECS` = 300s).
-    participant_count: u32,
-}
-
 #[component]
 pub fn NestsHome() -> Element {
     let mut spaces = use_signal(Vec::<MeetingSpace>::new);
@@ -470,16 +457,12 @@ pub fn NestsHome() -> Element {
                 Link {
                     to: Route::NestServers {},
                     class: "w-12 h-12 bg-muted hover:bg-accent text-muted-foreground rounded-full shadow-lg flex items-center justify-center transition",
-                    span {
-                        dangerous_inner_html: icons::SETTINGS,
-                    }
+                    icons::SettingsIcon { class: "w-4 h-4" }
                 }
                 Link {
                     to: Route::NestCreate { naddr: None },
                     class: "w-14 h-14 bg-blue-500 hover:bg-blue-600 text-white rounded-full shadow-lg flex items-center justify-center transition",
-                    span {
-                        dangerous_inner_html: icons::PLUS,
-                    }
+                    icons::PlusIcon { class: "w-4 h-4" }
                 }
             }
         }

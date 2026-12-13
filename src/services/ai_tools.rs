@@ -452,9 +452,6 @@ struct SearchArg {
 #[derive(Deserialize)]
 struct PeerPubkeyArg {
     peer_pubkey: String,
-    #[serde(default = "default_limit")]
-    #[allow(dead_code)]
-    limit: usize,
 }
 
 #[derive(Deserialize)]

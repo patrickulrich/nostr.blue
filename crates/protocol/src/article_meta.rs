@@ -56,7 +56,6 @@ pub fn calculate_read_time(content: &str) -> usize {
     minutes.max(1)
 }
 /// Generate a preview of the content (first N characters, character-aware)
-#[allow(dead_code)]
 pub fn get_content_preview(content: &str, max_chars: usize) -> String {
     let char_count = content.chars().count();
     if char_count <= max_chars {
@@ -72,7 +71,6 @@ pub fn get_content_preview(content: &str, max_chars: usize) -> String {
 }
 /// Get the article coordinate in the format kind:pubkey:identifier
 /// Returns None if the article doesn't have a valid identifier
-#[allow(dead_code)]
 pub fn get_coordinate(event: &Event) -> Option<String> {
     let identifier = get_identifier(event)?;
     Some(format!(
@@ -84,7 +82,6 @@ pub fn get_coordinate(event: &Event) -> Option<String> {
 }
 /// Convert coordinate to naddr (NIP-19 format)
 /// This is used for creating shareable links with relay hints
-#[allow(dead_code)]
 pub fn coordinate_to_naddr(
     kind: u16,
     pubkey: &str,

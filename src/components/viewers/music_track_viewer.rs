@@ -218,16 +218,10 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
                                         }
                                     },
                                     if is_playing {
-                                        span {
-                                            class: "w-5 h-5",
-                                            dangerous_inner_html: icons::PAUSE,
-                                        }
+                                        icons::PauseIcon { class: "w-5 h-5" }
                                         "Pause"
                                     } else {
-                                        span {
-                                            class: "w-5 h-5",
-                                            dangerous_inner_html: icons::PLAY,
-                                        }
+                                        icons::PlayIcon { class: "w-5 h-5" }
                                         "Play"
                                     }
                                 }
@@ -239,10 +233,7 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
                                         button {
                                             class: "flex items-center gap-2 px-4 py-3 rounded-full border border-border hover:bg-muted transition",
                                             onclick: move |_| music_player::show_zap_dialog_for_track(Some(zap_track.clone())),
-                                            span {
-                                                class: "w-5 h-5",
-                                                dangerous_inner_html: icons::ZAP,
-                                            }
+                                            icons::ZapIcon { class: "w-5 h-5" }
                                             "Zap"
                                         }
                                     }
@@ -253,7 +244,7 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
                                     class: "p-3 hover:bg-muted rounded-full transition",
                                     title: "Share",
                                     onclick: move |_| show_share_modal.set(true),
-                                    dangerous_inner_html: icons::SHARE,
+                                    icons::ShareIcon { class: "w-5 h-5" }
                                 }
 
                                 // Offline download button (native only)
@@ -377,10 +368,7 @@ fn MoreFromAlbum(album_id: String, current_track_id: String) -> Element {
                                                 {format_duration(track.duration)}
                                             }
                                             div { class: "opacity-0 group-hover:opacity-100 transition",
-                                                span {
-                                                    class: "w-5 h-5 text-primary",
-                                                    dangerous_inner_html: icons::PLAY,
-                                                }
+                                                icons::PlayIcon { class: "w-5 h-5 text-primary" }
                                             }
                                         }
                                     }

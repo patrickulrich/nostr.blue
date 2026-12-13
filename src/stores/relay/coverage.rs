@@ -111,7 +111,7 @@ impl RelayCoverageMap {
 pub enum RelayPurpose {
     Read,
     Write,
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     All,
 }
 
@@ -353,7 +353,7 @@ pub fn clear_coverage() {
 }
 
 /// Number of users tracked in the coverage map.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn coverage_size() -> usize {
     RELAY_COVERAGE.peek().user_relays.len()
 }

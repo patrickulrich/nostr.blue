@@ -18,40 +18,6 @@ pub struct Birthday {
     pub day: Option<u8>,
 }
 impl Birthday {
-    /// Format birthday for display (e.g., "January 15" or "January 15, 1990")
-    #[allow(dead_code)]
-    pub fn format_display(&self) -> Option<String> {
-        let months = [
-            "January",
-            "February",
-            "March",
-            "April",
-            "May",
-            "June",
-            "July",
-            "August",
-            "September",
-            "October",
-            "November",
-            "December",
-        ];
-        match (self.month, self.day, self.year) {
-            (Some(m), Some(d), Some(y)) if (1..=12).contains(&m) => {
-                Some(format!("{} {}, {}", months[(m - 1) as usize], d, y))
-            }
-            (Some(m), Some(d), None) if (1..=12).contains(&m) => {
-                Some(format!("{} {}", months[(m - 1) as usize], d))
-            }
-            (Some(m), None, Some(y)) if (1..=12).contains(&m) => {
-                Some(format!("{} {}", months[(m - 1) as usize], y))
-            }
-            (Some(m), None, None) if (1..=12).contains(&m) => {
-                Some(months[(m - 1) as usize].to_string())
-            }
-            (None, None, Some(y)) => Some(y.to_string()),
-            _ => None,
-        }
-    }
 }
 /// User profile metadata from Kind 0 events
 #[derive(Clone, Debug, PartialEq)]
@@ -163,36 +129,6 @@ impl Profile {
             "https://api.dicebear.com/7.x/identicon/svg?seed={}",
             self.pubkey
         )
-    }
-    /// Get initials for avatar placeholder (first char of pubkey)
-    #[allow(dead_code)]
-    pub fn get_initials(&self) -> String {
-        let resolved = self
-            .display_name
-            .as_ref()
-            .filter(|n| !n.trim().is_empty())
-            .or_else(|| self.name.as_ref().filter(|n| !n.trim().is_empty()));
-        if let Some(name) = resolved {
-            let words: Vec<&str> = name.split_whitespace().collect();
-            if words.len() >= 2 {
-                let first = words[0].chars().next().unwrap_or('?');
-                let second = words[1].chars().next().unwrap_or('?');
-                return format!("{}{}", first, second).to_uppercase();
-            } else if !words.is_empty() {
-                return words[0]
-                    .chars()
-                    .next()
-                    .unwrap_or('?')
-                    .to_uppercase()
-                    .to_string();
-            }
-        }
-        self.pubkey
-            .chars()
-            .next()
-            .unwrap_or('?')
-            .to_uppercase()
-            .to_string()
     }
 }
 /// Global signal to cache profiles (pubkey -> Profile)
@@ -1093,7 +1029,6 @@ pub fn get_cached_profile(pubkey: &str) -> Option<Profile> {
     PROFILE_CACHE.read().peek(pubkey).cloned()
 }
 /// Fetch multiple profiles in a single query (much more efficient than individual fetches)
-#[allow(dead_code)]
 pub async fn fetch_profiles_batch(
     pubkeys: Vec<String>,
 ) -> Result<HashMap<String, Profile>, String> {
@@ -1151,7 +1086,6 @@ pub async fn fetch_profiles_batch(
     }
 }
 /// Prefetch multiple profiles (useful for loading conversation lists)
-#[allow(dead_code)]
 pub async fn prefetch_profiles(pubkeys: Vec<String>) {
     for pubkey in pubkeys {
         spawn(async move {

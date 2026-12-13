@@ -1,7 +1,6 @@
 //! Releases Service
 //!
 //! Handles fetching and publishing Kind 30618 release events for git repositories.
-#![allow(dead_code)]
 use crate::stores::code_store::{cache_release_events, get_cached_release};
 use crate::stores::nostr_client::{fetch_events_aggregated, get_client, HAS_SIGNER};
 use crate::utils::nip34::{decode_event_id, Release};

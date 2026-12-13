@@ -357,17 +357,6 @@ pub fn reset_custom_emojis() {
     EMOJI_PACK_REFS.peek().data().write().clear();
     *EMOJI_FETCH_TIME.write() = None;
 }
-/// Check if we should refresh emojis (older than 5 minutes)
-#[allow(dead_code)]
-pub fn should_refresh_emojis() -> bool {
-    if let Some(last_fetch) = *EMOJI_FETCH_TIME.read() {
-        let now = Timestamp::now();
-        let diff = now.as_secs() - last_fetch.as_secs();
-        diff > 300
-    } else {
-        true
-    }
-}
 
 pub fn is_pack_installed(coordinate: &str) -> bool {
     EMOJI_PACK_REFS

@@ -131,7 +131,7 @@ pub fn rating_filter(author: PublicKey, user_pubkey_hex: &str) -> nostr::filter:
 }
 
 /// Build a batch subscription filter for multiple users' ratings.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn rating_filter_batch(
     author: PublicKey,
     user_pubkeys_hex: &[String],
@@ -169,14 +169,6 @@ pub fn upsert_rating(pubkey_hex: String, rating: Rating) {
     RATINGS.write().put(pubkey_hex, rating);
 }
 
-/// Get a cached rating by hex pubkey. Uses `peek` (immutable borrow)
-/// so reading a rating doesn't affect its LRU position — important
-/// because `RATINGS()` clones the entire cache for reactive reads,
-/// and mutating LRU order on every clone would be incorrect.
-#[allow(dead_code)]
-pub fn get_rating(pubkey_hex: &str) -> Option<Rating> {
-    RATINGS.read().peek(pubkey_hex).cloned()
-}
 
 /// Clear the ratings cache (e.g., on logout).
 pub fn clear_ratings() {

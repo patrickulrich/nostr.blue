@@ -1,7 +1,6 @@
 //! Cashu wallet data types
 //!
 //! All data structures used throughout the cashu wallet module.
-#![allow(dead_code)]
 use dioxus_stores::Store;
 use nostr::nips::nip60::TransactionDirection;
 use serde::{Deserialize, Serialize};

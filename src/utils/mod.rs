@@ -1,6 +1,5 @@
 pub mod nips;
 pub mod nips_registry;
-pub mod leaflet_shared;
 pub use nips::nip36;
 pub use nips::nip34;
 pub use nips::nip48;
@@ -57,9 +56,9 @@ pub mod permissions;
 pub mod pin_metadata;
 pub mod profile_prefetch;
 pub mod relay;
-pub mod relay_output;
 pub mod repost;
 pub mod time;
+#[cfg(test)]
 pub mod timed_serializer;
 pub mod url_metadata;
 pub mod validation;

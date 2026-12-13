@@ -1,7 +1,6 @@
 //! Code Notification Service
 //!
 //! Tracks code-related events for user notifications.
-#![allow(dead_code)]
 use nostr_sdk::prelude::*;
 use std::fmt;
 use std::time::Duration;

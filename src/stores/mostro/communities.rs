@@ -80,7 +80,6 @@ pub const COMMUNITIES: &[MostroCommunity] = &[
 ];
 
 /// Return the default node config (first community).
-#[allow(dead_code)]
 pub fn default_node_config() -> Option<MostroNodeConfig> {
     let c = COMMUNITIES.first()?;
     MostroNodeConfig::new(
@@ -92,7 +91,6 @@ pub fn default_node_config() -> Option<MostroNodeConfig> {
 }
 
 /// Look up a community by its daemon pubkey.
-#[allow(dead_code)]
 pub fn find_by_pubkey(pubkey: &str) -> Option<&'static MostroCommunity> {
     COMMUNITIES.iter().find(|c| c.pubkey == pubkey)
 }

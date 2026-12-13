@@ -266,7 +266,7 @@ fn PodcastDetailContent(props: PodcastDetailContentProps) -> Element {
                                 if has_v4v {
                                     span {
                                         class: "px-2 py-1 text-xs bg-amber-500/20 text-amber-400 rounded-full font-medium flex items-center gap-1",
-                                        dangerous_inner_html: icons::ZAP,
+                                        icons::ZapIcon { class: "w-5 h-5" }
                                         "V4V Enabled"
                                     }
                                 }
@@ -334,14 +334,14 @@ fn PodcastDetailContent(props: PodcastDetailContentProps) -> Element {
                             button {
                                 class: "p-2 hover:bg-muted rounded-full transition text-amber-500",
                                 title: "Send sats",
-                                dangerous_inner_html: icons::ZAP,
+                                icons::ZapIcon { class: "w-5 h-5" }
                             }
                         }
                         button {
                             class: "p-2 hover:bg-muted rounded-full transition",
                             title: "Share",
                             onclick: move |_| show_share_modal.set(true),
-                            dangerous_inner_html: icons::SHARE,
+                            icons::ShareIcon { class: "w-5 h-5" }
                         }
                     }
                 }

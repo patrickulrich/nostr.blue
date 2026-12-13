@@ -16,6 +16,7 @@ use crate::utils::nip98 as nip98_utils;
 use dioxus::prelude::*;
 #[cfg(feature = "web")]
 use nostr::nips::nip98;
+#[cfg(feature = "web")]
 use serde::Deserialize;
 #[cfg(feature = "web")]
 use wasm_bindgen::JsCast;
@@ -24,9 +25,8 @@ use wasm_bindgen_futures::JsFuture;
 #[cfg(feature = "web")]
 use web_sys::{FormData, Request, RequestInit, Response};
 type Result<T, E> = std::result::Result<T, E>;
-/// Default NIP-96 server (nostr.build)
-#[allow(dead_code)]
-pub const DEFAULT_NIP96_SERVER: &str = "https://nostr.build";
+/// Default NIP-96 upload API URL (nostr.build)
+#[cfg(feature = "web")]
 pub const NOSTR_BUILD_API_URL: &str = "https://nostr.build/api/v2/nip96/upload";
 /// Global signal for NIP-96 upload progress (0-100)
 pub static NIP96_UPLOAD_PROGRESS: GlobalSignal<Option<f32>> = Signal::global(|| None);
@@ -34,20 +34,6 @@ pub static NIP96_UPLOAD_PROGRESS: GlobalSignal<Option<f32>> = Signal::global(|| 
 /// Each upload gets a unique ID; timer only clears progress if ID matches
 #[cfg(feature = "web")]
 pub static CURRENT_UPLOAD_ID: GlobalSignal<Option<uuid::Uuid>> = Signal::global(|| None);
-/// NIP-96 server configuration (from /.well-known/nostr/nip96.json)
-#[allow(dead_code)]
-#[derive(Clone, Debug, Deserialize)]
-pub struct Nip96ServerConfig {
-    pub api_url: String,
-    #[serde(default)]
-    pub download_url: Option<String>,
-    #[serde(default)]
-    pub supported_nips: Vec<u32>,
-    #[serde(default)]
-    pub tos_url: Option<String>,
-    #[serde(default)]
-    pub content_types: Vec<String>,
-}
 /// NIP-96 upload response
 #[cfg(feature = "web")]
 #[derive(Clone, Debug, Deserialize)]
@@ -56,9 +42,6 @@ pub struct Nip96UploadResponse {
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
-    pub processing_url: Option<String>,
-    #[serde(default)]
     pub nip94_event: Option<Nip94EventData>,
 }
 /// NIP-94 event data from upload response
@@ -66,12 +49,9 @@ pub struct Nip96UploadResponse {
 #[derive(Clone, Debug, Deserialize)]
 pub struct Nip94EventData {
     pub tags: Vec<Vec<String>>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub content: String,
 }
 /// Extracted file metadata from NIP-94 tags
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
 #[derive(Clone, Debug, Default)]
 pub struct UploadedFileMetadata {
     pub url: String,
@@ -83,9 +63,9 @@ pub struct UploadedFileMetadata {
     pub blurhash: Option<String>,
     pub thumbnail: Option<String>,
 }
-#[allow(dead_code)]
 impl UploadedFileMetadata {
     /// Parse metadata from NIP-94 event tags
+    #[cfg(feature = "web")]
     pub fn from_tags(tags: &[Vec<String>]) -> Option<Self> {
         let mut metadata = UploadedFileMetadata::default();
         for tag in tags {
@@ -319,18 +299,6 @@ fn nip96_response_hash_matches(metadata: &UploadedFileMetadata, local_sha256: &s
         .as_deref()
         .or(metadata.transformed_hash.as_deref())
         .is_some_and(|hash| hash.eq_ignore_ascii_case(local_sha256))
-}
-/// Get the list of available upload servers
-#[allow(dead_code)]
-pub fn get_upload_servers() -> Vec<(String, String)> {
-    let mut servers = vec![("nostr.build".to_string(), NOSTR_BUILD_API_URL.to_string())];
-    let blossom_server = crate::stores::blossom_store::get_primary_server();
-    if blossom_server != crate::stores::blossom_store::DEFAULT_SERVER {
-        servers.push(("Custom Blossom".to_string(), blossom_server));
-    } else {
-        servers.push(("Default Blossom".to_string(), blossom_server));
-    }
-    servers
 }
 
 #[cfg(test)]

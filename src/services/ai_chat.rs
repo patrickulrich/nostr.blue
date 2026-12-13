@@ -141,9 +141,6 @@ struct AnthropicToolDef {
 #[derive(Debug, Clone, Deserialize)]
 struct AnthropicMessagesResponse {
     content: Vec<AnthropicContentBlock>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    stop_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -164,12 +161,6 @@ enum AnthropicContentBlock {
 #[derive(Debug, Clone, Deserialize)]
 struct AnthropicModelsResponse {
     data: Vec<AnthropicModel>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    has_more: bool,
-    #[serde(default)]
-    #[allow(dead_code)]
-    last_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1355,7 +1346,6 @@ mod tests {
                     input: serde_json::json!({"location": "SF"}),
                 },
             ],
-            stop_reason: Some("tool_use".to_string()),
         };
 
         let parsed = parse_anthropic_response(response);
@@ -1372,7 +1362,6 @@ mod tests {
             content: vec![AnthropicContentBlock::Text {
                 text: "Hello there!".to_string(),
             }],
-            stop_reason: Some("end_turn".to_string()),
         };
 
         let parsed = parse_anthropic_response(response);

@@ -117,7 +117,6 @@ pub fn reset() {
 /// refuse creating a new trade while the trade-index counter might be
 /// advanced by the restore sync. See `take.rs::take_order` for the
 /// rationale.
-#[allow(dead_code)]
 pub fn is_restore_in_progress() -> bool {
     matches!(
         RESTORE_STATE.read().stage,
@@ -799,30 +798,6 @@ fn request_order_details(order_ids: Vec<uuid::Uuid>) {
     });
 }
 
-#[allow(dead_code)]
-pub async fn handle_orders_event(
-    event: &nostr::event::Event,
-    identity_keys: &nostr::key::Keys,
-) -> bool {
-    // Same sender rule as `handle_restore_event`: an `Orders` payload
-    // rewrites trade records, so only the configured daemon may supply it.
-    let Some(expected_daemon) = super::client::configured_daemon_pubkey() else {
-        return false;
-    };
-    let message = match unwrap_mostro_response_from(event, identity_keys, &expected_daemon).await
-    {
-        Ok(Some(u)) => u.message,
-        _ => return false,
-    };
-
-    let action = message.inner_action().unwrap_or(MostroAction::CantDo);
-    if action != MostroAction::Orders {
-        return false;
-    }
-
-    handle_orders_response(&message);
-    true
-}
 
 fn handle_orders_response(message: &Message) {
     let kind = message.get_inner_message_kind();
@@ -857,7 +832,6 @@ fn handle_orders_response(message: &Message) {
 ///
 /// Returns the count of trades enriched. Caller is responsible for
 /// triggering a NIP-78 publish if the return is > 0.
-#[allow(dead_code)]
 pub fn merge_small_orders(orders: &[mostro_core::prelude::SmallOrder]) -> usize {
     let mostro_keys = match keys::try_get() {
         Some(k) => k,
@@ -1142,7 +1116,6 @@ fn create_trade_from_small_order(
 /// filter is `#p=identity`. Surfaces `CantDo::NotFound` distinctly from a
 /// timeout/relay problem.
 #[allow(deprecated)] // Transport::GiftWrap: v1 must keep working until mostrod 0.19
-#[allow(dead_code)]
 pub async fn recover_order_by_id(order_id: uuid::Uuid) -> Result<usize, String> {
     let mostro_keys = keys::try_get().ok_or("Mostro keys not initialized")?;
     let node = node_config::try_get().ok_or("Mostro node not configured")?;

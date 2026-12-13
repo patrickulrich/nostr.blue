@@ -16,9 +16,9 @@ use dioxus_primitives::dialog::{
 /// everything on the page but toasts.
 const BASE_Z_INDEX: usize = 1000;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SheetSide {
+    #[expect(dead_code)]
     Top,
     #[default]
     Right,

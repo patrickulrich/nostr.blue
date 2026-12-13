@@ -68,26 +68,6 @@ pub struct QueuedEvent {
     pub d_tag: Option<String>,
 }
 
-impl QueuedEvent {
-    #[allow(dead_code)]
-    pub fn kind(&self) -> Option<nostr::event::Kind> {
-        if let Some(k) = self.kind {
-            return Some(k);
-        }
-        let event: Result<nostr::event::Event, _> = serde_json::from_str(&self.event_json);
-        event.ok().map(|e| e.kind)
-    }
-
-    #[allow(dead_code)]
-    pub fn d_tag(&self) -> Option<String> {
-        if let Some(ref d) = self.d_tag {
-            return Some(d.clone());
-        }
-        let event: Result<nostr::event::Event, _> = serde_json::from_str(&self.event_json);
-        event.ok().and_then(|e| e.tags.identifier().map(|s| s.to_string()))
-    }
-}
-
 #[derive(Clone, Debug, Default, Store)]
 pub struct PublishQueueStore {
     pub events: Vec<QueuedEvent>,

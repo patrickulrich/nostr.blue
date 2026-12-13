@@ -75,7 +75,7 @@ impl SajdaInfo {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_obligatory(&self) -> bool {
         match self {
             SajdaInfo::Bool(_) => false,
@@ -107,36 +107,6 @@ pub struct SurahData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct SurahRefResponse {
-    pub data: Vec<SurahRef>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct SurahSingleResponse {
-    pub data: SurahData,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct SurahMultiResponse {
-    pub data: Vec<SurahData>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct EditionListResponse {
-    pub data: Vec<Edition>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct SearchResponse {
-    pub data: SearchData,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchData {
     pub count: u32,
     pub matches: Vec<SearchMatch>,
@@ -156,65 +126,6 @@ pub struct SearchMatch {
 pub struct CompleteQuranData {
     pub number: u32,
     pub surahs: Vec<SurahData>,
-    pub edition: Edition,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct CompleteQuranResponse {
-    pub data: CompleteQuranData,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct MetaResponse {
-    pub data: MetaData,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct MetaData {
-    pub ayahs: MetaCount,
-    pub surahs: MetaSurahs,
-    pub juzs: MetaReferences,
-    pub pages: MetaReferences,
-    pub manzils: MetaReferences,
-    pub rukus: MetaReferences,
-    #[serde(rename = "hizbQuarters")]
-    pub hizb_quarters: MetaReferences,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct MetaCount {
-    pub count: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct MetaSurahs {
-    pub count: u32,
-    pub references: Vec<SurahRef>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct MetaReferences {
-    pub count: u32,
-    pub references: Vec<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct JuzResponse {
-    pub data: JuzData,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct JuzData {
-    pub number: u32,
-    pub ayahs: Vec<Ayah>,
     pub edition: Edition,
 }
 
@@ -266,20 +177,6 @@ pub async fn fetch_surah_list() -> Result<Vec<SurahRef>, String> {
     fetch_json(&format!("{}/surah", QURAN_API_BASE), "surah list").await
 }
 
-#[allow(dead_code)]
-pub async fn fetch_surah(
-    number: u32,
-    edition: &str,
-) -> Result<SurahData, String> {
-    let url = format!(
-        "{}/surah/{}/{}",
-        QURAN_API_BASE,
-        number,
-        urlencoding::encode(edition),
-    );
-    fetch_json(&url, "surah").await
-}
-
 pub async fn fetch_surah_multi(
     number: u32,
     editions: &[&str],
@@ -318,31 +215,10 @@ pub async fn fetch_complete_quran(edition: &str) -> Result<CompleteQuranData, St
     fetch_json(&url, "complete quran").await
 }
 
-#[allow(dead_code)]
-pub async fn fetch_juz(juz: u32, edition: &str) -> Result<JuzData, String> {
-    let url = format!(
-        "{}/juz/{}/{}",
-        QURAN_API_BASE,
-        juz,
-        urlencoding::encode(edition),
-    );
-    fetch_json(&url, "juz").await
-}
-
 pub fn get_audio_url(reciter: &str, ayah_number: u32) -> String {
     format!(
         "https://cdn.islamic.network/quran/audio/128/{}/{}.mp3",
         reciter, ayah_number
-    )
-}
-
-#[allow(dead_code)]
-pub fn get_surah_api_url(surah: u32, edition: &str) -> String {
-    format!(
-        "{}/surah/{}/{}",
-        QURAN_API_BASE,
-        surah,
-        urlencoding::encode(edition),
     )
 }
 
@@ -360,7 +236,6 @@ pub fn get_nostr_blue_quran_url(surah: u32, ayah: u32) -> String {
 
 pub const DEFAULT_ARABIC_EDITION: &str = "quran-uthmani";
 pub const DEFAULT_TRANSLATION_EDITION: &str = "en.asad";
-#[allow(dead_code)]
 pub const DEFAULT_AUDIO_RECITER: &str = "ar.alafasy";
 
 pub const RECOMMENDED_TRANSLATIONS: &[&str] = &[

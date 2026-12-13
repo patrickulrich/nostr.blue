@@ -102,12 +102,10 @@ pub async fn leave_room(publisher_id: &str) -> Result<(), String> {
     result
 }
 
-#[allow(dead_code)]
 pub async fn get_connection_state(publisher_id: &str) -> ConnectionState {
     crate::services::nests_audio::js_get_connection_state(publisher_id).await
 }
 
-#[allow(dead_code)]
 pub async fn get_participant_tracks(publisher_id: &str) -> Vec<String> {
     crate::services::nests_audio::js_get_participant_tracks(publisher_id).await
 }
@@ -128,7 +126,6 @@ pub async fn poll_announced_participants(publisher_id: &str) -> Vec<String> {
 
 /// Phase 3.2: Set per-speaker volume (0.0–1.0). Applies a GainNode value to
 /// one speaker without affecting the rest ("local hush").
-#[allow(dead_code)]
 pub async fn set_local_hush(
     publisher_id: &str,
     participant_pubkey: &str,

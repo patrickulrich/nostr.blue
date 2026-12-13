@@ -180,7 +180,9 @@ fn ChapterItem(props: ChapterItemProps) -> Element {
             }
             div { class: "text-xs text-muted-foreground shrink-0 font-mono", "{timestamp}" }
             if props.is_current {
-                div { class: "text-primary", dangerous_inner_html: icons::PLAY }
+                div { class: "text-primary",
+                    icons::PlayIcon { class: "w-5 h-5" }
+                }
             }
         }
     }
@@ -268,10 +270,7 @@ pub fn CurrentChapterDisplay(chapters: Vec<Chapter>, current_time: f64) -> Eleme
             let title = chapter.title.as_deref().unwrap_or("Untitled");
             return rsx! {
                 div { class: "flex items-center gap-2 text-xs text-muted-foreground truncate",
-                    span {
-                        class: "text-primary",
-                        dangerous_inner_html: icons::MUSIC_NOTE,
-                    }
+                    icons::MusicIcon { class: "w-4 h-4 text-primary" }
                     span { class: "truncate", "{title}" }
                 }
             };

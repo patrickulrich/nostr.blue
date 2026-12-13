@@ -2,7 +2,6 @@
 //!
 //! Supports human-readable payment addresses like user@domain.com
 //! which can be resolved to Lightning invoices or LNURL endpoints.
-#![allow(dead_code)]
 use crate::platform::http::http_client;
 /// Type of payment address
 #[derive(Debug, Clone, PartialEq, Eq)]

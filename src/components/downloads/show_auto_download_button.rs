@@ -46,11 +46,6 @@ pub fn ShowAutoDownloadButton(props: ShowAutoDownloadButtonProps) -> Element {
             "Auto-download OFF — tap to download new episodes automatically"
         };
         let is_busy = *busy.read();
-        let icon_html = if is_on {
-            icons::CHECK_CIRCLE
-        } else {
-            icons::DOWNLOAD
-        };
         let btn_class = if is_on {
             format!(
                 "p-2 rounded-full transition text-primary hover:bg-muted {}",
@@ -93,7 +88,11 @@ pub fn ShowAutoDownloadButton(props: ShowAutoDownloadButtonProps) -> Element {
                         });
                     }
                 },
-                dangerous_inner_html: icon_html,
+                if is_on {
+                    icons::CheckCircleIcon { class: "w-5 h-5".to_string() }
+                } else {
+                    icons::DownloadIcon { class: "w-5 h-5".to_string() }
+                }
             }
         }
     }

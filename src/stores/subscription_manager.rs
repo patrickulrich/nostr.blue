@@ -49,98 +49,6 @@ pub async fn subscribe_realtime(
         .map(|output| output.value)
         .map_err(|e| format!("Failed to subscribe: {}", e))
 }
-/// Subscribe for a one-time fetch that closes after EOSE
-///
-/// The subscription will close automatically once all relays have sent EOSE
-/// (End Of Stored Events). Use this for initial data fetches where you don't
-/// need ongoing updates.
-///
-/// # Arguments
-/// * `client` - The Nostr client
-/// * `filter` - The subscription filter
-/// * `timeout` - Maximum time to wait for events
-///
-/// # Returns
-/// The subscription ID (subscription will auto-close)
-#[allow(dead_code)]
-pub async fn subscribe_once(
-    client: &Client,
-    filter: Filter,
-    timeout: Duration,
-) -> Result<SubscriptionId, String> {
-    let auto_close = SubscribeAutoCloseOptions::default()
-        .exit_policy(ReqExitPolicy::ExitOnEOSE)
-        .timeout(Some(timeout));
-    client
-        .subscribe(filter)
-        .close_on(auto_close)
-        .await
-        .map(|output| output.value)
-        .map_err(|e| format!("Failed to subscribe: {}", e))
-}
-/// Subscribe and wait for a specific number of events after EOSE
-///
-/// Useful when you expect a certain number of new events and want to
-/// close the subscription once they arrive.
-///
-/// # Arguments
-/// * `client` - The Nostr client
-/// * `filter` - The subscription filter
-/// * `event_count` - Number of events to wait for after EOSE (max 65535)
-/// * `timeout` - Maximum time to wait
-///
-/// # Returns
-/// The subscription ID
-#[allow(dead_code)]
-pub async fn subscribe_for_events(
-    client: &Client,
-    filter: Filter,
-    event_count: u16,
-    timeout: Duration,
-) -> Result<SubscriptionId, String> {
-    let auto_close = SubscribeAutoCloseOptions::default()
-        .exit_policy(ReqExitPolicy::WaitForEventsAfterEOSE(event_count))
-        .timeout(Some(timeout));
-    client
-        .subscribe(filter)
-        .close_on(auto_close)
-        .await
-        .map(|output| output.value)
-        .map_err(|e| format!("Failed to subscribe: {}", e))
-}
-/// Subscribe with full control over auto-close behavior
-///
-/// # Arguments
-/// * `client` - The Nostr client
-/// * `filter` - The subscription filter
-/// * `exit_policy` - When to auto-close the subscription
-/// * `timeout` - Optional maximum time for the subscription
-/// * `idle_timeout` - Optional timeout for idle connections
-///
-/// # Returns
-/// The subscription ID
-#[allow(dead_code)]
-pub async fn subscribe_with_options(
-    client: &Client,
-    filter: Filter,
-    exit_policy: ReqExitPolicy,
-    timeout: Option<Duration>,
-    idle_timeout: Option<Duration>,
-) -> Result<SubscriptionId, String> {
-    let mut auto_close = SubscribeAutoCloseOptions::default().exit_policy(exit_policy);
-    if let Some(t) = timeout {
-        auto_close = auto_close.timeout(Some(t));
-    }
-    if let Some(t) = idle_timeout {
-        auto_close = auto_close.idle_timeout(Some(t));
-    }
-    client
-        .subscribe(filter)
-        .close_on(auto_close)
-        .await
-        .map(|output| output.value)
-        .map_err(|e| format!("Failed to subscribe: {}", e))
-}
 /// Unsubscribe from a subscription
 ///
 /// Helper to cleanly unsubscribe and log the result
@@ -172,7 +80,6 @@ pub enum SubTarget {
     /// with both `#e` and `#q`).
     AutoMulti(Vec<Filter>),
     /// Explicit per-relay filters.
-    #[allow(dead_code)] // consumed as remaining notification loops migrate (plan phase 3)
     Targeted(Vec<(RelayUrl, Vec<Filter>)>),
 }
 
@@ -224,7 +131,6 @@ impl SpawnedSubscription {
         drop(self.fallback_cancel.take());
     }
 
-    #[allow(dead_code)] // consumed as remaining notification loops migrate (plan phase 3)
     pub fn sub_id(&self) -> &SubscriptionId {
         &self.sub_id
     }
@@ -919,7 +825,7 @@ pub fn spawn_stream_listener(
 
 /// Outcome of diffing a desired per-relay filter map against the last
 /// applied one.
-#[allow(dead_code)] // consumed as re-targeting lands in use_relay_subscription (plan phase 3)
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubscriptionDiff {
     /// Desired == last applied: skip every relay round-trip. This is the
@@ -941,20 +847,19 @@ pub enum SubscriptionDiff {
 /// exposed by nostr-sdk 0.45 (duplicate sub ids per relay error; unsubscribe
 /// is all-relays), so the diff here is used to SKIP the churn, not to send
 /// per-relay deltas.
-#[allow(dead_code)] // consumed as re-targeting lands in use_relay_subscription (plan phase 3)
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct FilterDiffTracker {
     last: Option<std::collections::HashMap<String, Vec<Filter>>>,
 }
 
+#[cfg(test)]
 impl FilterDiffTracker {
-    #[allow(dead_code)]
     pub fn new() -> Self {
         Self { last: None }
     }
 
     /// Diff `desired` against the last applied map without recording it.
-    #[allow(dead_code)]
     pub fn diff(
         &self,
         desired: &std::collections::HashMap<RelayUrl, Vec<Filter>>,
@@ -990,7 +895,6 @@ impl FilterDiffTracker {
     }
 
     /// Record `desired` as the newly applied map (call after subscribing).
-    #[allow(dead_code)]
     pub fn applied(&mut self, desired: &std::collections::HashMap<RelayUrl, Vec<Filter>>) {
         self.last = Some(
             desired
@@ -1001,7 +905,6 @@ impl FilterDiffTracker {
     }
 
     /// Forget the last applied map (e.g. after an explicit unsubscribe).
-    #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.last = None;
     }

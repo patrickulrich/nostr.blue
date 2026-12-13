@@ -131,7 +131,6 @@ where
     }
 }
 
-#[allow(dead_code)]
 pub fn use_nostr_resource<T, F>(
     fetcher: impl FnMut() -> F + 'static,
 ) -> UseNostrResource<T>

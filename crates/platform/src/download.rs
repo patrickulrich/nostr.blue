@@ -44,7 +44,6 @@ pub fn save_file(filename: &str, content: &str, mime_type: &str) -> Result<(), S
 /// Save raw bytes to a file (for decrypted attachment downloads). Same
 /// platform dispatch as [`save_file`] but takes `&[u8]` instead of `&str` so
 /// binary content (images, PDFs) is handled correctly.
-#[allow(dead_code)]
 pub fn save_bytes(filename: &str, content: &[u8], mime_type: &str) -> Result<(), String> {
     #[cfg(feature = "web")]
     {

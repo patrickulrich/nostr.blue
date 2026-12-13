@@ -30,7 +30,7 @@ pub fn PodcastTrending() -> Element {
                     Link {
                         to: Route::PodcastHome {},
                         class: "p-2 hover:bg-muted rounded-full transition",
-                        dangerous_inner_html: icons::ARROW_LEFT,
+                        icons::ArrowLeftIcon { class: "w-5 h-5" }
                     }
                     h1 { class: "text-xl font-bold", "Trending Podcasts" }
                 }
@@ -137,7 +137,7 @@ fn TrendingCard(props: TrendingCardProps) -> Element {
                 } else {
                     div {
                         class: "w-full h-full flex items-center justify-center text-muted-foreground",
-                        dangerous_inner_html: icons::PODCAST,
+                        icons::PodcastIcon { class: "w-5 h-5" }
                     }
                 }
                 if feed.has_v4v() {

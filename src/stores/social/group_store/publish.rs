@@ -542,29 +542,6 @@ async fn publish_groups_list(mutation: ListMutation) -> std::result::Result<Stri
     Ok(published.event_id.to_hex())
 }
 
-/// Set the user's groups list to exactly `groups`, as a delta on the
-/// newest version of kind 10009: every `group` tag not in `groups` is
-/// removed, every missing one appended, and every other tag — the `r` relays
-/// in use, a name on a kept group, client tags — carried over. A kept group
-/// whose stored tag carries a name also gets the bare tag beside it; the
-/// reader collapses the two.
-#[allow(dead_code)]
-pub async fn update_user_groups_list(
-    groups: &[(String, String)],
-) -> std::result::Result<String, String> {
-    let keep: Vec<(String, String)> = groups.to_vec();
-    let tags: Vec<Tag> = groups
-        .iter()
-        .map(|(relay_url, group_id)| group_tag(group_id, relay_url))
-        .collect();
-    let mutation = ListMutation::add_all(tags).and_remove_where(move |tag| {
-        tag.kind() == "group"
-            && !keep
-                .iter()
-                .any(|(relay_url, group_id)| lists_group(relay_url, group_id, tag))
-    });
-    publish_groups_list(mutation).await
-}
 
 pub async fn add_group_to_user_list(
     relay_url: &str,
@@ -594,91 +571,7 @@ pub async fn edit_group_message(
     send_group_message(relay_url, group_id, new_content, None).await
 }
 
-#[allow(dead_code)]
-pub async fn send_group_note(
-    relay_url: &str,
-    group_id: &str,
-    content: &str,
-) -> std::result::Result<String, String> {
-    crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    let mut tags: Vec<Tag> = vec![Tag::custom("h",
-        vec![group_id.to_string()],
-    )];
-    let previous_refs = super::get_previous_refs(relay_url, group_id, 3);
-    for prev in &previous_refs {
-        tags.push(Tag::custom("previous",
-            vec![prev.clone()],
-        ));
-    }
-    let builder = EventBuilder::new(Kind::Custom(KIND_GROUP_NOTE), content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign note: {}", e))?;
-    let event_id = event.id.to_hex();
-    super::track_previous_event(relay_url, group_id, &event_id);
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
-        std::collections::HashMap::new(),
-    )
-    .await;
-    Ok(event_id)
-}
 
-#[allow(dead_code)]
-pub async fn send_group_note_reply(
-    relay_url: &str,
-    group_id: &str,
-    content: &str,
-    root_event_id: &str,
-    reply_to_event_id: &str,
-    reply_to_pubkey: &str,
-) -> std::result::Result<String, String> {
-    crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    let root_id = nostr::event::EventId::from_hex(root_event_id)
-        .map_err(|e| format!("Invalid root event ID: {}", e))?;
-    let reply_id = nostr::event::EventId::from_hex(reply_to_event_id)
-        .map_err(|e| format!("Invalid reply event ID: {}", e))?;
-    let reply_pk = nostr::key::PublicKey::parse(reply_to_pubkey)
-        .map_err(|e| format!("Invalid reply pubkey: {}", e))?;
-    let relay_url_parsed = RelayUrl::parse(relay_url).ok();
-    let mut tags: Vec<Tag> = vec![Tag::custom("h",
-        vec![group_id.to_string()],
-    )];
-    tags.push(Tag::from(nostr::nips::nip10::Nip10Tag::Event {
-        id: root_id,
-        relay_hint: relay_url_parsed.clone(),
-        marker: Some(nostr::nips::nip10::Marker::Root),
-        public_key: None,
-    }));
-    tags.push(Tag::from(nostr::nips::nip10::Nip10Tag::Event {
-        id: reply_id,
-        relay_hint: relay_url_parsed,
-        marker: Some(nostr::nips::nip10::Marker::Reply),
-        public_key: Some(reply_pk),
-    }));
-    let previous_refs = super::get_previous_refs(relay_url, group_id, 3);
-    for prev in &previous_refs {
-        tags.push(Tag::custom("previous",
-            vec![prev.clone()],
-        ));
-    }
-    let builder = EventBuilder::new(Kind::Custom(KIND_GROUP_NOTE_REPLY), content).tags(tags);
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| format!("Failed to sign note reply: {}", e))?;
-    let event_id = event.id.to_hex();
-    super::track_previous_event(relay_url, group_id, &event_id);
-    crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Group,
-        Some(vec![relay_url.to_string()]),
-        std::collections::HashMap::new(),
-    )
-    .await;
-    Ok(event_id)
-}
 
 #[cfg(test)]
 mod user_groups_list_tests {

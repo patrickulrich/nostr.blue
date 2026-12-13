@@ -713,7 +713,6 @@ where
         }
     });
 }
-#[allow(dead_code)]
 /// Poll proof states to detect when tokens are claimed (fallback for no WebSocket)
 async fn poll_for_token_claims<F>(mint_url: String, y_values: Vec<String>, mut on_claimed: F)
 where

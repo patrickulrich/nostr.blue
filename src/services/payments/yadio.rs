@@ -42,13 +42,6 @@ pub fn is_currency_supported(code: &str) -> bool {
     rates.contains_key(&code.to_uppercase())
 }
 
-#[allow(dead_code)]
-pub fn supported_currencies() -> Vec<String> {
-    let rates = YADIO_RATES.read();
-    let mut keys: Vec<String> = rates.keys().cloned().collect();
-    keys.sort();
-    keys
-}
 
 pub fn rates_are_stale() -> bool {
     let last = *YADIO_LAST_FETCH.read();

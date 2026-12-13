@@ -75,7 +75,6 @@ pub struct MostroNotification {
 }
 
 /// Global reactive list of notifications, newest-first.
-#[allow(dead_code)]
 pub static NOTIFICATIONS: GlobalSignal<Vec<MostroNotification>> = Signal::global(Vec::new);
 
 // ── Local cache ───────────────────────────────────────────────────────
@@ -95,7 +94,6 @@ fn write_cache(list: &[MostroNotification]) -> Result<(), String> {
 
 /// Synchronously load the cache into the global signal. Call this at app
 /// init for instant notification list availability.
-#[allow(dead_code)]
 pub fn init_from_cache() {
     if NOTIFICATIONS.read().is_empty() {
         let cached = read_cache();
@@ -114,7 +112,6 @@ pub fn init_from_cache() {
 ///
 /// Writes to the local cache synchronously. Schedules a debounced relay
 /// publish via [`publish_debounced`].
-#[allow(dead_code)]
 pub fn push(n: MostroNotification) {
     let mut list = NOTIFICATIONS.write();
     // Dedup: if id exists, preserve read_at, refresh other fields.
@@ -133,7 +130,6 @@ pub fn push(n: MostroNotification) {
 }
 
 /// Mark a single notification as read by id. No-op if not found.
-#[allow(dead_code)]
 pub fn mark_read(id: &str) {
     let now = crate::platform::timestamp::now_secs() as i64;
     let mut list = NOTIFICATIONS.write();
@@ -153,7 +149,6 @@ pub fn mark_read(id: &str) {
 }
 
 /// Mark all notifications as read.
-#[allow(dead_code)]
 pub fn mark_all_read() {
     let now = crate::platform::timestamp::now_secs() as i64;
     let mut list = NOTIFICATIONS.write();
@@ -174,7 +169,6 @@ pub fn mark_all_read() {
 
 /// Clear all notifications (user action). Also publishes an empty record
 /// to relays so the state syncs across devices.
-#[allow(dead_code)]
 pub fn clear_all() {
     let mut list = NOTIFICATIONS.write();
     if list.is_empty() {
@@ -187,7 +181,6 @@ pub fn clear_all() {
 }
 
 /// Wipe local state. Used on logout.
-#[allow(dead_code)]
 pub fn reset() {
     let _ = storage::delete(CACHE_KEY);
     *NOTIFICATIONS.write() = Vec::new();
@@ -197,7 +190,6 @@ pub fn reset() {
 }
 
 /// Count of unread notifications (for sidebar badge).
-#[allow(dead_code)]
 pub fn unread_count() -> usize {
     NOTIFICATIONS.read().iter().filter(|n| n.read_at.is_none()).count()
 }
@@ -263,7 +255,6 @@ fn evaluate_event(event: &NostrEvent, user_pubkey: &PublicKey) -> Option<Vec<Mos
 ///
 /// Merge semantics: union by `id`, preserve local `read_at` if remote lacks
 /// it (or take the later of the two if both present).
-#[allow(dead_code)]
 pub async fn refresh_from_relays() -> Result<usize, String> {
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {e}"))?;
@@ -360,7 +351,6 @@ fn dirty_cell() -> &'static std::sync::RwLock<bool> {
 
 /// True if there are unpersisted local mutations awaiting a relay publish.
 /// Polled by the toast drainer's 60s visibility backfill.
-#[allow(dead_code)]
 pub fn is_dirty() -> bool {
     *dirty_cell()
         .read()
@@ -384,7 +374,6 @@ fn publish_debounced() {
 
 /// Publish the current notification list as an encrypted NIP-78 event.
 /// Mirrors `trade_store::publish` and `nip78::accept_p2p_terms`.
-#[allow(dead_code)]
 pub async fn publish() -> Result<(), String> {
     if !auth_store::is_authenticated() {
         return Err("Not authenticated".to_string());
