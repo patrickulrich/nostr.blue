@@ -290,6 +290,11 @@ pub fn cache_release_events(events: &[NostrEvent]) {
 pub fn get_cached_bounties(issue_event_id: &str) -> Option<Vec<Bounty>> {
     CODE_BOUNTIES_CACHE.read().peek(issue_event_id).cloned()
 }
+fn dedup_by_event_id<T>(items: &mut Vec<T>, key: impl Fn(&T) -> &str) {
+    let mut seen = HashSet::with_capacity(items.len());
+    items.retain(|item| seen.insert(key(item).to_string()));
+}
+
 /// Parse and cache bounties from events (grouped by issue_event_id)
 pub fn cache_bounty_events(events: &[NostrEvent]) {
     use std::collections::HashMap;
@@ -306,7 +311,7 @@ pub fn cache_bounty_events(events: &[NostrEvent]) {
     for (issue_id, new_bounties) in grouped {
         let mut merged = cache.peek(&issue_id).cloned().unwrap_or_default();
         merged.extend(new_bounties);
-        merged.dedup_by(|a, b| a.event_id == b.event_id);
+        dedup_by_event_id(&mut merged, |b| &b.event_id);
         cache.put(issue_id, merged);
     }
 }
@@ -326,7 +331,7 @@ pub fn cache_persisted_review_events(events: &[NostrEvent]) {
     for (pr_id, new_reviews) in grouped {
         let mut merged = cache.peek(&pr_id).cloned().unwrap_or_default();
         merged.extend(new_reviews);
-        merged.dedup_by(|a, b| a.event_id == b.event_id);
+        dedup_by_event_id(&mut merged, |r| &r.event_id);
         cache.put(pr_id, merged);
     }
 }
@@ -562,4 +567,83 @@ pub fn clear_caches() {
     FORKED_REPOS.write().clear();
     README_CACHE.write().clear();
     *CODE_INITIALIZED.write() = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_runtime(f: impl FnOnce()) {
+        let vdom = VirtualDom::new(|| rsx! { div {} });
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, f);
+    }
+
+    fn make_bounty(keys: &Keys, issue_id: EventId, amount: u64, created_at: u64) -> NostrEvent {
+        EventBuilder::new(Kind::Custom(Bounty::KIND), format!("bounty-{amount}"))
+            .tags([
+                Tag::event(issue_id),
+                Tag::custom("amount", [amount.to_string()]),
+            ])
+            .custom_created_at(Timestamp::from(created_at))
+            .finalize(keys)
+            .unwrap()
+    }
+
+    fn make_review(keys: &Keys, pr_id: EventId, body: &str, created_at: u64) -> NostrEvent {
+        EventBuilder::new(Kind::Custom(PersistedReview::KIND), body)
+            .tags([
+                Tag::event(pr_id),
+                Tag::custom("state", ["commented"]),
+            ])
+            .custom_created_at(Timestamp::from(created_at))
+            .finalize(keys)
+            .unwrap()
+    }
+
+    /// C1: caching `[A, B]` then `[C, A]` deduplicates non-adjacent `A` while
+    /// preserving order `[A, B, C]` for both bounties and persisted reviews.
+    #[test]
+    fn c1_non_adjacent_duplicates_are_removed_preserving_order() {
+        with_runtime(|| {
+            let keys = Keys::generate();
+            let unique_issue = EventBuilder::new(Kind::TextNote, "unique-issue-c1")
+                .finalize(&keys)
+                .unwrap()
+                .id;
+            let b_a = make_bounty(&keys, unique_issue, 100, 10);
+            let b_b = make_bounty(&keys, unique_issue, 200, 20);
+            let b_c = make_bounty(&keys, unique_issue, 300, 30);
+
+            cache_bounty_events(&[b_a.clone(), b_b.clone()]);
+            cache_bounty_events(&[b_c.clone(), b_a.clone()]);
+
+            let cached = get_cached_bounties(&unique_issue.to_hex()).unwrap();
+            let ids: Vec<String> = cached.into_iter().map(|b| b.event_id).collect();
+            assert_eq!(ids, vec![b_a.id.to_hex(), b_b.id.to_hex(), b_c.id.to_hex()]);
+
+            let unique_pr = EventBuilder::new(Kind::TextNote, "unique-pr-c1")
+                .finalize(&keys)
+                .unwrap()
+                .id;
+            let r_a = make_review(&keys, unique_pr, "rev-a", 10);
+            let r_b = make_review(&keys, unique_pr, "rev-b", 20);
+            let r_c = make_review(&keys, unique_pr, "rev-c", 30);
+
+            cache_persisted_review_events(&[r_a.clone(), r_b.clone()]);
+            cache_persisted_review_events(&[r_c.clone(), r_a.clone()]);
+
+            let cached_reviews = CODE_REVIEWS_CACHE
+                .read()
+                .peek(&unique_pr.to_hex())
+                .cloned()
+                .unwrap();
+            let review_ids: Vec<String> = cached_reviews.into_iter().map(|r| r.event_id).collect();
+            assert_eq!(
+                review_ids,
+                vec![r_a.id.to_hex(), r_b.id.to_hex(), r_c.id.to_hex()]
+            );
+        });
+    }
 }
