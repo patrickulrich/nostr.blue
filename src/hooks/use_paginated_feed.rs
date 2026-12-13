@@ -928,6 +928,7 @@ mod hook_tests {
     async fn h2_1_failed_later_page_sets_error_and_retries_same_cursor() {
         let _guard = HOOK_TEST_LOCK.lock().await;
 
+        type CursorLog = Arc<std::sync::Mutex<Vec<Option<u64>>>>;
         thread_local! {
             static ITEMS: RefCell<Option<Signal<Vec<&'static str>>>> = const { RefCell::new(None) };
             static LOADING: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
@@ -935,7 +936,7 @@ mod hook_tests {
             static LOAD_MORE_ERROR: RefCell<Option<Signal<Option<String>>>> = const { RefCell::new(None) };
             static LOAD_MORE: RefCell<Option<Callback<()>>> = const { RefCell::new(None) };
             static RETRY: RefCell<Option<Callback<()>>> = const { RefCell::new(None) };
-            static CURSORS: RefCell<Option<Arc<std::sync::Mutex<Vec<Option<u64>>>>>> = const { RefCell::new(None) };
+            static CURSORS: RefCell<Option<CursorLog>> = const { RefCell::new(None) };
         }
         let cursors = Arc::new(std::sync::Mutex::new(Vec::<Option<u64>>::new()));
         CURSORS.with(|c| *c.borrow_mut() = Some(cursors.clone()));
