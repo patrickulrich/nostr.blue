@@ -7,7 +7,6 @@ use crate::services::aggregation::{
     stream_interaction_counts_without_zaps, InteractionCounts, InteractionStreamHandle,
     ZapPollVoteReport,
 };
-use crate::stores::nostr_client;
 use crate::utils::nips::zap_poll::KIND_ZAP_POLL;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, EventId, Filter, Kind, PublicKey};
@@ -72,6 +71,7 @@ pub fn Polls() -> Element {
     let mut all_streamed_ids = use_signal(HashSet::<EventId>::new);
     let mut zap_poll_tallies = use_signal(HashMap::<EventId, ZapPollVoteReport>::new);
     let mut all_tallied_ids = use_signal(HashSet::<EventId>::new);
+    let mut zap_poll_tally_error = use_signal(|| false);
     let list_gen = feed.list_generation;
 
     // Effect 1: tear down old interaction streams and clear counts/tallies when the list resets.
@@ -82,12 +82,16 @@ pub fn Polls() -> Element {
         all_streamed_ids.set(HashSet::new());
         zap_poll_tallies.set(HashMap::new());
         all_tallied_ids.set(HashSet::new());
+        zap_poll_tally_error.set(false);
         if !old_handles.is_empty() {
-            spawn(async move {
-                for handle in old_handles {
-                    handle.unsubscribe().await;
-                }
-            });
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "polls_rearm_cleanup",
+                async move {
+                    for handle in old_handles {
+                        handle.unsubscribe().await;
+                    }
+                },
+            );
         }
     });
 
@@ -212,10 +216,14 @@ pub fn Polls() -> Element {
                         if list_gen.is_stale(gen) {
                             return;
                         }
+                        zap_poll_tally_error.set(false);
                         zap_poll_tallies.with_mut(|existing| existing.extend(reports));
                     }
                     Err(e) => {
                         log::warn!("Failed to fetch zap poll tallies: {e}");
+                        if !list_gen.is_stale(gen) {
+                            zap_poll_tally_error.set(true);
+                        }
                     }
                 }
             });
@@ -345,12 +353,12 @@ pub fn Polls() -> Element {
                     sticky_top_class: None,
                     on_show: move |_| new_items.show.call(()),
                 }
-                if !*nostr_client::CLIENT_INITIALIZED.read()
-                    || (*nostr_client::HAS_SIGNER.read()
-                        && !*crate::stores::relay::USER_RELAYS_APPLIED.read())
-                {
+                if !*feed.ready.read() {
                     ClientInitializing {}
-                } else if feed.items.read().is_empty() && *feed.loading.read() {
+                } else if feed.items.read().is_empty()
+                    && (*feed.loading.read()
+                        || (!*feed.settled.read() && feed.error.read().is_none()))
+                {
                     div { class: "divide-y divide-border",
                         for _ in 0..3 {
                             div { class: "p-4 space-y-3 animate-pulse",
@@ -383,20 +391,21 @@ pub fn Polls() -> Element {
                             p { class: "text-muted-foreground",
                                 "No polls in recent results"
                             }
-                            button {
-                                r#type: "button",
-                                class: "px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50",
-                                disabled: *feed.loading_more.read(),
-                                onclick: move |_| feed.load_more.call(()),
-                                if *feed.loading_more.read() {
-                                    "Loading older polls..."
-                                } else {
-                                    "No polls in recent results — Load older polls"
-                                }
-                            }
                             if feed.load_more_error.read().is_some() {
                                 LoadMoreNotice {
                                     on_retry: move |_| feed.retry_load_more.call(()),
+                                }
+                            } else {
+                                button {
+                                    r#type: "button",
+                                    class: "px-6 py-2 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50",
+                                    disabled: *feed.loading_more.read(),
+                                    onclick: move |_| feed.load_more.call(()),
+                                    if *feed.loading_more.read() {
+                                        "Loading older polls..."
+                                    } else {
+                                        "No polls in recent results — Load older polls"
+                                    }
                                 }
                             }
                         }
@@ -439,6 +448,8 @@ pub fn Polls() -> Element {
                                         .read()
                                         .get(&event.id)
                                         .cloned(),
+                                    managed_tally: true,
+                                    managed_tally_failed: *zap_poll_tally_error.read(),
                                 }
                             } else {
                                 PollCard {

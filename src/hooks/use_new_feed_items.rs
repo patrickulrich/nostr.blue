@@ -89,7 +89,24 @@ impl<K: Eq + Hash> ArrivalCounter<K> {
 
 type ItemKeySlot<K> = Rc<RefCell<Option<Box<dyn Fn(&Event) -> K>>>>;
 type AcceptSlot = Rc<RefCell<Option<Box<dyn Fn(&Event) -> bool>>>>;
-type FollowingBatchState = Option<(Arc<nostr_sdk::client::Client>, Vec<SubscriptionId>)>;
+type FollowingBatchState = Option<(u64, Arc<nostr_sdk::client::Client>, Vec<SubscriptionId>)>;
+
+/// Record a newly opened Following batch `sub_id` in the active teardown slot
+/// immediately so a mid-loop component unmount still unsubscribes it in
+/// `use_drop` (Dioxus drops component-scoped `spawn` tasks before `use_drop`).
+fn record_following_sub_id(
+    slot: &RefCell<FollowingBatchState>,
+    token: u64,
+    sub_id: SubscriptionId,
+) -> bool {
+    if let Some((active_token, _, ids)) = slot.borrow_mut().as_mut() {
+        if *active_token == token {
+            ids.push(sub_id);
+            return true;
+        }
+    }
+    false
+}
 
 /// Watch for newly published events matching `filter` after `feed`'s first page
 /// has settled.
@@ -125,9 +142,8 @@ pub fn use_new_feed_items<K: Eq + Hash + 'static>(
         use_hook(|| Rc::new(RefCell::new(None)));
     let active_following: Rc<RefCell<FollowingBatchState>> =
         use_hook(|| Rc::new(RefCell::new(None)));
-    let following_sub_ids = use_signal(Vec::<SubscriptionId>::new);
 
-    let settled = !*feed.loading.read();
+    let settled = *feed.settled.read();
     let list_gen = feed.list_generation.track();
     let account = auth_store::AUTH_STATE
         .read()
@@ -160,20 +176,21 @@ pub fn use_new_feed_items<K: Eq + Hash + 'static>(
             move |(filter, _key, settled, _list_gen, _account, _client_gen, _show_bump)| {
                 let token = stale.bump();
                 let mut count_sig = count_sig;
-                let mut following_sub_ids = following_sub_ids;
 
                 let old_global = active_global.borrow_mut().take();
                 let old_following = active_following.borrow_mut().take();
-                following_sub_ids.write().clear();
                 if old_global.is_some() || old_following.is_some() {
-                    spawn(async move {
-                        if let Some(guard) = old_global {
-                            guard.shutdown().await;
-                        }
-                        if let Some((client, sub_ids)) = old_following {
-                            subscription_manager::unsubscribe_all(&client, &sub_ids).await;
-                        }
-                    });
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "new_feed_items_rearm_cleanup",
+                        async move {
+                            if let Some(guard) = old_global {
+                                guard.shutdown().await;
+                            }
+                            if let Some((_, client, sub_ids)) = old_following {
+                                subscription_manager::unsubscribe_all(&client, &sub_ids).await;
+                            }
+                        },
+                    );
                 }
 
                 let stamp = crate::platform::timestamp::now_secs();
@@ -269,19 +286,25 @@ pub fn use_new_feed_items<K: Eq + Hash + 'static>(
                         if authors.is_empty() {
                             return;
                         }
+                        // Install the teardown bucket before the first await so
+                        // every `sub_id` pushed below is unsubscribed on unmount
+                        // even if Dioxus cancels this `spawn` task mid-loop.
+                        *active_following.borrow_mut() = Some((token, client.clone(), Vec::new()));
                         let active_following = active_following.clone();
+                        let run_sub_ids: Rc<RefCell<HashSet<SubscriptionId>>> =
+                            Rc::new(RefCell::new(HashSet::new()));
+                        let run_sub_ids_filter = run_sub_ids.clone();
                         spawn(async move {
                             subscription_manager::spawn_stream_listener(
                                 client.clone(),
                                 subscription_manager::stale_check(move || stale.is_stale(token)),
                                 subscription_manager::sub_filter(move |sub_id: &SubscriptionId| {
-                                    following_sub_ids.peek().contains(sub_id)
+                                    run_sub_ids_filter.borrow().contains(sub_id)
                                 }),
                                 subscription_manager::on_event(handle_event),
                             );
 
                             let mut gossip_exhausted = false;
-                            let mut batch_ids: Vec<SubscriptionId> = Vec::new();
 
                             for (batch_idx, author_batch) in
                                 authors.chunks(FOLLOWING_BATCH_SIZE).enumerate()
@@ -365,12 +388,38 @@ pub fn use_new_feed_items<K: Eq + Hash + 'static>(
                                     Ok(output) => {
                                         let sub_id = output.value;
                                         if stale.is_stale(token) {
-                                            subscription_manager::unsubscribe(&client, &sub_id)
-                                                .await;
+                                            let client_unsub = client.clone();
+                                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                                "new_feed_items_stale_unsub",
+                                                async move {
+                                                    subscription_manager::unsubscribe(
+                                                        &client_unsub,
+                                                        &sub_id,
+                                                    )
+                                                    .await;
+                                                },
+                                            );
                                             break;
                                         }
-                                        following_sub_ids.write().push(sub_id.clone());
-                                        batch_ids.push(sub_id);
+                                        run_sub_ids.borrow_mut().insert(sub_id.clone());
+                                        if !record_following_sub_id(
+                                            &active_following,
+                                            token,
+                                            sub_id.clone(),
+                                        ) {
+                                            let client_unsub = client.clone();
+                                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                                "new_feed_items_orphan_unsub",
+                                                async move {
+                                                    subscription_manager::unsubscribe(
+                                                        &client_unsub,
+                                                        &sub_id,
+                                                    )
+                                                    .await;
+                                                },
+                                            );
+                                            break;
+                                        }
                                     }
                                     Err(e) => {
                                         log::debug!(
@@ -379,14 +428,6 @@ pub fn use_new_feed_items<K: Eq + Hash + 'static>(
                                         );
                                     }
                                 }
-                            }
-
-                            if stale.is_stale(token) {
-                                subscription_manager::unsubscribe_all(&client, &batch_ids).await;
-                                return;
-                            }
-                            if !batch_ids.is_empty() {
-                                *active_following.borrow_mut() = Some((client, batch_ids));
                             }
                         });
                     }
@@ -409,8 +450,10 @@ pub fn use_new_feed_items<K: Eq + Hash + 'static>(
                         if let Some(guard) = global_guard {
                             guard.shutdown().await;
                         }
-                        if let Some((client, sub_ids)) = following_batch {
-                            subscription_manager::unsubscribe_all(&client, &sub_ids).await;
+                        if let Some((_, client, sub_ids)) = following_batch {
+                            if !sub_ids.is_empty() {
+                                subscription_manager::unsubscribe_all(&client, &sub_ids).await;
+                            }
                         }
                     },
                 );
@@ -668,5 +711,91 @@ mod tests {
         );
         assert_eq!(count(), 0);
         assert!(stamp() >= tab1_stamp);
+    }
+
+    /// N3: `use_new_feed_items` stays unsubscribed while the feed is waiting on
+    /// canonical readiness (before page 1 has started) and arms only once page 1
+    /// settles.
+    #[tokio::test]
+    async fn n3_waits_for_first_page_settlement_before_subscribing() {
+        let _guard = NEW_ITEMS_TEST_LOCK.lock().await;
+
+        thread_local! {
+            static SUBSCRIBED: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static SETTLED: RefCell<Option<ReadSignal<bool>>> = const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn PreReadyApp() -> Element {
+            let feed = use_paginated_feed(
+                "global",
+                || true,
+                move |_p, _until, _paint: Paint<Event>| async move {
+                    Ok(FeedPage::ending_at(Vec::new(), |_| 0, Some(false)))
+                },
+                |e: &Event| e.id,
+            );
+            let live_filter = Some(LiveSubscriptionFilter::Global(
+                Filter::new().kind(Kind::Poll),
+            ));
+            let new_items = use_new_feed_items(&feed, live_filter, "global", |e| e.id, |_| true);
+            SUBSCRIBED.with(|s| *s.borrow_mut() = Some(new_items.subscribed));
+            SETTLED.with(|s| *s.borrow_mut() = Some(feed.settled));
+            rsx! { div {} }
+        }
+
+        let mut vdom = VirtualDom::new(PreReadyApp);
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, || {
+            reset_globals();
+            *auth_store::AUTH_STATE.write() = auth_store::AuthState {
+                pubkey: Some("pk-pre-ready".to_string()),
+                is_authenticated: true,
+                login_method: Some(auth_store::LoginMethod::PrivateKey),
+            };
+            *nostr_client::HAS_SIGNER.write() = false;
+        });
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+
+        let subscribed = || SUBSCRIBED.with(|s| *s.borrow().unwrap().peek());
+        let settled = || SETTLED.with(|s| *s.borrow().unwrap().peek());
+
+        // Still waiting for signer: feed has not settled and live sub must NOT arm.
+        for _ in 0..5 {
+            vdom.process_events();
+            vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!settled());
+        assert!(!subscribed());
+
+        // Signer lands -> first page loads and settles -> live sub arms.
+        runtime.in_scope(ScopeId::ROOT, || {
+            *nostr_client::HAS_SIGNER.write() = true;
+        });
+        assert!(drive_until(&mut vdom, || settled() && subscribed()).await);
+    }
+
+    /// N4: `record_following_sub_id` appends matching-token ids incrementally
+    /// and rejects ids from a superseded token.
+    #[test]
+    fn n4_incremental_following_sub_id_recording() {
+        let client = Arc::new(nostr_sdk::client::Client::default());
+        let slot: RefCell<FollowingBatchState> =
+            RefCell::new(Some((7, client, Vec::new())));
+
+        let sub1 = SubscriptionId::new("batch-1");
+        let sub2 = SubscriptionId::new("batch-2");
+        let stale_sub = SubscriptionId::new("stale-batch");
+
+        assert!(record_following_sub_id(&slot, 7, sub1.clone()));
+        assert!(record_following_sub_id(&slot, 7, sub2.clone()));
+        assert!(!record_following_sub_id(&slot, 6, stale_sub));
+
+        let taken = slot.borrow_mut().take().expect("active slot");
+        assert_eq!(taken.0, 7);
+        assert_eq!(taken.2, vec![sub1, sub2]);
     }
 }

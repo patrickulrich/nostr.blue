@@ -1,4 +1,4 @@
-use crate::components::{ClientInitializing, VoiceMessageCard};
+use crate::components::{ClientInitializing, LoadMoreNotice, VoiceMessageCard};
 use crate::hooks::{use_paginated_feed, FeedPage, Paint};
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
@@ -91,7 +91,7 @@ pub fn VoiceMessages() -> Element {
                 }
             }
             div { class: "max-w-2xl mx-auto",
-                if !*nostr_client::CLIENT_INITIALIZED.read() {
+                if !*feed.ready.read() {
                     ClientInitializing {}
                 } else if let Some(err) = feed.error.read().as_ref() {
                     div { class: "text-center py-12 px-4",
@@ -104,7 +104,7 @@ pub fn VoiceMessages() -> Element {
                             "Try Again"
                         }
                     }
-                } else if feed.items.read().is_empty() && !*feed.loading.read() {
+                } else if feed.items.read().is_empty() && !*feed.loading.read() && *feed.settled.read() {
                     div { class: "text-center py-12 px-4",
                         div { class: "text-6xl mb-4", "🎤" }
                         h3 { class: "text-xl font-semibold mb-2", "No voice messages yet" }
@@ -122,8 +122,13 @@ pub fn VoiceMessages() -> Element {
                             VoiceMessageCard { key: "{event.id}", event: event.clone() }
                         }
                     }
+                    if feed.load_more_error.read().is_some() {
+                        LoadMoreNotice {
+                            on_retry: move |_| feed.retry_load_more.call(()),
+                        }
+                    }
                     div { id: "{feed.sentinel_id}", class: "p-8 flex justify-center",
-                        if *feed.loading.read() || *feed.loading_more.read() {
+                        if *feed.loading.read() || *feed.loading_more.read() || !*feed.settled.read() {
                             div { class: "flex items-center gap-3 text-muted-foreground",
                                 span { class: "inline-block w-5 h-5 border-2 border-current border-t-transparent rounded-full animate-spin" }
                                 "Loading more..."

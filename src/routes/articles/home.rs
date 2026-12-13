@@ -1,4 +1,4 @@
-use crate::components::{ArticleCard, ArticleCardSkeleton, ClientInitializing};
+use crate::components::{ArticleCard, ArticleCardSkeleton, ClientInitializing, LoadMoreNotice};
 use crate::hooks::{use_paginated_feed, FeedPage, Paint};
 use crate::stores::feed_cache::FeedCacheKey;
 use crate::stores::relay::{self, USER_RELAYS_APPLIED};
@@ -49,10 +49,14 @@ pub fn Articles() -> Element {
         |article: &Event| article.id,
     );
     let refresh = feed.refresh;
+    let retry_load_more = feed.retry_load_more;
     let articles = feed.items;
     let loading = feed.loading;
     let loading_more = feed.loading_more;
+    let ready = feed.ready;
+    let settled = feed.settled;
     let error = feed.error;
+    let load_more_error = feed.load_more_error;
     let has_more = feed.has_more;
     let sentinel_id = feed.sentinel_id.clone();
 
@@ -174,7 +178,10 @@ pub fn Articles() -> Element {
                 }
             }
             div { class: "p-4",
-                if !*nostr_client::CLIENT_INITIALIZED.read() || (is_loading && article_list.is_empty()) {
+                if !*ready.read()
+                    || ((is_loading || (!*settled.read() && error_msg.is_none()))
+                        && article_list.is_empty())
+                {
                     ClientInitializing {}
                 } else if article_list.is_empty() {
                     div { class: "text-center py-12",
@@ -198,6 +205,11 @@ pub fn Articles() -> Element {
                         }
                     }
                     if *has_more.read() {
+                        if load_more_error.read().is_some() {
+                            LoadMoreNotice {
+                                on_retry: move |_| retry_load_more.call(()),
+                            }
+                        }
                         div {
                             id: "{sentinel_id}",
                             class: "h-20 flex items-center justify-center",
@@ -275,12 +287,14 @@ async fn articles_page(
         }
         Err(e) => return Err(e),
     };
-    if fell_back {
-        log::info!("No contacts, switched to Global articles feed");
-        effective_feed.set(FeedType::Global);
-    } else if first {
-        effective_feed.set(current);
-    }
+    paint.if_current(|| {
+        if fell_back {
+            log::info!("No contacts, switched to Global articles feed");
+            effective_feed.set(FeedType::Global);
+        } else if first {
+            effective_feed.set(current);
+        }
+    });
     let cache_key = if fell_back { FeedCacheKey::ArticlesGlobal } else { cache_key };
     let feed_items: Vec<FeedItem> = events
         .iter()

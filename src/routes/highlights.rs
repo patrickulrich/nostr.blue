@@ -1,7 +1,7 @@
 //! Highlights Feed Page (NIP-84 Kind 9802)
 //!
 //! Displays a feed of highlights with Following/Global toggle.
-use crate::components::{ClientInitializing, HighlightCard, HighlightCardSkeleton};
+use crate::components::{ClientInitializing, HighlightCard, HighlightCardSkeleton, LoadMoreNotice};
 use crate::hooks::{use_paginated_feed, FeedPage, Paint};
 use crate::stores::{auth_store, nostr_client};
 use crate::utils::nip84::{self, Highlight};
@@ -33,7 +33,6 @@ fn highlights_page(highlights: Vec<Highlight>) -> FeedPage<Highlight> {
 
 #[component]
 pub fn Highlights() -> Element {
-    let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
     let mut requested_feed = use_signal(|| FeedType::Following);
     let mut effective_feed = use_signal(|| FeedType::Following);
     let mut show_dropdown = use_signal(|| false);
@@ -41,28 +40,29 @@ pub fn Highlights() -> Element {
     let feed = use_paginated_feed(
         current_type,
         || true,
-        move |current: FeedType, until: Option<u64>, _paint: Paint<Highlight>| {
+        move |current: FeedType, until: Option<u64>, paint: Paint<Highlight>| {
             let mut effective_feed = effective_feed;
             async move {
                 match current {
                     FeedType::Global => {
+                        let page = highlights_page(nip84::fetch_global_highlights(PAGE_SIZE, until).await?);
                         if until.is_none() {
-                            effective_feed.set(FeedType::Global);
+                            paint.if_current(|| effective_feed.set(FeedType::Global));
                         }
-                        Ok(highlights_page(nip84::fetch_global_highlights(PAGE_SIZE, until).await?))
+                        Ok(page)
                     }
                     FeedType::Following => match load_following_highlights(until).await {
                         // Nobody followed to show: the global feed stands
                         // in for the first page, and the toggle says so.
                         Ok((highlights, true)) if until.is_none() => {
-                            effective_feed.set(FeedType::Global);
+                            paint.if_current(|| effective_feed.set(FeedType::Global));
                             Ok(highlights_page(highlights))
                         }
                         // While paging, the feed keeps its type and ends here.
                         Ok((_, true)) => Ok(highlights_page(Vec::new())),
                         Ok((highlights, false)) => {
                             if until.is_none() {
-                                effective_feed.set(FeedType::Following);
+                                paint.if_current(|| effective_feed.set(FeedType::Following));
                             }
                             Ok(highlights_page(highlights))
                         }
@@ -74,7 +74,7 @@ pub fn Highlights() -> Element {
         |highlight: &Highlight| highlight.event.id,
     );
 
-    if !client_initialized {
+    if !*feed.ready.read() {
         return rsx! {
             ClientInitializing {}
         };
@@ -132,7 +132,7 @@ pub fn Highlights() -> Element {
             div { class: "flex-1 p-4 max-w-[600px] mx-auto w-full",
                 if let Some(err) = feed.error.read().as_ref() {
                     div { class: "text-center py-8 text-destructive", "Error loading highlights: {err}" }
-                } else if *feed.loading.read() && feed.items.read().is_empty() {
+                } else if (*feed.loading.read() || !*feed.settled.read()) && feed.items.read().is_empty() {
                     div { class: "space-y-4",
                         for _ in 0..5 {
                             HighlightCardSkeleton {}
@@ -156,6 +156,11 @@ pub fn Highlights() -> Element {
                             HighlightCard {
                                 key: "{highlight.event.id}",
                                 event: highlight.event.clone(),
+                            }
+                        }
+                        if feed.load_more_error.read().is_some() {
+                            LoadMoreNotice {
+                                on_retry: move |_| feed.retry_load_more.call(()),
                             }
                         }
                         div { id: "{feed.sentinel_id}", class: "h-4" }

@@ -92,13 +92,30 @@ impl<T> FeedPage<T> {
 #[derive(Clone)]
 pub struct Paint<T: 'static> {
     sink: Rc<dyn Fn(Vec<T>)>,
+    stale: Rc<dyn Fn() -> bool>,
 }
 
 impl<T: 'static> Paint<T> {
     /// Show `items` now. Nothing happens once the request they belong to
     /// has been superseded.
     pub fn call(&self, items: Vec<T>) {
+        if self.is_stale() {
+            return;
+        }
         (self.sink)(items);
+    }
+
+    /// Whether the request this `Paint` belongs to has been superseded.
+    pub fn is_stale(&self) -> bool {
+        (self.stale)()
+    }
+
+    /// Run a side-effect closure (e.g. updating a route's `effective_feed` or
+    /// `followed` signal) only if this request has not been superseded.
+    pub fn if_current(&self, f: impl FnOnce()) {
+        if !self.is_stale() {
+            f();
+        }
     }
 }
 
@@ -134,6 +151,13 @@ pub struct PaginatedFeed<T: 'static> {
     pub loading: Signal<bool>,
     /// The next page is on its way.
     pub loading_more: Signal<bool>,
+    /// Whether the canonical readiness triple-gate and page-specific `ready`
+    /// predicate are all satisfied.
+    pub ready: Memo<bool>,
+    /// Whether the first page for the current selection/account has completed
+    /// successfully (`false` while waiting for readiness, loading, errored, or
+    /// right after an account change).
+    pub settled: ReadSignal<bool>,
     pub error: Signal<Option<String>>,
     /// Error from the most recent later-page load; pauses sentinel auto-loads
     /// until cleared by `retry_load_more` or a reload.
@@ -212,6 +236,7 @@ where
     let items = use_signal(Vec::<T>::new);
     let loading = use_signal(|| false);
     let loading_more = use_signal(|| false);
+    let settled = use_signal(|| false);
     let error = use_signal(|| None::<String>);
     let load_more_error = use_signal(|| None::<String>);
     let has_more = use_signal(|| true);
@@ -226,36 +251,40 @@ where
     // Tracked reads for the canonical readiness triple-gate, account, and
     // client rebuilds (`rebuild_client` increments `CLIENT_GENERATION` before
     // swapping `NOSTR_CLIENT`).
-    let extra_ready = ready();
-    let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
-    let has_signer = *nostr_client::HAS_SIGNER.read();
-    let relays_applied = *relay::USER_RELAYS_APPLIED.read();
-    let (is_authenticated, login_method, account) = {
-        let auth = auth_store::AUTH_STATE.read();
-        (
-            auth.is_authenticated,
-            auth.login_method.clone(),
-            auth.pubkey.clone().unwrap_or_default(),
-        )
-    };
+    let ready_memo = use_memo(move || {
+        let extra_ready = ready();
+        let client_initialized = *nostr_client::CLIENT_INITIALIZED.read();
+        let has_signer = *nostr_client::HAS_SIGNER.read();
+        let relays_applied = *relay::USER_RELAYS_APPLIED.read();
+        let (is_authenticated, login_method) = {
+            let auth = auth_store::AUTH_STATE.read();
+            (auth.is_authenticated, auth.login_method.clone())
+        };
+        extra_ready
+            && client_initialized
+            && !(is_authenticated
+                && login_method
+                    .as_ref()
+                    .is_some_and(auth_store::LoginMethod::requires_signer)
+                && !has_signer)
+            && !(has_signer && !relays_applied)
+    });
+    let canonical_ready = *ready_memo.read();
+    let account = auth_store::AUTH_STATE
+        .read()
+        .pubkey
+        .clone()
+        .unwrap_or_default();
     let _client_watch = nostr_client::NOSTR_CLIENT.read().is_some();
     let client_gen = nostr_client::client_generation();
-    let canonical_ready = extra_ready
-        && client_initialized
-        && !(is_authenticated
-            && login_method
-                .as_ref()
-                .is_some_and(auth_store::LoginMethod::requires_signer)
-            && !has_signer)
-        && !(has_signer && !relays_applied);
     let refreshed = refresh_request.track();
     let fetch_first = fetch.clone();
     use_effect(use_reactive(
         (&params, &canonical_ready, &refreshed, &account, &client_gen),
         move |(params, canonical_ready, refreshed, account, client_gen)| {
             // Written through copies: this closure runs again.
-            let (mut items_sig, mut loaded_for, mut loading, mut loading_more) =
-                (items, loaded_for, loading, loading_more);
+            let (mut items_sig, mut loaded_for, mut loading, mut loading_more, mut settled_sig) =
+                (items, loaded_for, loading, loading_more, settled);
             let (mut error, mut load_more_error, mut has_more, mut next) =
                 (error, load_more_error, has_more, next);
 
@@ -269,6 +298,7 @@ where
                 items_sig.set(Vec::new());
                 loading.set(false);
                 loading_more.set(false);
+                settled_sig.set(false);
                 error.set(None);
                 load_more_error.set(None);
                 has_more.set(true);
@@ -296,6 +326,7 @@ where
 
             loaded_for.set(Some((params.clone(), refreshed, account, client_gen)));
             loading.set(true);
+            settled_sig.set(false);
             error.set(None);
             load_more_error.set(None);
             has_more.set(true);
@@ -306,18 +337,16 @@ where
             list_generation.bump();
             let current = request.bump();
             // Copies for the task: it outlives this run of the effect.
-            let (mut items, mut has_more, mut next, mut loading, mut error) =
-                (items, has_more, next, loading, error);
+            let (mut items, mut has_more, mut next, mut loading, mut error, mut settled) =
+                (items, has_more, next, loading, error, settled);
             let fetch_first = fetch_first.clone();
             let key = key;
             let paint = Paint {
                 sink: Rc::new(move |shown: Vec<T>| {
-                    if request.is_stale(current) {
-                        return;
-                    }
                     let mut items = items;
                     items.set(shown);
                 }),
+                stale: Rc::new(move || request.is_stale(current)),
             };
             spawn(async move {
                 let page = fetch_first(params, None, paint).await;
@@ -334,6 +363,7 @@ where
                             let fresh = without_repeats(&[], page.items, &key);
                             items.set(fresh);
                         }
+                        settled.set(true);
                     }
                     Err(e) => error.set(Some(e)),
                 }
@@ -367,13 +397,11 @@ where
         let key = key;
         let paint = Paint {
             sink: Rc::new(move |shown: Vec<T>| {
-                if request.is_stale(current) {
-                    return;
-                }
                 let mut items = items;
                 let fresh = without_repeats(&items.peek(), shown, &key);
                 items.write().extend(fresh);
             }),
+            stale: Rc::new(move || request.is_stale(current)),
         };
         spawn(async move {
             let page = fetch(params, Some(cursor), paint).await;
@@ -431,6 +459,8 @@ where
         items,
         loading,
         loading_more,
+        ready: ready_memo,
+        settled: ReadSignal::from(settled),
         error,
         load_more_error,
         has_more,
@@ -1131,5 +1161,99 @@ mod hook_tests {
                 && scroll())
             .await
         );
+    }
+
+    /// H2.3: `Paint::if_current` drops superseded side effects, and `settled`
+    /// stays `false` before readiness settles or on error.
+    #[tokio::test]
+    async fn h2_3_paint_if_current_and_settled_gating() {
+        let _guard = HOOK_TEST_LOCK.lock().await;
+
+        thread_local! {
+            static PARAM: RefCell<Option<Signal<&'static str>>> = const { RefCell::new(None) };
+            static SIDE: RefCell<Option<Signal<&'static str>>> = const { RefCell::new(None) };
+            static READY: RefCell<Option<Memo<bool>>> = const { RefCell::new(None) };
+            static SETTLED: RefCell<Option<ReadSignal<bool>>> = const { RefCell::new(None) };
+            static LOADING: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+            static SLOW_GATE: RefCell<Option<Arc<tokio::sync::Notify>>> = const { RefCell::new(None) };
+        }
+        let slow_gate = Arc::new(tokio::sync::Notify::new());
+        SLOW_GATE.with(|g| *g.borrow_mut() = Some(slow_gate.clone()));
+
+        #[component]
+        fn SideEffectApp() -> Element {
+            let param = use_signal(|| "following");
+            let side = use_signal(|| "init");
+            PARAM.with(|s| *s.borrow_mut() = Some(param));
+            SIDE.with(|s| *s.borrow_mut() = Some(side));
+            let current = *param.read();
+            let feed = use_paginated_feed(
+                current,
+                || true,
+                move |p: &'static str, _until, paint: Paint<&'static str>| {
+                    let mut side = side;
+                    let gate = SLOW_GATE.with(|g| g.borrow().clone().unwrap());
+                    async move {
+                        if p == "following" {
+                            gate.notified().await;
+                        }
+                        paint.if_current(|| side.set(p));
+                        Ok(FeedPage::ending_at(vec![p], |_| 10, Some(false)))
+                    }
+                },
+                |item: &&'static str| *item,
+            );
+            READY.with(|s| *s.borrow_mut() = Some(feed.ready));
+            SETTLED.with(|s| *s.borrow_mut() = Some(feed.settled));
+            LOADING.with(|s| *s.borrow_mut() = Some(feed.loading));
+            rsx! { div {} }
+        }
+
+        let mut vdom = VirtualDom::new(SideEffectApp);
+        let runtime = vdom.runtime();
+        let _rt_guard = dioxus_core::RuntimeGuard::new(runtime.clone());
+        runtime.in_scope(ScopeId::ROOT, || {
+            reset_globals();
+            // Simulate signer still restoring: client initialized, signer required, no signer yet.
+            *auth_store::AUTH_STATE.write() = auth_store::AuthState {
+                pubkey: Some("pubkey-a".to_string()),
+                is_authenticated: true,
+                login_method: Some(auth_store::LoginMethod::PrivateKey),
+            };
+            *nostr_client::HAS_SIGNER.write() = false;
+        });
+        vdom.rebuild_in_place();
+        vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+
+        let ready = || READY.with(|s| *s.borrow().unwrap().peek());
+        let settled = || SETTLED.with(|s| *s.borrow().unwrap().peek());
+        let loading = || LOADING.with(|s| *s.borrow().unwrap().peek());
+        let side = || SIDE.with(|s| *s.borrow().unwrap().peek());
+
+        // Pre-readiness: neither ready nor settled.
+        assert!(!ready());
+        assert!(!settled());
+        assert!(!loading());
+
+        // Signer lands -> ready flips true, first request ("following") starts and blocks on slow_gate.
+        runtime.in_scope(ScopeId::ROOT, || {
+            *nostr_client::HAS_SIGNER.write() = true;
+        });
+        assert!(drive_until(&mut vdom, || ready() && loading() && !settled()).await);
+
+        // User switches to "global" while "following" is still blocked -> "global" finishes and sets side.
+        runtime.in_scope(ScopeId::ROOT, || {
+            PARAM.with(|s| s.borrow().unwrap().set("global"));
+        });
+        assert!(drive_until(&mut vdom, || !loading() && settled() && side() == "global").await);
+
+        // Now release the superseded "following" request -> its `paint.if_current` must NOT overwrite `side`.
+        slow_gate.notify_one();
+        for _ in 0..5 {
+            vdom.process_events();
+            vdom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(side(), "global");
     }
 }

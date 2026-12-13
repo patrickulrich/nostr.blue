@@ -1,4 +1,4 @@
-use crate::components::{ClientInitializing, NoteCard};
+use crate::components::{ClientInitializing, LoadMoreNotice, NoteCard};
 use crate::hooks::{use_mute_block_cache, use_paginated_feed, FeedPage, Paint};
 use crate::stores::nostr_client;
 use dioxus::prelude::*;
@@ -61,8 +61,9 @@ pub fn Hashtag(tag: String) -> Element {
                     }
                 }
             }
-            if !*nostr_client::CLIENT_INITIALIZED.read()
-                || (*feed.loading.read() && feed.items.read().is_empty())
+            if !*feed.ready.read()
+                || ((*feed.loading.read() || (!*feed.settled.read() && feed.error.read().is_none()))
+                    && feed.items.read().is_empty())
             {
                 ClientInitializing {}
             }
@@ -80,6 +81,11 @@ pub fn Hashtag(tag: String) -> Element {
                     }
                 }
                 if *feed.has_more.read() {
+                    if feed.load_more_error.read().is_some() {
+                        LoadMoreNotice {
+                            on_retry: move |_| feed.retry_load_more.call(()),
+                        }
+                    }
                     div { id: "{feed.sentinel_id}", class: "p-8 flex justify-center",
                         if *feed.loading_more.read() || *feed.loading.read() {
                             span { class: "flex items-center gap-2 text-muted-foreground",
@@ -92,7 +98,12 @@ pub fn Hashtag(tag: String) -> Element {
                     div { class: "p-8 text-center text-muted-foreground", "You've reached the end" }
                 }
             }
-            if !*feed.loading.read() && feed.items.read().is_empty() && feed.error.read().is_none() {
+            if *feed.ready.read()
+                && *feed.settled.read()
+                && !*feed.loading.read()
+                && feed.items.read().is_empty()
+                && feed.error.read().is_none()
+            {
                 div { class: "text-center py-12",
                     div { class: "text-6xl mb-4", "#️⃣" }
                     h3 { class: "text-xl font-semibold mb-2", "No posts found" }

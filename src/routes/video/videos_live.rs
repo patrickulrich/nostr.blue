@@ -4,7 +4,7 @@ use crate::routes::video::live_discovery::{
     load_following_live_streams, load_global_live_streams, LiveStreamStatusFilter,
 };
 use crate::routes::Route;
-use crate::stores::{auth_store, nostr_client};
+use crate::stores::auth_store;
 use dioxus::prelude::*;
 use nostr_sdk::prelude::{Event, PublicKey};
 
@@ -52,7 +52,7 @@ pub fn VideosLive() -> Element {
     let following_feed = use_paginated_feed_with_mode(
         current_status,
         || true,
-        move |status: LiveStreamStatusFilter, until: Option<u64>, _paint: Paint<Event>| {
+        move |status: LiveStreamStatusFilter, until: Option<u64>, paint: Paint<Event>| {
             let mut following_hidden = following_hidden;
             async move {
                 let (events, next_until, hit_limit, did_fallback) =
@@ -70,7 +70,7 @@ pub fn VideosLive() -> Element {
                     hit_limit,
                     did_fallback,
                 )?;
-                following_hidden.set(hidden);
+                paint.if_current(|| following_hidden.set(hidden));
                 Ok(page)
             }
         },
@@ -94,6 +94,7 @@ pub fn VideosLive() -> Element {
 
     let show_following = !*following_hidden.read()
         && (*following_feed.loading.read()
+            || !*following_feed.settled.read()
             || !following_feed.items.read().is_empty()
             || following_feed.error.read().is_some());
 
@@ -131,10 +132,7 @@ pub fn VideosLive() -> Element {
                 }
             }
             div { class: "max-w-[1600px] mx-auto px-6 py-6",
-                if !*nostr_client::CLIENT_INITIALIZED.read()
-                    || (*nostr_client::HAS_SIGNER.read()
-                        && !*crate::stores::relay::USER_RELAYS_APPLIED.read())
-                {
+                if !*following_feed.ready.read() || !*global_feed.ready.read() {
                     ClientInitializing {}
                 } else {
                     div { class: "flex gap-2 mb-6",
@@ -157,7 +155,11 @@ pub fn VideosLive() -> Element {
                     if show_following {
                         div { class: "mb-12",
                             h2 { class: "text-xl font-bold mb-4", "Following" }
-                            if *following_feed.loading.read() && following_feed.items.read().is_empty() {
+                            if (*following_feed.loading.read()
+                                || (!*following_feed.settled.read()
+                                    && following_feed.error.read().is_none()))
+                                && following_feed.items.read().is_empty()
+                            {
                                 div { class: "flex items-center justify-center py-20",
                                     div { class: "w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" }
                                 }
@@ -186,6 +188,7 @@ pub fn VideosLive() -> Element {
                                 }
                                 if *following_feed.has_more.read()
                                     && !*following_feed.loading_more.read()
+                                    && following_feed.load_more_error.read().is_none()
                                 {
                                     div { class: "flex justify-center mt-6",
                                         button {
@@ -200,7 +203,10 @@ pub fn VideosLive() -> Element {
                     }
                     div {
                         h2 { class: "text-xl font-bold mb-4", "Global" }
-                        if *global_feed.loading.read() && global_feed.items.read().is_empty() {
+                        if (*global_feed.loading.read()
+                            || (!*global_feed.settled.read() && global_feed.error.read().is_none()))
+                            && global_feed.items.read().is_empty()
+                        {
                             div { class: "flex items-center justify-center py-20",
                                 div { class: "w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" }
                             }
@@ -231,7 +237,10 @@ pub fn VideosLive() -> Element {
                                     on_retry: move |_| global_feed.retry_load_more.call(()),
                                 }
                             }
-                            if *global_feed.has_more.read() && !*global_feed.loading_more.read() {
+                            if *global_feed.has_more.read()
+                                && !*global_feed.loading_more.read()
+                                && global_feed.load_more_error.read().is_none()
+                            {
                                 div { class: "flex justify-center mt-6",
                                     button {
                                         class: "px-6 py-3 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",

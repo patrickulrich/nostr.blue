@@ -7,7 +7,12 @@
 //! fn Home(list: String) -> Element {
 //!     let feed_type = use_signal(|| parse_feed_type(&list));
 //!     let feed = use_feed(feed_type);
-//!     let sentinel = use_infinite_scroll(feed.load_more, feed.has_more, feed.pagination_loading);
+//!     let sentinel = use_infinite_scroll_with_generation(
+//!         feed.load_more,
+//!         feed.has_more,
+//!         feed.pagination_loading,
+//!         list_generation,
+//!     );
 //!
 //!     rsx! {
 //!         // render feed.feed_state items...

@@ -1,9 +1,9 @@
 use crate::components::{
-    BookmarkModalMode, ClientInitializing, WebBookmarkCard, WebBookmarkCardSkeleton,
-    WebBookmarkModal,
+    BookmarkModalMode, ClientInitializing, LoadMoreNotice, WebBookmarkCard,
+    WebBookmarkCardSkeleton, WebBookmarkModal,
 };
 use crate::hooks::{use_paginated_feed, FeedPage, Paint};
-use crate::stores::{nostr_client, webbookmarks};
+use crate::stores::webbookmarks;
 use dioxus::prelude::*;
 use nostr::event::Event;
 /// How many bookmarks a page holds, in both feeds.
@@ -100,9 +100,14 @@ pub fn WebBookmarks() -> Element {
         list_generation.bump();
     });
     let refresh = feed.refresh;
+    let retry_load_more = feed.retry_load_more;
     let bookmarks = feed.items;
     let loading = feed.loading;
+    let loading_more = feed.loading_more;
+    let ready = feed.ready;
+    let settled = feed.settled;
     let error = feed.error;
+    let load_more_error = feed.load_more_error;
     let has_more = feed.has_more;
     let sentinel_id = feed.sentinel_id.clone();
 
@@ -397,8 +402,9 @@ pub fn WebBookmarks() -> Element {
                 }
             }
             div { class: "p-4",
-                if !*nostr_client::CLIENT_INITIALIZED.read()
-                    || (is_loading && bookmark_list.is_empty())
+                if !*ready.read()
+                    || ((is_loading || (!*settled.read() && error_msg.is_none()))
+                        && bookmark_list.is_empty())
                 {
                     ClientInitializing {}
                 } else if bookmark_list.is_empty() {
@@ -432,10 +438,15 @@ pub fn WebBookmarks() -> Element {
                         }
                     }
                     if *has_more.read() {
+                        if load_more_error.read().is_some() {
+                            LoadMoreNotice {
+                                on_retry: move |_| retry_load_more.call(()),
+                            }
+                        }
                         div {
                             id: "{sentinel_id}",
                             class: "h-20 flex items-center justify-center",
-                            if is_loading {
+                            if *loading_more.read() {
                                 div { class: "grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 w-full",
                                     for _ in 0..3 {
                                         WebBookmarkCardSkeleton {}

@@ -48,6 +48,8 @@ pub fn Photos() -> Element {
     let events = feed.items;
     let loading = feed.loading;
     let loading_more = feed.loading_more;
+    let ready = feed.ready;
+    let settled = feed.settled;
     let error = feed.error;
     let load_more_error = feed.load_more_error;
     let has_more = feed.has_more;
@@ -127,10 +129,9 @@ pub fn Photos() -> Element {
             }
             div { class: "p-4",
                 StoriesRail {}
-                if !*nostr_client::CLIENT_INITIALIZED.read()
-                    || (*nostr_client::HAS_SIGNER.read()
-                        && !*crate::stores::relay::USER_RELAYS_APPLIED.read())
-                    || (*loading.read() && events.read().is_empty())
+                if !*ready.read()
+                    || ((*loading.read() || (!*settled.read() && error.read().is_none()))
+                        && events.read().is_empty())
                 {
                     ClientInitializing {}
                 } else if let Some(err) = error.read().as_ref() {
@@ -242,12 +243,14 @@ async fn photos_page(
         }
         Err(e) => return Err(e),
     };
-    if fell_back {
-        log::info!("No contacts, switched to Global photos feed");
-        effective_feed.set(FeedType::Global);
-    } else if first {
-        effective_feed.set(current);
-    }
+    paint.if_current(|| {
+        if fell_back {
+            log::info!("No contacts, switched to Global photos feed");
+            effective_feed.set(FeedType::Global);
+        } else if first {
+            effective_feed.set(current);
+        }
+    });
     let cache_key = if fell_back { FeedCacheKey::PhotosGlobal } else { cache_key };
     let feed_items: Vec<FeedItem> = events
         .iter()

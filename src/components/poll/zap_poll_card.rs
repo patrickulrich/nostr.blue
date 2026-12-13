@@ -41,6 +41,13 @@ pub fn ZapPollCard(
     event: Event,
     #[props(default = None)] precomputed_counts: Option<InteractionCounts>,
     #[props(default = None)] precomputed_tally: Option<ZapPollVoteReport>,
+    /// When `true`, the parent page batch-fetches tallies and passes them via
+    /// `precomputed_tally`, so this card suppresses its standalone relay fetch
+    /// while waiting for the batch to arrive.
+    #[props(default = false)] managed_tally: bool,
+    /// When `managed_tally` is `true` and the parent's batch fetch failed,
+    /// renders `"Tallies unavailable"` instead of staying on `"Counting votes"`.
+    #[props(default = false)] managed_tally_failed: bool,
     #[props(default = None)] replies_count: Option<usize>,
 ) -> Element {
     let nav = use_navigator();
@@ -76,14 +83,15 @@ pub fn ZapPollCard(
     let tally_stale = use_stale_guard();
 
     let has_precomputed = precomputed_tally.is_some();
+    let suppress_standalone = managed_tally || has_precomputed;
     let is_parseable = parsed_poll.is_some();
     let event_for_fetch = event.clone();
     use_effect(use_reactive(
-        (&event.id, &has_precomputed, &is_parseable),
-        move |(_id, has_precomputed, is_parseable)| {
+        (&event.id, &suppress_standalone, &is_parseable),
+        move |(_id, suppress_standalone, is_parseable)| {
             let stamp = tally_stale.bump();
             reverified_tally.set(None);
-            if has_precomputed || !is_parseable {
+            if suppress_standalone || !is_parseable {
                 loading_tally.set(false);
                 return;
             }
@@ -130,13 +138,17 @@ pub fn ZapPollCard(
 
     // Re-verify pending receipts in memory once the poll author's LNURL
     // provider key resolves (subscribing to `LNURL_PUBKEY_VERSION` only while
-    // `pending > 0`).
-    let pending_report = active_report
+    // `pending > 0`). Keep the latest pending report in a stable hook slot so
+    // `LNURL_PUBKEY_VERSION` bumps never reverify a stale render snapshot.
+    let pending_report_slot: std::rc::Rc<std::cell::RefCell<Option<ZapPollVoteReport>>> =
+        use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
+    *pending_report_slot.borrow_mut() = active_report
         .as_ref()
         .filter(|report| report.pending > 0)
         .cloned();
-    let has_pending = pending_report.is_some();
+    let has_pending = pending_report_slot.borrow().is_some();
     let event_for_reverify = event.clone();
+    let pending_slot_for_effect = pending_report_slot.clone();
     use_effect(use_reactive(
         (&event.id, &has_pending),
         move |(_id, has_pending)| {
@@ -150,8 +162,11 @@ pub fn ZapPollCard(
             ) {
                 return;
             }
-            if let Some(ref current) = pending_report {
-                let updated = current.pending_receipts.reverify(&event_for_reverify, current);
+            let current = pending_slot_for_effect.borrow().clone();
+            if let Some(current) = current {
+                let updated = current
+                    .pending_receipts
+                    .reverify(&event_for_reverify, &current);
                 if updated.pending < current.pending || updated.votes.len() != current.votes.len() {
                     reverified_tally.set(Some((event_for_reverify.id, updated)));
                 }
@@ -159,8 +174,16 @@ pub fn ZapPollCard(
         },
     ));
 
-    let tally_failed = !has_precomputed && matches!(&*fetched_tally.read(), Some(Err(_)));
-    let tally_loading = !has_precomputed && *loading_tally.read();
+    let tally_failed = if managed_tally {
+        is_parseable && !has_precomputed && managed_tally_failed
+    } else {
+        !has_precomputed && matches!(&*fetched_tally.read(), Some(Err(_)))
+    };
+    let tally_loading = if managed_tally {
+        is_parseable && !has_precomputed && !managed_tally_failed
+    } else {
+        !has_precomputed && *loading_tally.read()
+    };
 
     let computed_tally = parsed_poll.as_ref().and_then(|poll| {
         active_report.as_ref().map(|report| {

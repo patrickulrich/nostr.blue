@@ -302,6 +302,12 @@ pub fn Videos() -> Element {
                             div { class: "text-center py-12",
                                 div { class: "text-destructive mb-2", "Error: {err}" }
                             }
+                        } else if (!*feed.ready.read() || *feed.loading.read() || !*feed.settled.read())
+                            && feed.items.read().is_empty()
+                        {
+                            div { class: "flex items-center justify-center py-12",
+                                div { class: "w-8 h-8 border-4 border-primary border-t-transparent rounded-full animate-spin" }
+                            }
                         } else if feed.items.read().is_empty() && !*feed.loading.read() {
                             div { class: "text-center py-12",
                                 div { class: "mb-4 flex justify-center",
@@ -327,7 +333,7 @@ pub fn Videos() -> Element {
                                     on_retry: move |_| feed.retry_load_more.call(()),
                                 }
                             }
-                            if *feed.has_more.read() {
+                            if *feed.has_more.read() && feed.load_more_error.read().is_none() {
                                 div { class: "flex justify-center mt-8",
                                     button {
                                         class: "px-6 py-3 bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition disabled:opacity-50",

@@ -1,4 +1,4 @@
-use crate::components::{ClientInitializing, ZapGoalCard, ZapModal};
+use crate::components::{ClientInitializing, LoadMoreNotice, ZapGoalCard, ZapModal};
 use crate::hooks::{use_paginated_feed, FeedPage, Paint};
 use crate::routes::Route;
 use crate::stores::nostr_client::{self, get_client};
@@ -133,12 +133,12 @@ pub fn ZapGoalsHome() -> Element {
     let feed = use_paginated_feed(
         current_feed,
         || true,
-        move |current: ZapGoalsFeedType, until: Option<u64>, _paint: Paint<ZapGoalProgress>| {
+        move |current: ZapGoalsFeedType, until: Option<u64>, paint: Paint<ZapGoalProgress>| {
             let mut empty_message = empty_message;
             async move {
                 let first = until.is_none();
                 if first {
-                    empty_message.set(None);
+                    paint.if_current(|| empty_message.set(None));
                 }
                 let mut goals = if first {
                     fetch_project_goals(PROJECT_PIN_LIMIT)
@@ -148,21 +148,22 @@ pub fn ZapGoalsHome() -> Element {
                     Vec::new()
                 };
                 let (page, message) = fetch_feed_page(current, until).await?;
-                if first {
-                    empty_message.set(message);
-                }
                 let next = page.iter().map(|goal| goal.created_at).min();
                 let more = page.len() >= PAGE_SIZE;
                 goals.extend(page);
                 zap_goals_store::dedupe_goals(&mut goals);
                 let mut progress = enrich_progress(goals).await?;
                 sort_progress(&mut progress);
+                if first {
+                    paint.if_current(|| empty_message.set(message));
+                }
                 Ok(FeedPage::ending_at(progress, |_: &ZapGoalProgress| 0, Some(more)).with_next(next))
             }
         },
         |progress: &ZapGoalProgress| progress.goal.event_id.clone(),
     );
     let refresh = feed.refresh;
+    let retry_load_more = feed.retry_load_more;
     // The list as shown: project goals first, then the open ones, newest first.
     let goals = use_memo(move || {
         let mut shown = feed.items.read().clone();
@@ -171,8 +172,11 @@ pub fn ZapGoalsHome() -> Element {
     });
     let loading = feed.loading;
     let pagination_loading = feed.loading_more;
+    let ready = feed.ready;
+    let settled = feed.settled;
     let has_more = feed.has_more;
     let error_message = feed.error;
+    let load_more_error = feed.load_more_error;
     let sentinel_id = feed.sentinel_id.clone();
 
     let filtered_goals =
@@ -232,7 +236,7 @@ pub fn ZapGoalsHome() -> Element {
     };
 
     rsx! {
-        if !*nostr_client::CLIENT_INITIALIZED.read() {
+        if !*ready.read() {
             ClientInitializing {}
         } else {
             div { class: "min-h-screen",
@@ -297,7 +301,7 @@ pub fn ZapGoalsHome() -> Element {
                         }
                     }
 
-                    if *loading.read() {
+                    if *loading.read() || (!*settled.read() && error_message.read().is_none() && filtered_goals.is_empty()) {
                         div { class: "space-y-4",
                             for idx in 0..3 {
                                 div { key: "goal-skeleton-{idx}", class: "rounded-2xl border border-border bg-card p-4 animate-pulse",
@@ -338,6 +342,12 @@ pub fn ZapGoalsHome() -> Element {
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    if load_more_error.read().is_some() {
+                        LoadMoreNotice {
+                            on_retry: move |_| retry_load_more.call(()),
                         }
                     }
 

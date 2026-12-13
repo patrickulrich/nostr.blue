@@ -242,26 +242,24 @@ pub async fn page(
             let followed = nostr_client::fetch_followed_pubkeys().await?;
             match following_page_precheck(followed) {
                 FollowingPrecheck::NotAuthenticated => {
-                    side.followed.set(None);
+                    paint.if_current(|| side.followed.set(None));
                     return Err(
                         "Not authenticated. Please sign in to view your following feed."
                             .to_string(),
                     );
                 }
                 FollowingPrecheck::Empty(empty_page) => {
-                    side.followed.set(Some(Vec::new()));
+                    paint.if_current(|| side.followed.set(Some(Vec::new())));
                     return Ok(empty_page);
                 }
-                FollowingPrecheck::Authors(authors) => {
-                    side.followed.set(Some(authors.clone()));
-                    Some(authors)
-                }
+                FollowingPrecheck::Authors(authors) => Some(authors),
             }
         }
         FeedType::Global => None,
     };
 
-    if until.is_none() {
+    let authors_for_side = authors.clone();
+    let result = if until.is_none() {
         let mut filter = Filter::new().kinds(poll_kinds()).limit(PAGE_SIZE);
         if let Some(ref authors) = authors {
             filter = filter.authors(authors.clone());
@@ -331,7 +329,13 @@ pub async fn page(
             move |next_until| fetch_raw_page(authors.clone(), next_until),
         )
         .await
+    };
+    if result.is_ok() {
+        if let Some(authors) = authors_for_side {
+            paint.if_current(|| side.followed.set(Some(authors)));
+        }
     }
+    result
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use crate::components::{ClientInitializing, MiniLiveStreamCard};
+use crate::components::{ClientInitializing, LoadMoreNotice, MiniLiveStreamCard};
 use crate::hooks::{use_paginated_feed, FeedPage, Paint};
 use crate::routes::Route;
 use crate::stores::nostr_client;
@@ -54,15 +54,15 @@ pub fn VideosLiveTag(tag: String) -> Element {
                 }
             }
             div { class: "max-w-[1600px] mx-auto px-6 py-6",
-                if !*nostr_client::CLIENT_INITIALIZED.read() {
+                if !*feed.ready.read() {
                     ClientInitializing {}
-                } else if *feed.loading.read() && feed.items.read().is_empty() {
-                    div { class: "flex items-center justify-center py-20",
-                        div { class: "w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" }
-                    }
                 } else if let Some(err) = feed.error.read().as_ref() {
                     div { class: "text-center py-20 text-muted-foreground",
                         "Error loading streams: {err}"
+                    }
+                } else if (*feed.loading.read() || !*feed.settled.read()) && feed.items.read().is_empty() {
+                    div { class: "flex items-center justify-center py-20",
+                        div { class: "w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin" }
                     }
                 } else if feed.items.read().is_empty() {
                     div { class: "text-center py-20 text-muted-foreground",
@@ -72,6 +72,11 @@ pub fn VideosLiveTag(tag: String) -> Element {
                     div { class: "grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4",
                         for event in feed.items.read().iter() {
                             MiniLiveStreamCard { key: "{event.id}", event: event.clone() }
+                        }
+                    }
+                    if feed.load_more_error.read().is_some() {
+                        LoadMoreNotice {
+                            on_retry: move |_| feed.retry_load_more.call(()),
                         }
                     }
                     if *feed.has_more.read() {

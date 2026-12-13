@@ -276,20 +276,25 @@ pub async fn page(
     let (page, did_fallback) =
         finalize_video_page(until, video_events, page_has_more, did_fallback)?;
 
-    if let Some(authors) = resolved_followed {
-        side.followed.set(Some(authors));
-    } else if params.feed_type == FeedType::Following && did_fallback {
-        side.followed.set(None);
-    }
+    paint.if_current(|| {
+        if let Some(authors) = resolved_followed {
+            side.followed.set(Some(authors));
+        } else if params.feed_type == FeedType::Following && did_fallback {
+            side.followed.set(None);
+        }
+
+        if first {
+            let effective = if did_fallback {
+                log::info!("No contacts, switched to Global videos feed");
+                FeedType::Global
+            } else {
+                params.feed_type
+            };
+            side.effective_feed.set(effective);
+        }
+    });
 
     if first {
-        let effective = if did_fallback {
-            log::info!("No contacts, switched to Global videos feed");
-            FeedType::Global
-        } else {
-            params.feed_type
-        };
-        side.effective_feed.set(effective);
         let cache_key_for_store = if did_fallback {
             FeedCacheKey::VideosGlobal
         } else {

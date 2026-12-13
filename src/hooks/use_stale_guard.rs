@@ -65,7 +65,7 @@ impl StaleGuard {
     }
 
     pub fn is_stale(&self, token: u64) -> bool {
-        *self.generation.peek() != token
+        !self.generation.try_peek().is_ok_and(|g| *g == token)
     }
 }
 
