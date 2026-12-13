@@ -89,8 +89,9 @@ pub use articles::{
     publish_article_tracked, ARTICLES_PAGINATION_WINDOW_SECS,
 };
 pub use contacts::{
-    fetch_contacts, follow_user, follow_users_batch, is_following, publish_contacts,
-    publish_contacts_tracked, unfollow_user, warm_contacts_cache,
+    fetch_contacts, fetch_followed_pubkeys, follow_user, follow_users_batch, is_following,
+    publish_contacts, publish_contacts_tracked, unfollow_user, warm_contacts_cache,
+    FollowedAuthors,
 };
 pub use custom_nips::{
     fetch_custom_nip_by_naddr, fetch_custom_nips, generate_custom_nip_naddr, publish_custom_nip,

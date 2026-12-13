@@ -82,6 +82,34 @@ impl EnrichedContact {
         }
     }
 }
+/// Result of resolving the signed-in user's followed authors (`kind 3` contacts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FollowedAuthors {
+    /// Authenticated user has at least one parseable followed public key.
+    Ready(Vec<PublicKey>),
+    /// Authenticated user has no parseable followed public keys.
+    Empty,
+    /// No user is signed in.
+    Unauthenticated,
+}
+
+/// Resolve the signed-in user's followed public keys in one step.
+pub async fn fetch_followed_pubkeys() -> std::result::Result<FollowedAuthors, String> {
+    let Some(pubkey_str) = crate::stores::auth_store::get_pubkey() else {
+        return Ok(FollowedAuthors::Unauthenticated);
+    };
+    let contacts = fetch_contacts(pubkey_str).await?;
+    let authors: Vec<PublicKey> = contacts
+        .iter()
+        .filter_map(|c| PublicKey::parse(c).ok())
+        .collect();
+    if authors.is_empty() {
+        Ok(FollowedAuthors::Empty)
+    } else {
+        Ok(FollowedAuthors::Ready(authors))
+    }
+}
+
 /// Fetch a user's contact list (kind 3 event)
 /// NIP-02: https://github.com/nostr-protocol/nips/blob/master/02.md
 /// Uses a 5-minute cache to speed up repeated calls
