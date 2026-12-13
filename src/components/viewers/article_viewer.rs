@@ -103,35 +103,76 @@ pub fn ArticleViewer(naddr: String) -> Element {
                             });
 
                             let event_id = event.id;
+                            let article_coord = event.coordinate().map(|c| c.to_string());
                             let lg3 = lg;
                             let gen3 = gen;
                             spawn(async move {
                                 loading_comments.set(true);
-                                let filter =
-                                    Filter::new().kind(Kind::Comment).event(event_id).limit(500);
-                                match nostr_client::fetch_events_aggregated(
-                                    filter,
-                                    Duration::from_secs(10),
-                                )
-                                .await
-                                {
-                                    Ok(mut comment_events) => {
-                                        if lg3.current() != gen3 {
-                                            return;
-                                        }
-                                        comment_events.sort_by_key(|a| a.created_at);
-                                        log::info!(
-                                            "Loaded {} NIP-22 comments",
-                                            comment_events.len()
-                                        );
-                                        comments.set(comment_events);
-                                    }
-                                    Err(e) => {
-                                        log::error!("Failed to fetch comments: {}", e);
-                                    }
+                                let mut filters = vec![
+                                    Filter::new().kind(Kind::Comment).event(event_id).limit(500),
+                                    Filter::new()
+                                        .kind(Kind::Comment)
+                                        .custom_tag(
+                                            nostr::filter::SingleLetterTag::UPPERCASE_E,
+                                            event_id.to_hex(),
+                                        )
+                                        .limit(500),
+                                ];
+                                if let Some(ref coord) = article_coord {
+                                    filters.push(
+                                        Filter::new()
+                                            .kind(Kind::Comment)
+                                            .custom_tag(
+                                                nostr::filter::SingleLetterTag::UPPERCASE_A,
+                                                coord.clone(),
+                                            )
+                                            .limit(500),
+                                    );
+                                    filters.push(
+                                        Filter::new()
+                                            .kind(Kind::Comment)
+                                            .custom_tag(
+                                                nostr::filter::SingleLetterTag::LOWERCASE_A,
+                                                coord.clone(),
+                                            )
+                                            .limit(500),
+                                    );
                                 }
+                                let futs = filters.into_iter().map(|f| {
+                                    nostr_client::fetch_events_aggregated(
+                                        f,
+                                        Duration::from_secs(10),
+                                    )
+                                });
+                                let results = futures::future::join_all(futs).await;
                                 if lg3.current() != gen3 {
                                     return;
+                                }
+                                let mut seen = std::collections::HashSet::new();
+                                let mut comment_events = Vec::new();
+                                let mut any_ok = false;
+                                for res in results {
+                                    match res {
+                                        Ok(evts) => {
+                                            any_ok = true;
+                                            for ev in evts {
+                                                if seen.insert(ev.id) {
+                                                    comment_events.push(ev);
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            log::warn!("Comment filter fetch failed: {}", e);
+                                        }
+                                    }
+                                }
+                                if any_ok {
+                                    comment_events.sort_by_key(|a| a.created_at);
+                                    log::info!(
+                                        "Loaded {} NIP-22 comments",
+                                        comment_events.len()
+                                    );
+                                    comments.set(comment_events);
                                 }
                                 loading_comments.set(false);
                             });

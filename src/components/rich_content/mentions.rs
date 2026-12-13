@@ -404,7 +404,7 @@ pub fn EventMentionRenderer(mention: String) -> Element {
                         VideoCard { event }
                     }
                 }
-                1040 => {
+                1222 | 1244 => {
                     rsx! {
                         VoiceMessageCard { event }
                     }

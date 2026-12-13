@@ -112,6 +112,9 @@ export const test = base.extend<{ relay: RelayControl; fatalErrors: string[] }>(
       errors.push(`pageerror: ${err.message}`);
     });
     page.on('console', (msg) => {
+      if (process.env.E2E_DEBUG_CONSOLE) {
+        console.log(`[browser:${msg.type()}] ${msg.text()}`);
+      }
       if (msg.type() === 'error') {
         const text = msg.text();
         if (

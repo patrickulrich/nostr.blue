@@ -11,7 +11,7 @@ use nostr_sdk::prelude::*;
 /// Extract quote tags from content containing nostr: URIs (NIP-18 compliance)
 /// Returns q tags for note1/nevent1/naddr1 references
 /// Deduplicates tags to avoid duplicate q tags for the same reference
-fn extract_quote_tags(content: &str) -> Vec<nostr::event::Tag> {
+pub(crate) fn extract_quote_tags(content: &str) -> Vec<nostr::event::Tag> {
     use nostr::nips::nip18::Nip18Tag;
     use nostr::nips::nip19::Nip19;
     use nostr::nips::nip01::Coordinate;

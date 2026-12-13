@@ -271,9 +271,16 @@ pub(super) fn trigger_home_load_more(
                     live.sort_unstable();
                     live.dedup();
                     cursors.retain_live(&live);
-                    for (url, floor, settled, handshake_slow) in &per_relay.folds {
+                    for (url, floor, settled, handshake_slow, at_limit) in &per_relay.folds {
                         let bound = bounds.get(url).copied().flatten();
-                        if cursors.fold_page(url, *floor, bound, *settled, *handshake_slow) {
+                        if cursors.fold_page_with_density(
+                            url,
+                            *floor,
+                            bound,
+                            *settled,
+                            *handshake_slow,
+                            *at_limit,
+                        ) {
                             any_advanced = true;
                         }
                     }

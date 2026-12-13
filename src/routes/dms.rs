@@ -105,34 +105,28 @@ async fn process_dm_event(
         }
     };
 
-    // 1. Upsert the inbound event into CONVERSATIONS
-    let partner = match dms::upsert_raw_event(event.clone(), &our_pk_str, &client).await {
-        Ok(Some(p)) => p,
-        Ok(None) => return, // not a relevant kind, or partner undetermined
+    // 1. Upsert the inbound event into CONVERSATIONS. For NIP-17, `upserted_msg.id()`
+    //    is the unwrapped rumor ID (never the outer gift wrap `event.id`).
+    let (partner, upserted_msg) = match dms::upsert_raw_event(event.clone(), &our_pk_str, &client).await {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return, // not a relevant kind, reaction-only, or rejected
         Err(e) => {
             log::warn!("upsert_raw_event failed: {}", e);
             return;
         }
     };
 
-    // 2. If the event belongs to the active conversation, decrypt & append
+    // 2. If the event belongs to the active conversation, decrypt & append immediately
     if Some(&partner) == active_partner.as_ref() {
-        if let Some(convo) = dms::get_conversation(&partner) {
-            if let Some(last) = convo.messages.last() {
-                if last.id() == event.id {
-                    if let Ok(content) = dms::decrypt_dm(last).await {
-                        dms::upsert_decrypted(partner.clone(), last.clone(), content);
-                    }
-                }
-            }
+        if let Ok(content) = dms::decrypt_dm(&upserted_msg).await {
+            dms::upsert_decrypted(partner.clone(), upserted_msg.clone(), content);
         }
     } else if let Some(ref mut previews_signal) = previews {
-        // 3. For non-active conversations, refresh the sidebar preview
-        //    for the affected conversation. We do this inline to avoid
-        //    spawning yet another task.
+        // 3. For non-active conversations, refresh the sidebar preview when the
+        //    newly arrived message is the latest in that conversation.
         if let Some(convo) = dms::get_conversation(&partner) {
             if let Some(last) = convo.messages.last() {
-                if last.id() == event.id {
+                if last.id() == upserted_msg.id() {
                     let preview = match dms::decrypt_dm(last).await {
                         Ok(content) => {
                             if content.chars().count() > 50 {
@@ -490,8 +484,17 @@ fn ConversationListItem(
     on_select: EventHandler<String>,
 ) -> Element {
     let mut profile = use_signal(|| None::<profiles::Profile>);
-    let pubkey = conversation.pubkey.clone();
+    let is_group = conversation.is_group();
+    let primary_peer = conversation
+        .participants
+        .first()
+        .cloned()
+        .unwrap_or_else(|| conversation.pubkey.clone());
+    let pubkey = primary_peer.clone();
     use_effect(move || {
+        if is_group {
+            return;
+        }
         let pk = pubkey.clone();
         spawn(async move {
             match profiles::fetch_profile(pk).await {
@@ -500,11 +503,18 @@ fn ConversationListItem(
             }
         });
     });
-    let display_name = profile
-        .read()
-        .as_ref()
-        .map(|p| p.get_display_name())
-        .unwrap_or_else(|| truncate_pubkey(&conversation.pubkey));
+    let display_name = if is_group {
+        conversation
+            .subject
+            .clone()
+            .unwrap_or_else(|| format!("Group ({} people)", conversation.participants.len() + 1))
+    } else {
+        profile
+            .read()
+            .as_ref()
+            .map(|p| p.get_display_name())
+            .unwrap_or_else(|| truncate_pubkey(&primary_peer))
+    };
     let avatar_url = profile
         .read()
         .as_ref()
@@ -568,8 +578,12 @@ fn ConversationView(pubkey: String) -> Element {
     let pubkey_for_send = pubkey.clone();
     let pubkey_for_input = pubkey.clone();
     let pubkey_for_display = pubkey.clone();
+    let is_group = pubkey.contains(',');
     let pubkey_for_profile = pubkey.clone();
     use_effect(move || {
+        if is_group {
+            return;
+        }
         let pk = pubkey_for_profile.clone();
         spawn(async move {
             match profiles::fetch_profile(pk).await {
@@ -583,8 +597,8 @@ fn ConversationView(pubkey: String) -> Element {
     // The streaming subscription in the parent DMs component writes
     // subsequent new messages to the same store.
     use_effect(use_reactive(
-        (&pubkey_for_effect, &*dms::DECRYPTED_BY_PARTNER.read()),
-        move |(pk, _)| {
+        &pubkey_for_effect,
+        move |pk| {
             visible_msg_limit.set(80);
             decrypt_loading.set(true);
             spawn(async move {
@@ -728,11 +742,25 @@ fn ConversationView(pubkey: String) -> Element {
     let send_message = move |_| {
         do_send(pubkey_for_send.clone());
     };
-    let display_name = profile
-        .read()
-        .as_ref()
-        .map(|p| p.get_display_name())
-        .unwrap_or_else(|| truncate_pubkey(&pubkey_for_display));
+    let convo_snapshot = dms::get_conversation(&pubkey_for_display);
+    let display_name = if is_group {
+        convo_snapshot
+            .as_ref()
+            .and_then(|c| c.subject.clone())
+            .unwrap_or_else(|| {
+                let n = convo_snapshot
+                    .as_ref()
+                    .map(|c| c.participants.len() + 1)
+                    .unwrap_or(2);
+                format!("Group ({n} people)")
+            })
+    } else {
+        profile
+            .read()
+            .as_ref()
+            .map(|p| p.get_display_name())
+            .unwrap_or_else(|| truncate_pubkey(&pubkey_for_display))
+    };
     let avatar_url = profile
         .read()
         .as_ref()
@@ -758,10 +786,14 @@ fn ConversationView(pubkey: String) -> Element {
                     if let Some(nip05_id) = nip05 {
                         p { class: "text-xs text-muted-foreground truncate", "{nip05_id}" }
                     }
-                    Link {
-                        to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey) },
-                        class: "text-xs text-blue-500 hover:underline",
-                        "View profile"
+                    if !is_group {
+                        Link {
+                            to: Route::AddressViewer { address: crate::utils::nips::nip19_urls::profile_route_id(&pubkey) },
+                            class: "text-xs text-blue-500 hover:underline",
+                            "View profile"
+                        }
+                    } else {
+                        p { class: "text-xs text-muted-foreground", "NIP-17 encrypted group chat" }
                     }
                 }
             }
@@ -800,8 +832,19 @@ fn ConversationView(pubkey: String) -> Element {
                                     let sender_pubkey = msg.sender().to_string();
                                     let enc_type = msg.encryption_type().to_string();
                                     let content_warning = nip36::get_content_warning(msg.tags());
+                                    let attachment = msg.encrypted_file_attachment();
+                                    let reply_to_short = msg
+                                        .reply_to_id()
+                                        .map(|id| crate::utils::format::safe_slice(&id.to_hex(), 8).to_string());
+                                    let msg_id = msg.id();
+                                    let convo_key_for_react = pubkey_for_display.clone();
+                                    let reactions_for_msg: Vec<String> = convo_snapshot
+                                        .as_ref()
+                                        .and_then(|c| c.reactions.get(&msg_id))
+                                        .map(|list| list.iter().map(|(_, e)| e.clone()).collect())
+                                        .unwrap_or_default();
                                     rsx! {
-                                        div { key: "{msg.id()}", class: "nb-virtual-item",
+                                        div { key: "{msg_id}", class: "nb-virtual-item",
                                             crate::components::CardErrorBoundary {
                                                 MessageBubble {
                                                     content: content.clone(),
@@ -810,6 +853,17 @@ fn ConversationView(pubkey: String) -> Element {
                                                     sender_pubkey,
                                                     encryption_type: enc_type,
                                                     content_warning,
+                                                    encrypted_attachment: attachment,
+                                                    reply_to_short,
+                                                    reactions: reactions_for_msg,
+                                                    on_react: move |emoji: String| {
+                                                        let ck = convo_key_for_react.clone();
+                                                        spawn(async move {
+                                                            if let Err(e) = dms::send_dm_reaction(ck, msg_id, emoji).await {
+                                                                log::warn!("Failed to send private DM reaction: {}", e);
+                                                            }
+                                                        });
+                                                    },
                                                 }
                                             }
                                         }
@@ -867,8 +921,15 @@ fn MessageBubble(
     sender_pubkey: String,
     #[props(default = "NIP-17".to_string())] encryption_type: String,
     #[props(default = None)] content_warning: Option<Option<String>>,
+    #[props(default = None)] encrypted_attachment: Option<nostrblue_protocol::nip17_media::Nip17FileAttachment>,
+    #[props(default = None)] reply_to_short: Option<String>,
+    #[props(default = Vec::new())] reactions: Vec<String>,
+    #[props(default = None)] on_react: Option<EventHandler<String>>,
 ) -> Element {
     let mut profile = use_signal(|| None::<profiles::Profile>);
+    let mut decrypted_media_url = use_signal(|| None::<String>);
+    let mut media_decrypt_err = use_signal(|| None::<String>);
+    let mut media_loading = use_signal(|| false);
     let sender_pk = sender_pubkey.clone();
     let sender_pk_for_avatar = sender_pubkey.clone();
     use_effect(move || {
@@ -935,9 +996,82 @@ fn MessageBubble(
                 {
                     let message_content = rsx! {
                         div { class: "{bg_color} rounded-2xl px-4 py-2 overflow-hidden",
-                            p { class: "text-sm whitespace-pre-wrap break-words",
-                                style: "word-break: break-word; overflow-wrap: anywhere; hyphens: auto;",
-                                "{content}"
+                            if let Some(ref reply_id) = reply_to_short {
+                                p { class: "text-[11px] opacity-75 mb-1 border-l-2 border-current/40 pl-2",
+                                    "Replying to #{reply_id}"
+                                }
+                            }
+                            if let Some(ref att) = encrypted_attachment {
+                                if let Some(ref data_url) = *decrypted_media_url.read() {
+                                    if att.file_type.starts_with("image/") {
+                                        img {
+                                            src: "{data_url}",
+                                            alt: "Encrypted image",
+                                            class: "max-w-full max-h-72 rounded-lg object-contain",
+                                        }
+                                    } else if att.file_type.starts_with("audio/") {
+                                        audio { src: "{data_url}", controls: true, class: "max-w-full" }
+                                    } else if att.file_type.starts_with("video/") {
+                                        video { src: "{data_url}", controls: true, class: "max-w-full max-h-72 rounded-lg" }
+                                    } else {
+                                        a {
+                                            href: "{data_url}",
+                                            download: "attachment",
+                                            class: "underline text-sm",
+                                            "Download decrypted file ({att.file_type})"
+                                        }
+                                    }
+                                } else {
+                                    {
+                                        let att_for_click = att.clone();
+                                        let placeholder = nostrblue_protocol::media_placeholder::media_placeholder_data_url(
+                                            att.thumbhash.as_deref(),
+                                            att.blurhash.as_deref(),
+                                            24,
+                                            24,
+                                        );
+                                        rsx! {
+                                            div { class: "flex flex-col gap-2",
+                                                if let Some(ph) = placeholder {
+                                                    img {
+                                                        src: "{ph}",
+                                                        alt: "Encrypted media preview",
+                                                        class: "w-48 h-32 rounded-lg object-cover blur-xs opacity-80",
+                                                    }
+                                                }
+                                                button {
+                                                    class: "px-3 py-1.5 rounded-lg bg-black/20 hover:bg-black/30 text-xs font-medium transition self-start",
+                                                    disabled: *media_loading.read(),
+                                                    onclick: move |_| {
+                                                        let att_clone = att_for_click.clone();
+                                                        media_loading.set(true);
+                                                        media_decrypt_err.set(None);
+                                                        spawn(async move {
+                                                            match dms::fetch_and_decrypt_nip17_media(&att_clone).await {
+                                                                Ok(url) => decrypted_media_url.set(Some(url)),
+                                                                Err(e) => media_decrypt_err.set(Some(e)),
+                                                            }
+                                                            media_loading.set(false);
+                                                        });
+                                                    },
+                                                    if *media_loading.read() {
+                                                        "Decrypting..."
+                                                    } else {
+                                                        "🔒 Decrypt {att.file_type}"
+                                                    }
+                                                }
+                                                if let Some(ref err) = *media_decrypt_err.read() {
+                                                    p { class: "text-xs text-red-200", "{err}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                p { class: "text-sm whitespace-pre-wrap break-words",
+                                    style: "word-break: break-word; overflow-wrap: anywhere; hyphens: auto;",
+                                    "{content}"
+                                }
                             }
                         }
                     };
@@ -945,6 +1079,23 @@ fn MessageBubble(
                         rsx! { SensitiveContent { reason, {message_content} } }
                     } else {
                         message_content
+                    }
+                }
+                if !reactions.is_empty() || (encryption_type == "NIP-17" && on_react.is_some()) {
+                    div { class: "flex flex-wrap items-center gap-1 px-2",
+                        for r in reactions.iter() {
+                            span { class: "text-xs px-1.5 py-0.5 rounded-full bg-muted border border-border", "{r}" }
+                        }
+                        if encryption_type == "NIP-17" {
+                            if let Some(handler) = on_react {
+                                button {
+                                    class: "text-xs px-1.5 py-0.5 rounded-full text-muted-foreground hover:bg-muted transition",
+                                    title: "React",
+                                    onclick: move |_| handler.call("❤️".to_string()),
+                                    "+❤️"
+                                }
+                            }
+                        }
                     }
                 }
                 div { class: "flex items-center gap-2 px-2",

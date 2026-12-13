@@ -3,10 +3,12 @@ use nostr::event::{Event, Kind};
 pub fn is_repost(event: &Event) -> bool {
     event.kind == Kind::Repost || event.kind == Kind::GenericRepost
 }
-/// Extract the original event from a repost's content field
+/// Extract and cryptographically verify the original event embedded in a
+/// NIP-18 repost's content field.
 ///
-/// According to NIP-18, repost events contain the stringified JSON of the
-/// original event in their content field
+/// Rejects forged or corrupted embedded JSON (via `Event::verify`) and any
+/// embedded event whose ID disagrees with the repost's `e` tag. Callers fall
+/// back to hydrating by [`repost_original_ref`] when extraction fails.
 pub fn extract_reposted_event(repost: &Event) -> Result<Event, String> {
     if !is_repost(repost) {
         return Err(format!(
@@ -14,8 +16,26 @@ pub fn extract_reposted_event(repost: &Event) -> Result<Event, String> {
             repost.kind.as_u16()
         ));
     }
-    Event::from_json(&repost.content)
-        .map_err(|e| format!("Failed to parse repost content as event JSON: {}", e))
+    let original = Event::from_json(&repost.content)
+        .map_err(|e| format!("Failed to parse repost content as event JSON: {}", e))?;
+    original
+        .verify()
+        .map_err(|e| format!("Embedded reposted event failed signature verification: {}", e))?;
+    if let Some(expected_id) = repost_original_ref(repost) {
+        if original.id != expected_id {
+            return Err(format!(
+                "Embedded reposted event id {} does not match repost e-tag {}",
+                original.id, expected_id
+            ));
+        }
+    }
+    if repost.kind == Kind::Repost && original.kind != Kind::TextNote {
+        return Err(format!(
+            "Kind 6 repost embedded non-text-note kind {}",
+            original.kind.as_u16()
+        ));
+    }
+    Ok(original)
 }
 /// The `e`-tag reference to the original event of a repost whose `content`
 /// does not embed it.
@@ -120,6 +140,42 @@ mod tests {
         let result = extract_reposted_event(&repost);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Failed to parse"));
+    }
+    #[test]
+    fn test_extract_reposted_event_rejects_forged_signature() {
+        let original = create_test_event(Kind::TextNote, "Authentic content");
+        let forged_json = original
+            .as_json()
+            .replace("Authentic content", "Forged impersonation");
+        let repost = EventBuilder::new(Kind::Repost, &forged_json)
+            .tags(vec![nostr::event::Tag::event(original.id)])
+            .finalize(&test_keys())
+            .unwrap();
+        let err = extract_reposted_event(&repost)
+            .expect_err("forged embedded event must be rejected");
+        assert!(err.contains("signature verification"), "{err}");
+    }
+    #[test]
+    fn test_extract_reposted_event_rejects_mismatched_e_tag() {
+        let original_a = create_test_event(Kind::TextNote, "Note A");
+        let original_b = create_test_event(Kind::TextNote, "Note B");
+        let repost = EventBuilder::new(Kind::Repost, original_a.as_json())
+            .tags(vec![nostr::event::Tag::event(original_b.id)])
+            .finalize(&test_keys())
+            .unwrap();
+        let err = extract_reposted_event(&repost)
+            .expect_err("embedded event disagreeing with e-tag must be rejected");
+        assert!(err.contains("does not match"), "{err}");
+    }
+    #[test]
+    fn test_extract_reposted_event_accepts_verified_matching_e_tag() {
+        let original = create_test_event(Kind::TextNote, "Verified note");
+        let repost = EventBuilder::new(Kind::Repost, original.as_json())
+            .tags(vec![nostr::event::Tag::event(original.id)])
+            .finalize(&test_keys())
+            .unwrap();
+        let extracted = extract_reposted_event(&repost).unwrap();
+        assert_eq!(extracted.id, original.id);
     }
     #[test]
     fn test_repost_original_ref_empty_content_with_e_tag() {

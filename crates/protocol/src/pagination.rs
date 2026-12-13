@@ -309,6 +309,25 @@ impl RelayCursorSet {
         settled: bool,
         handshake_slow: bool,
     ) -> bool {
+        self.fold_page_with_density(url, floor, request_bound, settled, handshake_slow, false)
+    }
+
+    /// Fold one relay's page with dense-second awareness.
+    ///
+    /// When `at_limit` is `true` and `floor == current` (a full page of events
+    /// sharing the exact boundary second `current`), step `reached` back to
+    /// `current - 1` so pagination walks past a dense burst second instead of
+    /// prematurely retiring the relay. Short echo pages (`at_limit == false`)
+    /// still terminate cleanly as before.
+    pub fn fold_page_with_density(
+        &mut self,
+        url: &RelayUrl,
+        floor: Option<u64>,
+        request_bound: Option<u64>,
+        settled: bool,
+        handshake_slow: bool,
+        at_limit: bool,
+    ) -> bool {
         let cursor = self.cursors.entry(url.clone()).or_default();
         if !settled {
             // R3 review: a completed subscribe handshake that consumed
@@ -355,6 +374,10 @@ impl RelayCursorSet {
             }
             Some(current) if floor < current => {
                 cursor.reached = Some(floor);
+                true
+            }
+            Some(current) if at_limit && floor == current && current > 0 => {
+                cursor.reached = Some(current - 1);
                 true
             }
             // Echo page (nothing strictly older than already reached —
@@ -596,6 +619,20 @@ mod tests {
         let a = url("wss://a.relay");
         assert!(cursors.fold_page(&a, Some(800), Some(1_000), true, false));
         assert_eq!(cursors.until_for(&a, Some(1_000)), Some(800));
+    }
+
+    #[test]
+    fn relay_cursor_steps_past_dense_single_second_when_at_limit() {
+        let a = RelayUrl::parse("wss://a.example.com").unwrap();
+        let mut cursors = RelayCursorSet::default();
+        assert!(cursors.fold_page_with_density(&a, Some(800), Some(1_000), true, false, true));
+        // Full page all at t=800: step past to 799 instead of terminating.
+        assert!(cursors.fold_page_with_density(&a, Some(800), Some(800), true, false, true));
+        assert!(!cursors.is_done(&a));
+        assert_eq!(cursors.until_for(&a, Some(1_000)), Some(799));
+        // Subsequent short echo at 799 terminates cleanly.
+        assert!(!cursors.fold_page_with_density(&a, Some(799), Some(799), true, false, false));
+        assert!(cursors.is_done(&a));
     }
 
     /// "emptyPageMarksRelayDoneAndBlocksFurtherAdvance".

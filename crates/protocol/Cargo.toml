@@ -13,7 +13,9 @@ cashu = []
 
 [dependencies]
 aes = "0.8"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 ammonia = "4.0"
+base64 = "0.22"
 bech32 = "0.12"
 bip39 = "2.2"
 cbc = "0.1"

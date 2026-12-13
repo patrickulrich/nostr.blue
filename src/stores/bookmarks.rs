@@ -125,9 +125,20 @@ pub async fn init_bookmarks() -> Result<(), String> {
     }
 }
 
-/// Check if an event is bookmarked
-/// Uses peek() to avoid creating subscriptions that could conflict with writes
+/// Check if an event is bookmarked (reactive — subscribes the calling component
+/// or memo to bookmark updates).
 pub fn is_bookmarked(event_id: &str) -> bool {
+    BOOKMARKED_EVENTS
+        .read()
+        .data()
+        .read()
+        .iter()
+        .any(|id| id == event_id)
+}
+
+/// Untracked check for non-reactive async/store paths (e.g. click handlers and
+/// optimistic list mutations).
+pub fn is_bookmarked_peek(event_id: &str) -> bool {
     BOOKMARKED_EVENTS
         .peek()
         .data()
@@ -184,7 +195,7 @@ impl OptimisticList for BookmarkList {
 /// * `event_id` - The event ID to bookmark, or a `kind:pubkey:d` coordinate
 pub async fn bookmark_event(event_id: String) -> Result<(), String> {
     let event_id = parse_bookmark_reference(&event_id)?;
-    if is_bookmarked(&event_id) {
+    if is_bookmarked_peek(&event_id) {
         return Ok(());
     }
     ListSync::apply(ListChange::Add(event_id)).await

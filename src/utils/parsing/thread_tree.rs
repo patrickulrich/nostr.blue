@@ -94,14 +94,10 @@ pub fn get_parent_id(event: &Event) -> Option<EventId> {
             }
             match marker {
                 Some(Marker::Reply) => {
-                    if reply_marker_id.is_none() {
-                        reply_marker_id = Some(id);
-                    }
+                    reply_marker_id = Some(id);
                 }
                 Some(Marker::Root) => {
-                    if root_marker_id.is_none() {
-                        root_marker_id = Some(id);
-                    }
+                    root_marker_id = Some(id);
                 }
                 None => {
                     last_unmarked_id = Some(id);
@@ -1239,5 +1235,22 @@ mod tests {
             None,
             "an explicit parent without an explicit root must not guess",
         );
+    }
+
+    #[test]
+    fn multiple_reply_markers_use_last_reply_marker() {
+        let keys = Keys::generate();
+        let root_id = EventId::from_byte_array([1u8; 32]);
+        let earlier_reply = EventId::from_byte_array([2u8; 32]);
+        let latest_reply = EventId::from_byte_array([3u8; 32]);
+        let event = EventBuilder::new(Kind::TextNote, "multi reply")
+            .tags(vec![
+                Tag::parse(["e", root_id.to_hex().as_str(), "", "root"]).unwrap(),
+                Tag::parse(["e", earlier_reply.to_hex().as_str(), "", "reply"]).unwrap(),
+                Tag::parse(["e", latest_reply.to_hex().as_str(), "", "reply"]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(get_parent_id(&event), Some(latest_reply));
     }
 }

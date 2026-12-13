@@ -82,6 +82,23 @@ pub async fn remove_relays(client: &Client, relays: &[RelayUrl]) {
 /// Ensure a specialty relay is connected (session-persistent).
 /// Adds the relay if not present and waits for connection.
 pub async fn ensure_connected(client: &Client, relay_url: &str) -> bool {
+    ensure_connected_with_capabilities(client, relay_url, None).await
+}
+
+/// Ensure a relay is connected, optionally using restricted capabilities when
+/// newly added (e.g. `RelayCapabilities::GOSSIP` for NIP-17 DM inbox relays so
+/// public broadcast REQs/writes never touch them).
+pub async fn ensure_connected_with_capabilities(
+    client: &Client,
+    relay_url: &str,
+    caps: Option<RelayCapabilities>,
+) -> bool {
+    if crate::stores::relay::e2e_override::active_e2e_relay().is_some()
+        && !crate::stores::relay::e2e_override::is_active_e2e_relay_url(relay_url)
+    {
+        log::debug!("E2E mode: skipping external specialty relay {}", relay_url);
+        return false;
+    }
     let Ok(url) = RelayUrl::parse(relay_url) else {
         log::warn!("Invalid relay URL: {}", relay_url);
         return false;
@@ -94,11 +111,14 @@ pub async fn ensure_connected(client: &Client, relay_url: &str) -> bool {
             }
         }
         None => {
-            match client
+            let builder = client
                 .add_relay(url.clone())
-                .opts(specialty_relay_options())
-                .await
-            {
+                .opts(specialty_relay_options());
+            let add_result = match caps {
+                Some(c) => builder.capabilities(c).await,
+                None => builder.await,
+            };
+            match add_result {
                 Ok(true) => log::info!("Added specialty relay: {}", relay_url),
                 Ok(false) => log::debug!("Specialty relay already existed: {}", relay_url),
                 Err(e) => {
@@ -319,7 +339,9 @@ pub async fn ensure_dm_relays_connected(client: &Client) -> Vec<String> {
 
     if user_configured_dm_relays {
         log::info!("Trying {} kind 10050 DM relays...", dm_relays_10050.len());
-        let connected = try_connect_relay_list(client, &dm_relays_10050).await;
+        let connected =
+            try_connect_relay_list_with_caps(client, &dm_relays_10050, Some(RelayCapabilities::GOSSIP))
+                .await;
         if !connected.is_empty() {
             log::info!(
                 "Connected to {} kind 10050 DM relays: {:?}",
@@ -361,7 +383,8 @@ pub async fn ensure_dm_relays_connected(client: &Client) -> Vec<String> {
     // Tier 3: Fall back to hardcoded defaults
     let defaults = super::nip65::default_dm_relays();
     log::info!("Trying {} default DM relays...", defaults.len());
-    let connected = try_connect_relay_list(client, &defaults).await;
+    let connected =
+        try_connect_relay_list_with_caps(client, &defaults, Some(RelayCapabilities::GOSSIP)).await;
     if !connected.is_empty() {
         log::info!(
             "Connected to {} default DM relays: {:?}",
@@ -381,13 +404,21 @@ const MAX_CONCURRENT_RELAY_CONNECTIONS: usize = 5;
 /// Helper to force connection to a list of relays in parallel with bounded concurrency.
 /// Uses ensure_connected which adds to pool + waits for connection.
 async fn try_connect_relay_list(client: &Client, relays: &[String]) -> Vec<String> {
+    try_connect_relay_list_with_caps(client, relays, None).await
+}
+
+async fn try_connect_relay_list_with_caps(
+    client: &Client,
+    relays: &[String],
+    caps: Option<RelayCapabilities>,
+) -> Vec<String> {
     use futures::stream::{self, StreamExt};
 
     stream::iter(relays.iter().cloned())
         .map(|relay_url| {
             let client = client.clone();
             async move {
-                if ensure_connected(&client, &relay_url).await {
+                if ensure_connected_with_capabilities(&client, &relay_url, caps).await {
                     Some(relay_url)
                 } else {
                     None

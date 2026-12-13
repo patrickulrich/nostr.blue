@@ -527,15 +527,9 @@ async fn try_feed_from_favorite_relays(
 #[derive(Debug, Default)]
 pub struct PerRelayPage {
     /// `(relay, raw floor of its deliveries, settled at EOSE, handshake
-    /// consumed >2/3 of the page budget)` — the inputs
-    /// `RelayCursorSet::fold_page` consumes. The floor is the min
-    /// `created_at` of the relay's raw deliveries, pre-classification
-    /// AND pre-author-filter (a relay's cursor tracks its own timeline,
-    /// so misbehaving echoes still bound it — clamped to the request
-    /// bound at fold time). `handshake_slow` withholds the stall strike:
-    /// the collect loop only got the ε remainder of the deadline, so an
-    /// empty unsettled page is not liveness evidence (R3 review).
-    pub folds: Vec<(RelayUrl, Option<u64>, bool, bool)>,
+    /// consumed >2/3 of the page budget, delivered >= filter limit)` — the
+    /// inputs `RelayCursorSet::fold_page_with_density` consumes.
+    pub folds: Vec<(RelayUrl, Option<u64>, bool, bool, bool)>,
     pub page: FeedPage,
 }
 
@@ -554,6 +548,10 @@ async fn fetch_feed_page_per_relay(
         .iter()
         .map(|(url, until)| (url.clone(), build_filter(*until)))
         .collect();
+    let target_limits: std::collections::HashMap<RelayUrl, usize> = targets
+        .iter()
+        .filter_map(|(url, filter)| filter.limit.map(|l| (url.clone(), l)))
+        .collect();
     let results =
         nostr_client::fetch_page_per_relay(&client, targets, Duration::from_secs(10)).await;
     let mut folds = Vec::with_capacity(results.len());
@@ -561,7 +559,11 @@ async fn fetch_feed_page_per_relay(
     let mut union = Vec::new();
     let mut total_raw = 0usize;
     for result in results {
-        total_raw += result.events.len();
+        let raw_count = result.events.len();
+        total_raw += raw_count;
+        let at_limit = target_limits
+            .get(&result.url)
+            .is_some_and(|&lim| lim > 0 && raw_count >= lim);
         let floor = result.events.iter().map(|e| e.created_at.as_secs()).min();
         for event in result.events {
             // Defense-in-depth against relays ignoring the authors
@@ -573,12 +575,12 @@ async fn fetch_feed_page_per_relay(
                 union.push(event);
             }
         }
-        folds.push((result.url, floor, result.settled, result.handshake_slow));
+        folds.push((result.url, floor, result.settled, result.handshake_slow, at_limit));
     }
     log::info!(
         "Per-relay page: {} relays ({} settled), {} raw -> {} unique events",
         folds.len(),
-        folds.iter().filter(|(_, _, settled, _)| *settled).count(),
+        folds.iter().filter(|(_, _, settled, _, _)| *settled).count(),
         total_raw,
         union.len()
     );
@@ -621,7 +623,28 @@ pub async fn load_following_feed_per_relay(
     );
     let now = Timestamp::now();
     fetch_feed_page_per_relay(&authors, FeedRules::FOLLOWING, per_relay_untils, |until| {
-        build_following_feed_filter(authors.clone(), until, now, None)
+        // Per-relay backward walks use `until` + `limit` WITHOUT a `since` floor
+        // so `RelayCursorSet`'s empty-EOSE exhaustion rule is genuinely gap-proof
+        // across quiet periods older than 24h.
+        let limit = if until.is_some() {
+            PAGINATION_LIMIT
+        } else {
+            FEED_LIMIT
+        };
+        let mut filter = Filter::new()
+            .kinds(feed_kinds())
+            .authors(authors.clone())
+            .limit(limit);
+        if let Some(until_ts) = until {
+            filter = filter.until(Timestamp::from(until_ts));
+        } else {
+            let window = adaptive_since_window(authors.len());
+            let adaptive_since = now.as_secs().saturating_sub(window);
+            if let Some(since) = resolve_since(adaptive_since, None) {
+                filter = filter.since(Timestamp::from(since));
+            }
+        }
+        filter
     })
     .await
 }
@@ -689,11 +712,9 @@ pub async fn load_people_list_feed_per_relay(
             .authors(members.clone())
             .limit(limit);
         if let Some(until_ts) = until {
+            // Gap-proof per-relay backward walk: `until` + `limit` without a
+            // `since` floor so quiet periods don't trigger premature EOSE exhaustion.
             filter = filter.until(Timestamp::from(until_ts));
-            filter = filter.since(Timestamp::from(pagination_since_floor(
-                until_ts,
-                Some(member_count),
-            )));
         } else {
             let window = adaptive_since_window(member_count);
             let adaptive_since = Timestamp::now().as_secs().saturating_sub(window);

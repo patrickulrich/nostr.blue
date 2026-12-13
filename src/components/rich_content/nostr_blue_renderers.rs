@@ -111,7 +111,7 @@ pub(super) fn NostrBluePhotoRenderer(id: String) -> Element {
 /// Renders a nostr.blue voice message link
 #[component]
 pub(super) fn NostrBlueVoiceRenderer(id: String) -> Element {
-    let fetch = use_fetch_event_by_id(id, &[1040], "Voice message not found");
+    let fetch = use_fetch_event_by_id(id, &[1222, 1244], "Voice message not found");
     rsx! {
         div { class: "my-2", onclick: move |e: MouseEvent| e.stop_propagation(),
             if fetch.is_loading() {

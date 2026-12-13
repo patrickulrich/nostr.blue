@@ -8,8 +8,8 @@ use crate::components::{
     ConfirmModal, EditStatus, ExternalContentList, HiddenPostBanner, NoteMenu, ReactionButton,
     ReplyComposer, RichContent, ZapModal,
 };
-use crate::hooks::use_reaction::reaction_emoji_from_counts;
-use crate::hooks::{use_content_filter, use_reaction, ReactionEmoji, UseReaction};
+use crate::hooks::use_reaction::{reaction_emoji_from_counts, use_reaction_with_batch};
+use crate::hooks::{use_content_filter, ReactionEmoji, UseReaction};
 use crate::hooks::use_global_interaction::{get_global_interaction, UseGlobalInteraction};
 use crate::routes::Route;
 use crate::services::aggregation::InteractionCounts;
@@ -86,10 +86,11 @@ pub fn NoteCard(
     let mut reply_count = use_signal(|| 0usize);
     let mut repost_count = use_signal(|| 0usize);
     let mut zap_amount_sats = use_signal(|| 0u64);
-    let reaction = use_reaction(
+    let reaction = use_reaction_with_batch(
         event_id_like.clone(),
         author_pubkey_like.clone(),
         precomputed_counts.as_ref(),
+        precomputed_counts.is_some() || counts_signal.is_some(),
     );
     // Author + reposter metadata.
     //

@@ -1,6 +1,7 @@
 pub mod chess;
 pub mod nip06;
 pub mod nip101e;
+pub mod nip17_media;
 pub mod nip19;
 pub mod nip36;
 pub mod nip48;

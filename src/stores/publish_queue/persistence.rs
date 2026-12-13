@@ -1,64 +1,64 @@
 use super::types::QueuedEvent;
 
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-use dioxus::prelude::ReadableExt;
+mod web_idb {
+    use super::QueuedEvent;
+    use crate::platform::indexeddb::IdbKvDb;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
-#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-pub async fn add_queued_event(event: &QueuedEvent) -> Result<(), String> {
-    // Clone the store handle out and drop the signal read guard before the
-    // first await: a logout clears the signal with a write, and a read
-    // guard held across an await would collide with it ("already borrowed").
-    let db = crate::stores::cashu::signals::SHARED_LOCALSTORE
-        .read()
-        .clone();
-    if let Some(ref db) = db {
-        db.add_queued_event(event).await.map_err(|e| e.to_string())?;
+    const DB_NAME: &str = "nostr_blue_publish_queue";
+    const DB_VERSION: u32 = 1;
+    const STORE_NAME: &str = "queued_events";
+
+    thread_local! {
+        static QUEUE_DB: RefCell<Option<Rc<IdbKvDb>>> = const { RefCell::new(None) };
     }
-    Ok(())
+
+    async fn get_db() -> Result<Rc<IdbKvDb>, String> {
+        if let Some(existing) = QUEUE_DB.with(|cell| cell.borrow().clone()) {
+            return Ok(existing);
+        }
+        let opened = Rc::new(IdbKvDb::open(DB_NAME, DB_VERSION, &[STORE_NAME], &[]).await?);
+        QUEUE_DB.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(existing) = slot.as_ref() {
+                existing.clone()
+            } else {
+                *slot = Some(opened.clone());
+                opened
+            }
+        });
+        Ok(QUEUE_DB
+            .with(|cell| cell.borrow().clone())
+            .expect("publish queue IndexedDB initialized"))
+    }
+
+    pub async fn add_queued_event(event: &QueuedEvent) -> Result<(), String> {
+        let db = get_db().await?;
+        db.put_json(STORE_NAME, &event.id, event).await
+    }
+
+    pub async fn get_all_queued_events() -> Result<Vec<QueuedEvent>, String> {
+        let db = get_db().await?;
+        let mut events = db.get_all_json::<QueuedEvent>(STORE_NAME).await?;
+        events.sort_by_key(|e| e.created_at);
+        Ok(events)
+    }
+
+    pub async fn remove_queued_event(event_id: &str) -> Result<(), String> {
+        let db = get_db().await?;
+        db.delete(STORE_NAME, event_id).await
+    }
+
+    pub async fn update_queued_event(event: &QueuedEvent) -> Result<(), String> {
+        let db = get_db().await?;
+        db.put_json(STORE_NAME, &event.id, event).await
+    }
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-pub async fn get_all_queued_events() -> Result<Vec<QueuedEvent>, String> {
-    // Clone the store handle out and drop the signal read guard before the
-    // first await: a logout clears the signal with a write, and a read
-    // guard held across an await would collide with it ("already borrowed").
-    let db = crate::stores::cashu::signals::SHARED_LOCALSTORE
-        .read()
-        .clone();
-    if let Some(ref db) = db {
-        Ok(db.get_all_queued_events().await.map_err(|e| e.to_string())?)
-    } else {
-        Ok(vec![])
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-pub async fn remove_queued_event(event_id: &str) -> Result<(), String> {
-    // Clone the store handle out and drop the signal read guard before the
-    // first await: a logout clears the signal with a write, and a read
-    // guard held across an await would collide with it ("already borrowed").
-    let db = crate::stores::cashu::signals::SHARED_LOCALSTORE
-        .read()
-        .clone();
-    if let Some(ref db) = db {
-        db.remove_queued_event(event_id).await.map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
-pub async fn update_queued_event(event: &QueuedEvent) -> Result<(), String> {
-    // Clone the store handle out and drop the signal read guard before the
-    // first await: a logout clears the signal with a write, and a read
-    // guard held across an await would collide with it ("already borrowed").
-    let db = crate::stores::cashu::signals::SHARED_LOCALSTORE
-        .read()
-        .clone();
-    if let Some(ref db) = db {
-        db.update_queued_event(event).await.map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
+pub use web_idb::{add_queued_event, get_all_queued_events, remove_queued_event, update_queued_event};
 
 #[cfg(feature = "native")]
 mod native {

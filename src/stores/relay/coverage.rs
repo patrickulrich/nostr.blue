@@ -31,9 +31,87 @@ use std::time::Duration;
 static EPHEMERAL_IN_USE: LazyLock<StdMutex<std::collections::HashSet<String>>> =
     LazyLock::new(|| StdMutex::new(std::collections::HashSet::new()));
 
+/// Per-pubkey NIP-65 relay entry preserving read vs write marker semantics so
+/// Tier-1 lookups for `RelayPurpose::Read` never poison `RelayPurpose::Write`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserRelayEntry {
+    pub read: Vec<String>,
+    pub write: Vec<String>,
+}
+
+impl UserRelayEntry {
+    fn from_unmarked_urls(urls: Vec<String>) -> Self {
+        Self {
+            read: urls.clone(),
+            write: urls,
+        }
+    }
+
+    fn from_configs(configs: &[crate::stores::relay::nip65::RelayConfig]) -> Self {
+        let mut read = Vec::new();
+        let mut write = Vec::new();
+        for cfg in configs {
+            if !is_connectable_relay_url(&cfg.url) {
+                continue;
+            }
+            if cfg.read && !read.contains(&cfg.url) {
+                read.push(cfg.url.clone());
+            }
+            if cfg.write && !write.contains(&cfg.url) {
+                write.push(cfg.url.clone());
+            }
+        }
+        Self { read, write }
+    }
+
+    fn from_relays_map(
+        relays_map: &std::collections::HashMap<RelayUrl, Option<RelayMetadata>>,
+    ) -> Self {
+        let mut read = Vec::new();
+        let mut write = Vec::new();
+        for (url, marker) in relays_map {
+            let url_str = url.to_string();
+            if !is_connectable_relay_url(&url_str) {
+                continue;
+            }
+            let is_read = marker.is_none() || matches!(marker, Some(RelayMetadata::Read));
+            let is_write = marker.is_none() || matches!(marker, Some(RelayMetadata::Write));
+            if is_read && !read.contains(&url_str) {
+                read.push(url_str.clone());
+            }
+            if is_write && !write.contains(&url_str) {
+                write.push(url_str);
+            }
+        }
+        Self { read, write }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.read.is_empty() && self.write.is_empty()
+    }
+
+    fn all_urls(&self) -> Vec<String> {
+        let mut all = self.write.clone();
+        for url in &self.read {
+            if !all.contains(url) {
+                all.push(url.clone());
+            }
+        }
+        all
+    }
+
+    fn for_purpose(&self, purpose: RelayPurpose) -> Vec<String> {
+        match purpose {
+            RelayPurpose::Read => self.read.clone(),
+            RelayPurpose::Write => self.write.clone(),
+            RelayPurpose::All => self.all_urls(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RelayCoverageMap {
-    user_relays: std::collections::HashMap<String, Vec<String>>,
+    user_relays: std::collections::HashMap<String, UserRelayEntry>,
     provenance: std::collections::HashMap<String, Vec<String>>,
     hints: std::collections::HashMap<String, Vec<String>>,
 }
@@ -45,7 +123,7 @@ pub struct RelayCoverageMap {
 pub const MAX_TRACKED_PUBKEYS: usize = 5000;
 
 /// Make room for a new `key` in `map` when it is at [`MAX_TRACKED_PUBKEYS`].
-fn evict_if_at_cap(map: &mut std::collections::HashMap<String, Vec<String>>, key: &str) {
+fn evict_if_at_cap<V>(map: &mut std::collections::HashMap<String, V>, key: &str) {
     if !map.contains_key(key) && map.len() >= MAX_TRACKED_PUBKEYS {
         if let Some(victim) = map.keys().next().cloned() {
             map.remove(&victim);
@@ -78,21 +156,35 @@ impl RelayCoverageMap {
             authors.iter().map(|p| p.to_hex()).collect();
         let mut counts: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
-        for (pubkey, relays) in self
-            .user_relays
-            .iter()
-            .chain(self.provenance.iter())
-            .chain(self.hints.iter())
-        {
-            if !wanted.contains(pubkey.as_str()) {
-                continue;
-            }
-            // Count each relay at most once per author.
+        for author in &wanted {
+            // Count each relay at most once per author across NIP-65 write
+            // (falling back to read if write is empty), provenance, and hints.
             let mut per_author: std::collections::HashSet<&str> =
                 std::collections::HashSet::new();
-            for url in relays {
-                if per_author.insert(url.as_str()) {
-                    *counts.entry(url.as_str()).or_default() += 1;
+            if let Some(entry) = self.user_relays.get(author.as_str()) {
+                let iter_slice = if !entry.write.is_empty() {
+                    &entry.write
+                } else {
+                    &entry.read
+                };
+                for url in iter_slice {
+                    if per_author.insert(url.as_str()) {
+                        *counts.entry(url.as_str()).or_default() += 1;
+                    }
+                }
+            }
+            if let Some(relays) = self.provenance.get(author.as_str()) {
+                for url in relays {
+                    if per_author.insert(url.as_str()) {
+                        *counts.entry(url.as_str()).or_default() += 1;
+                    }
+                }
+            }
+            if let Some(relays) = self.hints.get(author.as_str()) {
+                for url in relays {
+                    if per_author.insert(url.as_str()) {
+                        *counts.entry(url.as_str()).or_default() += 1;
+                    }
                 }
             }
         }
@@ -162,9 +254,10 @@ fn fallback_relays_for(pubkey: &str) -> Vec<String> {
 pub async fn resolve_user_relays(pubkey: &str, purpose: RelayPurpose) -> Vec<String> {
     {
         let coverage = RELAY_COVERAGE.peek();
-        if let Some(relays) = coverage.user_relays.get(pubkey) {
-            if !relays.is_empty() {
-                return relays.clone();
+        if let Some(entry) = coverage.user_relays.get(pubkey) {
+            let matched = entry.for_purpose(purpose);
+            if !matched.is_empty() {
+                return matched;
             }
         }
     }
@@ -183,9 +276,11 @@ pub async fn resolve_user_relays(pubkey: &str, purpose: RelayPurpose) -> Vec<Str
                         Option<RelayMetadata>,
                     > = nostr::nips::nip65::extract_relay_list(&event).collect();
                     if !relays_map.is_empty() {
+                        // Record the full Read+Write structure so resolving one
+                        // purpose never poisons subsequent lookups for the other.
+                        record_user_relay_entry(pubkey, UserRelayEntry::from_relays_map(&relays_map));
                         let urls = extract_relays_from_map(&relays_map, purpose);
                         if !urls.is_empty() {
-                            record_user_relays(pubkey, &urls);
                             let pk_bg = pubkey.to_string();
                             dioxus::prelude::spawn(async move {
                                 let _ = refresh_10002_from_network(&pk_bg).await;
@@ -198,23 +293,15 @@ pub async fn resolve_user_relays(pubkey: &str, purpose: RelayPurpose) -> Vec<Str
         }
     }
 
-    match fetch_10002_from_network(pubkey).await {
-        Some(urls) => {
-            record_user_relays(pubkey, &urls);
-            urls
-        }
+    match fetch_10002_from_network(pubkey, purpose).await {
+        Some(urls) => urls,
         None => fallback_relays_for(pubkey),
     }
 }
 
-/// Fetch kind 10002 from network for a single pubkey.
-/// Returns parsed relay URLs (all, unfiltered by purpose).
-///
-/// Uses `fetch_events_from_indexers` (the only sanctioned way to read from
-/// DISCOVERY-only indexers). `client.fetch_events` targets only strict-READ
-/// relays and would silently miss indexers where kind 10002 lists are
-/// aggregated — see AGENTS.md "Relay Routing & Discovery".
-async fn fetch_10002_from_network(pubkey: &str) -> Option<Vec<String>> {
+/// Fetch kind 10002 from network for a single pubkey, recording full NIP-65
+/// read/write markers and returning URLs matching `purpose`.
+async fn fetch_10002_from_network(pubkey: &str, purpose: RelayPurpose) -> Option<Vec<String>> {
     let client = nostr_client::get_client()?;
     let pk = PublicKey::from_hex(pubkey).ok()?;
     let filter = Filter::new().author(pk).kind(Kind::RelayList).limit(1);
@@ -223,10 +310,13 @@ async fn fetch_10002_from_network(pubkey: &str) -> Option<Vec<String>> {
         Ok(events) => {
             if let Some(event) = events.into_iter().next() {
                 let relays = parse_relay_list_event(&event);
-                let urls: Vec<String> = relays.iter().map(|r| r.url.clone()).collect();
-                if !urls.is_empty() {
-                    record_user_relays(pubkey, &urls);
-                    return Some(urls);
+                let entry = UserRelayEntry::from_configs(&relays);
+                if !entry.is_empty() {
+                    let matched = entry.for_purpose(purpose);
+                    record_user_relay_entry(pubkey, entry);
+                    if !matched.is_empty() {
+                        return Some(matched);
+                    }
                 }
             }
             None
@@ -249,9 +339,10 @@ async fn refresh_10002_from_network(pubkey: &str) -> Option<Vec<String>> {
         Ok(events) => {
             if let Some(event) = events.into_iter().next() {
                 let relays = parse_relay_list_event(&event);
-                let urls: Vec<String> = relays.iter().map(|r| r.url.clone()).collect();
-                if !urls.is_empty() {
-                    record_user_relays(pubkey, &urls);
+                let entry = UserRelayEntry::from_configs(&relays);
+                if !entry.is_empty() {
+                    let urls = entry.all_urls();
+                    record_user_relay_entry(pubkey, entry);
                     return Some(urls);
                 }
             }
@@ -278,7 +369,16 @@ pub fn is_connectable_relay_url(url: &str) -> bool {
     }
 }
 
-/// Record which relays a user publishes to (from NIP-65 kind 10002 events).
+fn record_user_relay_entry(pubkey: &str, entry: UserRelayEntry) {
+    if entry.is_empty() {
+        return;
+    }
+    let mut coverage = RELAY_COVERAGE.write();
+    evict_if_at_cap(&mut coverage.user_relays, pubkey);
+    coverage.user_relays.insert(pubkey.to_string(), entry);
+}
+
+/// Record unmarked relay URLs for a pubkey (e.g. from nprofile hints).
 pub fn record_user_relays(pubkey: &str, relay_urls: &[String]) {
     if relay_urls.is_empty() {
         return;
@@ -290,9 +390,10 @@ pub fn record_user_relays(pubkey: &str, relay_urls: &[String]) {
         .filter(|url| is_connectable_relay_url(url))
         .cloned()
         .collect();
-    let mut coverage = RELAY_COVERAGE.write();
-    evict_if_at_cap(&mut coverage.user_relays, pubkey);
-    coverage.user_relays.insert(pubkey.to_string(), connectable);
+    if connectable.is_empty() {
+        return;
+    }
+    record_user_relay_entry(pubkey, UserRelayEntry::from_unmarked_urls(connectable));
 }
 
 /// Get relay URLs for a pubkey ONLY if we have actual NIP-65 data for them.
@@ -300,22 +401,28 @@ pub fn record_user_relays(pubkey: &str, relay_urls: &[String]) {
 /// Use this to decide whether to generate nprofile vs npub.
 pub fn get_known_user_relays(pubkey: &str) -> Option<Vec<String>> {
     let coverage = RELAY_COVERAGE.peek();
-    coverage.user_relays.get(pubkey).and_then(|relays| {
-        if relays.is_empty() {
+    coverage.user_relays.get(pubkey).and_then(|entry| {
+        let urls = entry.all_urls();
+        if urls.is_empty() {
             None
         } else {
-            Some(relays.clone())
+            Some(urls)
         }
     })
 }
 
-/// Get the best relay URLs for fetching a given user's events.
+/// Get the best relay URLs for fetching a given user's events (write/outbox relays).
 /// Falls back to the current user's own read relays, then defaults.
 pub fn get_relays_for_pubkey(pubkey: &str) -> Vec<String> {
     let coverage = RELAY_COVERAGE.peek();
-    if let Some(relays) = coverage.user_relays.get(pubkey) {
-        if !relays.is_empty() {
-            return relays.clone();
+    if let Some(entry) = coverage.user_relays.get(pubkey) {
+        let outbox = entry.for_purpose(RelayPurpose::Write);
+        if !outbox.is_empty() {
+            return outbox;
+        }
+        let all = entry.all_urls();
+        if !all.is_empty() {
+            return all;
         }
     }
 
@@ -365,10 +472,16 @@ pub fn known_coverage_urls() -> Vec<String> {
     let coverage = RELAY_COVERAGE.peek();
     let mut seen = std::collections::HashSet::new();
     let mut urls = Vec::new();
+    for entry in coverage.user_relays.values() {
+        for url in entry.read.iter().chain(entry.write.iter()) {
+            if seen.insert(url.clone()) {
+                urls.push(url.clone());
+            }
+        }
+    }
     for list in coverage
-        .user_relays
+        .provenance
         .values()
-        .chain(coverage.provenance.values())
         .chain(coverage.hints.values())
     {
         for url in list {
@@ -422,9 +535,9 @@ pub fn record_relay_list_from_event(event: &nostr::event::Event) {
         return;
     }
     let relays = parse_relay_list_event(event);
-    if !relays.is_empty() {
-        let urls: Vec<String> = relays.iter().map(|r| r.url.clone()).collect();
-        record_user_relays(&event.pubkey.to_hex(), &urls);
+    let entry = UserRelayEntry::from_configs(&relays);
+    if !entry.is_empty() {
+        record_user_relay_entry(&event.pubkey.to_hex(), entry);
     }
 }
 
@@ -433,11 +546,10 @@ pub fn record_relay_list_from_event_by_map(
     pk: &PublicKey,
     relays_map: &std::collections::HashMap<RelayUrl, Option<RelayMetadata>>,
 ) {
-    if relays_map.is_empty() {
-        return;
+    let entry = UserRelayEntry::from_relays_map(relays_map);
+    if !entry.is_empty() {
+        record_user_relay_entry(&pk.to_hex(), entry);
     }
-    let urls: Vec<String> = relays_map.keys().map(|u| u.to_string()).collect();
-    record_user_relays(&pk.to_hex(), &urls);
 }
 
 /// Extract and record relay hints from p-tags in an event.
@@ -807,17 +919,13 @@ pub async fn prefetch_relay_lists_for_follows() {
                 let relays_map: std::collections::HashMap<RelayUrl, Option<RelayMetadata>> =
                     nostr::nips::nip65::extract_relay_list(event).collect();
                 if !relays_map.is_empty() {
-                    // Filter unconnectable URLs (onion / non-TLS) — see
-                    // `is_connectable_relay_url` (v2 boot-stall plan).
-                    let urls: Vec<String> = relays_map
-                        .keys()
-                        .map(|u| u.to_string())
-                        .filter(|url| is_connectable_relay_url(url))
-                        .collect();
-                    let pk_hex = pk.to_hex();
-                    evict_if_at_cap(&mut coverage.user_relays, &pk_hex);
-                    coverage.user_relays.insert(pk_hex, urls);
-                    count += 1;
+                    let entry = UserRelayEntry::from_relays_map(&relays_map);
+                    if !entry.is_empty() {
+                        let pk_hex = pk.to_hex();
+                        evict_if_at_cap(&mut coverage.user_relays, &pk_hex);
+                        coverage.user_relays.insert(pk_hex, entry);
+                        count += 1;
+                    }
                 }
             }
         }
@@ -961,15 +1069,17 @@ mod tests {
         let mut map = RelayCoverageMap::default();
         map.user_relays.insert(
             author_a.clone(),
-            vec!["wss://r1".to_string(), "wss://r2".to_string()],
+            UserRelayEntry::from_unmarked_urls(vec!["wss://r1".to_string(), "wss://r2".to_string()]),
         );
         map.user_relays.insert(
             author_b.clone(),
-            vec!["wss://r1".to_string(), "wss://r3".to_string()],
+            UserRelayEntry::from_unmarked_urls(vec!["wss://r1".to_string(), "wss://r3".to_string()]),
         );
         // author_c is NOT part of the sync set; its relays must never rank.
-        map.user_relays
-            .insert(author_c, vec!["wss://r9".to_string()]);
+        map.user_relays.insert(
+            author_c,
+            UserRelayEntry::from_unmarked_urls(vec!["wss://r9".to_string()]),
+        );
         // Provenance for author_a repeats r1 (dedup per author) and adds r4.
         map.provenance.insert(
             author_a,
@@ -1021,6 +1131,32 @@ mod tests {
                 "wss://r4".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn user_relay_entry_preserves_read_write_separation() {
+        let mut relays_map = std::collections::HashMap::new();
+        relays_map.insert(
+            RelayUrl::parse("wss://read-only.example.com").unwrap(),
+            Some(RelayMetadata::Read),
+        );
+        relays_map.insert(
+            RelayUrl::parse("wss://write-only.example.com").unwrap(),
+            Some(RelayMetadata::Write),
+        );
+        relays_map.insert(
+            RelayUrl::parse("wss://both.example.com").unwrap(),
+            None,
+        );
+        let entry = UserRelayEntry::from_relays_map(&relays_map);
+        let read = entry.for_purpose(RelayPurpose::Read);
+        let write = entry.for_purpose(RelayPurpose::Write);
+        assert!(read.iter().any(|u| u.contains("read-only")));
+        assert!(read.iter().any(|u| u.contains("both")));
+        assert!(!read.iter().any(|u| u.contains("write-only")));
+        assert!(write.iter().any(|u| u.contains("write-only")));
+        assert!(write.iter().any(|u| u.contains("both")));
+        assert!(!write.iter().any(|u| u.contains("read-only")));
     }
 }
 

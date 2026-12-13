@@ -5,7 +5,8 @@ use crate::hooks::{calculate_multi_hash, use_unsaved_changes};
 use crate::stores::nostr_client::HAS_SIGNER;
 use crate::stores::relay;
 use crate::utils::custom_emoji::build_custom_emoji_tags;
-use crate::utils::thread_tree::invalidate_thread_tree_cache;
+use crate::utils::mention_extractor::{create_mention_tags, extract_mentioned_pubkeys};
+use crate::utils::thread_tree::{invalidate_thread_tree_cache, resolve_thread_root_id};
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
@@ -28,6 +29,190 @@ fn get_relay_hint(parent_tags: &nostr::event::Tags) -> String {
         .first()
         .cloned()
         .unwrap_or_default()
+}
+
+/// Extract an existing NIP-10 root `e` tag's relay hint and author pubkey hint
+/// when replying to a reply whose caller did not supply `root_event`.
+fn find_root_e_tag_hints(
+    tags: &nostr::event::Tags,
+    root_id: EventId,
+) -> (Option<RelayUrl>, Option<PublicKey>) {
+    use nostr::nips::nip10::Nip10Tag;
+    for tag in tags.iter() {
+        if let Ok(Nip10Tag::Event {
+            id,
+            relay_hint,
+            public_key,
+            ..
+        }) = Nip10Tag::try_from(tag)
+        {
+            if id == root_id {
+                return (relay_hint, public_key);
+            }
+        }
+    }
+    (None, None)
+}
+
+/// Build the NIP-10 (kind 1) or NIP-22 (kind 1111) reply `EventBuilder` with
+/// compliant thread root/parent markers, propagated `p` tags, `@mention` `p`
+/// tags, and NIP-18 `q` quote tags.
+pub(crate) fn build_reply_event_builder(
+    content_owned: String,
+    target_event: &NostrEvent,
+    root: Option<&NostrEvent>,
+    relay_url: Option<RelayUrl>,
+) -> EventBuilder {
+    use std::collections::HashSet;
+
+    let mentioned_pubkeys = extract_mentioned_pubkeys(&content_owned);
+    let mention_tags = create_mention_tags(&mentioned_pubkeys);
+    let quote_tags = crate::stores::nostr_client::extract_quote_tags(&content_owned);
+
+    if target_event.kind == Kind::TextNote {
+        // Determine NIP-10 root vs reply tags:
+        // - Direct reply to root: single `e` tag with `marker = "root"`
+        // - Nested reply: `root` + `reply` `e` tags
+        let mut tags: Vec<Tag> = Vec::new();
+        if let Some(root_ev) = root {
+            let mut reply_builder = TextNoteReplyBuilder::new(&content_owned, target_event)
+                .root(root_ev);
+            if let Some(ref url) = relay_url {
+                reply_builder = reply_builder.relay_hint(url.clone());
+            }
+            let base = reply_builder.into_event_builder();
+            tags.extend(base.tags);
+        } else if let Some(existing_root_id) = resolve_thread_root_id(target_event)
+            .filter(|id| *id != target_event.id)
+        {
+            // Target is itself a reply and caller didn't pass `root_event`:
+            // preserve the thread root with `marker = "root"` and point
+            // `marker = "reply"` at `target_event`.
+            let (root_hint, root_pk) = find_root_e_tag_hints(&target_event.tags, existing_root_id);
+            tags.push(Tag::from(nostr::nips::nip10::Nip10Tag::Event {
+                id: existing_root_id,
+                relay_hint: root_hint.or_else(|| relay_url.clone()),
+                marker: Some(nostr::nips::nip10::Marker::Root),
+                public_key: root_pk,
+            }));
+            tags.push(Tag::from(nostr::nips::nip10::Nip10Tag::Event {
+                id: target_event.id,
+                relay_hint: relay_url.clone(),
+                marker: Some(nostr::nips::nip10::Marker::Reply),
+                public_key: Some(target_event.pubkey),
+            }));
+            tags.push(Tag::public_key(target_event.pubkey));
+            if let Some(pk) = root_pk {
+                tags.push(Tag::public_key(pk));
+            }
+        } else {
+            // Direct reply to a root text note: passing `.root(target_event)`
+            // makes `TextNoteReplyBuilder` emit `marker = "root"`.
+            let mut reply_builder = TextNoteReplyBuilder::new(&content_owned, target_event)
+                .root(target_event);
+            if let Some(ref url) = relay_url {
+                reply_builder = reply_builder.relay_hint(url.clone());
+            }
+            let base = reply_builder.into_event_builder();
+            tags.extend(base.tags);
+        }
+
+        // Propagate parent/root thread `p` tags (NIP-10), plus @mentions and `q` tags.
+        for pk in target_event.tags.public_keys() {
+            tags.push(Tag::public_key(pk));
+        }
+        if let Some(root_ev) = root {
+            for pk in root_ev.tags.public_keys() {
+                tags.push(Tag::public_key(pk));
+            }
+        }
+        tags.extend(mention_tags);
+        tags.extend(quote_tags);
+
+        // Deduplicate `p` tags while preserving order.
+        let mut seen_pubkeys: HashSet<String> = HashSet::new();
+        tags.retain(|tag| {
+            if tag.kind() == "p" {
+                if let Some(pk) = tag.content() {
+                    return seen_pubkeys.insert(pk.to_string());
+                }
+            }
+            true
+        });
+
+        EventBuilder::new(Kind::TextNote, content_owned).tags(tags)
+    } else {
+        // NIP-22 comment: uppercase tags (`E`/`A`/`I`, `K`, `P`) always point
+        // to the root scope; lowercase tags (`e`/`a`/`i`, `k`, `p`) always
+        // point to the direct parent (`target_event`).
+        use nostr::nips::nip22::{CommentTarget, Nip22Tag};
+        use std::borrow::Cow;
+
+        fn apply_hint<'a>(
+            t: CommentTarget<'a>,
+            relay_url: Option<&RelayUrl>,
+        ) -> CommentTarget<'a> {
+            match relay_url {
+                Some(url) => t.relay_hint(Cow::Owned(url.clone())),
+                None => t,
+            }
+        }
+
+        let parent_target = apply_hint(CommentTarget::from(target_event), relay_url.as_ref());
+        let root_target: CommentTarget<'_> = if let Some(root_ev) = root {
+            apply_hint(CommentTarget::from(root_ev), relay_url.as_ref())
+        } else if target_event.kind == Kind::Comment {
+            nostr::nips::nip22::extract_root(target_event)
+                .unwrap_or_else(|| apply_hint(CommentTarget::from(target_event), relay_url.as_ref()))
+        } else {
+            apply_hint(CommentTarget::from(target_event), relay_url.as_ref())
+        };
+
+        let mut tags = CommentBuilder::new(&content_owned, parent_target)
+            .root(root_target)
+            .into_event_builder()
+            .tags;
+
+        // NIP-22 requires both `A` and `E` when the root is an addressable
+        // event (and both `a` and `e` when the parent is an addressable event).
+        let effective_root = root.unwrap_or(target_event);
+        if effective_root.coordinate().is_some()
+            && !tags.iter().any(|t| t.kind() == "E")
+        {
+            tags.push(Tag::from(Nip22Tag::Event {
+                id: effective_root.id,
+                relay_hint: relay_url.clone(),
+                public_key: Some(effective_root.pubkey),
+                uppercase: true,
+            }));
+        }
+        if target_event.coordinate().is_some()
+            && !tags.iter().any(|t| t.kind() == "e")
+        {
+            tags.push(Tag::from(Nip22Tag::Event {
+                id: target_event.id,
+                relay_hint: relay_url.clone(),
+                public_key: Some(target_event.pubkey),
+                uppercase: false,
+            }));
+        }
+
+        tags.extend(mention_tags);
+        tags.extend(quote_tags);
+
+        // Deduplicate lowercase `p` tags while preserving uppercase `P` root tags.
+        let mut seen_lower_p: HashSet<String> = HashSet::new();
+        tags.retain(|tag| {
+            if tag.kind() == "p" {
+                if let Some(pk) = tag.content() {
+                    return seen_lower_p.insert(pk.to_string());
+                }
+            }
+            true
+        });
+
+        EventBuilder::new(Kind::Comment, content_owned).tags(tags)
+    }
 }
 
 #[component]
@@ -115,32 +300,18 @@ pub fn ReplyComposer(
             // present in the reply content are attached). Computed before
             // the builders below, one of which takes the content by value.
             let imeta_raw = crate::stores::media::imeta::take_imeta_tags_for(&content_owned);
-            let event_builder = if target_event.kind == Kind::TextNote {
-                let hint = get_relay_hint(&target_event.tags);
-                let relay_url = if hint.is_empty() {
-                    None
-                } else {
-                    RelayUrl::parse(&hint).ok()
-                };
-                let mut reply_builder = TextNoteReplyBuilder::new(&content_owned, &target_event);
-                if let Some(root) = root.as_ref() {
-                    reply_builder = reply_builder.root(root);
-                }
-                if let Some(relay_url) = relay_url {
-                    reply_builder = reply_builder.relay_hint(relay_url);
-                }
-                reply_builder.into_event_builder()
+            let hint = get_relay_hint(&target_event.tags);
+            let relay_url = if hint.is_empty() {
+                None
             } else {
-                let (comment_to, comment_root) = match &root {
-                    Some(parent) => (parent, Some(&target_event)),
-                    None => (&target_event, None),
-                };
-                let mut comment_builder = CommentBuilder::new(content_owned, comment_to);
-                if let Some(comment_root) = comment_root {
-                    comment_builder = comment_builder.root(comment_root);
-                }
-                comment_builder.into_event_builder()
+                RelayUrl::parse(&hint).ok()
             };
+            let event_builder = build_reply_event_builder(
+                content_owned,
+                &target_event,
+                root.as_ref(),
+                relay_url,
+            );
             let event_builder = event_builder.tags(emoji_tags);
         let event_builder = if imeta_raw.is_empty() {
             event_builder
@@ -291,5 +462,108 @@ pub fn ReplyComposer(
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+    use nostr::nips::nip10::{Marker, Nip10Tag};
+    use nostr::nips::nip19::ToBech32;
+
+    #[test]
+    fn nip10_direct_reply_marks_root_and_propagates_p_and_q() {
+        let author = Keys::generate();
+        let mentioned = Keys::generate();
+        let existing_p = Keys::generate();
+        let quoted_id = EventId::from_byte_array([0x42; 32]);
+        let root_note = EventBuilder::new(Kind::TextNote, "root note")
+            .tag(Tag::public_key(existing_p.public_key()))
+            .finalize(&author)
+            .unwrap();
+
+        let body = format!(
+            "hello nostr:{} see nostr:{}",
+            mentioned.public_key().to_bech32().unwrap(),
+            quoted_id.to_bech32().unwrap()
+        );
+        let built = build_reply_event_builder(body, &root_note, None, None)
+            .finalize(&Keys::generate())
+            .unwrap();
+
+        assert_eq!(built.kind, Kind::TextNote);
+        let e_tags: Vec<_> = built
+            .tags
+            .iter()
+            .filter_map(|t| Nip10Tag::try_from(t).ok())
+            .collect();
+        assert_eq!(e_tags.len(), 1);
+        match &e_tags[0] {
+            Nip10Tag::Event { id, marker, .. } => {
+                assert_eq!(*id, root_note.id);
+                assert_eq!(*marker, Some(Marker::Root));
+            }
+        }
+        let p_hexes: Vec<String> = built
+            .tags
+            .public_keys()
+            .map(|pk| pk.to_hex())
+            .collect();
+        assert!(p_hexes.contains(&author.public_key().to_hex()));
+        assert!(p_hexes.contains(&existing_p.public_key().to_hex()));
+        assert!(p_hexes.contains(&mentioned.public_key().to_hex()));
+        assert!(built.tags.iter().any(|t| t.kind() == "q"));
+    }
+
+    #[test]
+    fn nip22_nested_comment_sets_uppercase_root_and_lowercase_parent() {
+        let article_author = Keys::generate();
+        let comment_author = Keys::generate();
+        let reply_author = Keys::generate();
+
+        let article = EventBuilder::new(Kind::LongFormTextNote, "article body")
+            .tag(Tag::identifier("my-slug"))
+            .finalize(&article_author)
+            .unwrap();
+        let parent_comment = build_reply_event_builder(
+            "top-level comment".to_string(),
+            &article,
+            None,
+            None,
+        )
+        .finalize(&comment_author)
+        .unwrap();
+
+        // Top-level comment on addressable article must carry A, E, a, e.
+        assert!(parent_comment.tags.iter().any(|t| t.kind() == "A"));
+        assert!(parent_comment.tags.iter().any(|t| t.kind() == "E"));
+        assert!(parent_comment.tags.iter().any(|t| t.kind() == "a"));
+        assert!(parent_comment.tags.iter().any(|t| t.kind() == "e"));
+
+        // Nested reply to `parent_comment` with `root = Some(&article)`:
+        // uppercase A/E/P must point to `article`, lowercase e/p to `parent_comment`.
+        let nested = build_reply_event_builder(
+            "nested reply".to_string(),
+            &parent_comment,
+            Some(&article),
+            None,
+        )
+        .finalize(&reply_author)
+        .unwrap();
+
+        assert_eq!(nested.kind, Kind::Comment);
+        let upper_e = nested
+            .tags
+            .iter()
+            .find(|t| t.kind() == "E")
+            .and_then(|t| t.content());
+        let lower_e = nested
+            .tags
+            .iter()
+            .find(|t| t.kind() == "e")
+            .and_then(|t| t.content());
+        assert_eq!(upper_e, Some(article.id.to_hex().as_str()));
+        assert_eq!(lower_e, Some(parent_comment.id.to_hex().as_str()));
     }
 }

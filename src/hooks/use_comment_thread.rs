@@ -82,17 +82,37 @@ pub fn use_comment_thread(root: impl Into<ReadSignal<Option<EventId>>>) -> Comme
             let counts = get_counts_with_count_fallback(&event_id, Duration::from_secs(10)).await;
             total.with_mut(|known| *known = (*known).max(counts.replies));
 
-            let filter = Filter::new()
+            let filter_lower = Filter::new()
                 .kinds([Kind::Comment, Kind::TextNote])
                 .event(event_id)
                 .limit(500);
-            match nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10)).await {
-                Ok(fetched) => {
+            let filter_upper = Filter::new()
+                .kind(Kind::Comment)
+                .custom_tag(nostr::filter::SingleLetterTag::UPPERCASE_E, event_id.to_hex())
+                .limit(500);
+            let (res_lower, res_upper) = futures::future::join(
+                nostr_client::fetch_events_aggregated(filter_lower, Duration::from_secs(10)),
+                nostr_client::fetch_events_aggregated(filter_upper, Duration::from_secs(10)),
+            )
+            .await;
+            match (res_lower, res_upper) {
+                (Ok(mut lower), Ok(upper)) => {
+                    lower.extend(upper);
+                    invalidate_thread_tree_cache(&event_id);
+                    let merged = merge_comments(comments.read().clone(), lower);
+                    comments.set(merged);
+                }
+                (Ok(fetched), Err(e)) | (Err(e), Ok(fetched)) => {
+                    log::warn!(
+                        "Partial comment fetch failure for {}: {}",
+                        event_id.to_hex(),
+                        e
+                    );
                     invalidate_thread_tree_cache(&event_id);
                     let merged = merge_comments(comments.read().clone(), fetched);
                     comments.set(merged);
                 }
-                Err(e) => {
+                (Err(e), Err(_)) => {
                     log::error!("Failed to fetch the comments of {}: {}", event_id.to_hex(), e);
                     if comments.read().is_empty() {
                         error.set(Some(format!("Failed to load comments: {}", e)));
@@ -124,14 +144,24 @@ pub fn use_comment_thread(root: impl Into<ReadSignal<Option<EventId>>>) -> Comme
         total.with_mut(|known| *known = known.saturating_add(1));
     });
 
-    let live_filter = (*root.read()).map(|event_id| {
+    let live_filter_lower = (*root.read()).map(|event_id| {
         Filter::new()
             .kinds([Kind::Comment, Kind::TextNote])
             .event(event_id)
             .since(Timestamp::from(now_secs()))
             .limit(0)
     });
-    use_relay_subscription(live_filter, move |event: &nostr::event::Event| {
+    use_relay_subscription(live_filter_lower, move |event: &nostr::event::Event| {
+        add.call(event.clone());
+    });
+    let live_filter_upper = (*root.read()).map(|event_id| {
+        Filter::new()
+            .kind(Kind::Comment)
+            .custom_tag(nostr::filter::SingleLetterTag::UPPERCASE_E, event_id.to_hex())
+            .since(Timestamp::from(now_secs()))
+            .limit(0)
+    });
+    use_relay_subscription(live_filter_upper, move |event: &nostr::event::Event| {
         add.call(event.clone());
     });
 

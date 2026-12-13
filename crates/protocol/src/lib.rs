@@ -12,6 +12,7 @@ pub mod event;
 pub mod format;
 pub mod list_kinds;
 pub mod media;
+pub mod media_placeholder;
 pub mod mention_ranges;
 pub mod nips;
 pub mod nkbips;
@@ -28,8 +29,8 @@ pub mod workout_merger;
 pub mod zeroize_string;
 
 pub use nips::{
-    chess, nip06, nip101e, nip19, nip36, nip48, nip49, nip52, nip54, nip57_private, nip66, nip73,
-    zap_poll,
+    chess, nip06, nip101e, nip17_media, nip19, nip36, nip48, nip49, nip52, nip54, nip57_private,
+    nip66, nip73, zap_poll,
 };
 pub use nkbips::{nkbip03, nkbip06, nkbip08};
 pub use audio::{blip10, podcast};

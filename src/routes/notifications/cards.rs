@@ -30,7 +30,7 @@ fn EventCard(
     match event.kind.as_u16() {
         20 => rsx! { PhotoCard { event } },
         21 | 22 => rsx! { VideoCard { event } },
-        1040 => rsx! { VoiceMessageCard { event } },
+        1222 | 1244 => rsx! { VoiceMessageCard { event } },
         1068 => rsx! { PollCard { event } },
         30023 => rsx! { ArticleCard { event } },
         _ => rsx! {

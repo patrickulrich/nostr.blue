@@ -22,7 +22,6 @@ pub fn use_mute_block_cache() -> (MuteBlockCache, MuteBlockCache, MuteBlockCache
     let mut last_pubkey: Signal<Option<String>> = use_signal(|| None);
     let mut last_invalidate_token = use_signal(|| 0u32);
     use_effect(move || {
-        let is_authenticated = crate::stores::auth_store::is_authenticated();
         let client_initialized = *crate::stores::nostr_client::CLIENT_INITIALIZED.read();
         let current_pubkey = crate::stores::auth_store::AUTH_STATE.read().pubkey.clone();
         let current_token = *crate::stores::nostr_client::MUTE_BLOCK_INVALIDATE.read();
@@ -34,20 +33,12 @@ pub fn use_mute_block_cache() -> (MuteBlockCache, MuteBlockCache, MuteBlockCache
             last_fetch_error_at.set(None);
             last_invalidate_token.set(current_token);
         }
-        if !is_authenticated {
-            cached_muted_posts.set(None);
-            cached_blocked_users.set(None);
-            cached_muted_words.set(None);
-            last_pubkey.set(None);
-            last_fetch_error_at.set(None);
-            return;
-        }
         if current_pubkey.is_none() {
             cached_muted_posts.set(None);
             cached_blocked_users.set(None);
             cached_muted_words.set(None);
             last_fetch_error_at.set(None);
-            last_pubkey.set(current_pubkey.clone());
+            last_pubkey.set(None);
             return;
         }
         if let (Some(ref last), Some(ref current)) =

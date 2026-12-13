@@ -350,8 +350,15 @@ pub async fn apply_seeded_relays_to_pool(client: Arc<Client>, seeded: &SeededRel
             continue;
         }
         if let Ok(url) = RelayUrl::parse(&rc.url) {
-            match client.add_relay(url).await {
-                Ok(added) => log::debug!("Seeded relay {} (new={})", rc.url, added),
+            let caps = super::nip65::capabilities_for_relay_config(rc);
+            match super::nip65::apply_relay_with_capabilities(&client, url, caps).await {
+                Ok(added) => log::debug!(
+                    "Seeded relay {} (new={}, read={}, write={})",
+                    rc.url,
+                    added,
+                    rc.read,
+                    rc.write
+                ),
                 Err(e) => log::debug!("Seeded relay {} skipped: {}", rc.url, e),
             }
         }
@@ -370,8 +377,8 @@ pub async fn apply_seeded_relays_to_pool(client: Arc<Client>, seeded: &SeededRel
             continue;
         }
         if let Ok(url) = RelayUrl::parse(dm_relay) {
-            match client.add_relay(url).await {
-                Ok(added) => log::debug!("Seeded DM relay {} (new={})", dm_relay, added),
+            match super::nip65::add_dm_relay_isolated(&client, url).await {
+                Ok(added) => log::debug!("Seeded DM relay {} (new={}, isolated=GOSSIP)", dm_relay, added),
                 Err(e) => log::debug!("Seeded DM relay {} skipped: {}", dm_relay, e),
             }
         }

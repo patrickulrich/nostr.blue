@@ -128,6 +128,24 @@ pub fn use_reaction(
     event_author: String,
     precomputed_counts: Option<&InteractionCounts>,
 ) -> UseReaction {
+    use_reaction_with_batch(
+        event_id,
+        event_author,
+        precomputed_counts,
+        precomputed_counts.is_some(),
+    )
+}
+
+/// Variant of [`use_reaction`] for cards whose counts arrive asynchronously
+/// through a shared batch signal (e.g., `NoteCard`'s `counts_signal`).
+/// Setting `managed_by_batch = true` suppresses the per-card `Kind::Reaction`
+/// fallback REQ while waiting for the batch response.
+pub fn use_reaction_with_batch(
+    event_id: String,
+    event_author: String,
+    precomputed_counts: Option<&InteractionCounts>,
+    managed_by_batch: bool,
+) -> UseReaction {
     let precomputed_count = precomputed_counts.map(|c| c.likes);
     let precomputed_is_liked = precomputed_counts.and_then(|c| c.user_liked);
     let precomputed_user_reaction =
@@ -159,7 +177,7 @@ pub fn use_reaction(
         },
     ));
     let event_id_fetch = event_id.clone();
-    let has_batch_data = precomputed_counts.is_some();
+    let has_batch_data = managed_by_batch || precomputed_counts.is_some();
     let mut has_precomputed_data = use_signal(|| has_batch_data);
     use_effect(use_reactive(&has_batch_data, move |has_data| {
         if has_data {

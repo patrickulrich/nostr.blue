@@ -76,6 +76,7 @@ mod signals;
 mod streaming;
 mod types;
 mod workouts;
+pub(crate) use notes::extract_quote_tags;
 pub use types::detect_mime_type;
 pub use crate::stores::relay::display::RelayDisplayInfo;
 pub use crate::stores::relay::pool::DEFAULT_RELAYS;

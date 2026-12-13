@@ -42,26 +42,33 @@ pub async fn send_group_reaction(
     Ok(event_id)
 }
 
+/// Build tags for a NIP-29 kind-9 group chat message.
+///
+/// Per NIP-29, recent event ID prefixes go into a single
+/// `["previous", id1, id2, ...]` tag rather than separate tags.
+pub(crate) fn build_group_message_tags(
+    group_id: &str,
+    reply_to: Option<&str>,
+    previous_refs: &[String],
+) -> Vec<Tag> {
+    let mut tags: Vec<Tag> = vec![Tag::custom("h", vec![group_id.to_string()])];
+    if let Some(reply) = reply_to {
+        tags.push(Tag::custom("q", vec![reply.to_string()]));
+    }
+    if !previous_refs.is_empty() {
+        tags.push(Tag::custom("previous", previous_refs.to_vec()));
+    }
+    tags
+}
+
 pub async fn send_group_message(
     relay_url: &str,
     group_id: &str,
     content: &str,
     reply_to: Option<&str>,
 ) -> std::result::Result<String, String> {
-    let mut tags: Vec<Tag> = vec![Tag::custom("h",
-        vec![group_id.to_string()],
-    )];
-    if let Some(reply) = reply_to {
-        tags.push(Tag::custom("q",
-            vec![reply.to_string()],
-        ));
-    }
     let previous_refs = super::get_previous_refs(relay_url, group_id, 5);
-    for prev in &previous_refs {
-        tags.push(Tag::custom("previous",
-            vec![prev.clone()],
-        ));
-    }
+    let tags = build_group_message_tags(group_id, reply_to, &previous_refs);
     let builder = EventBuilder::new(Kind::Custom(KIND_CHAT_MESSAGE), content).tags(tags);
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
         .await
@@ -375,6 +382,34 @@ pub async fn remove_permission(
     Ok(event_id)
 }
 
+/// Build a NIP-29 `edit-metadata` (kind 9002) event carrying explicit status
+/// flags (`private`/`public`, `closed`/`open`, `restricted`/`unrestricted`,
+/// `hidden`/`visible`) so toggling a flag back off is explicitly communicated.
+pub(crate) fn build_edit_group_status_builder(
+    group_id: &str,
+    is_private: bool,
+    is_closed: bool,
+    is_restricted: bool,
+    is_hidden: bool,
+) -> EventBuilder {
+    let empty: Vec<String> = Vec::new();
+    let tags: Vec<Tag> = vec![
+        Tag::custom("h", vec![group_id.to_string()]),
+        Tag::custom(if is_private { "private" } else { "public" }, empty.clone()),
+        Tag::custom(if is_closed { "closed" } else { "open" }, empty.clone()),
+        Tag::custom(
+            if is_restricted {
+                "restricted"
+            } else {
+                "unrestricted"
+            },
+            empty.clone(),
+        ),
+        Tag::custom(if is_hidden { "hidden" } else { "visible" }, empty),
+    ];
+    EventBuilder::new(Kind::Custom(KIND_EDIT_METADATA), "").tags(tags)
+}
+
 pub async fn edit_group_status(
     relay_url: &str,
     group_id: &str,
@@ -388,24 +423,13 @@ pub async fn edit_group_status(
     if !is_group_admin(relay_url, group_id, &current_pubkey) {
         return Err("You are not an admin of this group".to_string());
     }
-    let mut tags: Vec<Tag> = vec![Tag::custom("h",
-        vec![group_id.to_string()],
-    )];
-    if is_private {
-        tags.push(Tag::custom("private", vec![String::new()]));
-    }
-    if is_closed {
-        tags.push(Tag::custom("closed", vec![String::new()]));
-    }
-    if is_restricted {
-        tags.push(Tag::custom("restricted",
-            vec![String::new()],
-        ));
-    }
-    if is_hidden {
-        tags.push(Tag::custom("hidden", vec![String::new()]));
-    }
-    let builder = EventBuilder::new(Kind::Custom(KIND_EDIT_GROUP_STATUS), "").tags(tags);
+    let builder = build_edit_group_status_builder(
+        group_id,
+        is_private,
+        is_closed,
+        is_restricted,
+        is_hidden,
+    );
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
         .await
         .map_err(|e| format!("Failed to sign status edit: {}", e))?;
@@ -449,11 +473,26 @@ pub async fn delete_group(
     Ok(event_id)
 }
 
+/// Build a NIP-29 `create-group` (kind 9007) event with the mandatory `h`
+/// group ID tag and optional `name` tag.
+pub(crate) fn build_create_group_builder(
+    group_id: &str,
+    name: Option<&str>,
+) -> EventBuilder {
+    let mut tags = vec![Tag::custom("h", vec![group_id.to_string()])];
+    if let Some(group_name) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("name", vec![group_name.to_string()]));
+    }
+    EventBuilder::new(Kind::Custom(KIND_CREATE_GROUP), "").tags(tags)
+}
+
 pub async fn create_group(
     relay_url: &str,
 ) -> std::result::Result<String, String> {
     crate::stores::auth_store::get_pubkey().ok_or("Not logged in")?;
-    let builder = EventBuilder::new(Kind::Custom(KIND_CREATE_GROUP), "");
+    // NIP-29 requires an `h` tag identifying the group to create.
+    let group_id = Keys::generate().public_key().to_hex()[..16].to_string();
+    let builder = build_create_group_builder(&group_id, None);
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
         .await
         .map_err(|e| format!("Failed to sign create group: {}", e))?;
@@ -465,7 +504,7 @@ pub async fn create_group(
         std::collections::HashMap::new(),
     )
     .await;
-    log::info!("Group creation request sent to {}", relay_url);
+    log::info!("Group creation request sent to {} (h={})", relay_url, group_id);
     Ok(event_id)
 }
 
@@ -600,5 +639,48 @@ mod user_groups_list_tests {
         assert!(!lists_group(RELAY, "chess", &tag(&["group", "other", RELAY])));
         assert!(!lists_group(RELAY, "chess", &tag(&["r", RELAY])));
         assert!(!lists_group(RELAY, "chess", &tag(&["group", "chess"])));
+    }
+
+    #[test]
+    fn nip29_previous_tag_is_single_tag_with_multiple_refs() {
+        let refs = vec!["aaaaaaaa".to_string(), "bbbbbbbb".to_string()];
+        let tags = build_group_message_tags("my-group", Some("deadbeef"), &refs);
+        let prev_tags: Vec<_> = tags.iter().filter(|t| t.kind() == "previous").collect();
+        assert_eq!(prev_tags.len(), 1);
+        assert_eq!(prev_tags[0].as_slice(), &["previous", "aaaaaaaa", "bbbbbbbb"]);
+    }
+
+    #[test]
+    fn nip29_edit_status_uses_kind_9002_with_explicit_inverse_flags() {
+        let keys = Keys::generate();
+        let ev = build_edit_group_status_builder("my-group", false, true, false, true)
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(ev.kind.as_u16(), KIND_EDIT_METADATA);
+        let tag_names: Vec<&str> = ev.tags.iter().map(|t| t.kind()).collect();
+        assert!(tag_names.contains(&"h"));
+        assert!(tag_names.contains(&"public"));
+        assert!(tag_names.contains(&"closed"));
+        assert!(tag_names.contains(&"unrestricted"));
+        assert!(tag_names.contains(&"hidden"));
+        assert!(!tag_names.contains(&"private"));
+        assert!(!tag_names.contains(&"open"));
+    }
+
+    #[test]
+    fn nip29_create_group_includes_required_h_tag() {
+        let keys = Keys::generate();
+        let ev = build_create_group_builder("group123", Some("Rust Chat"))
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(ev.kind.as_u16(), KIND_CREATE_GROUP);
+        assert_eq!(
+            ev.tags.iter().find(|t| t.kind() == "h").and_then(|t| t.content()),
+            Some("group123")
+        );
+        assert_eq!(
+            ev.tags.iter().find(|t| t.kind() == "name").and_then(|t| t.content()),
+            Some("Rust Chat")
+        );
     }
 }

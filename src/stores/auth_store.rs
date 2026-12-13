@@ -263,32 +263,11 @@ pub async fn restore_session_async() {
                     crate::platform::storage::get::<String>(STORAGE_KEY_NCRYPTSEC)
                 {
                     if crate::utils::nip49::is_ncryptsec(&ncryptsec) {
-                        if let Ok(auto_pw) =
-                            crate::platform::storage::get::<String>(STORAGE_KEY_AUTO_PASSWORD)
-                        {
-                            match crate::utils::nip49::decrypt_ncryptsec(&ncryptsec, &auto_pw) {
-                                Ok(keys) => {
-                                    if let Err(e) =
-                                        login_with_keys_internal(keys).await
-                                    {
-                                        log::error!(
-                                            "Failed to restore auto-password session: {}",
-                                            e
-                                        );
-                                        clear_auth();
-                                    }
-                                }
-                                Err(_) => {
-                                    log::warn!(
-                                        "Auto-password decryption failed, prompting user"
-                                    );
-                                    prompt_for_password(ncryptsec);
-                                }
-                            }
-                        } else {
-                            prompt_for_password(ncryptsec);
-                            log::info!("Password required to restore encrypted session");
-                        }
+                        // Purge any legacy plaintext auto-password key left from older builds
+                        // and always prompt the user to unlock their NIP-49 ciphertext.
+                        let _ = crate::platform::storage::delete(STORAGE_KEY_AUTO_PASSWORD);
+                        prompt_for_password(ncryptsec);
+                        log::info!("Password required to restore encrypted session");
                     } else {
                         log::error!("Invalid ncryptsec format in storage");
                         clear_auth();
@@ -782,17 +761,36 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     log::info!("Logging in with public key (read-only)...");
     let pubkey = PublicKey::parse(npub).map_err(|e| format!("Invalid public key: {}", e))?;
     let pubkey_str = pubkey.to_string();
+    let prev_account = AUTH_STATE.read().pubkey.clone();
     // Switching sessions (e.g. from a signed-in account to read-only):
-    // invalidate any in-flight post-login pipeline, save the previous
-    // session's pending preference snapshots while its signer is still
-    // attached (no-op when nothing is pending), then drop that signer and
-    // its persisted `signer_info`, so nothing can keep signing / decrypting
-    // as the old account while read-only.
+    // invalidate any in-flight post-login pipeline, stop live subscriptions,
+    // flush pending preference snapshots while the old signer is still attached,
+    // clear KEYS and stored secret credentials, and reset all account-scoped
+    // state so nothing from the prior session leaks into read-only mode.
     supersede_session();
+    crate::stores::notifications::stop_realtime_subscription().await;
+    crate::stores::relay::stop_relay_list_subscription().await;
+    crate::stores::user_prefs::sidecar::stop_subscriptions().await;
     crate::stores::user_prefs::sidecar::flush_all().await;
-    crate::stores::signer::clear_signer();
-    nostr_client::set_read_only().await?;
     crate::stores::user_prefs::save::discard_pending();
+    nostr_client::set_read_only().await?;
+    for storage_key in [
+        STORAGE_KEY_NSEC,
+        STORAGE_KEY_NCRYPTSEC,
+        STORAGE_KEY_BUNKER_URI,
+        STORAGE_KEY_APP_KEYS,
+        STORAGE_KEY_SIGNER_PACKAGE,
+        STORAGE_KEY_AUTO_PASSWORD,
+        STORAGE_KEY_GOOGLE_BACKUP_USER,
+    ] {
+        let _ = crate::platform::storage::delete(storage_key);
+    }
+    crate::stores::nwc_store::disconnect_nwc(false);
+    crate::stores::mostro::client::unregister_monitors().await;
+    clear_auth();
+    crate::stores::account_reset::reset_all_account_state(prev_account.as_deref());
+    crate::stores::signer::clear_signer();
+    crate::stores::account_reset::reset_all_account_state_async().await;
     write_auth_state(AuthState {
         pubkey: Some(pubkey_str.clone()),
         is_authenticated: false,
@@ -802,6 +800,21 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     crate::platform::storage::set(STORAGE_KEY_METHOD, "read_only")?;
     log::info!("Loaded read-only mode with pubkey: {}", pubkey_str);
     if let Some(client) = nostr_client::get_client() {
+        let client_for_relays = client.clone();
+        let generation = session_generation();
+        dioxus::prelude::spawn(async move {
+            if !session_current(generation) {
+                return;
+            }
+            if let Err(e) = crate::stores::relay::nip65::init_read_only_relay_lists(
+                pubkey,
+                client_for_relays,
+            )
+            .await
+            {
+                log::debug!("Read-only: failed to load NIP-65 relay list ({})", e);
+            }
+        });
         match crate::utils::sdk_compat::db_contact_profiles(&client, pubkey).await {
             Ok(db_contacts) => {
                 let mut inserted = 0u32;

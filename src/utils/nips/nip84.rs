@@ -25,6 +25,12 @@ pub struct Highlight {
     pub comment: Option<String>,
     /// Parsed source from a/e/r tags
     pub source: HighlightSource,
+    /// Attributed authors from `p` tags with `"author"` role (NIP-84)
+    pub authors: Vec<String>,
+    /// Attributed editors from `p` tags with `"editor"` role (NIP-84)
+    pub editors: Vec<String>,
+    /// Optional NIP-73 external content identifier (`i` tag)
+    pub external_id: Option<String>,
     /// Author's pubkey (hex)
     pub pubkey: String,
     /// Created timestamp (unix seconds)
@@ -70,68 +76,141 @@ pub fn parse_highlight(event: &NostrEvent) -> Option<Highlight> {
     let context = tag_value(event, "context");
     let comment = tag_value(event, "comment");
     let source = parse_highlight_source(event);
+    let (authors, editors) = parse_highlight_roles(event);
+    let external_id = tag_value(event, "i");
     Some(Highlight {
         event: event.clone(),
         content,
         context,
         comment,
         source,
+        authors,
+        editors,
+        external_id,
         pubkey: event.pubkey.to_hex(),
         created_at: event.created_at.as_secs(),
     })
 }
-/// Extract source reference from highlight event tags
+
+/// Extract attributed `author` and `editor` pubkeys from NIP-84 `p` tags.
+fn parse_highlight_roles(event: &NostrEvent) -> (Vec<String>, Vec<String>) {
+    let mut authors = Vec::new();
+    let mut editors = Vec::new();
+    for tag in event.tags.iter() {
+        let slice = tag.as_slice();
+        if slice.first().map(|s| s.as_str()) != Some("p") {
+            continue;
+        }
+        let Some(pk) = slice.get(1).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let role = slice
+            .get(3)
+            .map(String::as_str)
+            .or_else(|| slice.get(2).map(String::as_str).filter(|s| *s == "author" || *s == "editor"));
+        match role {
+            Some("author") if !authors.contains(pk) => authors.push(pk.clone()),
+            Some("editor") if !editors.contains(pk) => editors.push(pk.clone()),
+            _ => {}
+        }
+    }
+    (authors, editors)
+}
+
+/// Extract source reference from highlight event tags per NIP-84.
+///
+/// Standard NIP-84 `a` and `e` tags carry no `"source"` marker (`["a", coord, relay]` /
+/// `["e", id, relay]`); `r` tags may carry an optional `"source"` marker (`["r", url, "source"]`)
+/// or be unmarked (`["r", url]`). When multiple tags of the same kind exist, one explicitly
+/// marked `"source"` is preferred, falling back to the first unmarked tag.
 fn parse_highlight_source(event: &NostrEvent) -> HighlightSource {
+    let clean_relay_hint = |slot2: Option<&String>| -> Option<String> {
+        slot2
+            .map(String::as_str)
+            .filter(|s| !s.is_empty() && *s != "source" && *s != "mention")
+            .map(str::to_string)
+    };
+
+    // 1. Addressable `a` tag (prefer explicit "source", else first unmarked/non-mention)
+    let mut fallback_a: Option<HighlightSource> = None;
     for tag in event.tags.iter() {
         let slice = tag.as_slice();
-        if slice.first().map(|s| s.as_str()) == Some("a") {
-            let has_source_marker = slice.iter().any(|s| s == "source");
-            if !has_source_marker {
-                continue;
-            }
-            if let Some(coord) = slice.get(1) {
-                let relay = slice
-                    .get(2)
-                    .filter(|s| *s != "source")
-                    .map(|s| s.to_string());
-                return HighlightSource::Article {
-                    coordinate: coord.to_string(),
-                    relay_hint: relay,
-                };
-            }
+        if slice.first().map(|s| s.as_str()) != Some("a") {
+            continue;
+        }
+        let Some(coord) = slice.get(1).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if slice.iter().skip(2).any(|s| s == "mention") {
+            continue;
+        }
+        let candidate = HighlightSource::Article {
+            coordinate: coord.clone(),
+            relay_hint: clean_relay_hint(slice.get(2)),
+        };
+        if slice.iter().skip(2).any(|s| s == "source") {
+            return candidate;
+        }
+        if fallback_a.is_none() {
+            fallback_a = Some(candidate);
         }
     }
+    if let Some(src) = fallback_a {
+        return src;
+    }
+
+    // 2. Event `e` tag (prefer explicit "source", else first unmarked/non-mention)
+    let mut fallback_e: Option<HighlightSource> = None;
     for tag in event.tags.iter() {
         let slice = tag.as_slice();
-        if slice.first().map(|s| s.as_str()) == Some("e") {
-            let has_source_marker = slice.iter().any(|s| s == "source");
-            if !has_source_marker {
-                continue;
-            }
-            if let Some(id) = slice.get(1) {
-                let relay = slice
-                    .get(2)
-                    .filter(|s| *s != "source")
-                    .map(|s| s.to_string());
-                return HighlightSource::Event {
-                    event_id: id.to_string(),
-                    relay_hint: relay,
-                };
-            }
+        if slice.first().map(|s| s.as_str()) != Some("e") {
+            continue;
+        }
+        let Some(id) = slice.get(1).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if slice.iter().skip(2).any(|s| s == "mention") {
+            continue;
+        }
+        let candidate = HighlightSource::Event {
+            event_id: id.clone(),
+            relay_hint: clean_relay_hint(slice.get(2)),
+        };
+        if slice.iter().skip(2).any(|s| s == "source") {
+            return candidate;
+        }
+        if fallback_e.is_none() {
+            fallback_e = Some(candidate);
         }
     }
+    if let Some(src) = fallback_e {
+        return src;
+    }
+
+    // 3. Reference `r` tag (prefer explicit "source", else first unmarked/non-mention)
+    let mut fallback_r: Option<HighlightSource> = None;
     for tag in event.tags.iter() {
         let slice = tag.as_slice();
-        if slice.first().map(|s| s.as_str()) == Some("r") {
-            let has_source_marker = slice.iter().any(|s| s == "source");
-            if !has_source_marker {
-                continue;
-            }
-            if let Some(url) = slice.get(1) {
-                return HighlightSource::Url(url.to_string());
-            }
+        if slice.first().map(|s| s.as_str()) != Some("r") {
+            continue;
+        }
+        let Some(url) = slice.get(1).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if slice.get(2).map(|s| s.as_str()) == Some("mention") {
+            continue;
+        }
+        if slice.iter().skip(2).any(|s| s == "source") {
+            return HighlightSource::Url(url.clone());
+        }
+        if fallback_r.is_none() {
+            fallback_r = Some(HighlightSource::Url(url.clone()));
         }
     }
+    if let Some(src) = fallback_r {
+        return src;
+    }
+
     HighlightSource::Unknown
 }
 /// Check if event has a specific hashtag
@@ -254,6 +333,58 @@ pub async fn fetch_global_highlights(
     highlights.sort_by_key(|b| std::cmp::Reverse(b.created_at));
     Ok(highlights)
 }
+/// Build spec-compliant NIP-84 tags for a highlight event.
+pub(crate) fn build_highlight_tags(
+    source: &HighlightSource,
+    context: Option<&str>,
+    comment: Option<&str>,
+    hashtags: &[&str],
+) -> Result<Vec<Tag>, String> {
+    let mut tags = Vec::new();
+    match source {
+        HighlightSource::Article {
+            coordinate,
+            relay_hint,
+        } => {
+            let mut tag_parts = vec!["a".to_string(), coordinate.clone()];
+            if let Some(relay) = relay_hint.as_deref().filter(|s| !s.is_empty()) {
+                tag_parts.push(relay.to_string());
+            }
+            tags.push(Tag::parse(&tag_parts).map_err(|e| e.to_string())?);
+        }
+        HighlightSource::Event {
+            event_id,
+            relay_hint,
+        } => {
+            let mut tag_parts = vec!["e".to_string(), event_id.clone()];
+            if let Some(relay) = relay_hint.as_deref().filter(|s| !s.is_empty()) {
+                tag_parts.push(relay.to_string());
+            }
+            tags.push(Tag::parse(&tag_parts).map_err(|e| e.to_string())?);
+        }
+        HighlightSource::Url(url) => {
+            tags.push(Tag::custom('r', vec![url.as_str(), "source"]));
+        }
+        HighlightSource::Unknown => {}
+    }
+    if let Some(ctx) = context {
+        if !ctx.trim().is_empty() {
+            tags.push(Tag::custom("context", [ctx.to_string()]));
+        }
+    }
+    if let Some(cmt) = comment {
+        if !cmt.trim().is_empty() {
+            tags.push(Tag::custom("comment", [cmt.to_string()]));
+        }
+    }
+    for hashtag in hashtags {
+        if !hashtag.trim().is_empty() {
+            tags.push(Tag::hashtag(*hashtag));
+        }
+    }
+    Ok(tags)
+}
+
 /// Create and publish a highlight event
 /// Uses proper nostr-sdk Tag helpers where available
 pub async fn create_highlight(
@@ -268,58 +399,7 @@ pub async fn create_highlight(
         return Err("No signer attached - please sign in".to_string());
     }
     nostr_client::ensure_relays_ready(&client).await;
-    let mut tags = Vec::new();
-    match &source {
-        HighlightSource::Article {
-            coordinate,
-            relay_hint,
-        } => {
-            let mut tag_parts = vec!["a".to_string(), coordinate.clone()];
-            if let Some(relay) = relay_hint {
-                tag_parts.push(relay.clone());
-            }
-            tag_parts.push("source".to_string());
-            tags.push(Tag::parse(&tag_parts).map_err(|e| e.to_string())?);
-        }
-        HighlightSource::Event {
-            event_id,
-            relay_hint,
-        } => {
-            let mut tag_parts = vec!["e".to_string(), event_id.clone()];
-            if let Some(relay) = relay_hint {
-                tag_parts.push(relay.clone());
-            }
-            tag_parts.push("source".to_string());
-            tags.push(Tag::parse(&tag_parts).map_err(|e| e.to_string())?);
-        }
-        HighlightSource::Url(url) => {
-            tags.push(Tag::custom('r',
-                vec![url.as_str(), "source"],
-            ));
-        }
-        HighlightSource::Unknown => {}
-    }
-    if let Some(ctx) = context {
-        if !ctx.trim().is_empty() {
-            tags.push(Tag::custom(
-                "context",
-                [ctx.to_string()],
-            ));
-        }
-    }
-    if let Some(cmt) = comment {
-        if !cmt.trim().is_empty() {
-            tags.push(Tag::custom(
-                "comment",
-                [cmt.to_string()],
-            ));
-        }
-    }
-    for hashtag in hashtags {
-        if !hashtag.trim().is_empty() {
-            tags.push(Tag::hashtag(hashtag));
-        }
-    }
+    let tags = build_highlight_tags(&source, context, comment, &hashtags)?;
     let builder = EventBuilder::new(highlight_kind(), content).tags(tags);
     let event = crate::stores::publish_queue::enqueue_builder(
         builder,
@@ -359,4 +439,83 @@ pub fn is_quran_highlight(highlight: &Highlight) -> bool {
 /// Filter highlights to only Quran highlights
 pub fn filter_quran_highlights(highlights: Vec<Highlight>) -> Vec<Highlight> {
     highlights.into_iter().filter(is_quran_highlight).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::FinalizeEvent;
+
+    #[test]
+    fn parses_standard_unmarked_nip84_sources_roles_and_i_tag() {
+        let keys = Keys::generate();
+        let author_pk = Keys::generate().public_key().to_hex();
+        let editor_pk = Keys::generate().public_key().to_hex();
+        let coord = format!("30023:{}:slug", author_pk);
+
+        let ev = EventBuilder::new(highlight_kind(), "highlighted quote")
+            .tags(vec![
+                Tag::parse(["a", &coord, "wss://relay.example.com"]).unwrap(),
+                Tag::parse(["p", &author_pk, "", "author"]).unwrap(),
+                Tag::parse(["p", &editor_pk, "", "editor"]).unwrap(),
+                Tag::parse(["i", "isbn:9780765382030"]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+
+        let h = parse_highlight(&ev).expect("valid highlight");
+        assert_eq!(
+            h.source,
+            HighlightSource::Article {
+                coordinate: coord,
+                relay_hint: Some("wss://relay.example.com".to_string()),
+            }
+        );
+        assert_eq!(h.authors, vec![author_pk]);
+        assert_eq!(h.editors, vec![editor_pk]);
+        assert_eq!(h.external_id.as_deref(), Some("isbn:9780765382030"));
+    }
+
+    #[test]
+    fn parses_unmarked_r_tag_and_writes_clean_a_e_tags_without_source_in_relay_slot() {
+        let keys = Keys::generate();
+        let url_ev = EventBuilder::new(highlight_kind(), "web quote")
+            .tag(Tag::parse(["r", "https://example.com/post"]).unwrap())
+            .finalize(&keys)
+            .unwrap();
+        let parsed = parse_highlight(&url_ev).unwrap();
+        assert_eq!(
+            parsed.source,
+            HighlightSource::Url("https://example.com/post".to_string())
+        );
+
+        let coord = format!("30023:{}:my-doc", keys.public_key().to_hex());
+        let tags = build_highlight_tags(
+            &HighlightSource::Article {
+                coordinate: coord.clone(),
+                relay_hint: None,
+            },
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(tags[0].as_slice(), &["a", coord.as_str()]);
+
+        let ev_id = EventId::from_byte_array([0x55; 32]).to_hex();
+        let e_tags = build_highlight_tags(
+            &HighlightSource::Event {
+                event_id: ev_id.clone(),
+                relay_hint: Some("wss://relay.example.com".to_string()),
+            },
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            e_tags[0].as_slice(),
+            &["e", ev_id.as_str(), "wss://relay.example.com"]
+        );
+    }
 }

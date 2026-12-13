@@ -656,7 +656,7 @@ fn dispatch_by_event_kind(
         21 | 22 | 34235 | 34236 => Ok(AddressState::Video {
             video_id: id_str.to_string(),
         }),
-        1040 => Ok(AddressState::VoiceMessage {
+        1222 | 1244 => Ok(AddressState::VoiceMessage {
             voice_id: id_str.to_string(),
         }),
         1068 | crate::utils::nips::zap_poll::KIND_ZAP_POLL => Ok(AddressState::Poll {

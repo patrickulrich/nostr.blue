@@ -251,11 +251,16 @@ mod tests {
         let original = EventBuilder::new(Kind::TextNote, "hi")
             .finalize(&keys())
             .unwrap();
-        let embedded = e_tag_repost(&original.as_json(), id(1), 100);
+        let embedded = e_tag_repost(&original.as_json(), original.id, 100);
         let note = EventBuilder::new(Kind::TextNote, "plain")
             .finalize(&keys())
             .unwrap();
         assert!(select_hydration_candidates(&[embedded, note]).is_empty());
+
+        // A repost whose embedded JSON disagrees with its `e` tag must NOT be
+        // trusted inline and should instead be selected for relay hydration.
+        let mismatched = e_tag_repost(&original.as_json(), id(1), 100);
+        assert_eq!(select_hydration_candidates(&[mismatched]).len(), 1);
     }
 
     #[test]

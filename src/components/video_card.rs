@@ -86,87 +86,8 @@ pub fn parse_video_imeta_tags(event: &Event) -> Vec<VideoMeta> {
         .collect()
 }
 
-fn blurhash_js(hash: &str, width: u32, height: u32) -> String {
-    // The hash comes from the event's imeta tags (remote input): encode it as
-    // a JS string literal so it cannot break out of the script.
-    let hash = crate::platform::editor_dom::js_string_literal(hash);
-    format!(
-        r#"
-        return (function() {{
-            var Base83 = {{
-                chars: "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz#$",
-                decode: function(str) {{
-                    var v = 0;
-                    for (var i = 0; i < str.length; i++) {{
-                        var c = this.chars.indexOf(str[i]);
-                        if (c === -1) return 0;
-                        v = v * 83 + c;
-                    }}
-                    return v;
-                }}
-            }};
-            function signPow(val, exp) {{ return Math.sign(val) * Math.pow(Math.abs(val), exp); }}
-            function sRGBToLinear(value) {{ var v = Math.max(0, Math.min(1, value)); return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }}
-            function tosRGB(value) {{ var v = Math.max(0, Math.min(1, value)); return v <= 0.0031308 ? Math.round(v * 12.92 * 255 + 0.5) : Math.round((1.055 * Math.pow(v, 1.0 / 2.4) - 0.055) * 255 + 0.5); }}
-            try {{
-                var size_flag = Base83.decode({hash}[0]);
-                var num_y = Math.floor(size_flag / 9) + 1;
-                var num_x = (size_flag % 9) + 1;
-                var quant_max_value = Base83.decode({hash}[1]);
-                var max_value = (quant_max_value + 1) / 166.0;
-                var colors = [];
-                for (var i = 0; i < num_x * num_y; i++) {{
-                    if (i === 0) {{
-                        var value = Base83.decode({hash}.substring(2, 6));
-                        colors.push([sRGBToLinear((value >> 16) / 255.0), sRGBToLinear(((value >> 8) & 255) / 255.0), sRGBToLinear((value & 255) / 255.0)]);
-                    }} else {{
-                        var value = Base83.decode({hash}.substring(4 + i * 2, 6 + i * 2));
-                        colors.push([
-                            signPow((Math.floor(value / (19 * 19)) - 9.0) / 9.0, 2.0) * max_value,
-                            signPow(((Math.floor(value / 19) % 19) - 9.0) / 9.0, 2.0) * max_value,
-                            signPow(((value % 19) - 9.0) / 9.0, 2.0) * max_value
-                        ]);
-                    }}
-                }}
-                var pixelsPerRow = [];
-                for (var y = 0; y < {height}; y++) {{
-                    for (var x = 0; x < {width}; x++) {{
-                        var r = 0, g = 0, b = 0;
-                        for (var j = 0; j < num_y; j++) {{
-                            for (var i = 0; i < num_x; i++) {{
-                                var basis = Math.cos((Math.PI * x * i) / {width}) * Math.cos((Math.PI * y * j) / {height});
-                                r += colors[i + j * num_x][0] * basis;
-                                g += colors[i + j * num_x][1] * basis;
-                                b += colors[i + j * num_x][2] * basis;
-                            }}
-                        }}
-                        pixelsPerRow.push(tosRGB(r), tosRGB(g), tosRGB(b));
-                    }}
-                }}
-                var c = document.createElement('canvas');
-                c.width = {width}; c.height = {height};
-                var ctx = c.getContext('2d');
-                var id = ctx.createImageData({width}, {height});
-                for (var i = 0, j = 0; i < pixelsPerRow.length; i += 3, j += 4) {{
-                    id.data[j] = pixelsPerRow[i];
-                    id.data[j + 1] = pixelsPerRow[i + 1];
-                    id.data[j + 2] = pixelsPerRow[i + 2];
-                    id.data[j + 3] = 255;
-                }}
-                ctx.putImageData(id, 0, 0);
-                return c.toDataURL('image/jpeg', 0.7);
-            }} catch(e) {{ return null; }}
-        }})()
-        "#
-    )
-}
-
-async fn eval_blurhash(hash: &str, width: u32, height: u32) -> Option<String> {
-    let js = blurhash_js(hash, width, height);
-    document::eval(&js)
-        .await
-        .ok()
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
+fn decode_video_blurhash(hash: &str, width: u32, height: u32) -> Option<String> {
+    nostrblue_protocol::media_placeholder::blurhash_to_data_url(hash, width, height)
 }
 
 async fn eval_capture_frame(element_id: &str) -> Option<String> {
@@ -346,20 +267,13 @@ pub fn VideoCard(event: Event) -> Element {
     };
     let has_thumbnail = first_video.thumbnail.is_some();
     let video_element_id = format!("vc-{}", crate::utils::format::safe_slice(&event_id, 8));
-    let blurhash_str = first_video.blurhash.clone();
-    let mut captured_poster: Signal<Option<String>> = use_signal(|| None);
+    let blurhash_poster = first_video
+        .blurhash
+        .as_deref()
+        .and_then(|bh| decode_video_blurhash(bh, 24, 24));
+    let mut captured_poster: Signal<Option<String>> = use_signal(move || blurhash_poster);
     let video_element_id_for_capture = video_element_id.clone();
     let has_no_thumbnail = !has_thumbnail;
-    use_effect(move || {
-        if let Some(ref bh) = blurhash_str {
-            let bh = bh.clone();
-            spawn(async move {
-                if let Some(data_url) = eval_blurhash(&bh, 32, 32).await {
-                    captured_poster.set(Some(data_url));
-                }
-            });
-        }
-    });
     use_effect(move || {
         if !has_no_thumbnail || captured_poster.read().is_some() {
             return;

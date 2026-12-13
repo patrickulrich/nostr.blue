@@ -52,6 +52,13 @@ pub const DEFAULT_DM_RELAYS: &[&str] = &[
 ];
 /// Default relays to use when no kind 10002 is found
 pub fn default_relays() -> Vec<RelayConfig> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        return vec![RelayConfig {
+            url: e2e_url,
+            read: true,
+            write: true,
+        }];
+    }
     DEFAULT_NIP65_RELAYS
         .iter()
         .map(|url| RelayConfig {
@@ -63,6 +70,9 @@ pub fn default_relays() -> Vec<RelayConfig> {
 }
 /// Default DM relays to use when no kind 10050 is found
 pub fn default_dm_relays() -> Vec<String> {
+    if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
+        return vec![e2e_url];
+    }
     DEFAULT_DM_RELAYS.iter().map(|s| s.to_string()).collect()
 }
 /// Search relays (NIP-51 kind 10007)
@@ -408,6 +418,68 @@ pub async fn publish_dm_relay_list(
     let _ = publish_event_to_indexers(&client, &event).await;
     Ok(event_id)
 }
+/// Map a NIP-65 `RelayConfig` to exact SDK `RelayCapabilities`.
+pub fn capabilities_for_relay_config(cfg: &RelayConfig) -> RelayCapabilities {
+    let mut caps = RelayCapabilities::NONE;
+    if cfg.read {
+        caps |= RelayCapabilities::READ;
+    }
+    if cfg.write {
+        caps |= RelayCapabilities::WRITE;
+    }
+    caps
+}
+
+/// Add or update a NIP-65 relay in the pool with exact `READ`/`WRITE` capabilities.
+///
+/// Because `client.add_relay` only ORs capabilities on existing relays, this also
+/// clears stale `READ` or `WRITE` bits when a relay switches to read-only or
+/// write-only, preventing public broadcasts from leaking to read-only relays.
+pub async fn apply_relay_with_capabilities(
+    client: &Client,
+    url: RelayUrl,
+    caps: RelayCapabilities,
+) -> Result<bool, nostr_sdk::error::Error> {
+    if caps == RelayCapabilities::NONE {
+        return Ok(false);
+    }
+    let added = client.add_relay(url.clone()).capabilities(caps).await?;
+    if let Ok(Some(relay)) = client.relay(&url).await {
+        let rc = relay.capabilities();
+        if caps.has_any(RelayCapabilities::READ) {
+            rc.add(RelayCapabilities::READ);
+        } else {
+            rc.remove(RelayCapabilities::READ);
+        }
+        if caps.has_any(RelayCapabilities::WRITE) {
+            rc.add(RelayCapabilities::WRITE);
+        } else {
+            rc.remove(RelayCapabilities::WRITE);
+        }
+    }
+    Ok(added)
+}
+
+/// Add a NIP-17 DM inbox relay (kind 10050) as `GOSSIP`-only so public
+/// broadcast writes and untargeted REQs never touch dedicated DM relays.
+pub async fn add_dm_relay_isolated(
+    client: &Client,
+    url: RelayUrl,
+) -> Result<bool, nostr_sdk::error::Error> {
+    client
+        .add_relay(url)
+        .capabilities(RelayCapabilities::GOSSIP)
+        .await
+}
+
+/// Initialize relay lists for a read-only `npub` session (no signer attached).
+pub async fn init_read_only_relay_lists(
+    user_pubkey: PublicKey,
+    client: Arc<Client>,
+) -> Result<(), String> {
+    init_relay_lists_for_pubkey(user_pubkey, client).await
+}
+
 /// Initialize relay lists for current user on startup
 /// This is called once when the client starts up with a signer.
 ///
@@ -419,6 +491,13 @@ pub async fn publish_dm_relay_list(
 /// * `client` - The Nostr client instance
 pub async fn init_user_relay_lists(client: Arc<Client>) -> Result<(), String> {
     let user_pubkey = nostr_client::get_cached_pubkey().map_err(|_| "No signer attached")?;
+    init_relay_lists_for_pubkey(user_pubkey, client).await
+}
+
+async fn init_relay_lists_for_pubkey(
+    user_pubkey: PublicKey,
+    client: Arc<Client>,
+) -> Result<(), String> {
     log::info!(
         "Loading relay lists for Settings UI for {}",
         user_pubkey.to_hex()
@@ -449,12 +528,55 @@ pub async fn init_user_relay_lists(client: Arc<Client>) -> Result<(), String> {
                     continue;
                 }
                 if let Ok(url) = RelayUrl::parse(&relay_config.url) {
-                    match client.add_relay(url).await {
+                    let caps = capabilities_for_relay_config(relay_config);
+                    match apply_relay_with_capabilities(&client, url, caps).await {
                         Ok(added) => {
-                            log::info!("NIP-65 relay {} (new={})", relay_config.url, added)
+                            log::info!(
+                                "NIP-65 relay {} (new={}, read={}, write={})",
+                                relay_config.url,
+                                added,
+                                relay_config.read,
+                                relay_config.write
+                            )
                         }
                         Err(e) => {
                             log::debug!("NIP-65 relay {} skipped: {}", relay_config.url, e)
+                        }
+                    }
+                }
+            }
+            // Demote / prune bootstrap DEFAULT_RELAYS that are not part of the
+            // user's NIP-65 list so public writes and reads honor the user's
+            // kind-10002 declaration instead of leaking to hardcoded defaults.
+            if !metadata.relays.is_empty() {
+                let user_urls: std::collections::HashSet<String> = metadata
+                    .relays
+                    .iter()
+                    .map(|r| r.url.trim_end_matches('/').to_string())
+                    .collect();
+                let dm_urls: std::collections::HashSet<String> = metadata
+                    .dm_relays
+                    .iter()
+                    .map(|u| u.trim_end_matches('/').to_string())
+                    .collect();
+                for default_url in super::DEFAULT_RELAYS {
+                    let norm = default_url.trim_end_matches('/');
+                    if user_urls.contains(norm) {
+                        continue;
+                    }
+                    if let Ok(parsed) = RelayUrl::parse(default_url) {
+                        if dm_urls.contains(norm) {
+                            if let Ok(Some(relay)) = client.relay(&parsed).await {
+                                relay.capabilities().remove(RelayCapabilities::READ);
+                                relay.capabilities().remove(RelayCapabilities::WRITE);
+                                relay.capabilities().add(RelayCapabilities::GOSSIP);
+                            }
+                        } else if !is_persistent_relay(&parsed) {
+                            log::info!(
+                                "Pruning unused default relay not in user NIP-65 list: {}",
+                                default_url
+                            );
+                            let _ = client.remove_relay(parsed).force().await;
                         }
                     }
                 }
@@ -476,8 +598,8 @@ pub async fn init_user_relay_lists(client: Arc<Client>) -> Result<(), String> {
                     continue;
                 }
                 if let Ok(url) = RelayUrl::parse(dm_relay) {
-                    match client.add_relay(url).await {
-                        Ok(added) => log::info!("DM relay {} (new={})", dm_relay, added),
+                    match add_dm_relay_isolated(&client, url).await {
+                        Ok(added) => log::info!("DM relay {} (new={}, isolated=GOSSIP)", dm_relay, added),
                         Err(e) => log::debug!("DM relay {} skipped: {}", dm_relay, e),
                     }
                 }
@@ -513,7 +635,7 @@ pub async fn init_user_relay_lists(client: Arc<Client>) -> Result<(), String> {
                     continue;
                 }
                 if let Ok(url) = RelayUrl::parse(&dm_relay_url) {
-                    let _ = client.add_relay(url).await;
+                    let _ = add_dm_relay_isolated(&client, url).await;
                 }
             }
 
@@ -1584,7 +1706,8 @@ pub async fn start_relay_list_subscription() {
                                         continue;
                                     }
                                     if let Ok(url) = RelayUrl::parse(&relay_config.url) {
-                                        let _ = client.add_relay(url).await;
+                                        let caps = capabilities_for_relay_config(relay_config);
+                                        let _ = apply_relay_with_capabilities(&client, url, caps).await;
                                     }
                                 }
 

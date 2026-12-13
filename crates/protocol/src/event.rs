@@ -28,13 +28,37 @@ pub fn tag_is_reply(tag: &Tag) -> bool {
     Nip10Tag::try_from(tag).map(|t| t.is_reply()).unwrap_or(false)
 }
 
-/// Check if an event carries NIP-10 root/reply markers, i.e. it is a thread reply.
-/// Mentions (`e` tags without markers) are not counted.
+/// Check if an event is a thread reply:
+/// - Any event carrying explicit NIP-10 `root` or `reply` markers on an `e` tag.
+/// - Any kind-1 text note with a legacy positional (unmarked, non-mention) `e` tag.
+/// - Any kind-1111 NIP-22 comment with a lowercase (non-mention) `e` parent tag
+///   (top-level topic posts use `I`/`i` hashtag tags and have no `e` tag).
+///
+/// Pure mention `e` tags (`["e", id, relay, "mention"]`) are never treated as replies.
 pub fn is_thread_reply(event: &Event) -> bool {
-    event
-        .tags
-        .iter()
-        .any(|tag| tag_is_root(tag) || tag_is_reply(tag))
+    let has_valid_non_mention_e = |tag: &Tag| -> bool {
+        if tag.kind() != "e" {
+            return false;
+        }
+        let slice = tag.as_slice();
+        if slice.get(3).map(String::as_str) == Some("mention") {
+            return false;
+        }
+        slice
+            .get(1)
+            .and_then(|id| nostr::event::EventId::from_hex(id).ok())
+            .is_some()
+    };
+
+    for tag in event.tags.iter() {
+        if tag_is_root(tag) || tag_is_reply(tag) {
+            return true;
+        }
+        if matches!(event.kind, Kind::TextNote | Kind::Comment) && has_valid_non_mention_e(tag) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The first `name` tag of a tag list.
@@ -218,5 +242,49 @@ mod tests {
         assert_eq!(imeta_duration(&event), Some(7.0));
         let event = event_with(vec![Tag::custom("imeta", ["url https://a/v.mp4"])]);
         assert_eq!(imeta_duration(&event), None);
+    }
+
+    #[test]
+    fn is_thread_reply_handles_positional_mentions_and_nip22() {
+        let keys = Keys::generate();
+        let target_hex = nostr::event::EventId::from_byte_array([0x11; 32]).to_hex();
+
+        // Legacy positional kind-1 reply (unmarked `e` tag)
+        let legacy_reply = EventBuilder::new(Kind::TextNote, "legacy")
+            .tag(Tag::parse(["e", &target_hex]).unwrap())
+            .finalize(&keys)
+            .unwrap();
+        assert!(is_thread_reply(&legacy_reply));
+
+        // Pure mention `e` tag is NOT a thread reply
+        let pure_mention = EventBuilder::new(Kind::TextNote, "mention")
+            .tag(Tag::parse(["e", &target_hex, "", "mention"]).unwrap())
+            .finalize(&keys)
+            .unwrap();
+        assert!(!is_thread_reply(&pure_mention));
+
+        // NIP-22 top-level topic post (only `I`/`i` hashtag tags) is NOT a reply
+        let topic_root = EventBuilder::new(Kind::Comment, "topic root")
+            .tags(vec![
+                Tag::parse(["I", "#rust"]).unwrap(),
+                Tag::parse(["K", "#"]).unwrap(),
+                Tag::parse(["i", "#rust"]).unwrap(),
+                Tag::parse(["k", "#"]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        assert!(!is_thread_reply(&topic_root));
+
+        // NIP-22 reply to a topic post carries lowercase `e` parent tag
+        let topic_reply = EventBuilder::new(Kind::Comment, "topic reply")
+            .tags(vec![
+                Tag::parse(["I", "#rust"]).unwrap(),
+                Tag::parse(["K", "#"]).unwrap(),
+                Tag::parse(["e", &target_hex, "", &keys.public_key().to_hex()]).unwrap(),
+                Tag::parse(["k", "1111"]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        assert!(is_thread_reply(&topic_reply));
     }
 }

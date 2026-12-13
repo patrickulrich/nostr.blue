@@ -67,22 +67,14 @@ where
 
 /// Unwrap a NIP-59 gift wrap using the unified [`BlueSigner`] abstraction.
 ///
-/// Replacement for the removed `Client::unwrap_gift_wrap` SDK method, following
-/// the upstream `UnwrappedGift::from_gift_wrap` logic: check the event kind,
-/// verify the outer event, decrypt + verify the seal, decrypt the rumor and
-/// ensure the rumor author matches the seal author.
+/// Unwrap and validate a NIP-59 gift wrap event using the unified [`BlueSigner`].
 ///
-/// TODO(N8/S4): this unwrap path mirrors the pinned nostr 0.45.5
-/// `UnwrappedGift::from_gift_wrap` semantics exactly (kind check, outer
-/// `verify`, seal `verify`, rumor `pubkey == seal.pubkey`). Upstream master
-/// has since hardened the same path with checks that are MISSING here:
-/// (1) the decrypted seal must be `Kind::Seal` and carry NO tags (NIP-59
-/// requires an untagged seal; a tagged seal lets a relay-indexed event be
-/// smuggled through as the "sender"), and (2) `rumor.verify_id()` — the
-/// rumor's embedded `id` must match its recomputed id, so a tampered rumor
-/// body cannot ride inside an otherwise valid seal. Mirror both at the next
-/// nostr bump (or now, if the bump slips) and add negative tests: a seal
-/// with tags, and a rumor whose `id` does not match its content.
+/// Enforces all NIP-59 invariants:
+/// 1. Outer event has `Kind::GiftWrap` and valid id + Schnorr signature.
+/// 2. Decrypted seal has `Kind::Seal`, valid id + Schnorr signature, and **no tags**
+///    (prevents smuggling a relay-indexed signed event as a seal).
+/// 3. Decrypted rumor has a valid recomputed `id` (`UnsignedEvent::verify_id`) and
+///    `rumor.pubkey == seal.pubkey`.
 pub async fn unwrap_gift_wrap(
     signer: &dyn BlueSigner,
     gift_wrap: &Event,
@@ -96,9 +88,18 @@ pub async fn unwrap_gift_wrap(
         .nip44_decrypt(&gift_wrap.pubkey, &gift_wrap.content)
         .await?;
     let seal: Event = serde_json::from_str(&seal_json).map_err(|e| e.to_string())?;
+    if seal.kind != Kind::Seal {
+        return Err(format!("inner seal has wrong kind: {}", seal.kind));
+    }
+    if !seal.tags.is_empty() {
+        return Err("NIP-59 seal must not carry tags".to_string());
+    }
     seal.verify().map_err(|e| e.to_string())?;
     let rumor_json = signer.nip44_decrypt(&seal.pubkey, &seal.content).await?;
     let rumor: UnsignedEvent = serde_json::from_str(&rumor_json).map_err(|e| e.to_string())?;
+    rumor
+        .verify_id()
+        .map_err(|e| format!("rumor id verification failed: {}", e))?;
     if rumor.pubkey != seal.pubkey {
         return Err("gift wrap sender mismatch: rumor pubkey != seal pubkey".to_string());
     }
@@ -302,4 +303,118 @@ pub fn get_signer() -> Option<SignerType> {
 /// Check if a signer is currently set
 pub fn has_signer() -> bool {
     CURRENT_SIGNER.read().is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, FinalizeUnsignedEvent, Kind, Tag};
+    use nostr::nips::nip44::{self, Version};
+
+    fn make_wrap(receiver: &Keys, seal: &Event) -> Event {
+        let ephemeral = Keys::generate();
+        let encrypted_seal = nip44::encrypt(
+            ephemeral.secret_key(),
+            &receiver.public_key(),
+            seal.as_json(),
+            Version::V2,
+        )
+        .unwrap();
+        EventBuilder::new(Kind::GiftWrap, encrypted_seal)
+            .tag(Tag::public_key(receiver.public_key()))
+            .finalize(&ephemeral)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn unwrap_gift_wrap_accepts_valid_nip59_envelope() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let rumor = EventBuilder::new(Kind::PrivateDirectMessage, "hello")
+            .tag(Tag::public_key(receiver.public_key()))
+            .finalize_unsigned(sender.public_key());
+        let wrapped = gift_wrap(&sender, receiver.public_key(), rumor)
+            .await
+            .unwrap();
+        let unwrapped = unwrap_gift_wrap(&receiver, &wrapped).await.unwrap();
+        assert_eq!(unwrapped.sender, sender.public_key());
+        assert_eq!(unwrapped.rumor.content, "hello");
+    }
+
+    #[tokio::test]
+    async fn unwrap_gift_wrap_rejects_wrong_seal_kind() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let rumor = EventBuilder::new(Kind::PrivateDirectMessage, "smuggled")
+            .tag(Tag::public_key(receiver.public_key()))
+            .finalize_unsigned(sender.public_key());
+        let encrypted_rumor = nip44::encrypt(
+            sender.secret_key(),
+            &receiver.public_key(),
+            rumor.as_json(),
+            Version::V2,
+        )
+        .unwrap();
+        // Smuggle a Kind::TextNote instead of Kind::Seal.
+        let fake_seal = EventBuilder::new(Kind::TextNote, encrypted_rumor)
+            .finalize(&sender)
+            .unwrap();
+        let wrap = make_wrap(&receiver, &fake_seal);
+        let err = unwrap_gift_wrap(&receiver, &wrap)
+            .await
+            .expect_err("non-seal inner kind must be rejected");
+        assert!(err.contains("wrong kind"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unwrap_gift_wrap_rejects_tagged_seal() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let rumor = EventBuilder::new(Kind::PrivateDirectMessage, "tagged")
+            .tag(Tag::public_key(receiver.public_key()))
+            .finalize_unsigned(sender.public_key());
+        let encrypted_rumor = nip44::encrypt(
+            sender.secret_key(),
+            &receiver.public_key(),
+            rumor.as_json(),
+            Version::V2,
+        )
+        .unwrap();
+        let tagged_seal = EventBuilder::new(Kind::Seal, encrypted_rumor)
+            .tag(Tag::public_key(receiver.public_key()))
+            .finalize(&sender)
+            .unwrap();
+        let wrap = make_wrap(&receiver, &tagged_seal);
+        let err = unwrap_gift_wrap(&receiver, &wrap)
+            .await
+            .expect_err("tagged seal must be rejected per NIP-59");
+        assert!(err.contains("must not carry tags"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unwrap_gift_wrap_rejects_tampered_rumor_id() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, "original")
+            .tag(Tag::public_key(receiver.public_key()))
+            .finalize_unsigned(sender.public_key());
+        rumor.ensure_id();
+        // Mutate content without recomputing id.
+        rumor.content = "tampered".to_string();
+        let encrypted_rumor = nip44::encrypt(
+            sender.secret_key(),
+            &receiver.public_key(),
+            rumor.as_json(),
+            Version::V2,
+        )
+        .unwrap();
+        let seal = EventBuilder::new(Kind::Seal, encrypted_rumor)
+            .finalize(&sender)
+            .unwrap();
+        let wrap = make_wrap(&receiver, &seal);
+        let err = unwrap_gift_wrap(&receiver, &wrap)
+            .await
+            .expect_err("rumor with tampered id must be rejected");
+        assert!(err.contains("rumor id verification failed"), "{err}");
+    }
 }
