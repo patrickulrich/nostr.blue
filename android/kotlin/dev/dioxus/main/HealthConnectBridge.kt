@@ -127,7 +127,7 @@ object HealthConnectBridge {
 
     /**
      * Read sessions that ended within `sinceEpochSeconds..now` and return
-     * them as a JSON array. Sessions whose type Amethyst-style vocabulary
+     * them as a JSON array. Sessions whose type the NIP-101e workout vocabulary
      * cannot represent, or with non-positive duration, are skipped.
      */
     fun readWorkouts(context: Context, sinceEpochSeconds: Long): String {

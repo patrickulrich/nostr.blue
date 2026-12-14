@@ -1084,9 +1084,20 @@ pub async fn load_global_feed(until: Option<u64>, cached_cursor: Option<u64>, _c
     match nostr_client::fetch_events_db_merge(filter, Duration::from_secs(10)).await {
         Ok(events) => {
             log::info!("Loaded {} events", events.len());
+            let mut spam_window = nostrblue_protocol::anti_spam::DuplicateSpamWindow::default();
+            let filtered: Vec<_> = events
+                .into_iter()
+                .filter(|ev| {
+                    let pk = ev.pubkey.to_hex();
+                    let trusted = nostr_client::is_following_cached(&pk)
+                        || crate::stores::social::wot_store::is_known_or_trusted(&pk);
+                    nostrblue_protocol::anti_spam::classify_spam(ev, trusted, &mut spam_window)
+                        == nostrblue_protocol::anti_spam::SpamVerdict::Clean
+                })
+                .collect();
             // Broadcast rules: global keeps kind-1 replies (no thread
             // context to drop them from); comments only as topic posts.
-            Ok(feed_page_with_hydration(events, FeedRules::BROADCAST).await)
+            Ok(feed_page_with_hydration(filtered, FeedRules::BROADCAST).await)
         }
         Err(e) => {
             log::error!("Failed to fetch events: {}", e);

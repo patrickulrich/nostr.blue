@@ -1139,6 +1139,18 @@ fn LayoutBackgroundWatchers() -> Element {
         }
     });
 
+    // Warm the local 2-hop WoT + follow-authored NIP-56 report index from the
+    // local DB whenever the user signs in and their relay lists are ready.
+    use_effect(move || {
+        let is_auth = crate::stores::auth_store::AUTH_STATE.read().is_authenticated;
+        let relays_ready = *crate::stores::relay::USER_RELAYS_APPLIED.read();
+        if is_auth && relays_ready {
+            spawn(async move {
+                crate::stores::social::wot_store::refresh_local_wot_from_db().await;
+            });
+        }
+    });
+
     rsx! {}
 }
 

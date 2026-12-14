@@ -85,7 +85,10 @@ pub async fn get_trending_notes(limit: Option<usize>) -> Result<Vec<TrendingNote
     let window = web_sys::window().ok_or("No window object")?;
     let resp_value = JsFuture::from(window.fetch_with_request(&request))
         .await
-        .map_err(|e| format!("Fetch failed: {:?}", e))?;
+        .map_err(|e| {
+            log::warn!("nostr.wine trending fetch error: {:?}", e);
+            "Network error reaching nostr.wine".to_string()
+        })?;
     let resp: Response = resp_value
         .dyn_into()
         .map_err(|_| "Failed to cast to Response")?;

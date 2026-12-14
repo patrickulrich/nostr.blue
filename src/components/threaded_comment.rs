@@ -341,7 +341,7 @@ pub fn ThreadedComment(
     let handle_timeupdate = move |_evt: Event<MediaData>| {
         #[cfg(feature = "web")]
         {
-            if let Some(target) = _evt.data.as_web_event().target() {
+            if let Some(target) = _evt.data.try_as_web_event().and_then(|e| e.target()) {
                 if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                     let time = audio.current_time();
                     current_time.set(time);
@@ -356,7 +356,7 @@ pub fn ThreadedComment(
     let handle_loadedmetadata = move |_evt: Event<MediaData>| {
         #[cfg(feature = "web")]
         {
-            if let Some(target) = _evt.data.as_web_event().target() {
+            if let Some(target) = _evt.data.try_as_web_event().and_then(|e| e.target()) {
                 if let Some(audio) = target.dyn_ref::<web_sys::HtmlAudioElement>() {
                     let dur = audio.duration();
                     if !dur.is_nan() {
@@ -394,7 +394,30 @@ pub fn ThreadedComment(
     let event_id_nav = event.id.to_hex();
     let nav = use_navigator();
 
-    let is_hidden = (is_muted.read().unwrap_or(false) || is_author_blocked.read().unwrap_or(false) || is_word_filtered.read().unwrap_or(false))
+    let author_is_trusted = crate::stores::nostr_client::is_following_cached(&author_pubkey_str)
+        || crate::stores::social::wot_store::is_known_or_trusted(&author_pubkey_str);
+    let mut spam_window = nostrblue_protocol::anti_spam::DuplicateSpamWindow::new(16);
+    let spam_reason = match nostrblue_protocol::anti_spam::classify_spam(
+        event,
+        author_is_trusted,
+        &mut spam_window,
+    ) {
+        nostrblue_protocol::anti_spam::SpamVerdict::Clean => None,
+        nostrblue_protocol::anti_spam::SpamVerdict::HashtagStuffing { .. } => {
+            Some("Low-trust reply (excessive hashtags)")
+        }
+        nostrblue_protocol::anti_spam::SpamVerdict::ExcessiveMentions { .. } => {
+            Some("Low-trust reply (excessive mentions)")
+        }
+        nostrblue_protocol::anti_spam::SpamVerdict::DuplicateCampaign { .. } => {
+            Some("Low-trust reply (repetitive spam)")
+        }
+    };
+    let follow_reports = crate::stores::social::wot_store::follow_reports_for_event(&event_id);
+    let is_hidden = (is_muted.read().unwrap_or(false)
+        || is_author_blocked.read().unwrap_or(false)
+        || is_word_filtered.read().unwrap_or(false)
+        || spam_reason.is_some())
         && !*show_hidden_anyway.read();
     let is_collapsed = match collapsed_ids {
         Some(sig) => sig.read().contains(&event_id_parsed),
@@ -464,6 +487,8 @@ pub fn ThreadedComment(
                                 "Muted post"
                             } else if is_word_filtered.read().unwrap_or(false) {
                                 "Contains muted word"
+                            } else if let Some(reason) = spam_reason {
+                                "{reason}"
                             }
                         }
                         button {
@@ -511,12 +536,14 @@ pub fn ThreadedComment(
                                 name: metadata.name.clone().unwrap_or_default(),
                                 class: "w-8 h-8 rounded-full shrink-0".to_string(),
                                 disc_class: "bg-blue-500 text-white text-xs font-bold".to_string(),
+                                author_pubkey: Some(author_pubkey_str.clone()),
                             }
                         } else {
                             UserAvatar {
                                 name: String::new(),
                                 class: "w-8 h-8 rounded-full shrink-0".to_string(),
                                 disc_class: "bg-gray-400 text-white text-xs".to_string(),
+                                author_pubkey: Some(author_pubkey_str.clone()),
                             }
                         }
                     }
@@ -554,6 +581,11 @@ pub fn ThreadedComment(
                                 title: "Collapse branch",
                                 onclick: toggle_collapse,
                                 "−"
+                            }
+                        }
+                        if !follow_reports.is_empty() {
+                            div { class: "mt-1 px-2 py-1 rounded bg-amber-500/10 border border-amber-500/20 text-[11px] text-amber-700 dark:text-amber-300",
+                                "Reported by {follow_reports.len()} account(s) you follow"
                             }
                         }
                         div { class: "text-sm mt-1",
@@ -808,6 +840,8 @@ pub fn ThreadedComment(
                         lud16: author_metadata.read().as_ref().and_then(|m| m.lud16.clone()),
                         lud06: author_metadata.read().as_ref().and_then(|m| m.lud06.clone()),
                         event_id: Some(event_id.clone()),
+                        zap_splits: nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice()),
+                        zapraiser_target_sats: nostrblue_protocol::zap_splits::parse_zapraiser_sats(event.tags.as_slice()),
                         on_close: move |_| {
                             show_zap_modal.set(false);
                         },

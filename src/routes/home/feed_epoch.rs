@@ -70,7 +70,7 @@ fn already_shown(
 /// reposter's too.
 fn shown_profiles(item: &FeedItem) -> Vec<String> {
     let mut pubkeys = vec![item.event().pubkey.to_hex()];
-    if let FeedItem::Repost { reposted_by, .. } = item {
+    if let Some((reposted_by, _)) = item.repost_info() {
         pubkeys.push(reposted_by.to_hex());
     }
     pubkeys

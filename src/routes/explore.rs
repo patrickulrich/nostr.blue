@@ -163,15 +163,39 @@ pub fn Explore() -> Element {
                 }
             } else {
                 div { class: "divide-y divide-border",
-                    for event in feed_events.iter() {
-                        NoteCard {
-                            key: "{event.id.to_hex()}",
-                            event: event.clone(),
-                            precomputed_counts: interaction_counts.read().get(&event.id.to_hex()).cloned(),
-                            collapsible: true,
-                            cached_muted_posts: cached_muted_posts.read().clone(),
-                            cached_blocked_users: cached_blocked_users.read().clone(),
-                            cached_muted_words: cached_muted_words.read().clone(),
+                    {
+                        let mut spam_window =
+                            nostrblue_protocol::anti_spam::DuplicateSpamWindow::default();
+                        let clean_events: Vec<_> = feed_events
+                            .iter()
+                            .filter(|event| {
+                                let pk = event.pubkey.to_hex();
+                                let trusted = nostr_client::is_following_cached(&pk)
+                                    || crate::stores::social::wot_store::is_known_or_trusted(&pk);
+                                nostrblue_protocol::anti_spam::classify_spam(
+                                    event,
+                                    trusted,
+                                    &mut spam_window,
+                                ) == nostrblue_protocol::anti_spam::SpamVerdict::Clean
+                            })
+                            .map(|event| {
+                                let event_id = event.id.to_hex();
+                                let counts = interaction_counts.read().get(&event_id).cloned();
+                                (event_id, counts, event.clone())
+                            })
+                            .collect();
+                        rsx! {
+                            for (event_id, precomputed_counts, event) in clean_events {
+                                NoteCard {
+                                    key: "{event_id}",
+                                    event,
+                                    precomputed_counts,
+                                    collapsible: true,
+                                    cached_muted_posts: cached_muted_posts.read().clone(),
+                                    cached_blocked_users: cached_blocked_users.read().clone(),
+                                    cached_muted_words: cached_muted_words.read().clone(),
+                                }
+                            }
                         }
                     }
                 }

@@ -542,9 +542,13 @@ pub async fn get_contact_pubkeys() -> Vec<PublicKey> {
 fn calculate_relevance(event: &Event, query: &str, is_from_contact: bool) -> u32 {
     let query_lower = query.to_lowercase();
     let content_lower = event.content.to_lowercase();
+    let pubkey_hex = event.pubkey.to_hex();
+    let wot = crate::stores::social::wot_store::wot_score(&pubkey_hex);
     let mut relevance = 0u32;
     if is_from_contact {
         relevance += 10000;
+    } else if wot > 0 {
+        relevance += u32::from(wot) * 25;
     }
     if content_lower.contains(&query_lower) {
         relevance += 500;
@@ -561,6 +565,11 @@ fn calculate_relevance(event: &Event, query: &str, is_from_contact: bool) -> u32
         relevance += 100;
     } else if age_days < 30 {
         relevance += 50;
+    }
+    let is_trusted = is_from_contact || wot >= 25;
+    let mut spam_window = nostrblue_protocol::anti_spam::DuplicateSpamWindow::new(16);
+    if nostrblue_protocol::anti_spam::classify_spam(event, is_trusted, &mut spam_window).is_spam() {
+        relevance = relevance.saturating_sub(2000);
     }
     relevance
 }

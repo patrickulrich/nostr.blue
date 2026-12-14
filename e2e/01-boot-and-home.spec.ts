@@ -40,6 +40,10 @@ test('cold boot signs in as Alice and renders Bob note with zero panics and zero
     route.fulfill({ status: 200, contentType: 'image/svg+xml', body: avatarSvg }),
   );
 
+  // Simulate an upstream Nostrarchives network/SSL failure so the right sidebar
+  // exercises its graceful error/auto-fallback path without leaking raw JsValue errors.
+  await page.route('https://api.nostrarchives.com/**', (route) => route.abort('failed'));
+
   const requestedScripts: string[] = [];
   page.on('request', (req) => {
     if (req.resourceType() === 'script') {
@@ -75,12 +79,30 @@ test('cold boot signs in as Alice and renders Bob note with zero panics and zero
   );
   expect(overflowPx).toBeLessThanOrEqual(2);
 
-  // Verify Schedule & ZapRaiser panel is hidden until the toolbar icon is clicked
+  // Verify Schedule, ZapRaiser & Zap Splits panel is hidden until the toolbar icon is clicked
   await expect(page.getByText('Goal (sats):')).toBeHidden();
+  await expect(page.getByText('Split:')).toBeHidden();
   await page.locator('button[title="Schedule & ZapRaiser"]').first().click();
   await expect(page.getByText('Goal (sats):')).toBeVisible();
+  await expect(page.getByText('Split:')).toBeVisible();
+
+  // Exercise adding and removing a multi-recipient zap split chip
+  const splitInput = page.locator('input[placeholder="Recipient npub1… or hex"]').first();
+  await splitInput.fill(accounts.bob.npub);
+  await page.getByRole('button', { name: '+ Add', exact: true }).first().click();
+  const splitChip = page.getByText('100%', { exact: false }).first();
+  await expect(splitChip).toBeVisible();
+  await splitChip.locator('button').click();
+  await expect(splitChip).toBeHidden();
+
   await page.locator('button[title="Schedule & ZapRaiser"]').first().click();
   await expect(page.getByText('Goal (sats):')).toBeHidden();
+  await expect(page.getByText('Split:')).toBeHidden();
+
+  // Verify no raw WASM/JS error details leak into the rendered DOM (e.g. from failed Trends API)
+  const bodyText = await page.locator('body').innerText();
+  expect(bodyText).not.toContain('JsValue(');
+  expect(bodyText).not.toContain('TypeError:');
 
   // Verify Plan 2 Phase 4: feature-only scripts were NOT eagerly loaded on cold start
   for (const lazyScript of [

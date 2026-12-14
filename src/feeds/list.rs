@@ -95,12 +95,12 @@ impl FeedList {
         crate::utils::pagination::safe_cursor_from_timestamps(&timestamps)
     }
 
-    /// Incrementally merge a batch into the list, returning the items that
-    /// actually landed (in insertion order, newest-first after the internal
-    /// sort). Duplicate reposts of the same underlying note from distinct
-    /// reposters are bundled into a single `FeedItem::Composite` row instead
-    /// of being dropped.
-    pub fn insert_batch_returning(&mut self, batch: Vec<FeedItem>) -> Vec<FeedItem> {
+    /// Incrementally merge a batch into the list, returning `(landed, existing_mutated)`.
+    ///
+    /// Duplicate reposts of the same underlying note from distinct reposters are
+    /// bundled into a single `FeedItem::Composite` row (`existing_mutated = true`)
+    /// instead of being dropped.
+    pub fn insert_batch_with_mutation(&mut self, batch: Vec<FeedItem>) -> (Vec<FeedItem>, bool) {
         let mut landed: Vec<FeedItem> = Vec::with_capacity(batch.len());
         let mut batch_index: std::collections::HashMap<EventId, usize> =
             std::collections::HashMap::new();
@@ -143,7 +143,7 @@ impl FeedList {
                 .sort_by_key(|item| std::cmp::Reverse(item.sort_timestamp()));
         }
         if landed.is_empty() {
-            return landed;
+            return (landed, existing_mutated);
         }
         for item in &landed {
             self.seen.insert(item.event().id);
@@ -175,7 +175,14 @@ impl FeedList {
             }
         }
         self.items = merged;
-        landed_ret
+        (landed_ret, existing_mutated)
+    }
+
+    /// Incrementally merge a batch into the list, returning the items that
+    /// actually landed (in insertion order, newest-first after the internal
+    /// sort).
+    pub fn insert_batch_returning(&mut self, batch: Vec<FeedItem>) -> Vec<FeedItem> {
+        self.insert_batch_with_mutation(batch).0
     }
 
     /// Incrementally merge a batch into the list.
@@ -453,10 +460,18 @@ mod tests {
         assert_eq!(list.items()[0].repost_others_count(), 1);
         assert_eq!(list.items()[0].sort_timestamp().as_secs(), 350);
 
-        // A third distinct reposter arriving in a later batch merges into the existing item.
-        let _ = list.insert_batch(vec![r3]);
+        // A third distinct reposter arriving in a later batch merges into the existing item
+        // and sets `existing_mutated = true` even though `landed` is empty.
+        let (landed, mutated) = list.insert_batch_with_mutation(vec![r3.clone()]);
+        assert!(landed.is_empty());
+        assert!(mutated);
         assert_eq!(list.len(), 1);
         assert_eq!(list.items()[0].repost_others_count(), 2);
         assert_eq!(list.items()[0].sort_timestamp().as_secs(), 350);
+
+        // Re-inserting an already-seen reposter does NOT mutate the list.
+        let (landed_dup, mutated_dup) = list.insert_batch_with_mutation(vec![r3]);
+        assert!(landed_dup.is_empty());
+        assert!(!mutated_dup);
     }
 }

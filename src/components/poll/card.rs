@@ -643,6 +643,8 @@ pub fn PollCard(
                         lud16: lud16,
                         lud06: lud06,
                         event_id: Some(event_id.to_hex()),
+                        zap_splits: nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice()),
+                        zapraiser_target_sats: nostrblue_protocol::zap_splits::parse_zapraiser_sats(event.tags.as_slice()),
                         on_close: move |_| show_zap_modal.set(false),
                     }
                 }

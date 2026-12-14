@@ -30,6 +30,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
     let mut show_post_options = use_signal(|| false);
     let mut zapraiser_sats_input = use_signal(String::new);
     let mut schedule_delay_mins = use_signal(|| 0u64);
+    let mut zap_splits_state: Signal<Vec<(String, u64)>> = use_signal(Vec::new);
     let is_authenticated = use_memo(move || auth_store::AUTH_STATE.read().is_authenticated);
 
     let (draft_content, draft_mentions) = restore_draft_or_empty("root");
@@ -88,6 +89,19 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                 ]);
             }
         }
+        let configured_splits: Vec<nostrblue_protocol::zap_splits::ZapSplit> = zap_splits_state
+            .read()
+            .iter()
+            .filter(|(_, w)| *w > 0)
+            .map(|(pk, w)| nostrblue_protocol::zap_splits::ZapSplit {
+                pubkey_hex: pk.clone(),
+                relay_hint: None,
+                weight: *w,
+            })
+            .collect();
+        for tag in nostrblue_protocol::zap_splits::build_zap_split_tags(&configured_splits) {
+            extra_tags.push(tag.to_vec());
+        }
         let delay_mins = *schedule_delay_mins.read();
 
         if delay_mins > 0 {
@@ -115,6 +129,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                         );
                         content.set(String::new());
                         zapraiser_sats_input.set(String::new());
+                        zap_splits_state.write().clear();
                         schedule_delay_mins.set(0);
                         show_post_options.set(false);
                         editor.clear_draft();
@@ -153,6 +168,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                                 show_queued_toast(toast_api, "Note");
                                 content.set(String::new());
                                 zapraiser_sats_input.set(String::new());
+                                zap_splits_state.write().clear();
                                 show_post_options.set(false);
                                 editor.clear_draft();
                                 unsaved.reset();
@@ -200,6 +216,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                             show_queued_toast(toast_api, "Note");
                             editor.clear();
                             zapraiser_sats_input.set(String::new());
+                            zap_splits_state.write().clear();
                             show_post_options.set(false);
                             editor.clear_draft();
                             unsaved.reset();
@@ -287,6 +304,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                         show_post_options: Some(show_post_options),
                         zapraiser_sats: Some(zapraiser_sats_input),
                         schedule_delay_mins: Some(schedule_delay_mins),
+                        zap_splits: Some(zap_splits_state),
                     }
                 }
             }
@@ -352,6 +370,7 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                             show_post_options: Some(show_post_options),
                             zapraiser_sats: Some(zapraiser_sats_input),
                             schedule_delay_mins: Some(schedule_delay_mins),
+                            zap_splits: Some(zap_splits_state),
                         }
                     }
                 }

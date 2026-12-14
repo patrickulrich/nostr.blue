@@ -208,7 +208,6 @@ pub fn wot_distance(pubkey_hex: &str) -> Option<u8> {
 }
 
 /// Return blended local WoT + NIP-85 trust score in `0..=100`.
-#[allow(dead_code)]
 pub fn wot_score(pubkey_hex: &str) -> u8 {
     index()
         .read()

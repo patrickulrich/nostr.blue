@@ -154,6 +154,11 @@ pub fn search_cached_profiles(
             relevance += 2000;
         } else if is_contact {
             relevance += 1000;
+        } else {
+            let wot = crate::stores::social::wot_store::wot_score(pubkey_str);
+            if wot > 0 {
+                relevance += u32::from(wot) * 5;
+            }
         }
         let Ok(pubkey) = PublicKey::from_hex(pubkey_str) else {
             continue;

@@ -695,8 +695,8 @@ pub fn Home(list: String) -> Element {
             return;
         }
         let mut list = crate::feeds::list::FeedList::from_sorted_items(current);
-        let landed_items = list.insert_batch_returning(pending);
-        if landed_items.is_empty() {
+        let (landed_items, existing_mutated) = list.insert_batch_with_mutation(pending);
+        if landed_items.is_empty() && !existing_mutated {
             return;
         }
         {

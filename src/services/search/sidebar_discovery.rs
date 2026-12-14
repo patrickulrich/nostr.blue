@@ -217,7 +217,10 @@ pub async fn get_nostrarchives_trending_notes(
     let window = web_sys::window().ok_or("No window object")?;
     let resp_value = JsFuture::from(window.fetch_with_request(&request))
         .await
-        .map_err(|e| format!("Fetch failed: {:?}", e))?;
+        .map_err(|e| {
+            log::warn!("Nostrarchives fetch error: {:?}", e);
+            "Network error reaching Nostrarchives".to_string()
+        })?;
     let resp: Response = resp_value
         .dyn_into()
         .map_err(|_| "Failed to cast to Response")?;
@@ -340,7 +343,10 @@ pub async fn get_nostrarchives_trending_tags(
     let window = web_sys::window().ok_or("No window object")?;
     let resp_value = JsFuture::from(window.fetch_with_request(&request))
         .await
-        .map_err(|e| format!("Fetch failed: {:?}", e))?;
+        .map_err(|e| {
+            log::warn!("Nostrarchives fetch error: {:?}", e);
+            "Network error reaching Nostrarchives".to_string()
+        })?;
     let resp: Response = resp_value
         .dyn_into()
         .map_err(|_| "Failed to cast to Response")?;

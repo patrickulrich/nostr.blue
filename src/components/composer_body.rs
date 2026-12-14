@@ -30,6 +30,8 @@ pub struct ComposerBodyProps {
     pub zapraiser_sats: Option<Signal<String>>,
     #[props(default)]
     pub schedule_delay_mins: Option<Signal<u64>>,
+    #[props(default)]
+    pub zap_splits: Option<Signal<Vec<(String, u64)>>>,
 }
 
 #[component]
@@ -44,6 +46,9 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
     let mut sensitive_reason = editor.sensitive_reason;
     let mut is_protected = editor.is_protected;
     let mut show_nip42_warning: Signal<bool> = use_signal(|| false);
+    let mut split_pk_input = use_signal(String::new);
+    let mut split_weight_input = use_signal(|| "1".to_string());
+    let mut split_error = use_signal(|| None::<String>);
     let char_count = editor.char_count;
     let is_over_limit = editor.is_over_limit;
     let can_publish = editor.can_publish;
@@ -62,9 +67,11 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
     let show_post_options_opt = props.show_post_options;
     let zapraiser_sats_opt = props.zapraiser_sats;
     let schedule_delay_mins_opt = props.schedule_delay_mins;
+    let zap_splits_opt = props.zap_splits;
     let post_options_active = show_post_options_opt.is_some_and(|s| *s.read())
         || schedule_delay_mins_opt.is_some_and(|s| *s.read() > 0)
-        || zapraiser_sats_opt.is_some_and(|s| !s.read().trim().is_empty());
+        || zapraiser_sats_opt.is_some_and(|s| !s.read().trim().is_empty())
+        || zap_splits_opt.is_some_and(|s| !s.read().is_empty());
 
     rsx! {
         div { class: "w-full",
@@ -154,6 +161,114 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
                             title: "Close schedule & goal options",
                             onclick: move |_| show_opts.set(false),
                             "×"
+                        }
+                        if let Some(mut zap_splits) = zap_splits_opt {
+                            div { class: "w-full pt-2 border-t border-border/60 space-y-1.5",
+                                div { class: "flex flex-wrap items-center gap-1.5",
+                                    span { class: "shrink-0", "⚡ Split:" }
+                                    input {
+                                        r#type: "text",
+                                        placeholder: "Recipient npub1… or hex",
+                                        value: "{split_pk_input}",
+                                        oninput: move |e| {
+                                            split_pk_input.set(e.value());
+                                            split_error.set(None);
+                                        },
+                                        class: "flex-1 min-w-[160px] px-2 py-1 rounded border border-border bg-background text-foreground focus:outline-hidden focus:ring-1 focus:ring-ring",
+                                    }
+                                    input {
+                                        r#type: "number",
+                                        min: "1",
+                                        title: "Relative split weight",
+                                        value: "{split_weight_input}",
+                                        oninput: move |e| split_weight_input.set(e.value()),
+                                        class: "w-14 px-2 py-1 rounded border border-border bg-background text-foreground focus:outline-hidden focus:ring-1 focus:ring-ring",
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "px-2 py-1 rounded bg-primary text-primary-foreground font-medium hover:opacity-90 transition",
+                                        onclick: move |_| {
+                                            let raw_pk = split_pk_input.read().trim().to_string();
+                                            match nostr::key::PublicKey::parse(&raw_pk) {
+                                                Ok(pk) => {
+                                                    let hex = pk.to_hex();
+                                                    let weight = split_weight_input
+                                                        .read()
+                                                        .trim()
+                                                        .parse::<u64>()
+                                                        .ok()
+                                                        .filter(|&w| w > 0)
+                                                        .unwrap_or(1);
+                                                    let mut list = zap_splits.write();
+                                                    if let Some(existing) =
+                                                        list.iter_mut().find(|(p, _)| *p == hex)
+                                                    {
+                                                        existing.1 = existing.1.saturating_add(weight);
+                                                    } else {
+                                                        list.push((hex, weight));
+                                                    }
+                                                    split_pk_input.set(String::new());
+                                                    split_weight_input.set("1".to_string());
+                                                    split_error.set(None);
+                                                }
+                                                Err(_) => {
+                                                    split_error.set(Some(
+                                                        "Enter a valid npub1… or 64-char hex pubkey"
+                                                            .to_string(),
+                                                    ));
+                                                }
+                                            }
+                                        },
+                                        "+ Add"
+                                    }
+                                }
+                                if let Some(err) = split_error.read().as_ref() {
+                                    p { class: "text-[11px] text-red-500", "{err}" }
+                                }
+                                {
+                                    let current_splits = zap_splits.read().clone();
+                                    let total_w: u64 = current_splits
+                                        .iter()
+                                        .map(|(_, w)| *w)
+                                        .sum::<u64>()
+                                        .max(1);
+                                    let split_chips: Vec<(usize, String, String, u64)> = current_splits
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(idx, (pk_hex, weight))| {
+                                            let pct = ((weight as f64 / total_w as f64) * 100.0).round() as u64;
+                                            let label = crate::stores::profiles::get_profile(&pk_hex)
+                                                .and_then(|p| p.display_name.or(p.name))
+                                                .filter(|s| !s.trim().is_empty())
+                                                .unwrap_or_else(|| crate::utils::truncate_pubkey(&pk_hex));
+                                            (idx, pk_hex, label, pct)
+                                        })
+                                        .collect();
+                                    if !split_chips.is_empty() {
+                                        rsx! {
+                                            div { class: "flex flex-wrap gap-1.5",
+                                                for (idx, pk_hex, label, pct) in split_chips {
+                                                    span {
+                                                        key: "split-{pk_hex}-{idx}",
+                                                        class: "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-background border border-border text-[11px] text-foreground",
+                                                        "{label} · {pct}%"
+                                                        button {
+                                                            r#type: "button",
+                                                            class: "text-muted-foreground hover:text-foreground",
+                                                            onclick: move |_| {
+                                                                zap_splits.write().remove(idx);
+                                                            },
+                                                            "×"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        rsx! {}
+                                    }
+                                }
+                            }
                         }
                     }
                 }

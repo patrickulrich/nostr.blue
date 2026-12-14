@@ -37,7 +37,7 @@ pub fn RightDiscoverySidebar() -> Element {
                     sidebar_discovery::prefetch_author_profiles(&items).await;
                     hot_posts.set(filter_hot_posts(items).await);
                 }
-                Err(err) => hot_posts_error.set(Some(err)),
+                Err(err) => hot_posts_error.set(Some(format_sidebar_error(source.label(), &err))),
             }
             hot_posts_loading.set(false);
         });
@@ -72,7 +72,9 @@ pub fn RightDiscoverySidebar() -> Element {
                                     .collect(),
                             );
                         }
-                        Err(err) => tags_error.set(Some(err)),
+                        Err(err) => {
+                            tags_error.set(Some(format_sidebar_error(source.label(), &err)));
+                        }
                     }
                 }
                 TrendSource::Nostrarchives => {
@@ -85,7 +87,37 @@ pub fn RightDiscoverySidebar() -> Element {
                                     .collect(),
                             );
                         }
-                        Err(err) => tags_error.set(Some(err)),
+                        Err(err) => {
+                            log::warn!(
+                                "Nostrarchives trends unavailable ({err}); falling back to Ditto"
+                            );
+                            match sidebar_discovery::get_ditto_trending_tags(MAX_TAGS).await {
+                                Ok(result) if !result.tags.is_empty() => {
+                                    let tag_names: Vec<String> =
+                                        result.tags.iter().map(|tag| tag.tag.clone()).collect();
+                                    let sparklines = sidebar_discovery::get_ditto_tag_sparklines(
+                                        &tag_names,
+                                        result.label_created_at,
+                                    )
+                                    .await
+                                    .unwrap_or_default();
+                                    tag_sparklines.set(sparklines);
+                                    trend_items.set(
+                                        result
+                                            .tags
+                                            .into_iter()
+                                            .map(TrendItem::Ditto)
+                                            .collect(),
+                                    );
+                                }
+                                _ => {
+                                    tags_error.set(Some(format_sidebar_error(
+                                        source.label(),
+                                        &err,
+                                    )));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -157,7 +189,7 @@ fn HotPostsPanel(
             if loading {
                 SidebarLoading {}
             } else if let Some(err) = error {
-                SidebarError { message: err }
+                SidebarError { message: err, on_switch_source: on_toggle }
             } else if items.is_empty() {
                 SidebarEmpty { message: "No hot posts right now".to_string() }
             } else {
@@ -208,7 +240,7 @@ fn TrendsPanel(
             if loading {
                 SidebarLoading {}
             } else if let Some(err) = error {
-                SidebarError { message: err }
+                SidebarError { message: err, on_switch_source: on_toggle }
             } else if items.is_empty() {
                 SidebarEmpty { message: "No trends available".to_string() }
             } else {
@@ -377,8 +409,35 @@ fn SidebarLoading() -> Element {
 }
 
 #[component]
-fn SidebarError(message: String) -> Element {
-    rsx! { p { class: "py-3 text-sm text-muted-foreground", "{message}" } }
+fn SidebarError(message: String, on_switch_source: EventHandler<MouseEvent>) -> Element {
+    rsx! {
+        div { class: "py-2 space-y-1.5",
+            p { class: "text-xs text-muted-foreground", "{message}" }
+            button {
+                r#type: "button",
+                class: "text-xs font-medium text-primary hover:underline",
+                onclick: move |evt| on_switch_source.call(evt),
+                "Try another source"
+            }
+        }
+    }
+}
+
+fn format_sidebar_error(source_label: &str, raw: &str) -> String {
+    log::warn!("Discovery sidebar ({source_label}) error: {raw}");
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("jsvalue")
+        || lower.contains("typeerror")
+        || lower.contains("failed to fetch")
+        || lower.contains("network")
+        || lower.contains("ssl")
+        || lower.contains("timeout")
+        || lower.contains("reqwest")
+    {
+        format!("{source_label} is temporarily unavailable.")
+    } else {
+        format!("Couldn't load from {source_label} right now.")
+    }
 }
 
 #[component]
@@ -500,4 +559,24 @@ async fn filter_hot_posts(items: Vec<HotPostItem>) -> Vec<HotPostItem> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_sidebar_error_hides_raw_wasm_jsvalue_strings() {
+        let msg = format_sidebar_error(
+            "Nostrarchives",
+            "Fetch failed: JsValue(TypeError: Failed to fetch)",
+        );
+        assert_eq!(msg, "Nostrarchives is temporarily unavailable.");
+    }
+
+    #[test]
+    fn format_sidebar_error_uses_generic_copy_for_other_errors() {
+        let msg = format_sidebar_error("Ditto", "HTTP 500 internal error");
+        assert_eq!(msg, "Couldn't load from Ditto right now.");
+    }
 }

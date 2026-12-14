@@ -128,6 +128,8 @@ pub fn RecipeViewer(naddr: String) -> Element {
                             recipient_pubkey: r.event.pubkey.to_hex(),
                             recipient_name: r.metadata.title.clone(),
                             event_id: Some(r.event.id.to_hex()),
+                            zap_splits: nostrblue_protocol::zap_splits::parse_zap_splits(r.event.tags.as_slice()),
+                            zapraiser_target_sats: nostrblue_protocol::zap_splits::parse_zapraiser_sats(r.event.tags.as_slice()),
                             on_close: move |_| show_zap_modal.set(false),
                         }
                     }

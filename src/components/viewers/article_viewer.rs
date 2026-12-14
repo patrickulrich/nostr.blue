@@ -1,5 +1,5 @@
 use crate::components::viewers::ViewerHeader;
-use crate::components::{icons::*, ArticleContent, ClientInitializing, ReplyComposer, ThreadedComment};
+use crate::components::{icons::*, ArticleContent, ClientInitializing, ReplyComposer, ThreadedComment, ZapModal};
 use crate::hooks::{use_mute_block_cache, use_relay_subscription};
 use crate::routes::Route;
 use crate::stores::bookmarks;
@@ -24,6 +24,7 @@ pub fn ArticleViewer(naddr: String) -> Element {
     let mut loading_comments = use_signal(|| false);
     let mut show_comment_composer = use_signal(|| false);
     let mut show_share_modal = use_signal(|| false);
+    let mut show_zap_modal = use_signal(|| false);
     let mut is_liking = use_signal(|| false);
     let mut is_liked = use_signal(|| false);
     let mut like_count = use_signal(|| 0usize);
@@ -443,6 +444,12 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                             }
                                         }
                                         button {
+                                            class: "flex items-center gap-2 px-4 py-2 rounded-lg hover:bg-amber-500/10 hover:text-amber-500 transition",
+                                            onclick: move |_| show_zap_modal.set(true),
+                                            ZapIcon { class: "w-5 h-5".to_string(), filled: false }
+                                            span { "Zap" }
+                                        }
+                                        button {
                                             class: "flex items-center gap-2 px-4 py-2 rounded-lg hover:bg-accent transition",
                                             onclick: move |_| show_share_modal.set(true),
                                             ShareIcon { class: "w-5 h-5" }
@@ -521,6 +528,30 @@ pub fn ArticleViewer(naddr: String) -> Element {
                                                 comments.write().push(comment_event);
                                             }
                                         },
+                                    }
+                                }
+                                if *show_zap_modal.read() {
+                                    {
+                                        let meta = author_metadata.read();
+                                        let recipient_name = meta
+                                            .as_ref()
+                                            .and_then(|m| m.display_name.clone().or_else(|| m.name.clone()))
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or_else(|| truncate_pubkey(&author_pubkey));
+                                        let lud16 = meta.as_ref().and_then(|m| m.lud16.clone());
+                                        let lud06 = meta.as_ref().and_then(|m| m.lud06.clone());
+                                        rsx! {
+                                            ZapModal {
+                                                recipient_pubkey: author_pubkey.clone(),
+                                                recipient_name,
+                                                lud16,
+                                                lud06,
+                                                event_id: Some(event_id.clone()),
+                                                zap_splits: nostrblue_protocol::zap_splits::parse_zap_splits(event.tags.as_slice()),
+                                                zapraiser_target_sats: nostrblue_protocol::zap_splits::parse_zapraiser_sats(event.tags.as_slice()),
+                                                on_close: move |_| show_zap_modal.set(false),
+                                            }
+                                        }
                                     }
                                 }
                                 if *show_share_modal.read() {

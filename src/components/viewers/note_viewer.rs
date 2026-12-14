@@ -1975,7 +1975,8 @@ pub fn NoteViewer(
                                                                 let pk_hex = n.event.pubkey.to_hex();
                                                                 let keep = n.event.pubkey == root_author
                                                                     || pk_hex == my_pk
-                                                                    || nostr_client::is_following_cached(&pk_hex);
+                                                                    || nostr_client::is_following_cached(&pk_hex)
+                                                                    || crate::stores::social::wot_store::is_known_or_trusted(&pk_hex);
                                                                 if !keep {
                                                                     out.insert(n.event.id);
                                                                 } else {
@@ -1987,9 +1988,9 @@ pub fn NoteViewer(
                                                     }
                                                 },
                                                 if *collapse_non_followed.read() {
-                                                    "Showing followed"
+                                                    "Showing Web of Trust"
                                                 } else {
-                                                    "Collapse non-followed"
+                                                    "Collapse out-of-network"
                                                 }
                                             }
                                         }
