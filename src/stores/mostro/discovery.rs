@@ -13,6 +13,7 @@ use nostr_sdk::prelude::{Kind as NostrKind, SingleLetterTag};
 use super::communities::find_by_pubkey;
 use super::node_config::{MostroNodeConfig, MostroNodeInfo, MOSTRO_NODE_INFO};
 
+#[derive(Clone)]
 pub struct DiscoveredDaemon {
     pub pubkey: String,
     pub info: MostroNodeInfo,

@@ -60,6 +60,15 @@ fn response_content_length(response: &Response) -> Option<u64> {
         .and_then(|value| value.parse().ok())
 }
 
+/// Outcome of a Blossom upload request that may surface an inline BUD-07 `402 Payment Required` challenge.
+#[derive(Debug, Clone)]
+pub enum BlossomUploadOutcome {
+    /// Upload succeeded and returned a verified [`BlobDescriptor`].
+    Uploaded(BlobDescriptor),
+    /// Server responded with `402 Payment Required` and parsed BUD-07 payment requests.
+    PaymentRequired(Vec<BlossomPaymentRequest>),
+}
+
 /// A client for interacting with a Blossom server
 ///
 /// <https://github.com/hzrd149/blossom>
@@ -113,6 +122,82 @@ impl BlossomClient {
     {
         self.upload_blob_with_payment(data, content_type, authorization_options, signer, None)
             .await
+    }
+
+    /// Uploads a blob with an optional BUD-07 payment proof, surfacing inline
+    /// `402 Payment Required` payment-request headers directly without requiring
+    /// a separate `HEAD /upload` preflight endpoint.
+    pub async fn upload_blob_with_payment_or_402<T>(
+        &self,
+        data: Bytes,
+        content_type: Option<String>,
+        authorization_options: Option<BlossomAuthorizationOptions>,
+        signer: Option<&T>,
+        payment: Option<&BlossomPaymentProof>,
+    ) -> Result<BlossomUploadOutcome, Error>
+    where
+        T: AsyncGetPublicKey + AsyncSignEvent,
+    {
+        let url: Url = self.base_url.join("upload")?;
+
+        let hash: Sha256Hash = Sha256Hash::hash(&data);
+        let file_hashes: Vec<Sha256Hash> = vec![hash];
+
+        let data_len = data.len();
+        let mut request = self.client.put(url).body(data);
+        let mut headers = HeaderMap::new();
+
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(data_len));
+        headers.insert("X-SHA-256", HeaderValue::from_str(&hash.to_string())?);
+
+        if let Some(ct) = content_type {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_str(&ct)?);
+        }
+        Self::add_payment_header(&mut headers, payment)?;
+
+        if let Some(signer) = signer {
+            let default_auth = self.default_auth(
+                BlossomAuthorizationVerb::Upload,
+                "Blossom upload authorization",
+                BlossomAuthorizationScope::BlobSha256Hashes(file_hashes),
+            );
+            let final_auth = authorization_options
+                .map(|opts| Self::update_authorization_fixture(&default_auth, opts))
+                .unwrap_or(default_auth);
+            let auth_header = Self::build_auth_header(signer, final_auth).await?;
+            headers.insert(AUTHORIZATION, auth_header);
+        }
+
+        request = request.headers(headers);
+
+        let response: Response = request.send().await?;
+
+        match response.status() {
+            StatusCode::OK | StatusCode::CREATED => {
+                let descriptor: BlobDescriptor = response.json().await?;
+                if descriptor.sha256 != hash {
+                    return Err(Error::new(
+                        ErrorKind::Invalid,
+                        format!(
+                            "BUD-02 violation: server stored different bytes \
+                             (expected sha256 {hash}, descriptor says {})",
+                            descriptor.sha256
+                        ),
+                    ));
+                }
+                Self::validate_descriptor_url(&descriptor.url, &self.base_url)?;
+                Ok(BlossomUploadOutcome::Uploaded(descriptor))
+            }
+            StatusCode::PAYMENT_REQUIRED => {
+                let (requests, _reason) = parse_payment_request_headers(response.headers());
+                if !requests.is_empty() && requests.iter().all(|r| r.is_valid()) {
+                    Ok(BlossomUploadOutcome::PaymentRequired(requests))
+                } else {
+                    Err(Error::response("Failed to upload blob", response))
+                }
+            }
+            _ => Err(Error::response("Failed to upload blob", response)),
+        }
     }
 
     /// Uploads a blob with an optional BUD-07 payment proof.

@@ -248,6 +248,9 @@ pub async fn authenticate_with_nest(
     use sha2::Digest;
 
     let full_url = format!("{}/auth", auth_url.trim_end_matches('/'));
+    if !nostrblue_protocol::validation::is_public_media_url(&full_url) {
+        return Err("Refusing to send NIP-98 auth to non-public or non-HTTPS Nest auth_url".to_string());
+    }
 
     let body = serde_json::json!({
         "namespace": namespace,
@@ -353,10 +356,13 @@ pub async fn js_unmute(publisher_id: &str) -> Result<(), String> {
 
 #[cfg(feature = "native_audio")]
 pub async fn js_disconnect(publisher_id: &str) -> Result<(), String> {
-    let bridge = get_bridge(publisher_id);
-    let result = bridge.disconnect().await;
-    remove_bridge(publisher_id);
-    result
+    if let Some(bridge) = native::bridge_or_none(publisher_id) {
+        let result = bridge.disconnect().await;
+        remove_bridge(publisher_id);
+        result
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(feature = "native_audio")]
@@ -449,10 +455,13 @@ pub async fn js_set_volume(
 
 #[cfg(feature = "native_audio")]
 pub async fn js_set_volume(
-    _publisher_id: &str,
-    _participant_pubkey: &str,
-    _volume: f32,
+    publisher_id: &str,
+    participant_pubkey: &str,
+    volume: f32,
 ) -> Result<(), String> {
+    if let Some(bridge) = native::bridge_or_none(publisher_id) {
+        bridge.set_participant_volume(participant_pubkey, volume);
+    }
     Ok(())
 }
 

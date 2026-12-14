@@ -265,8 +265,29 @@ class MainActivity : WryActivity() {
         synchronized(lock) {
             instance = this
         }
+        handleNotificationIntent(intent)
         registerNetworkCallback()
         Log.d(TAG, "MainActivity created, instance stored")
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNotificationIntent(intent)
+    }
+
+    private fun handleNotificationIntent(intent: Intent?) {
+        val route = intent?.getStringExtra("nostr_blue_route")?.trim()
+        if (route.isNullOrEmpty() || !route.startsWith("/")) {
+            return
+        }
+        intent.removeExtra("nostr_blue_route")
+        synchronized(lock) {
+            pendingNotificationRoute = route
+        }
+        try {
+            notifyNotificationRoute(route)
+        } catch (_: UnsatisfiedLinkError) {}
     }
 
     override fun onStart() {
@@ -465,6 +486,20 @@ class MainActivity : WryActivity() {
 
         @JvmStatic
         external fun notifyAppForegroundChanged(inForeground: Boolean)
+
+        @JvmStatic
+        external fun notifyNotificationRoute(route: String)
+
+        private var pendingNotificationRoute: String? = null
+
+        @JvmStatic
+        fun takePendingNotificationRoute(): String? {
+            synchronized(lock) {
+                val r = pendingNotificationRoute
+                pendingNotificationRoute = null
+                return r
+            }
+        }
 
         private const val TAG = "NIP55"
         private val lock = Any()
@@ -2176,7 +2211,7 @@ class MainActivity : WryActivity() {
                     .setAutoCancel(true)
                     .setContentIntent(pi)
                     .build()
-                nm.notify(tag, (System.currentTimeMillis() and 0x7fffffff).toInt(), notif)
+                nm.notify(tag, tag.hashCode(), notif)
             } catch (e: Exception) {
                 Log.w(TAG, "showLocalNotification failed", e)
             }

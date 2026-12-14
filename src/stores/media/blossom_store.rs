@@ -529,7 +529,7 @@ async fn compress_image(
     if orientation != image::metadata::Orientation::NoTransforms {
         img.apply_orientation(orientation);
     }
-    let format = if content_type.contains("png") {
+    let format = if content_type.to_ascii_lowercase().contains("png") {
         ImageFormat::Png
     } else {
         ImageFormat::Jpeg
@@ -754,50 +754,55 @@ where
     let size = data.len() as u64;
     let ct = content_type.clone();
 
-    // 1. BUD-01 dedupe (anonymous HEAD; BUD-06 recommends this before PUT).
-    // Only trust the shortcut when the HEAD is plausible: a Content-Length
-    // that is present AND equals the local size. Absent (some origins hide
-    // it) or mismatched (SPA fallback / wrong blob) -> log and upload.
-    match client
-        .has_blob_with_size(sha256, None, None::<&nostr::key::Keys>)
-        .await
-    {
-        Ok(Some(remote_len)) if remote_len == data.len() as u64 => {
-            log::info!(
-                "Blob {sha256} already on {server} (Content-Length matches); skipping upload"
-            );
-            let mut existing = server.clone();
-            // BUD-02: the blob URL SHOULD include a file extension —
-            // extension-less URLs break extension-based image detection.
-            let path = match ct.as_deref().and_then(extension_for_mime) {
-                Some(ext) => format!("{sha256}.{ext}"),
-                None => sha256.to_string(),
-            };
-            existing.set_path(&path);
-            return Ok((
-                nostr_blossom::bud02::BlobDescriptor {
-                    url: existing,
-                    sha256,
-                    size,
-                    mime_type: ct.unwrap_or_else(|| "application/octet-stream".to_string()),
-                    uploaded: Timestamp::now(),
-                    nip94: None,
-                },
-                UploadPath::Dedupe,
-            ));
+    // 1. Owned BUD-01 dedupe: only skip PUT /upload when this user already owns
+    //    `sha256` on this exact server (recorded in their own `/list` cache) AND
+    //    `HEAD /<sha256>` confirms matching Content-Length. Skipping on an
+    //    anonymous HEAD hit alone would leave the blob unowned by the uploader
+    //    (vulnerable to deletion when the original uploader removes it).
+    let sha_hex = sha256.to_string();
+    let server_prefix = server.as_str().trim_end_matches('/');
+    let already_owned_on_server = MEDIA_ITEMS.peek().iter().any(|item| {
+        item.sha256.eq_ignore_ascii_case(&sha_hex)
+            && item.url.trim_end_matches('/').starts_with(server_prefix)
+    });
+    if already_owned_on_server {
+        match client
+            .has_blob_with_size(sha256, None, None::<&nostr::key::Keys>)
+            .await
+        {
+            Ok(Some(remote_len)) if remote_len == data.len() as u64 => {
+                log::info!(
+                    "Blob {sha256} already owned on {server} (Content-Length matches); skipping upload"
+                );
+                let mut existing = server.clone();
+                let path = match ct.as_deref().and_then(extension_for_mime) {
+                    Some(ext) => format!("{sha256}.{ext}"),
+                    None => sha256.to_string(),
+                };
+                existing.set_path(&path);
+                return Ok((
+                    nostr_blossom::bud02::BlobDescriptor {
+                        url: existing,
+                        sha256,
+                        size,
+                        mime_type: ct.unwrap_or_else(|| "application/octet-stream".to_string()),
+                        uploaded: Timestamp::now(),
+                        nip94: None,
+                    },
+                    UploadPath::Dedupe,
+                ));
+            }
+            Ok(Some(remote_len)) => {
+                log::info!(
+                    "HEAD 200 for {sha256} but Content-Length {remote_len} != local {}; uploading anyway",
+                    data.len()
+                );
+            }
+            Ok(None) => {
+                log::debug!("No verifiable blob on {server} yet; uploading");
+            }
+            Err(e) => log::debug!("has_blob inconclusive: {e}"),
         }
-        Ok(Some(remote_len)) => {
-            log::info!(
-                "HEAD 200 for {sha256} but Content-Length {remote_len} != local {}; uploading anyway",
-                data.len()
-            );
-        }
-        // 404, or a 200 without a readable size — not proof of anything.
-        Ok(None) => {
-            log::debug!("No verifiable blob on {server} yet; uploading");
-        }
-        // 402/5xx/network: inconclusive — proceed with the upload attempt.
-        Err(e) => log::debug!("has_blob inconclusive: {e}"),
     }
 
     // 2. Zero-config BUD-05: optimize server-side where the client cannot.
@@ -887,11 +892,12 @@ where
         }),
     };
 
-    // 4. PUT /upload. If the server 402s here (no preflight support),
-    //    re-run the preflight to harvest the X-* payment headers, pay, and
-    //    retry with the proof.
+    // 4. PUT /upload. Parse inline 402 payment headers directly from the PUT
+    //    response (works even on servers without BUD-06 HEAD /upload preflight),
+    //    falling back to preflight only if the PUT 402 omitted headers, and
+    //    always retain `auth_options` on the paid retry.
     match client
-        .upload_blob_with_payment(
+        .upload_blob_with_payment_or_402(
             data.clone(), // refcount bump — the 402 retry keeps `data`
             content_type.clone(),
             Some(auth_options.clone()),
@@ -900,35 +906,57 @@ where
         )
         .await
     {
-        Ok(descriptor) => Ok((descriptor, UploadPath::Upload)),
+        Ok(nostr_blossom::client::BlossomUploadOutcome::Uploaded(descriptor)) => {
+            Ok((descriptor, UploadPath::Upload))
+        }
+        Ok(nostr_blossom::client::BlossomUploadOutcome::PaymentRequired(requests)) => {
+            log::info!("PUT /upload returned inline 402 challenge; prompting for payment");
+            match payment_flow(server, &sha256, requests).await? {
+                Some(proof) => client
+                    .upload_blob_with_payment(
+                        data,
+                        content_type,
+                        Some(auth_options),
+                        Some(signer),
+                        Some(&proof),
+                    )
+                    .await
+                    .map(|descriptor| (descriptor, UploadPath::Upload))
+                    .map_err(|e| e.to_string()),
+                None => upload_cancelled(),
+            }
+        }
         Err(e) => {
             let message = e.to_string();
             if !message.contains(" 402 ") {
                 return Err(message);
             }
-            log::info!("upload returned 402; harvesting payment challenge via preflight");
+            log::info!("upload returned 402 without inline headers; falling back to preflight");
             if let Ok(BlossomPreflight::PaymentRequired(requests)) = client
                 .upload_requirements(
                     sha256,
                     size,
                     content_type.as_deref(),
-                    Some(auth_options),
+                    Some(auth_options.clone()),
                     Some(signer),
                 )
                 .await
             {
-                if let Some(proof) = payment_flow(server, &sha256, requests).await? {
-                    return client
-                        .upload_blob_with_payment(
-                            data, // last use — move the shared handle
-                            content_type,
-                            None,
-                            Some(signer),
-                            Some(&proof),
-                        )
-                        .await
-                        .map(|descriptor| (descriptor, UploadPath::Upload))
-                        .map_err(|e| e.to_string());
+                match payment_flow(server, &sha256, requests).await? {
+                    Some(proof) => {
+                        return client
+                            .upload_blob_with_payment(
+                                data, // last use — move the shared handle
+                                content_type,
+                                Some(auth_options),
+                                Some(signer),
+                                Some(&proof),
+                            )
+                            .await
+                            .map(|descriptor| (descriptor, UploadPath::Upload))
+                            .map_err(|e| e.to_string());
+                    }
+                    None => return upload_cancelled(),
                 }
             }
             Err(message)
@@ -1238,25 +1266,20 @@ pub async fn fetch_user_servers() -> Result<Vec<String>, String> {
         }
     }
 }
-/// Parse server tags from a kind 10063 event with URL validation
+/// Parse server tags from a kind 10063 event with strict Blossom URL validation
+/// (HTTPS-only, rejecting loopback/private hosts and embedded credentials so
+/// signed kind-24242 auth headers never leak over cleartext or SSRF targets).
 fn parse_server_tags(tags: &nostr::event::Tags) -> Vec<String> {
     tags.iter()
         .filter_map(|tag| {
             if tag.kind() == "server" {
-                tag.content().and_then(|s| match url::Url::parse(s) {
-                    Ok(url) if url.scheme() == "https" || url.scheme() == "http" => {
-                        Some(s.to_string())
-                    }
-                    Ok(url) => {
-                        log::warn!(
-                            "Invalid Blossom server scheme: {} (expected http/https)",
-                            url.scheme()
-                        );
-                        None
-                    }
-                    Err(e) => {
-                        log::warn!("Invalid Blossom server URL '{}': {}", s, e);
-                        None
+                tag.content().and_then(|s| {
+                    match crate::utils::validation::validate_blossom_server_url(s) {
+                        Ok(normalized) => Some(normalized),
+                        Err(e) => {
+                            log::warn!("Rejected unsafe Blossom server URL '{}': {}", s, e);
+                            None
+                        }
                     }
                 })
             } else {

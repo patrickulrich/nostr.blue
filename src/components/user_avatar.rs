@@ -36,10 +36,13 @@ pub fn UserAvatar(
 ) -> Element {
     let picture = picture.filter(|url| !url.trim().is_empty() && is_valid_http_url(url));
     let mut img_failed = use_signal(|| false);
+    let mut prev_pic = use_signal(|| picture.clone());
     let pic_key = picture.clone();
     use_effect(use_reactive!(|pic_key| {
-        let _ = pic_key;
-        img_failed.set(false);
+        if *prev_pic.peek() != pic_key {
+            prev_pic.set(pic_key);
+            img_failed.set(false);
+        }
     }));
 
     match picture {

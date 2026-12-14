@@ -49,8 +49,11 @@ pub fn DaemonDiscoveryModal(
         error_message.set(None);
         let pk_clone = pk.clone();
         spawn(async move {
-            let daemons = discovered_daemons.read();
-            let daemon = match daemons.iter().find(|d| d.pubkey == pk_clone) {
+            let daemon = {
+                let daemons = discovered_daemons.read();
+                daemons.iter().find(|d| d.pubkey == pk_clone).cloned()
+            };
+            let daemon = match daemon {
                 Some(d) => d,
                 None => {
                     error_message.set(Some("Daemon not found in results".to_string()));
@@ -58,7 +61,7 @@ pub fn DaemonDiscoveryModal(
                     return;
                 }
             };
-            match switch_to_daemon(daemon).await {
+            match switch_to_daemon(&daemon).await {
                 Ok(()) => {
                     let toast = consume_toast();
                     toast.info(

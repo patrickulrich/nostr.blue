@@ -256,6 +256,23 @@ impl AdmitPolicy for NostrBlueAdmissionPolicy {
         })
     }
 
+    fn admit_relay<'a>(
+        &'a self,
+        relay_url: &'a RelayUrl,
+    ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, SdkError>> + Send + 'a>> {
+        Box::pin(async move {
+            if is_blocked(relay_url) {
+                log::info!("Refused pool insertion for blocked relay {relay_url}");
+                return Ok(AdmitStatus::rejected("Relay is blocked"));
+            }
+            if !crate::stores::relay::coverage::is_connectable_relay_url(relay_url.as_str()) {
+                log::debug!("Refused pool insertion for unconnectable relay {relay_url}");
+                return Ok(AdmitStatus::rejected("Relay URL is not connectable"));
+            }
+            Ok(AdmitStatus::success())
+        })
+    }
+
     fn admit_connection<'a>(
         &'a self,
         relay_url: &'a RelayUrl,

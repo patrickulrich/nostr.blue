@@ -83,7 +83,8 @@ pub fn RoutstrSettingsPanel(sync: ProviderStateSync, provider_state_ready: bool)
                             topup_invoice.set(None);
                             topup_error.set(None);
                             attempts = 0;
-                            if let Some(key) = state.read().routstr_api_key.as_ref() {
+                            let api_key = state.read().routstr_api_key.clone();
+                            if let Some(key) = api_key.as_deref() {
                                 if let Ok(result) = routstr::get_balance(key).await {
                                     balance.set(Some(result));
                                 }

@@ -86,11 +86,23 @@ impl WotIndex {
 
     fn ingest_follow_contacts(&mut self, follow_contacts: &[Event]) {
         self.second_hop_counts.clear();
+        // Kind 3 is replaceable: keep only the newest contact list per follow
+        // author so stale snapshots cannot inflate 2nd-hop counts.
+        let mut newest_by_author: HashMap<String, &Event> = HashMap::new();
         for ev in follow_contacts {
             let author = ev.pubkey.to_hex();
             if !self.follows.contains(&author) {
                 continue;
             }
+            let replace = newest_by_author.get(&author).is_none_or(|cur| {
+                ev.created_at > cur.created_at
+                    || (ev.created_at == cur.created_at && ev.id < cur.id)
+            });
+            if replace {
+                newest_by_author.insert(author, ev);
+            }
+        }
+        for ev in newest_by_author.into_values() {
             let mut seen_in_list = HashSet::new();
             for pk in ev.tags.public_keys() {
                 let hex = pk.to_hex();
@@ -118,6 +130,15 @@ impl WotIndex {
             if !is_trusted_reporter {
                 continue;
             }
+            // Per NIP-56, an event report carries an `e` tag alongside an
+            // unmarked `p` tag identifying the reported note's author. Do not
+            // misattribute an unmarked `p` tag on an event report as a separate
+            // profile-level `"other"` report.
+            let has_event_tag = ev.tags.iter().any(|t| {
+                let s = t.as_slice();
+                s.first().map(String::as_str) == Some("e")
+                    && s.get(1).is_some_and(|v| v.trim().len() == 64)
+            });
             for tag in ev.tags.iter() {
                 let slice = tag.as_slice();
                 let Some(kind) = slice.first().map(String::as_str) else {
@@ -126,13 +147,14 @@ impl WotIndex {
                 let Some(target) = slice.get(1).map(|s| s.trim().to_ascii_lowercase()) else {
                     continue;
                 };
-                let report_type = slice
+                let explicit_report_type = slice
                     .get(2)
                     .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "other".to_string());
+                    .filter(|s| !s.is_empty());
                 match kind {
                     "e" if target.len() == 64 => {
+                        let report_type =
+                            explicit_report_type.unwrap_or_else(|| "other".to_string());
                         let list = self.event_reports.entry(target).or_default();
                         if !list.iter().any(|r| r.reporter_pubkey == reporter) {
                             list.push(FollowReport {
@@ -142,6 +164,11 @@ impl WotIndex {
                         }
                     }
                     "p" if target.len() == 64 => {
+                        if has_event_tag && explicit_report_type.is_none() {
+                            continue;
+                        }
+                        let report_type =
+                            explicit_report_type.unwrap_or_else(|| "other".to_string());
                         let list = self.pubkey_reports.entry(target).or_default();
                         if !list.iter().any(|r| r.reporter_pubkey == reporter) {
                             list.push(FollowReport {
@@ -166,7 +193,10 @@ impl WotIndex {
         if allowed_providers.is_empty() {
             return;
         }
-        let mut newest: HashMap<String, (u64, u8)> = HashMap::new();
+        // Track newest rank per `(target_pubkey, provider_pubkey)` and average
+        // across all trusted providers rather than letting one provider's
+        // timestamp overwrite every other provider.
+        let mut newest_per_provider: HashMap<(String, String), (u64, u8)> = HashMap::new();
         for ev in assertions {
             let Some(parsed) = nip85::parse_user_assertion(ev) else {
                 continue;
@@ -177,14 +207,22 @@ impl WotIndex {
             let Some(rank) = parsed.rank else {
                 continue;
             };
-            let entry = newest
-                .entry(parsed.target_pubkey)
-                .or_insert((0, rank));
+            let key = (parsed.target_pubkey, parsed.provider_pubkey);
+            let entry = newest_per_provider.entry(key).or_insert((0, rank));
             if parsed.created_at >= entry.0 {
                 *entry = (parsed.created_at, rank);
             }
         }
-        self.nip85_user_ranks = newest.into_iter().map(|(k, (_, r))| (k, r)).collect();
+        let mut sums: HashMap<String, (u32, u32)> = HashMap::new();
+        for ((target, _provider), (_ts, rank)) in newest_per_provider {
+            let acc = sums.entry(target).or_insert((0, 0));
+            acc.0 += u32::from(rank);
+            acc.1 += 1;
+        }
+        self.nip85_user_ranks = sums
+            .into_iter()
+            .filter_map(|(k, (sum, cnt))| (cnt > 0).then(|| (k, (sum / cnt) as u8)))
+            .collect();
     }
 }
 
@@ -324,15 +362,24 @@ pub async fn refresh_local_wot_from_db() {
         }
     }
 
-    // 3. Load user's NIP-85 kind-10040 provider list & locally cached kind-30382 assertions.
+    // 3. Load user's NIP-85 kind-10040 provider list & kind-30382 assertions
+    //    (local DB first, falling back to a bounded relay fetch when absent).
     let mut providers = Vec::new();
     let f_providers = Filter::new()
         .author(my_pk)
         .kind(Kind::Custom(KIND_TRUSTED_PROVIDERS))
         .limit(1);
-    if let Ok(events) = db.query(f_providers).await {
+    if let Ok(events) = db.query(f_providers.clone()).await {
         if let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
             providers = nip85::parse_trusted_providers(latest.tags.as_slice());
+        }
+    }
+    if providers.is_empty() {
+        if let Ok(events) = nostr_client::fetch(f_providers, nostr_client::FetchProfile::Fast).await
+        {
+            if let Some(latest) = events.into_iter().max_by_key(|e| e.created_at) {
+                providers = nip85::parse_trusted_providers(latest.tags.as_slice());
+            }
         }
     }
     let mut user_assertions = Vec::new();
@@ -346,8 +393,15 @@ pub async fn refresh_local_wot_from_db() {
             .authors(provider_pks)
             .kind(Kind::Custom(KIND_USER_ASSERTION))
             .limit(1000);
-        if let Ok(events) = db.query(f_assertions).await {
+        if let Ok(events) = db.query(f_assertions.clone()).await {
             user_assertions.extend(events);
+        }
+        if user_assertions.is_empty() {
+            if let Ok(events) =
+                nostr_client::fetch(f_assertions, nostr_client::FetchProfile::Ui).await
+            {
+                user_assertions.extend(events);
+            }
         }
     }
 

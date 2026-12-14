@@ -569,9 +569,13 @@ fn InlineVideoPlayer(
         )
     }));
 
-    // Reset state when reused for a different video URL in scrolling feeds.
+    let mut prev_url = use_signal(|| url.clone());
+    // Reset state ONLY when reused for a different video URL in scrolling feeds.
     use_effect(use_reactive!(|url| {
-        let _ = url;
+        if *prev_url.peek() == url {
+            return;
+        }
+        prev_url.set(url);
         expanded.set(false);
         metadata_loaded.set(false);
         is_tall.set(is_tall_from_imeta.unwrap_or(false));

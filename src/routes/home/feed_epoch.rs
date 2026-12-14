@@ -390,6 +390,10 @@ async fn fetch_feed_page(
                         let accumulated = accumulated.clone();
                         let mut feed_state = ctx.feed_state;
                         move |items| {
+                            if stale.is_stale(token) {
+                                log::debug!("Discarding stale debounced streaming flush");
+                                return;
+                            }
                             let mut accumulated = accumulated.borrow_mut();
                             *accumulated =
                                 feed_cache::merge_feed_items(accumulated.clone(), items);

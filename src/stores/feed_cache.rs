@@ -269,10 +269,7 @@ pub async fn load_cached_feed(key: &FeedCacheKey, limit: usize) -> Result<Vec<Fe
     // One transaction for the whole page's LRU touches. This used to be a
     // per-item `put_lru_entry` — up to `limit` sequential transactions, each
     // with its own commit latency, on the instant-display path.
-    let touched: Vec<String> = feed_items
-        .iter()
-        .map(|item| item.event().id.to_string())
-        .collect();
+    let touched: Vec<String> = feed_items.iter().map(feed_item_cache_id).collect();
     if let Err(e) = db.put_lru_entries(&touched, current_timestamp()).await {
         log::warn!("Feed cache: failed to touch {} LRU entries: {}", touched.len(), e);
     }
@@ -290,6 +287,25 @@ pub async fn load_cached_feed(key: &FeedCacheKey, limit: usize) -> Result<Vec<Fe
 /// transaction writes every item + LRU touch + the feed metadata
 /// (`put_feed_page`). The pre-batch path cost up to three transactions per
 /// item.
+/// Distinct IndexedDB cache key per `FeedItem` so an `OriginalPost` and a
+/// `Repost` wrapping the same underlying event never collide and overwrite each other.
+#[cfg(feature = "web")]
+fn feed_item_cache_id(item: &FeedItem) -> String {
+    match item {
+        FeedItem::OriginalPost(e) | FeedItem::Composite { underlying: e, .. } => e.id.to_string(),
+        FeedItem::Repost {
+            original,
+            reposted_by,
+            repost_timestamp,
+        } => format!(
+            "repost:{}:{}:{}",
+            original.id,
+            reposted_by.to_hex(),
+            repost_timestamp.as_secs()
+        ),
+    }
+}
+
 #[cfg(feature = "web")]
 pub async fn store_feed_items(key: &FeedCacheKey, items: &[FeedItem]) -> Result<(), String> {
     let db = match get_db() {
@@ -309,10 +325,7 @@ pub async fn store_feed_items(key: &FeedCacheKey, items: &[FeedItem]) -> Result<
         .cloned()
         .collect();
     // Phase A2 read pass: one bulk read for feed_keys merging.
-    let page_ids: Vec<String> = page
-        .iter()
-        .map(|item| item.event().id.to_string())
-        .collect();
+    let page_ids: Vec<String> = page.iter().map(feed_item_cache_id).collect();
     let mut existing_keys: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     for (event_id, existing) in db.get_feed_items_with_ids_by_ids(&page_ids).await? {
@@ -324,7 +337,7 @@ pub async fn store_feed_items(key: &FeedCacheKey, items: &[FeedItem]) -> Result<
     let mut oldest_ts: Option<u64> = None;
     for item in &page {
         let event = item.event();
-        let event_id = event.id.to_string();
+        let event_id = feed_item_cache_id(item);
         let sort_ts = item.sort_timestamp().as_secs();
         newest_ts = Some(newest_ts.map_or(sort_ts, |t| t.max(sort_ts)));
         oldest_ts = Some(oldest_ts.map_or(sort_ts, |t| t.min(sort_ts)));

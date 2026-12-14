@@ -195,8 +195,12 @@ fn decrypt_private_zap_message(
         .decrypt_padded_vec_mut::<Pkcs7>(&data)
         .map_err(|_| PrivateZapCryptoError::InvalidPrivateZapMessage)?;
 
-    serde_json::from_slice::<Event>(&decrypted)
-        .map_err(|_| PrivateZapCryptoError::InvalidPrivateZapMessage)
+    let event = serde_json::from_slice::<Event>(&decrypted)
+        .map_err(|_| PrivateZapCryptoError::InvalidPrivateZapMessage)?;
+    event
+        .verify()
+        .map_err(|_| PrivateZapCryptoError::InvalidPrivateZapMessage)?;
+    Ok(event)
 }
 
 fn bech32_err<E: core::fmt::Display>(e: E) -> PrivateZapCryptoError {

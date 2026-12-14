@@ -1066,6 +1066,28 @@ fn LayoutBackgroundWatchers() -> Element {
         ));
     }
 
+    // Navigate when the user taps an Android local notification (cold start or onNewIntent).
+    #[cfg(feature = "mobile_platform")]
+    {
+        let nav = use_navigator();
+        let _android_notif_nav = use_future(move || {
+            let nav = nav;
+            async move {
+                let mut rx = crate::platform::android_connectivity::subscribe_notification_route();
+                if let Some(route) =
+                    crate::platform::android_connectivity::take_pending_notification_route()
+                {
+                    nav.push(route);
+                }
+                while rx.changed().await.is_ok() {
+                    if let Some(route) = rx.borrow().clone() {
+                        nav.push(route);
+                    }
+                }
+            }
+        });
+    }
+
     // Publish due NIP-37 scheduled posts every 30s while authenticated & online.
     let _scheduled_posts_loop = use_future(move || async move {
         loop {

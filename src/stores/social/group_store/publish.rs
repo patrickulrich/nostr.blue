@@ -577,7 +577,7 @@ async fn publish_groups_list(mutation: ListMutation) -> std::result::Result<Stri
     )
     .await
     .map_err(|e| e.to_string())?;
-    wait_for_delivery(published.event_id, "groups list").await;
+    wait_for_delivery(published.event_id, "groups list").await?;
     Ok(published.event_id.to_hex())
 }
 

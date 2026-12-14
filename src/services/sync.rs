@@ -144,122 +144,179 @@ async fn run_sync_cycle(trigger: &str, interval_minutes: u32) -> Result<u64, Str
         state.next_scheduled_at = None;
     }
 
-    let client = nostr_client::get_client().ok_or("Client not initialized")?;
     let result: Result<(), String> = async {
         relay::wait_for_user_relays(USER_RELAY_WAIT_TIMEOUT, "negentropy sync").await;
+        // Re-read client AFTER waiting for user relays so a login/proxy rebuild
+        // during the wait cannot leave us syncing on a shut-down client.
+        let client = nostr_client::get_client().ok_or("Client not initialized")?;
         let relay_urls = resolve_sync_relays(&client).await?;
+        let mut errors: Vec<String> = Vec::new();
+        let mut any_success = false;
 
-        let authors = load_following_authors().await?;
+        let authors = load_following_authors().await.unwrap_or_else(|e| {
+            log::warn!("NIP-77 sync: failed to load following authors: {e}");
+            Vec::new()
+        });
         if authors.is_empty() {
             mark_target_skipped(SyncTarget::FollowingFeed);
         } else {
             let filter = build_following_sync_filter(authors.clone());
-            run_sync_target(
+            match run_sync_target(
                 client.clone(),
                 relay_urls.clone(),
                 SyncTarget::FollowingFeed,
                 filter,
                 "following feed",
             )
-            .await?;
+            .await
+            {
+                Ok(()) => any_success = true,
+                Err(e) => {
+                    log::warn!("NIP-77 sync target failed: {e}");
+                    errors.push(e);
+                }
+            }
         }
 
-        let pubkey = current_pubkey()?;
-        let relay_list_filter = Filter::new().author(pubkey).kind(Kind::RelayList).limit(1);
-        run_sync_target(
-            client.clone(),
-            relay_urls.clone(),
-            SyncTarget::RelayList,
-            relay_list_filter,
-            "relay list",
-        )
-        .await?;
+        if let Ok(pubkey) = current_pubkey() {
+            // NIP-77 NEG-OPEN has no `limit`; never set `.limit()` on sync
+            // filters or local DB truncation causes full-tail re-downloads.
+            let relay_list_filter = Filter::new().author(pubkey).kind(Kind::RelayList);
+            match run_sync_target(
+                client.clone(),
+                relay_urls.clone(),
+                SyncTarget::RelayList,
+                relay_list_filter,
+                "relay list",
+            )
+            .await
+            {
+                Ok(()) => any_success = true,
+                Err(e) => {
+                    log::warn!("NIP-77 sync target failed: {e}");
+                    errors.push(e);
+                }
+            }
 
-        // Native-only extended sync: pre-populate nostrdb with more event types
-        #[cfg(feature = "native")]
-        {
-            let pk = current_pubkey()?;
+            // Native-only extended sync: pre-populate nostrdb with more event types
+            #[cfg(feature = "native")]
+            {
+                let pk = pubkey;
+                const EXTENDED_SYNC_WINDOW_SECS: u64 = 30 * 24 * 60 * 60;
+                let window_since =
+                    Timestamp::now() - Duration::from_secs(EXTENDED_SYNC_WINDOW_SECS);
 
-            let identity_filter = Filter::new()
-                .author(pk)
-                .kinds(vec![
+                // Exclude Kind::RelayList here since SyncTarget::RelayList already synced it.
+                let identity_filter = Filter::new().author(pk).kinds(vec![
                     Kind::Metadata,
                     Kind::ContactList,
-                    Kind::RelayList,
                     Kind::MuteList,
                     Kind::PinList,
                     Kind::Reporting,
-                ])
-                .limit(10);
-            run_sync_target(
-                client.clone(),
-                relay_urls.clone(),
-                SyncTarget::OwnIdentity,
-                identity_filter,
-                "own identity",
-            )
-            .await?;
-
-            let own_content_filter = Filter::new()
-                .author(pk)
-                .kinds(vec![
-                    Kind::TextNote,
-                    Kind::Repost,
-                    Kind::Reaction,
-                    Kind::Custom(20),
-                    Kind::LongFormTextNote,
-                    Kind::Custom(1010),
-                ])
-                .limit(200);
-            run_sync_target(
-                client.clone(),
-                relay_urls.clone(),
-                SyncTarget::OwnContent,
-                own_content_filter,
-                "own content",
-            )
-            .await?;
-
-            if !authors.is_empty() {
-                let profile_filter = Filter::new()
-                    .authors(authors.clone())
-                    .kind(Kind::Metadata)
-                    .limit(authors.len() as usize);
-                run_sync_target(
+                ]);
+                match run_sync_target(
                     client.clone(),
                     relay_urls.clone(),
-                    SyncTarget::FollowedProfiles,
-                    profile_filter,
-                    "followed profiles",
+                    SyncTarget::OwnIdentity,
+                    identity_filter,
+                    "own identity",
                 )
-                .await?;
+                .await
+                {
+                    Ok(()) => any_success = true,
+                    Err(e) => {
+                        log::warn!("NIP-77 sync target failed: {e}");
+                        errors.push(e);
+                    }
+                }
+
+                let own_content_filter = Filter::new()
+                    .author(pk)
+                    .kinds(vec![
+                        Kind::TextNote,
+                        Kind::Repost,
+                        Kind::Reaction,
+                        Kind::Custom(20),
+                        Kind::LongFormTextNote,
+                        Kind::Custom(1010),
+                    ])
+                    .since(window_since);
+                match run_sync_target(
+                    client.clone(),
+                    relay_urls.clone(),
+                    SyncTarget::OwnContent,
+                    own_content_filter,
+                    "own content",
+                )
+                .await
+                {
+                    Ok(()) => any_success = true,
+                    Err(e) => {
+                        log::warn!("NIP-77 sync target failed: {e}");
+                        errors.push(e);
+                    }
+                }
+
+                if !authors.is_empty() {
+                    let profile_filter = Filter::new()
+                        .authors(authors.clone())
+                        .kind(Kind::Metadata);
+                    match run_sync_target(
+                        client.clone(),
+                        relay_urls.clone(),
+                        SyncTarget::FollowedProfiles,
+                        profile_filter,
+                        "followed profiles",
+                    )
+                    .await
+                    {
+                        Ok(()) => any_success = true,
+                        Err(e) => {
+                            log::warn!("NIP-77 sync target failed: {e}");
+                            errors.push(e);
+                        }
+                    }
+                }
+
+                let notification_filter = Filter::new()
+                    .pubkey(pk)
+                    .kinds(vec![
+                        Kind::TextNote,
+                        Kind::Repost,
+                        Kind::Reaction,
+                        Kind::ZapReceipt,
+                    ])
+                    .since(window_since);
+                match run_sync_target(
+                    client.clone(),
+                    relay_urls.clone(),
+                    SyncTarget::Notifications,
+                    notification_filter,
+                    "notifications",
+                )
+                .await
+                {
+                    Ok(()) => any_success = true,
+                    Err(e) => {
+                        log::warn!("NIP-77 sync target failed: {e}");
+                        errors.push(e);
+                    }
+                }
             }
 
-            let notification_filter = Filter::new()
-                .pubkey(pk)
-                .kinds(vec![
-                    Kind::TextNote,
-                    Kind::Repost,
-                    Kind::Reaction,
-                    Kind::ZapReceipt,
-                ])
-                .limit(200);
-            run_sync_target(
-                client,
-                relay_urls,
-                SyncTarget::Notifications,
-                notification_filter,
-                "notifications",
-            )
-            .await?;
+            #[cfg(not(feature = "native"))]
+            {
+                let _ = (client, relay_urls, pubkey, authors);
+            }
+        } else {
+            return Err("No current pubkey".to_string());
         }
 
-        #[cfg(not(feature = "native"))]
-        {
-            let _ = (client, relay_urls, pubkey, authors);
+        if any_success || errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
-
-        Ok(())
     }
     .await;
 
@@ -325,6 +382,17 @@ async fn run_sync_target(
         }
     });
 
+    // Re-filter relays that an earlier target in the same cycle discovered to
+    // reject NIP-77 negentropy so we stop hammering them across remaining targets.
+    let active_relays: Vec<RelayUrl> = relay_urls
+        .into_iter()
+        .filter(|u| !crate::stores::relay::nip11_info::is_nip77_unsupported(u.as_str()))
+        .collect();
+    if active_relays.is_empty() {
+        mark_target_skipped(target);
+        return Ok(());
+    }
+
     let opts = SyncOptions::new()
         .direction(SyncDirection::Down)
         .initial_timeout(SYNC_INITIAL_TIMEOUT)
@@ -332,7 +400,7 @@ async fn run_sync_target(
 
     let output = client
         .sync(filter)
-        .with(relay_urls.iter().cloned())
+        .with(active_relays.iter().cloned())
         .opts(opts)
         .await
         .map_err(|e| format!("{} sync failed: {}", label, e))?;
@@ -397,14 +465,20 @@ async fn resolve_sync_relays(client: &Arc<Client>) -> Result<Vec<RelayUrl>, Stri
         return Err("No connected relays available for negentropy sync".to_string());
     }
 
-    let preferred_read_relays: HashSet<String> = relay::get_read_relays().into_iter().collect();
+    let preferred_read_relays: HashSet<String> = relay::get_read_relays()
+        .into_iter()
+        .map(|u| crate::utils::relay::normalize_known_relay_url(&u))
+        .collect();
     if preferred_read_relays.is_empty() {
         return Ok(connected_urls);
     }
 
     let preferred: Vec<RelayUrl> = connected_urls
         .iter()
-        .filter(|url| preferred_read_relays.contains(url.to_string().as_str()))
+        .filter(|url| {
+            let norm = crate::utils::relay::normalize_known_relay_url(url.as_str());
+            preferred_read_relays.contains(&norm)
+        })
         .cloned()
         .collect();
 
@@ -434,7 +508,6 @@ fn build_following_sync_filter(authors: Vec<PublicKey>) -> Filter {
         ])
         .authors(authors)
         .since(Timestamp::now() - Duration::from_secs(FOLLOWING_SYNC_WINDOW_SECS))
-        .limit(100)
 }
 
 fn current_pubkey() -> Result<PublicKey, String> {

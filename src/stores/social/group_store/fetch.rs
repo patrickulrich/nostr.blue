@@ -9,11 +9,21 @@ async fn ensure_group_relay(relay_url: &str) -> std::result::Result<std::sync::A
     Ok(client)
 }
 
+fn select_newest_relay_event<'a>(
+    events: impl Iterator<Item = &'a NostrEvent>,
+    relay_pk: Option<PublicKey>,
+) -> Option<&'a NostrEvent> {
+    events
+        .filter(|e| relay_pk.is_none_or(|pk| e.pubkey == pk))
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+}
+
 pub async fn fetch_groups_from_relay(
     relay_url: &str,
 ) -> std::result::Result<Vec<Group>, String> {
     let client = ensure_group_relay(relay_url).await?;
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {}", e))?;
+    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_pubkey(relay_url).await;
     let filter = all_groups_filter();
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
@@ -22,9 +32,28 @@ pub async fn fetch_groups_from_relay(
     )
     .await
     .map_err(|e| format!("Failed to fetch groups: {}", e))?;
-    let groups: Vec<Group> = events
-        .into_iter()
-        .filter_map(|e| parse_group_metadata(&e, relay_url))
+    let mut newest_by_id: HashMap<String, NostrEvent> = HashMap::new();
+    for event in events {
+        if let Some(expected_pk) = relay_pk {
+            if event.pubkey != expected_pk {
+                continue;
+            }
+        }
+        if let Some(d_tag) = event.tags.identifier() {
+            let replace = newest_by_id
+                .get(&d_tag)
+                .is_none_or(|cur| {
+                    event.created_at > cur.created_at
+                        || (event.created_at == cur.created_at && event.id < cur.id)
+                });
+            if replace {
+                newest_by_id.insert(d_tag, event);
+            }
+        }
+    }
+    let groups: Vec<Group> = newest_by_id
+        .values()
+        .filter_map(|e| parse_group_metadata(e, relay_url))
         .collect();
     cache_groups(&groups);
     log::info!("Fetched {} groups from {}", groups.len(), relay_url);
@@ -40,6 +69,7 @@ pub async fn fetch_group_full(
     }
     let client = ensure_group_relay(relay_url).await?;
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {}", e))?;
+    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_pubkey(relay_url).await;
     let filter = group_metadata_filter(group_id);
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
@@ -48,27 +78,37 @@ pub async fn fetch_group_full(
     )
     .await
     .map_err(|e| format!("Failed to fetch group metadata: {}", e))?;
-    let mut group_opt: Option<Group> = None;
-    for event in events.into_iter() {
-        match event.kind.as_u16() {
-            KIND_GROUP_METADATA => {
-                if let Some(g) = parse_group_metadata(&event, relay_url) {
-                    group_opt = Some(g);
-                }
-            }
-            KIND_GROUP_ADMINS => {
-                let admins = parse_group_admins(&event);
-                cache_admins(relay_url, group_id, admins);
-            }
-            KIND_GROUP_MEMBERS => {
-                let members: HashSet<String> =
-                    parse_group_members(&event).into_iter().collect();
-                cache_members(relay_url, group_id, members);
-            }
-            _ => {}
-        }
+
+    let newest_meta = select_newest_relay_event(
+        events.iter().filter(|e| e.kind.as_u16() == KIND_GROUP_METADATA),
+        relay_pk,
+    );
+    let newest_admins = select_newest_relay_event(
+        events.iter().filter(|e| e.kind.as_u16() == KIND_GROUP_ADMINS),
+        relay_pk,
+    );
+    let newest_members = select_newest_relay_event(
+        events.iter().filter(|e| e.kind.as_u16() == KIND_GROUP_MEMBERS),
+        relay_pk,
+    );
+    let newest_roles = select_newest_relay_event(
+        events.iter().filter(|e| e.kind.as_u16() == KIND_GROUP_ROLES),
+        relay_pk,
+    );
+
+    if let Some(admins_ev) = newest_admins {
+        cache_admins(relay_url, group_id, parse_group_admins(admins_ev));
     }
-    let group = group_opt.ok_or_else(|| "Group metadata not found".to_string())?;
+    if let Some(members_ev) = newest_members {
+        let members: HashSet<String> = parse_group_members(members_ev).into_iter().collect();
+        cache_members(relay_url, group_id, members);
+    }
+    if let Some(roles_ev) = newest_roles {
+        cache_roles(relay_url, group_id, parse_group_roles(roles_ev));
+    }
+    let group = newest_meta
+        .and_then(|e| parse_group_metadata(e, relay_url))
+        .ok_or_else(|| "Group metadata not found".to_string())?;
     cache_group(&group);
     Ok(group)
 }
@@ -112,10 +152,11 @@ pub async fn fetch_group_members(
 ) -> std::result::Result<HashSet<String>, String> {
     let client = ensure_group_relay(relay_url).await?;
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {}", e))?;
+    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_pubkey(relay_url).await;
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_GROUP_MEMBERS))
         .identifier(group_id)
-        .limit(1);
+        .limit(5);
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Targeted(vec![(url, vec![filter])]),
@@ -123,10 +164,9 @@ pub async fn fetch_group_members(
     )
     .await
     .map_err(|e| format!("Failed to fetch members: {}", e))?;
-    let members: HashSet<String> = events
-        .into_iter()
-        .flat_map(|e| parse_group_members(&e))
-        .collect();
+    let members: HashSet<String> = select_newest_relay_event(events.iter(), relay_pk)
+        .map(|e| parse_group_members(e).into_iter().collect())
+        .unwrap_or_default();
     cache_members(relay_url, group_id, members.clone());
     log::info!("Fetched {} members for group {}", members.len(), group_id);
     Ok(members)
@@ -138,10 +178,11 @@ pub async fn fetch_group_admins(
 ) -> std::result::Result<Vec<GroupAdmin>, String> {
     let client = ensure_group_relay(relay_url).await?;
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {}", e))?;
+    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_pubkey(relay_url).await;
     let filter = Filter::new()
         .kind(Kind::Custom(KIND_GROUP_ADMINS))
         .identifier(group_id)
-        .limit(1);
+        .limit(5);
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Targeted(vec![(url, vec![filter])]),
@@ -149,10 +190,9 @@ pub async fn fetch_group_admins(
     )
     .await
     .map_err(|e| format!("Failed to fetch admins: {}", e))?;
-    let admins: Vec<GroupAdmin> = events
-        .into_iter()
-        .flat_map(|e| parse_group_admins(&e))
-        .collect();
+    let admins: Vec<GroupAdmin> = select_newest_relay_event(events.iter(), relay_pk)
+        .map(parse_group_admins)
+        .unwrap_or_default();
     cache_admins(relay_url, group_id, admins.clone());
     log::info!("Fetched {} admins for group {}", admins.len(), group_id);
     Ok(admins)
@@ -178,6 +218,11 @@ pub async fn check_membership_status(
     }
     let client = ensure_group_relay(relay_url).await?;
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {}", e))?;
+    let relay_pk = crate::stores::relay::nip11_info::fetch_relay_pubkey(relay_url).await;
+    let admin_pks: HashSet<String> = admins
+        .iter()
+        .map(|a| a.pubkey.to_ascii_lowercase())
+        .collect();
     let filter = Filter::new()
         .kinds(vec![
             Kind::Custom(KIND_PUT_USER),
@@ -185,7 +230,7 @@ pub async fn check_membership_status(
         ])
         .custom_tag(SingleLetterTag::from_char('h').unwrap(), group_id)
         .custom_tag(SingleLetterTag::from_char('p').unwrap(), user_pubkey)
-        .limit(2);
+        .limit(10);
     let events = crate::stores::nostr_client::fetch_with_client(
         &client,
         crate::stores::nostr_client::FetchTarget::Targeted(vec![(url, vec![filter])]),
@@ -193,7 +238,22 @@ pub async fn check_membership_status(
     )
     .await
     .map_err(|e| format!("Failed to check membership: {}", e))?;
-    if events.is_empty() {
+    // Only trust NIP-29 put-user/remove-user moderation events authored by the
+    // relay itself or by a verified group admin.
+    let authorized_events: Vec<NostrEvent> = events
+        .into_iter()
+        .filter(|e| {
+            let author_hex = e.pubkey.to_hex();
+            let is_relay = relay_pk.is_some_and(|pk| e.pubkey == pk);
+            let is_admin = admin_pks.contains(&author_hex);
+            if relay_pk.is_some() || !admin_pks.is_empty() {
+                is_relay || is_admin
+            } else {
+                true
+            }
+        })
+        .collect();
+    if authorized_events.is_empty() {
         let members = get_cached_members(relay_url, group_id);
         if members.contains(user_pubkey) {
             cache_membership(relay_url, group_id, GroupMembershipStatus::NotInGroupButKnown);
@@ -202,9 +262,9 @@ pub async fn check_membership_status(
         cache_membership(relay_url, group_id, GroupMembershipStatus::NotInGroup);
         return Ok(GroupMembershipStatus::NotInGroup);
     }
-    let latest = events
+    let latest = authorized_events
         .into_iter()
-        .max_by_key(|e| e.created_at)
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
         .unwrap();
     let status = if latest.kind.as_u16() == KIND_PUT_USER {
         GroupMembershipStatus::Member

@@ -178,6 +178,18 @@ let mut notifications = client.notifications();
                                     *ts = now;
                                 }
                             }
+                            if guard.eose_map.len() > 512 {
+                                // Evict the oldest 128 entries to keep memory bounded.
+                                let mut by_ts: Vec<(String, u64)> = guard
+                                    .eose_map
+                                    .iter()
+                                    .map(|(k, v)| (k.clone(), *v))
+                                    .collect();
+                                by_ts.sort_by_key(|(_, ts)| *ts);
+                                for (k, _) in by_ts.into_iter().take(128) {
+                                    guard.eose_map.remove(&k);
+                                }
+                            }
                         }
                         Some(ClientNotification::Shutdown) => break,
                         // Stream ended (client shut down / dropped).
@@ -196,9 +208,24 @@ let mut notifications = client.notifications();
     pub fn get_min_since() -> Option<u64> {
         EOSE_TRACKER.get().and_then(|t| {
             let map = t.inner.lock().unwrap_or_else(|e| e.into_inner());
-            map.eose_map
-                .values()
-                .min()
+            let read_relays: std::collections::HashSet<String> =
+                crate::stores::relay::get_read_relays()
+                    .into_iter()
+                    .map(|u| crate::utils::relay::normalize_known_relay_url(&u))
+                    .collect();
+            let scoped_min = if !read_relays.is_empty() {
+                map.eose_map
+                    .iter()
+                    .filter(|(url, _)| {
+                        read_relays.contains(&crate::utils::relay::normalize_known_relay_url(url))
+                    })
+                    .map(|(_, ts)| *ts)
+                    .min()
+            } else {
+                None
+            };
+            scoped_min
+                .or_else(|| map.eose_map.values().copied().min())
                 .map(|ts| ts.saturating_sub(SINCE_BUFFER_SECS))
         })
     }

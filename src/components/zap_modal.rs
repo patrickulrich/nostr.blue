@@ -328,8 +328,9 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                 loading.set(false);
                 return;
             }
-            // General NIP-57 multi-recipient zap split flow (largest-remainder exact sat allocation).
-            if zap_splits.len() >= 2 {
+            // General NIP-57 zap split / single-recipient zap forwarding flow
+            // (largest-remainder exact sat allocation).
+            if !zap_splits.is_empty() {
                 let allocations =
                     nostrblue_protocol::zap_splits::compute_zap_split_allocations(&zap_splits, amount);
                 let msg_opt = (!message.is_empty()).then(|| message.clone());
@@ -443,7 +444,10 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                     return;
                 }
                 let nwc_available = nwc_store::is_connected();
-                if nwc_available || webln_available {
+                // Do not auto-pay a partial subset when one or more split
+                // recipients failed invoice generation — let the user inspect
+                // the error and confirm paying the surviving invoices manually.
+                if (nwc_available || webln_available) && failures.is_empty() {
                     let mut paid = 0usize;
                     let mut unpaid_manual = Vec::new();
                     for (label, share_sats, pr) in ready {
@@ -625,7 +629,8 @@ pub fn ZapModal(props: ZapModalProps) -> Element {
                             }
                             Either::Right(_) => {}
                         }
-                        if let Some(mint) = nutzap_mint.read().as_ref() {
+                        let selected_nutzap_mint = nutzap_mint.read().clone();
+                        if let Some(mint) = selected_nutzap_mint.as_ref() {
                             if mint.unit != "sat" {
                                 log::info!(
                                     "Mint {} uses unit '{}', not sats - skipping nutzap",

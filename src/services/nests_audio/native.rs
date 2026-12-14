@@ -404,6 +404,10 @@ struct SharedState {
     /// pubkey. Updated by each subscriber's decode task; read by
     /// `get_all_participant_levels` for remote speaking detection.
     participant_levels: Arc<StdMutex<HashMap<String, f32>>>,
+    /// Per-participant playback gain (0.0–2.0, default 1.0), keyed by hex
+    /// pubkey. Set by `set_participant_volume` and read by each subscriber's
+    /// decode task before pushing samples into the playback ring.
+    participant_volumes: Arc<StdMutex<HashMap<String, f32>>>,
 }
 
 #[derive(Clone)]
@@ -417,11 +421,13 @@ impl NativeBridge {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let mic_level = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let participant_levels = Arc::new(StdMutex::new(HashMap::new()));
+        let participant_volumes = Arc::new(StdMutex::new(HashMap::new()));
         let shared = Arc::new(StdMutex::new(SharedState {
             connection: ConnectionState::Disconnected,
             tracks: Vec::new(),
             last_mic_level: mic_level.clone(),
             participant_levels: participant_levels.clone(),
+            participant_volumes: participant_volumes.clone(),
         }));
         let shared_clone = shared.clone();
         // The microphone starts muted. This flag outlives individual
@@ -434,6 +440,7 @@ impl NativeBridge {
         let encoding_shutdown_clone = encoding_shutdown.clone();
         let mic_level_clone = mic_level.clone();
         let participant_levels_clone = participant_levels.clone();
+        let participant_volumes_clone = participant_volumes.clone();
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -459,6 +466,7 @@ impl NativeBridge {
                     encoding_shutdown: encoding_shutdown_clone,
                     mic_level: mic_level_clone,
                     participant_levels: participant_levels_clone,
+                    participant_volumes: participant_volumes_clone,
                     publishing_armed: false,
                 };
                 engine.run().await;
@@ -582,6 +590,21 @@ impl NativeBridge {
         levels.clone()
     }
 
+    /// Set playback gain (0.0–2.0) for a single remote speaker.
+    pub fn set_participant_volume(&self, pubkey: &str, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut volumes = shared
+            .participant_volumes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        volumes.insert(pubkey.to_string(), clamped);
+    }
+
     fn set_state(&self, state: ConnectionState) {
         self.shared.lock().unwrap_or_else(|e| e.into_inner()).connection = state;
     }
@@ -610,6 +633,8 @@ struct Engine {
     /// and `SharedState.participant_levels`. Each decode task locks only
     /// this map (never `shared`), mirroring the `ring_buf_dec` pattern.
     participant_levels: Arc<StdMutex<HashMap<String, f32>>>,
+    /// Per-participant playback gain map shared with decode tasks.
+    participant_volumes: Arc<StdMutex<HashMap<String, f32>>>,
 }
 
 struct SubState {
@@ -1043,8 +1068,9 @@ impl Engine {
             .map_err(|e| format!("Play output failed: {}", e))?;
 
         let ring_buf_dec = ring_buf.clone();
-        // Phase 3.7: clone participant_levels + pubkey for the decode task.
+        // Phase 3.7: clone participant_levels + volumes + pubkey for the decode task.
         let levels_map = self.participant_levels.clone();
+        let volumes_map = self.participant_volumes.clone();
         let pubkey_for_level = pubkey.to_string();
         let decode_task = tokio::spawn(async move {
             let mut decoder = match opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono) {
@@ -1079,6 +1105,16 @@ impl Engine {
                                     .fold(0.0f32, |acc, &s| acc.max(s.abs()));
                                 if let Ok(mut map) = levels_map.lock() {
                                     map.insert(pubkey_for_level.clone(), peak);
+                                }
+                                let gain = volumes_map
+                                    .lock()
+                                    .ok()
+                                    .and_then(|m| m.get(&pubkey_for_level).copied())
+                                    .unwrap_or(1.0);
+                                if (gain - 1.0).abs() > f32::EPSILON {
+                                    for sample in &mut output[..len] {
+                                        *sample = (*sample * gain).clamp(-1.0, 1.0);
+                                    }
                                 }
                                 // Produced into the lock-free ring; the
                                 // output callback drains it (and applies the
@@ -1130,8 +1166,11 @@ impl Engine {
             sub._decode_task.abort();
         }
         self.subscribers.clear();
-        // Phase 3.7: clear all per-participant levels.
+        // Phase 3.7: clear all per-participant levels and volume overrides.
         if let Ok(mut map) = self.participant_levels.lock() {
+            map.clear();
+        }
+        if let Ok(mut map) = self.participant_volumes.lock() {
             map.clear();
         }
         self.moq_session = None;

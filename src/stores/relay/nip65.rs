@@ -494,6 +494,122 @@ pub async fn init_user_relay_lists(client: Arc<Client>) -> Result<(), String> {
     init_relay_lists_for_pubkey(user_pubkey, client).await
 }
 
+/// Apply a parsed `RelayListMetadata` (general NIP-65 relays + DM inbox relays)
+/// to `client`, pruning bootstrap `DEFAULT_RELAYS` that are not part of the
+/// user's own list (except non-default specialty/Mostro relays).
+async fn apply_metadata_relays_to_pool(client: &Client, metadata: &RelayListMetadata) {
+    let blocked = BLOCKED_RELAYS.peek().clone();
+    for relay_config in &metadata.relays {
+        let normalized = relay_config.url.trim_end_matches('/');
+        if blocked
+            .iter()
+            .any(|b| b.trim_end_matches('/') == normalized)
+        {
+            log::info!("Skipping blocked NIP-65 relay: {}", relay_config.url);
+            continue;
+        }
+        if !super::coverage::is_connectable_relay_url(&relay_config.url) {
+            log::warn!(
+                "Skipping unconnectable NIP-65 relay (own relay list, nip65 apply): {}",
+                relay_config.url
+            );
+            continue;
+        }
+        if let Ok(url) = RelayUrl::parse(&relay_config.url) {
+            let caps = capabilities_for_relay_config(relay_config);
+            match apply_relay_with_capabilities(client, url, caps).await {
+                Ok(added) => {
+                    log::info!(
+                        "NIP-65 relay {} (new={}, read={}, write={})",
+                        relay_config.url,
+                        added,
+                        relay_config.read,
+                        relay_config.write
+                    )
+                }
+                Err(e) => {
+                    log::debug!("NIP-65 relay {} skipped: {}", relay_config.url, e)
+                }
+            }
+        }
+    }
+    // Demote / prune bootstrap DEFAULT_RELAYS that are not part of the
+    // user's NIP-65 list so public writes and reads honor the user's
+    // kind-10002 declaration instead of leaking to hardcoded defaults.
+    if !metadata.relays.is_empty() {
+        let user_urls: std::collections::HashSet<String> = metadata
+            .relays
+            .iter()
+            .map(|r| r.url.trim_end_matches('/').to_string())
+            .collect();
+        let dm_urls: std::collections::HashSet<String> = metadata
+            .dm_relays
+            .iter()
+            .map(|u| u.trim_end_matches('/').to_string())
+            .collect();
+        for default_url in super::DEFAULT_RELAYS {
+            let norm = default_url.trim_end_matches('/');
+            if user_urls.contains(norm) {
+                continue;
+            }
+            if let Ok(parsed) = RelayUrl::parse(default_url) {
+                if dm_urls.contains(norm) {
+                    if let Ok(Some(relay)) = client.relay(&parsed).await {
+                        relay.capabilities().remove(RelayCapabilities::READ);
+                        relay.capabilities().remove(RelayCapabilities::WRITE);
+                        relay.capabilities().add(RelayCapabilities::GOSSIP);
+                    }
+                } else if !is_non_default_persistent_relay(&parsed) {
+                    log::info!(
+                        "Pruning unused default relay not in user NIP-65 list: {}",
+                        default_url
+                    );
+                    let _ = client.remove_relay(parsed).force().await;
+                }
+            }
+        }
+    }
+    for dm_relay in &metadata.dm_relays {
+        let normalized = dm_relay.trim_end_matches('/');
+        if blocked
+            .iter()
+            .any(|b| b.trim_end_matches('/') == normalized)
+        {
+            log::info!("Skipping blocked DM relay: {}", dm_relay);
+            continue;
+        }
+        if !super::coverage::is_connectable_relay_url(dm_relay) {
+            log::warn!(
+                "Skipping unconnectable DM relay (own relay list, nip65 apply): {}",
+                dm_relay
+            );
+            continue;
+        }
+        if let Ok(url) = RelayUrl::parse(dm_relay) {
+            match add_dm_relay_isolated(client, url).await {
+                Ok(added) => log::info!("DM relay {} (new={}, isolated=GOSSIP)", dm_relay, added),
+                Err(e) => log::debug!("DM relay {} skipped: {}", dm_relay, e),
+            }
+        }
+    }
+}
+
+/// Re-apply cached NIP-65, DM, local, and indexer relays onto a freshly rebuilt
+/// client (e.g. after a native SOCKS5/Tor proxy change) and restart the live
+/// relay-list subscription on the new client.
+pub async fn reapply_cached_relays_to_client(client: Arc<Client>) {
+    if let Some(metadata) = USER_RELAY_METADATA.peek().clone() {
+        apply_metadata_relays_to_pool(&client, &metadata).await;
+    }
+    apply_local_relays_to_client(client.clone()).await;
+    reconcile_indexer_pool(client.clone()).await;
+    client.connect().await;
+    if crate::stores::auth_store::is_authenticated() {
+        stop_relay_list_subscription().await;
+        start_relay_list_subscription().await;
+    }
+}
+
 async fn init_relay_lists_for_pubkey(
     user_pubkey: PublicKey,
     client: Arc<Client>,
@@ -509,101 +625,7 @@ async fn init_relay_lists_for_pubkey(
                 metadata.relays.len(),
                 metadata.dm_relays.len()
             );
-
-            let blocked = BLOCKED_RELAYS.peek().clone();
-            for relay_config in &metadata.relays {
-                let normalized = relay_config.url.trim_end_matches('/');
-                if blocked
-                    .iter()
-                    .any(|b| b.trim_end_matches('/') == normalized)
-                {
-                    log::info!("Skipping blocked NIP-65 relay: {}", relay_config.url);
-                    continue;
-                }
-                if !super::coverage::is_connectable_relay_url(&relay_config.url) {
-                    log::warn!(
-                        "Skipping unconnectable NIP-65 relay (own relay list, nip65 apply): {}",
-                        relay_config.url
-                    );
-                    continue;
-                }
-                if let Ok(url) = RelayUrl::parse(&relay_config.url) {
-                    let caps = capabilities_for_relay_config(relay_config);
-                    match apply_relay_with_capabilities(&client, url, caps).await {
-                        Ok(added) => {
-                            log::info!(
-                                "NIP-65 relay {} (new={}, read={}, write={})",
-                                relay_config.url,
-                                added,
-                                relay_config.read,
-                                relay_config.write
-                            )
-                        }
-                        Err(e) => {
-                            log::debug!("NIP-65 relay {} skipped: {}", relay_config.url, e)
-                        }
-                    }
-                }
-            }
-            // Demote / prune bootstrap DEFAULT_RELAYS that are not part of the
-            // user's NIP-65 list so public writes and reads honor the user's
-            // kind-10002 declaration instead of leaking to hardcoded defaults.
-            if !metadata.relays.is_empty() {
-                let user_urls: std::collections::HashSet<String> = metadata
-                    .relays
-                    .iter()
-                    .map(|r| r.url.trim_end_matches('/').to_string())
-                    .collect();
-                let dm_urls: std::collections::HashSet<String> = metadata
-                    .dm_relays
-                    .iter()
-                    .map(|u| u.trim_end_matches('/').to_string())
-                    .collect();
-                for default_url in super::DEFAULT_RELAYS {
-                    let norm = default_url.trim_end_matches('/');
-                    if user_urls.contains(norm) {
-                        continue;
-                    }
-                    if let Ok(parsed) = RelayUrl::parse(default_url) {
-                        if dm_urls.contains(norm) {
-                            if let Ok(Some(relay)) = client.relay(&parsed).await {
-                                relay.capabilities().remove(RelayCapabilities::READ);
-                                relay.capabilities().remove(RelayCapabilities::WRITE);
-                                relay.capabilities().add(RelayCapabilities::GOSSIP);
-                            }
-                        } else if !is_persistent_relay(&parsed) {
-                            log::info!(
-                                "Pruning unused default relay not in user NIP-65 list: {}",
-                                default_url
-                            );
-                            let _ = client.remove_relay(parsed).force().await;
-                        }
-                    }
-                }
-            }
-            for dm_relay in &metadata.dm_relays {
-                let normalized = dm_relay.trim_end_matches('/');
-                if blocked
-                    .iter()
-                    .any(|b| b.trim_end_matches('/') == normalized)
-                {
-                    log::info!("Skipping blocked DM relay: {}", dm_relay);
-                    continue;
-                }
-                if !super::coverage::is_connectable_relay_url(dm_relay) {
-                    log::warn!(
-                        "Skipping unconnectable DM relay (own relay list, nip65 apply): {}",
-                        dm_relay
-                    );
-                    continue;
-                }
-                if let Ok(url) = RelayUrl::parse(dm_relay) {
-                    match add_dm_relay_isolated(&client, url).await {
-                        Ok(added) => log::info!("DM relay {} (new={}, isolated=GOSSIP)", dm_relay, added),
-                        Err(e) => log::debug!("DM relay {} skipped: {}", dm_relay, e),
-                    }
-                }
-            }
+            apply_metadata_relays_to_pool(&client, &metadata).await;
 
             // v3 tripwire: if this write ever panics with AlreadyBorrowed
             // again, the PANIC CONTEXT open-span set names this site.
@@ -611,6 +633,7 @@ async fn init_relay_lists_for_pubkey(
                 let _span = crate::platform::perf::begin("sigwrite:USER_RELAY_METADATA_apply");
                 *USER_RELAY_METADATA.write() = Some(metadata);
             }
+            crate::services::admission_policy::refresh_relay_mirrors();
             crate::services::search_relays::invalidate_search_relay_cache().await;
             log::debug!("Invalidated search relay cache after NIP-65 update");
             Ok(())
@@ -1126,19 +1149,98 @@ pub async fn fetch_events_from_indexers(
         crate::stores::profiles::reset_profile_exhaustion();
         crate::stores::profiles::retry_profile_fetch_errors();
     }
+    let reached = connected.len();
     let targets: Vec<(RelayUrl, Vec<Filter>)> = connected
         .into_iter()
         .map(|u| (u, vec![filter.clone()]))
         .collect();
-    client
-        .fetch_events(targets)
-        .timeout(timeout)
+    // Stream incrementally with quorum-EOSE early exit instead of waiting for
+    // ALL indexers to EOSE: one sluggish indexer can no longer stall past the
+    // caller's budget and discard fast results from the other 5 indexers.
+    let mut notifications = client.notifications();
+    let sub_id = SubscriptionId::generate();
+    if let Err(e) = client
+        .subscribe(targets)
+        .with_id(sub_id.clone())
+        .close_on(
+            nostr_sdk::prelude::SubscribeAutoCloseOptions::default()
+                .exit_policy(nostr_sdk::prelude::ReqExitPolicy::ExitOnEOSE),
+        )
         .await
-        .map(|events| events.into_iter().collect())
-        .map_err(|e| {
-            log::warn!("Indexer fetch failed: {e}");
-            format!("Indexer fetch failed: {e}")
-        })
+    {
+        log::warn!("Indexer fetch subscribe failed: {e}");
+        return Err(format!("Indexer fetch failed: {e}"));
+    }
+    let quorum = crate::stores::nostr_client::eose::fetch_quorum_threshold(reached).max(1);
+    const INDEXER_GRACE: Duration = Duration::from_millis(400);
+    let mut events_by_id: HashMap<nostr::event::EventId, nostr::event::Event> = HashMap::new();
+    let mut answered: HashSet<RelayUrl> = HashSet::new();
+    let mut quorum_hit_at: Option<instant::Instant> = None;
+    let deadline = crate::platform::timer::sleep(timeout);
+    tokio::pin!(deadline);
+    loop {
+        let grace_fut = async {
+            if let Some(hit) = quorum_hit_at {
+                let remaining = INDEXER_GRACE.saturating_sub(hit.elapsed());
+                crate::platform::timer::sleep(remaining).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = &mut deadline => break,
+            _ = grace_fut => break,
+            notif = notifications.next() => {
+                match notif {
+                    Some(nostr_sdk::client::ClientNotification::Event {
+                        subscription_id,
+                        event,
+                        ..
+                    }) if subscription_id == sub_id => {
+                        events_by_id.entry(event.id).or_insert(*event);
+                    }
+                    Some(nostr_sdk::client::ClientNotification::Message { relay_url, message }) => {
+                        match message.as_ref() {
+                            nostr::message::relay::RelayMessage::Event { subscription_id, event }
+                                if subscription_id.as_ref() == &sub_id =>
+                            {
+                                events_by_id
+                                    .entry(event.id)
+                                    .or_insert_with(|| (**event).clone());
+                            }
+                            nostr::message::relay::RelayMessage::EndOfStoredEvents(id)
+                                if id.as_ref() == &sub_id =>
+                            {
+                                answered.insert(relay_url);
+                                if answered.len() >= reached {
+                                    break;
+                                }
+                                if answered.len() >= quorum && quorum_hit_at.is_none() {
+                                    quorum_hit_at = Some(instant::Instant::now());
+                                }
+                            }
+                            nostr::message::relay::RelayMessage::Closed { subscription_id, .. }
+                                if subscription_id.as_ref() == &sub_id =>
+                            {
+                                answered.insert(relay_url);
+                                if answered.len() >= reached {
+                                    break;
+                                }
+                                if answered.len() >= quorum && quorum_hit_at.is_none() {
+                                    quorum_hit_at = Some(instant::Instant::now());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(nostr_sdk::client::ClientNotification::Shutdown) | None => break,
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    let _ = client.unsubscribe(&sub_id).await;
+    Ok(events_by_id.into_values().collect())
 }
 
 /// Wait until at least one indexer relay is connected, or `timeout` elapses.
@@ -1209,8 +1311,11 @@ pub async fn publish_event_to_indexers(
     if indexer_urls.is_empty() {
         return Ok(0);
     }
-    let ephemeral = crate::stores::relay::coverage::connect_ephemeral_relays(client, &indexer_urls).await;
+    let ephemeral =
+        crate::stores::relay::coverage::connect_ephemeral_relays_guarded(client, &indexer_urls)
+            .await;
     if ephemeral.connected.is_empty() {
+        ephemeral.cleanup().await;
         log::warn!("Could not connect to any indexer relay for self-data publish");
         return Ok(0);
     }
@@ -1219,7 +1324,28 @@ pub async fn publish_event_to_indexers(
         .iter()
         .filter_map(|s| RelayUrl::parse(s).ok())
         .collect();
-    match client.send_event(event).to(urls).await {
+    // Boot-added DISCOVERY-only indexers already sit in the pool without
+    // WRITE or GOSSIP, so `send_event().to(...)` rejects them with
+    // `write_disabled`. Temporarily grant `GOSSIP` for this single publish
+    // (preserving existing TCP/TLS connections and native SOCKS5 proxy) and
+    // restore immediately afterwards.
+    let mut temp_promoted: Vec<RelayUrl> = Vec::new();
+    for url in &urls {
+        if let Ok(Some(relay)) = client.relay(url).await {
+            if !relay.capabilities().load().can_write() {
+                relay.capabilities().add(RelayCapabilities::GOSSIP);
+                temp_promoted.push(url.clone());
+            }
+        }
+    }
+    let send_res = client.send_event(event).to(urls).await;
+    for url in &temp_promoted {
+        if let Ok(Some(relay)) = client.relay(url).await {
+            relay.capabilities().remove(RelayCapabilities::GOSSIP);
+        }
+    }
+    ephemeral.cleanup().await;
+    match send_res {
         Ok(output) => {
             let ok = output.success.len();
             if !output.failed.is_empty() {
@@ -1277,6 +1403,7 @@ pub async fn fetch_own_lists_from_indexers(client: Arc<Client>) {
     apply_own_nip51_lists(private_events.into_iter().cloned().collect()).await;
     let mut found_relay_list = false;
     let mut found_inbox = false;
+    let mut updated_metadata: Option<RelayListMetadata> = None;
     for event in public_events {
         match event.kind.as_u16() {
             10002 if !found_relay_list => {
@@ -1293,6 +1420,7 @@ pub async fn fetch_own_lists_from_indexers(client: Arc<Client>) {
                             let mut metadata = current.unwrap_or_default();
                             metadata.relays = parsed;
                             metadata.updated_at = event.created_at.as_secs();
+                            updated_metadata = Some(metadata.clone());
                             *USER_RELAY_METADATA.write() = Some(metadata);
                             log::info!(
                                 "Updated relay list from indexer backup"
@@ -1313,6 +1441,7 @@ pub async fn fetch_own_lists_from_indexers(client: Arc<Client>) {
                         let mut metadata =
                             USER_RELAY_METADATA.read().clone().unwrap_or_default();
                         metadata.dm_relays = dm_relays;
+                        updated_metadata = Some(metadata.clone());
                         *USER_RELAY_METADATA.write() = Some(metadata);
                         log::info!(
                             "Updated DM relays from indexer backup"
@@ -1322,6 +1451,10 @@ pub async fn fetch_own_lists_from_indexers(client: Arc<Client>) {
             }
             _ => {}
         }
+    }
+    if let Some(ref metadata) = updated_metadata {
+        apply_metadata_relays_to_pool(&client, metadata).await;
+        client.connect().await;
     }
     log::info!(
         "Indexer backup fetch complete: relay_list={} inbox={}",
@@ -1593,39 +1726,48 @@ pub(crate) fn apply_defaults_if_unseeded(
 /// Track the current real-time subscription ID for NIP-65 updates
 pub static RELAY_LIST_SUBSCRIPTION_ID: GlobalSignal<Option<SubscriptionId>> =
     Signal::global(|| None);
-static RELAY_LIST_LISTENER_TASK: GlobalSignal<Option<dioxus_core::Task>> =
-    Signal::global(|| None);
-/// Returns true if `url` is one of the app's persistent relay sets (defaults,
-/// Mostro P2P, or specialty relays for video/GIF/radio).
-///
-/// The NIP-65 listener uses this to avoid force-removing relays that other
-/// code paths depend on when they happen to also appear in the user's
-/// kind 10002 list and are later removed from it.
-fn is_persistent_relay(url: &RelayUrl) -> bool {
-    use crate::stores::relay::pool::DEFAULT_RELAYS;
+static RELAY_LIST_SUBSCRIPTION: std::sync::LazyLock<
+    std::sync::Mutex<Option<crate::stores::subscription_manager::SpawnedSubscription>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Non-default persistent relay sets (Mostro P2P and specialty relays).
+/// Used when pruning unused `DEFAULT_RELAYS` after applying a user's NIP-65 list.
+fn is_non_default_persistent_relay(url: &RelayUrl) -> bool {
     use crate::stores::relay::specialty::p2p_urls::MOSTRO_DEFAULT_RELAYS;
-    use crate::stores::relay::specialty::urls::{LIVELIER, VIDEO, GIF, RADIO, RADIO_FALLBACK};
+    use crate::stores::relay::specialty::urls::{GIF, LIVELIER, RADIO, RADIO_FALLBACK, VIDEO};
 
     let specialty = [VIDEO, GIF, RADIO, RADIO_FALLBACK, LIVELIER];
-    DEFAULT_RELAYS
+    MOSTRO_DEFAULT_RELAYS
         .iter()
         .copied()
-        .chain(MOSTRO_DEFAULT_RELAYS.iter().copied())
         .chain(specialty.iter().copied())
         .any(|p| RelayUrl::parse(p).map(|parsed| &parsed == url).unwrap_or(false))
 }
 
+/// Returns true if `url` is one of the app's persistent relay sets (defaults,
+/// Mostro P2P, or specialty relays for video/GIF/radio).
+fn is_persistent_relay(url: &RelayUrl) -> bool {
+    use crate::stores::relay::pool::DEFAULT_RELAYS;
+
+    DEFAULT_RELAYS
+        .iter()
+        .copied()
+        .any(|p| RelayUrl::parse(p).map(|parsed| &parsed == url).unwrap_or(false))
+        || is_non_default_persistent_relay(url)
+}
+
 pub async fn start_relay_list_subscription() {
-    // Attribution span: the live-update listener interleaves notification
-    // awaits with USER_RELAY_METADATA / EDIT-style signal writes.
     let _span = crate::platform::perf::begin("nip65_sub");
     if RELAY_LIST_SUBSCRIPTION_ID.read().is_some() {
         log::debug!("Relay list subscription already active");
         return;
     }
-    if let Some(old_task) = RELAY_LIST_LISTENER_TASK.write().take() {
-        log::info!("Cancelling old relay list listener task");
-        old_task.cancel();
+    let old_sub = RELAY_LIST_SUBSCRIPTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(old_sub) = old_sub {
+        old_sub.shutdown().await;
     }
     let client = match crate::stores::nostr_client::get_client() {
         Some(c) => c,
@@ -1650,131 +1792,148 @@ pub async fn start_relay_list_subscription() {
             return;
         }
     };
+    let session_gen = crate::stores::auth_store::session_generation();
     let filter = Filter::new()
         .author(my_pubkey)
         .kind(Kind::RelayList)
         .limit(1);
-    let subscription_result =
-        crate::stores::subscription_manager::subscribe_realtime(&client, filter, Some(600)).await;
-    match subscription_result {
-        Ok(sub_id) => {
-            RELAY_LIST_SUBSCRIPTION_ID.write().replace(sub_id.clone());
-            log::info!("Started relay list subscription: {:?}", sub_id);
-            let task = crate::platform::spawn::spawn_catch_unwind("nip65", async move {
-                let mut notifications = client.notifications();
-                loop {
-                    match notifications.next().await {
-                        Some(nostr_sdk::client::ClientNotification::Event {
-                            subscription_id: event_sub_id,
-                            event,
-                            ..
-                        }) => {
-                            if event_sub_id != sub_id {
-                                continue;
-                            }
-                            log::info!("Received NIP-65 relay list update (kind 10002)");
-                            let new_relays = parse_relay_list_event(&event);
-                            if !new_relays.is_empty() {
-                                let old_urls: HashSet<RelayUrl> = USER_RELAY_METADATA
-                                    .read()
-                                    .clone()
-                                    .unwrap_or_default()
-                                    .relays
-                                    .iter()
-                                    .filter_map(|r| RelayUrl::parse(&r.url).ok())
-                                    .collect();
-                                let new_urls: HashSet<RelayUrl> = new_relays
-                                    .iter()
-                                    .filter_map(|r| RelayUrl::parse(&r.url).ok())
-                                    .collect();
+    let client_for_cb = client.clone();
+    #[allow(clippy::arc_with_non_send_sync)]
+    let is_stale: crate::stores::subscription_manager::StaleCheck = Arc::new(std::sync::Mutex::new(
+        Box::new(move || !crate::stores::auth_store::session_current(session_gen)),
+    ));
+    #[allow(clippy::arc_with_non_send_sync)]
+    let on_event: crate::stores::subscription_manager::OnEvent = Arc::new(std::sync::Mutex::new(
+        Box::new(move |event: &nostr::event::Event| {
+            if !crate::stores::auth_store::session_current(session_gen)
+                || event.pubkey != my_pubkey
+            {
+                return;
+            }
+            let event_ts = event.created_at.as_secs();
+            let current_ts = USER_RELAY_METADATA
+                .peek()
+                .as_ref()
+                .map(|m| m.updated_at)
+                .unwrap_or(0);
+            if event_ts <= current_ts {
+                return;
+            }
+            let new_relays = parse_relay_list_event(event);
+            if new_relays.is_empty() {
+                return;
+            }
+            let client = client_for_cb.clone();
+            crate::platform::spawn::spawn_forever_catch_unwind("nip65_live_apply", async move {
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
+                log::info!("Received newer NIP-65 relay list update (kind 10002, ts={event_ts})");
+                let old_urls: HashSet<RelayUrl> = USER_RELAY_METADATA
+                    .peek()
+                    .clone()
+                    .unwrap_or_default()
+                    .relays
+                    .iter()
+                    .filter_map(|r| RelayUrl::parse(&r.url).ok())
+                    .collect();
+                let new_urls: HashSet<RelayUrl> = new_relays
+                    .iter()
+                    .filter_map(|r| RelayUrl::parse(&r.url).ok())
+                    .collect();
 
-                                let blocked = BLOCKED_RELAYS.peek().clone();
-                                for relay_config in &new_relays {
-                                    let normalized = relay_config.url.trim_end_matches('/');
-                                    if blocked
-                                        .iter()
-                                        .any(|b| b.trim_end_matches('/') == normalized)
-                                    {
-                                        continue;
-                                    }
-                                    if !super::coverage::is_connectable_relay_url(&relay_config.url)
-                                    {
-                                        log::warn!(
-                                            "Skipping unconnectable relay (live relay-list update, nip65 handler): {}",
-                                            relay_config.url
-                                        );
-                                        continue;
-                                    }
-                                    if let Ok(url) = RelayUrl::parse(&relay_config.url) {
-                                        let caps = capabilities_for_relay_config(relay_config);
-                                        let _ = apply_relay_with_capabilities(&client, url, caps).await;
-                                    }
-                                }
-
-                                let to_remove: Vec<RelayUrl> =
-                                    old_urls.difference(&new_urls).cloned().collect();
-                                for url in to_remove {
-                                    if is_persistent_relay(&url) {
-                                        continue;
-                                    }
-                                    log::info!(
-                                        "Removing relay no longer in NIP-65 list: {}",
-                                        url.as_str()
-                                    );
-                                    let _ = client.remove_relay(url).force().await;
-                                }
-
-                                let mut metadata =
-                                    USER_RELAY_METADATA.read().clone().unwrap_or_default();
-                                metadata.relays = new_relays;
-                                metadata.updated_at = event.created_at.as_secs();
-                                // v3 tripwire (see the apply path above).
-                                {
-                                    let _span = crate::platform::perf::begin(
-                                        "sigwrite:USER_RELAY_METADATA_live",
-                                    );
-                                    *USER_RELAY_METADATA.write() = Some(metadata);
-                                }
-                                super::persistence::persist_public_relay_lists();
-                                crate::services::search_relays::invalidate_search_relay_cache().await;
-                                log::info!("Invalidated search relay cache after NIP-65 update");
-                            }
-                        }
-                        Some(nostr_sdk::client::ClientNotification::Shutdown) => break,
-                        // Stream ended (client shut down / dropped).
-                        None => {
-                            log::info!("nip65 listener: stream ended, exiting");
-                            break;
-                        }
-                        Some(_) => {}
+                let blocked = BLOCKED_RELAYS.peek().clone();
+                for relay_config in &new_relays {
+                    let normalized = relay_config.url.trim_end_matches('/');
+                    if blocked
+                        .iter()
+                        .any(|b| b.trim_end_matches('/') == normalized)
+                    {
+                        continue;
+                    }
+                    if !super::coverage::is_connectable_relay_url(&relay_config.url) {
+                        log::warn!(
+                            "Skipping unconnectable relay (live relay-list update, nip65 handler): {}",
+                            relay_config.url
+                        );
+                        continue;
+                    }
+                    if let Ok(url) = RelayUrl::parse(&relay_config.url) {
+                        let caps = capabilities_for_relay_config(relay_config);
+                        let _ = apply_relay_with_capabilities(&client, url, caps).await;
                     }
                 }
-                let current_sub_id = RELAY_LIST_SUBSCRIPTION_ID.read().clone();
-                if current_sub_id.as_ref() == Some(&sub_id) {
-                    log::warn!("Relay list subscription ended - clearing for reconnect");
-                    *RELAY_LIST_SUBSCRIPTION_ID.write() = None;
+
+                let to_remove: Vec<RelayUrl> = old_urls.difference(&new_urls).cloned().collect();
+                for url in to_remove {
+                    if is_persistent_relay(&url) {
+                        continue;
+                    }
+                    log::info!(
+                        "Removing relay no longer in NIP-65 list: {}",
+                        url.as_str()
+                    );
+                    let _ = client.remove_relay(url).force().await;
                 }
+
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
+                let mut metadata = USER_RELAY_METADATA.peek().clone().unwrap_or_default();
+                if event_ts <= metadata.updated_at {
+                    return;
+                }
+                metadata.relays = new_relays;
+                metadata.updated_at = event_ts;
+                {
+                    let _span = crate::platform::perf::begin("sigwrite:USER_RELAY_METADATA_live");
+                    *USER_RELAY_METADATA.write() = Some(metadata);
+                }
+                crate::services::admission_policy::refresh_relay_mirrors();
+                super::persistence::persist_public_relay_lists();
+                crate::services::search_relays::invalidate_search_relay_cache().await;
+                log::info!("Invalidated search relay cache after NIP-65 update");
             });
-            *RELAY_LIST_LISTENER_TASK.write() = Some(task);
+        }),
+    ));
+    match crate::stores::subscription_manager::spawn_subscription_forever(
+        client,
+        crate::stores::subscription_manager::SubTarget::Auto(filter),
+        None,
+        is_stale,
+        on_event,
+    )
+    .await
+    {
+        Ok(sub) => {
+            let sub_id = sub.id().clone();
+            *RELAY_LIST_SUBSCRIPTION_ID.write() = Some(sub_id.clone());
+            *RELAY_LIST_SUBSCRIPTION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(sub);
+            log::info!("Started relay list subscription: {:?}", sub_id);
         }
         Err(e) => {
             log::error!("Failed to start relay list subscription: {}", e);
         }
     }
 }
+
 pub async fn stop_relay_list_subscription() {
-    if let Some(task) = RELAY_LIST_LISTENER_TASK.write().take() {
-        log::info!("Cancelling relay list listener task");
-        task.cancel();
-    }
-    let sub_id = RELAY_LIST_SUBSCRIPTION_ID.read().clone();
-    if let Some(id) = sub_id {
+    let sub = RELAY_LIST_SUBSCRIPTION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(sub) = sub {
+        log::info!("Stopping relay list subscription: {:?}", sub.id());
+        sub.shutdown().await;
+    } else if let Some(id) = RELAY_LIST_SUBSCRIPTION_ID.peek().clone() {
         if let Some(client) = crate::stores::nostr_client::get_client() {
             log::info!("Stopping relay list subscription: {:?}", id);
             crate::stores::subscription_manager::unsubscribe(&client, &id).await;
         }
-        *RELAY_LIST_SUBSCRIPTION_ID.write() = None;
     }
+    *RELAY_LIST_SUBSCRIPTION_ID.write() = None;
 }
 
 #[cfg(test)]

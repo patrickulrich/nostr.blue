@@ -208,9 +208,17 @@ async fn fetch_github_file(
     path: &str,
     git_ref: &str,
 ) -> Result<String, String> {
+    let encoded_path = path
+        .split('/')
+        .map(|seg| urlencoding::encode(seg).into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
     let url = format!(
         "https://api.github.com/repos/{}/{}/contents/{}?ref={}",
-        owner, repo, path, git_ref,
+        urlencoding::encode(owner),
+        urlencoding::encode(repo),
+        encoded_path,
+        urlencoding::encode(git_ref),
     );
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -246,7 +254,9 @@ async fn fetch_github_tree(
 ) -> Result<Vec<TreeEntry>, String> {
     let url = format!(
         "https://api.github.com/repos/{}/{}/git/trees/{}?recursive=1",
-        owner, repo, git_ref,
+        urlencoding::encode(owner),
+        urlencoding::encode(repo),
+        urlencoding::encode(git_ref),
     );
     let response = http_client()
         .map_err(|e| format!("HTTP client init failed: {}", e))?
@@ -263,32 +273,24 @@ async fn fetch_github_tree(
         .json()
         .await
         .map_err(|e| format!("Parse error: {}", e))?;
-    let prefix = if path.is_empty() { "" } else { path };
-    let _depth = if prefix.is_empty() {
-        0
-    } else {
-        prefix.matches('/').count() + 1
-    };
+    let prefix = path.trim_matches('/');
     let entries = tree
         .tree
         .into_iter()
-        .filter(|e| {
-            if prefix.is_empty() {
-                !e.path.contains('/')
-            } else {
-                e.path.starts_with(prefix)
-                    && e.path.len() > prefix.len()
-                    && e.path.chars().nth(prefix.len()) == Some('/')
-                    && e.path[prefix.len() + 1..].matches('/').count() == 0
-            }
-        })
-        .map(|e| {
+        .filter_map(|e| {
             let name = if prefix.is_empty() {
+                if e.path.contains('/') {
+                    return None;
+                }
                 e.path.clone()
             } else {
-                e.path[prefix.len() + 1..].to_string()
+                let rest = e.path.strip_prefix(prefix)?.strip_prefix('/')?;
+                if rest.is_empty() || rest.contains('/') {
+                    return None;
+                }
+                rest.to_string()
             };
-            TreeEntry {
+            Some(TreeEntry {
                 name,
                 path: e.path,
                 entry_type: match e.entry_type.as_str() {
@@ -297,7 +299,7 @@ async fn fetch_github_tree(
                     _ => EntryType::File,
                 },
                 size: e.size,
-            }
+            })
         })
         .collect();
     Ok(entries)

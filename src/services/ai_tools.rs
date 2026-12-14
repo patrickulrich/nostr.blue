@@ -483,28 +483,21 @@ async fn tool_get_profile(args_str: &str) -> Result<serde_json::Value, String> {
     let args: PubkeyArg = serde_json::from_str(args_str)
         .map_err(|e| format!("Invalid arguments: {}", e))?;
     let pk = parse_pubkey(&args.pubkey)?;
-    let client = get_client().ok_or("Nostr client not initialized")?;
-    let filter = Filter::new()
-        .kind(Kind::Metadata)
-        .author(pk)
-        .limit(1);
-    let events = tool_fetch_events(&client, filter).await?;
-    let Some(event) = events.first() else {
-        return Ok(json!({"error": "Profile not found"}));
-    };
-    let metadata = Metadata::from_json(&event.content)
-        .map_err(|e| format!("Failed to parse metadata: {}", e))?;
     let npub = pk.to_bech32().unwrap_or_else(|_| pk.to_string());
+    let profile = match crate::stores::profiles::fetch_profile(pk.to_hex()).await {
+        Ok(p) => p,
+        Err(_) => return Ok(json!({"error": "Profile not found"})),
+    };
     Ok(json!({
         "pubkey": npub,
-        "name": metadata.name,
-        "display_name": metadata.display_name,
-        "about": metadata.about,
-        "picture": metadata.picture.map(|u| u.to_string()),
-        "nip05": metadata.nip05,
-        "lud16": metadata.lud16,
-        "lud06": metadata.lud06,
-        "website": metadata.website.map(|u| u.to_string()),
+        "name": profile.name,
+        "display_name": profile.display_name,
+        "about": profile.about,
+        "picture": profile.picture,
+        "nip05": profile.nip05,
+        "lud16": profile.lud16,
+        "lud06": profile.lud06,
+        "website": profile.website,
     }))
 }
 
@@ -585,10 +578,18 @@ async fn tool_get_relay_list(args_str: &str) -> Result<serde_json::Value, String
     let client = get_client().ok_or("Nostr client not initialized")?;
     let filter = Filter::new()
         .kind(Kind::RelayList)
-        .author(pk)
-        .limit(1);
-    let events = tool_fetch_events(&client, filter).await?;
-    let Some(event) = events.first() else {
+        .author(pk);
+    let mut events = crate::stores::relay::nip65::fetch_events_from_indexers(
+        &client,
+        filter.clone(),
+        Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+    )
+    .await
+    .unwrap_or_default();
+    if events.is_empty() {
+        events = tool_fetch_events(&client, filter.limit(1)).await?;
+    }
+    let Some(event) = events.iter().max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id))) else {
         return Ok(json!({"relays": [], "count": 0}));
     };
     let relays: Vec<serde_json::Value> = nostr::nips::nip65::extract_relay_list(event)
@@ -638,31 +639,35 @@ async fn tool_get_received_zaps(args_str: &str) -> Result<serde_json::Value, Str
         .pubkey(pk)
         .limit(limit);
     let events = tool_fetch_events(&client, filter).await?;
+    crate::services::aggregation::prime_zap_recipient_pubkeys(&[pk]).await;
+    let expected = crate::utils::nips::nip57_verify::ZapExpectation {
+        target_event: None,
+        target_pubkey: Some(&pk),
+        target_coordinate: None,
+    };
     let zaps: Vec<serde_json::Value> = events
         .iter()
-        .map(|e| {
-            let zap_from = e
-                .tags
-                .iter()
-                .find(|t| t.kind() == "p")
-                .and_then(|t| t.content())
-                .unwrap_or("unknown");
-            let comment = e
-                .tags
-                .iter()
-                .find(|t| t.kind() == "z")
-                .and_then(|t| t.content())
-                .unwrap_or("");
+        .filter_map(|e| {
+            let verified =
+                crate::utils::nips::nip57_verify::verify_zap_receipt(e, &expected).ok()?;
+            let zap_from = verified
+                .sender
+                .map(|s| s.to_bech32().unwrap_or_else(|_| s.to_hex()))
+                .unwrap_or_else(|| "anonymous".to_string());
+            let comment = crate::utils::nips::nip57_verify::zap_request_from_receipt(e)
+                .map(|req| req.content)
+                .unwrap_or_default();
             let event_id_note = e
                 .id
                 .to_bech32()
                 .unwrap_or_else(|_| e.id.to_string());
-            json!({
+            Some(json!({
                 "id": event_id_note,
                 "from": zap_from,
+                "amount_sats": verified.amount_sats(),
                 "created_at": crate::utils::time::to_human_datetime(e.created_at),
                 "comment": comment,
-            })
+            }))
         })
         .collect();
     Ok(json!({"zaps": zaps, "count": zaps.len()}))
@@ -695,7 +700,7 @@ async fn tool_query_events(args_str: &str) -> Result<serde_json::Value, String> 
                 continue;
             }
             let letter = tag_key.chars().next().unwrap();
-            if !letter.is_ascii_lowercase() {
+            if !letter.is_ascii_alphabetic() {
                 continue;
             }
             let slt = nostr::filter::SingleLetterTag::from_char(letter).unwrap();
@@ -792,16 +797,21 @@ async fn tool_get_long_form_notes(args_str: &str) -> Result<serde_json::Value, S
     let articles: Vec<serde_json::Value> = events
         .iter()
         .map(|e| {
-            let title = e.tags.identifier();
+            let title = e
+                .tags
+                .iter()
+                .find(|t| t.kind() == "title")
+                .and_then(|t| t.content().map(str::to_string))
+                .or_else(|| e.tags.identifier());
             let summary_tag = e
                 .tags
                 .iter()
-                .find(|t| t.kind() == "s")
+                .find(|t| t.kind() == "summary")
                 .and_then(|t| t.content());
             let image_tag = e
                 .tags
                 .iter()
-                .find(|t| t.kind() == "i")
+                .find(|t| t.kind() == "image")
                 .and_then(|t| t.content());
             let event_id_note = e
                 .id

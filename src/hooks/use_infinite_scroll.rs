@@ -43,7 +43,10 @@ where
     #[allow(unused_variables)]
     let last_check = use_signal(|| 0u64);
     let trigger = use_signal(|| 0u64);
-    let cb = use_hook(|| Rc::new(RefCell::new(callback)));
+    let cb = use_hook(|| Rc::new(RefCell::new(Box::new(|| {}) as Box<dyn FnMut()>)));
+    if let Ok(mut slot) = cb.try_borrow_mut() {
+        *slot = Box::new(callback);
+    }
     #[allow(unused_variables)]
     let id_for_effect = sentinel_id.clone();
     #[allow(unused_variables)]
@@ -360,6 +363,7 @@ where
 
         use_effect(move || {
             let has_more_value = *has_more.read();
+            let _list_gen = list_generation.track();
 
             polling_generation.bump();
             if let Some(task) = polling_task.write().take() {

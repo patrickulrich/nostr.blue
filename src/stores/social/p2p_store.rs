@@ -167,9 +167,19 @@ pub fn filter_orders(orders: &[P2POrder], filters: &P2PFilterState) -> Vec<P2POr
                 }
             }
             if filters.min_amount.is_some() || filters.max_amount.is_some() {
-                let filter_amount = filters.max_amount.or(filters.min_amount).unwrap_or(0.0);
-                if filter_amount > 0.0 && !order.fiat_amount.overlaps(filter_amount, 0.1) {
-                    return false;
+                let (order_min, order_max) = match &order.fiat_amount {
+                    crate::utils::nip69::FiatAmount::Fixed(v) => (*v, *v),
+                    crate::utils::nip69::FiatAmount::Range { min, max } => (*min, *max),
+                };
+                if let Some(min_amt) = filters.min_amount {
+                    if min_amt > 0.0 && order_max < min_amt {
+                        return false;
+                    }
+                }
+                if let Some(max_amt) = filters.max_amount {
+                    if max_amt > 0.0 && order_min > max_amt {
+                        return false;
+                    }
                 }
             }
             if let Some(prefix) = &filters.geohash_prefix {
@@ -325,13 +335,21 @@ pub fn orders_filter_by_platform(platform: &str, limit: usize) -> Filter {
         .custom_tag(SingleLetterTag::from_char('y').unwrap(), platform)
         .limit(limit)
 }
+/// RAII guard ensuring `LOADING_ORDERS` is always reset on early return.
+struct LoadingOrdersGuard;
+impl Drop for LoadingOrdersGuard {
+    fn drop(&mut self) {
+        *LOADING_ORDERS.write() = false;
+    }
+}
+
 /// Fetch P2P orders with filters (limited)
 pub async fn fetch_orders(limit: usize) -> std::result::Result<Vec<P2POrder>, String> {
     *LOADING_ORDERS.write() = true;
+    let _loading_guard = LoadingOrdersGuard;
     let filter = orders_filter(limit);
     let result =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await;
-    *LOADING_ORDERS.write() = false;
     match result {
         Ok(events) => {
             cache_order_events(&events);
@@ -353,6 +371,7 @@ pub async fn fetch_orders(limit: usize) -> std::result::Result<Vec<P2POrder>, St
 /// Always fetches orders from all daemons/platforms.
 pub async fn fetch_all_orders() -> std::result::Result<Vec<P2POrder>, String> {
     *LOADING_ORDERS.write() = true;
+    let _loading_guard = LoadingOrdersGuard;
     let filter = orders_filter_all();
     let client = crate::stores::nostr_client::get_client()
         .ok_or("Client not initialized")?;
@@ -379,7 +398,6 @@ pub async fn fetch_all_orders() -> std::result::Result<Vec<P2POrder>, String> {
         .await
     };
 
-    *LOADING_ORDERS.write() = false;
     match result {
         Ok(events) => {
             cache_order_events(&events);

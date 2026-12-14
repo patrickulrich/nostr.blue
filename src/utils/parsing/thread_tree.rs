@@ -213,23 +213,33 @@ pub fn resolve_thread_root_id(event: &Event) -> Option<EventId> {
     // the comment as its own thread root (callers `unwrap_or` the clicked
     // id). Comments take the same no-positional stance
     // (unmarked reply-tos are ignored).
-    if !nip22_parent_seen && e_tag_count >= 2 {
+    // For kind-1 text notes, a single unmarked non-mention `e` tag is a direct
+    // NIP-10 positional reply to that root note (`e_tag_count >= 1`). For
+    // non-kind-1 (e.g. kind-1111 comments), keep the stricter `>= 2` rule.
+    let min_positional_e_tags = if event.kind == nostr::event::Kind::TextNote {
+        1
+    } else {
+        2
+    };
+    if !nip22_parent_seen && e_tag_count >= min_positional_e_tags {
         return first_e_tag_id;
     }
 
     None
 }
 
-/// Cached thread tree with TTL tracking
+/// Cached thread tree with TTL tracking and reply-set fingerprint
 #[derive(Clone, Debug)]
 struct CachedThreadTree {
+    fingerprint: u64,
     tree: Vec<ThreadNode>,
     cached_at: Instant,
 }
 
 impl CachedThreadTree {
-    fn new(tree: Vec<ThreadNode>) -> Self {
+    fn new(fingerprint: u64, tree: Vec<ThreadNode>) -> Self {
         Self {
+            fingerprint,
             tree,
             cached_at: Instant::now(),
         }
@@ -260,10 +270,10 @@ impl ThreadTreeCache {
         }
     }
 
-    /// Get cached thread tree if it exists and is still valid
-    fn get(&mut self, root_event_id: &str) -> Option<Vec<ThreadNode>> {
+    /// Get cached thread tree if it exists, matches `fingerprint`, and is still valid
+    fn get(&mut self, root_event_id: &str, fingerprint: u64) -> Option<Vec<ThreadNode>> {
         if let Some(cached) = self.cache.get(root_event_id) {
-            if cached.is_valid(self.ttl) {
+            if cached.fingerprint == fingerprint && cached.is_valid(self.ttl) {
                 return Some(cached.tree.clone());
             }
         }
@@ -271,8 +281,9 @@ impl ThreadTreeCache {
     }
 
     /// Cache thread tree for a root event
-    fn insert(&mut self, root_event_id: String, tree: Vec<ThreadNode>) {
-        self.cache.put(root_event_id, CachedThreadTree::new(tree));
+    fn insert(&mut self, root_event_id: String, fingerprint: u64, tree: Vec<ThreadNode>) {
+        self.cache
+            .put(root_event_id, CachedThreadTree::new(fingerprint, tree));
     }
 
     /// Invalidate (remove) cached thread tree for a root event
@@ -296,6 +307,20 @@ fn get_thread_tree_cache() -> &'static Mutex<ThreadTreeCache> {
         .get_or_init(|| Mutex::new(ThreadTreeCache::new(200, Duration::from_secs(600))))
 }
 
+/// Compute a compact order-independent fingerprint for a reply set so
+/// `THREAD_TREE_CACHE` never serves a stale partial tree when new replies arrive.
+fn reply_set_fingerprint(replies: &[Event]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut ids: Vec<[u8; 32]> = replies.iter().map(|e| *e.id.as_bytes()).collect();
+    ids.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ids.len().hash(&mut hasher);
+    for id in ids {
+        id.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Build a threaded conversation tree from a flat list of reply events
 ///
 /// Returns a vec of top-level ThreadNode objects (direct replies to root event)
@@ -309,7 +334,7 @@ fn get_thread_tree_cache() -> &'static Mutex<ThreadTreeCache> {
 /// * `root_event_id` - The ID of the root event being replied to
 ///
 /// # Algorithm
-/// 1. Check L2 cache for existing tree (if valid)
+/// 1. Check L2 cache for existing tree (if valid and matching reply-set fingerprint)
 /// 2. Build a map of event ID to ThreadNode and identify top-level replies
 ///    (those with no parent, a self-reference, or a parent of `root_event_id`)
 /// 3. For each top-level node, recursively attach its children from `replies`
@@ -317,18 +342,21 @@ fn get_thread_tree_cache() -> &'static Mutex<ThreadTreeCache> {
 /// 4. Any reply still in the map after attachment is either a "true orphan"
 ///    (parent not in `replies`) or a "non-descendant" (parent is in `replies`
 ///    but is not a descendant of `root_event_id`). True orphans are appended
-///    to the root; non-descendants are skipped to prevent sibling/cousin
-///    replies from leaking into the active note's subtree
+///    to the root (with their descendant subtrees attached); non-descendants
+///    are skipped to prevent sibling/cousin replies from leaking into the
+///    active note's subtree
 /// 5. Sort by timestamp (chronological order)
 /// 6. Cache result for future calls
 pub fn build_thread_tree(replies: Vec<Event>, root_event_id: &EventId) -> Vec<ThreadNode> {
+    const MAX_TREE_DEPTH: usize = 64;
     let root_id_hex = root_event_id.to_hex();
+    let fingerprint = reply_set_fingerprint(&replies);
     {
         let mut cache = get_thread_tree_cache().lock().unwrap_or_else(|poisoned| {
             log::warn!("Thread tree cache mutex was poisoned, recovering");
             poisoned.into_inner()
         });
-        if let Some(cached_tree) = cache.get(&root_id_hex) {
+        if let Some(cached_tree) = cache.get(&root_id_hex, fingerprint) {
             log::debug!("Thread tree cache HIT for {}", root_id_hex);
             return cached_tree;
         }
@@ -337,28 +365,24 @@ pub fn build_thread_tree(replies: Vec<Event>, root_event_id: &EventId) -> Vec<Th
             root_id_hex
         );
     }
-    // Resolve each reply's parent ONCE (R5 review): `get_parent_id` parses
-    // the full tag list (and kind-1111 comments run a second codec pass per
-    // tag), and the recursive `attach_children` below used to re-run it for
-    // every reply at every tree level — O(n²) tag parses on the UI path for
-    // large threads. Top-level classification, attachment, and orphan
-    // classification all read from this map.
     let parent_of: HashMap<EventId, Option<EventId>> = replies
         .iter()
         .map(|r| (r.id, get_parent_id(r)))
         .collect();
 
-    // Build the node map and identify top-level replies in a single pass.
-    //
-    // A reply is "top-level" (i.e., should appear as a direct child of the
-    // rendered root) when:
-    //   - It has no parent reference (parent_id == None), or
-    //   - Its parent reference is itself (degenerate / self-referential), or
-    //   - Its parent reference is `root_event_id` (direct child of root).
-    //
-    // All other replies are descendants that will be attached recursively via
-    // `attach_children`. Replies that survive in `node_map` after the
-    // attachment pass are classified below.
+    // O(N) children index keyed by parent EventId.
+    let mut children_by_parent: HashMap<EventId, Vec<EventId>> = HashMap::new();
+    for reply in &replies {
+        if let Some(parent_id) = parent_of.get(&reply.id).copied().flatten() {
+            if parent_id != reply.id {
+                children_by_parent
+                    .entry(parent_id)
+                    .or_default()
+                    .push(reply.id);
+            }
+        }
+    }
+
     let mut node_map: HashMap<EventId, ThreadNode> = replies
         .iter()
         .map(|r| (r.id, ThreadNode::new(r.clone())))
@@ -376,53 +400,56 @@ pub fn build_thread_tree(replies: Vec<Event>, root_event_id: &EventId) -> Vec<Th
             }
         }
     }
+
     fn attach_children(
         parent_id: &EventId,
-        all_replies: &[Event],
+        children_by_parent: &HashMap<EventId, Vec<EventId>>,
         node_map: &mut HashMap<EventId, ThreadNode>,
-        parent_of: &HashMap<EventId, Option<EventId>>,
+        depth: usize,
     ) -> Vec<ThreadNode> {
-        let mut children = Vec::new();
-        for reply in all_replies {
-            if let Some(reply_parent_id) = parent_of.get(&reply.id).copied().flatten() {
-                if reply_parent_id == *parent_id && reply.id != *parent_id {
-                    if let Some(mut node) = node_map.remove(&reply.id) {
-                        node.children =
-                            attach_children(&reply.id, all_replies, node_map, parent_of);
-                        children.push(node);
-                    }
+        let Some(child_ids) = children_by_parent.get(parent_id) else {
+            return Vec::new();
+        };
+        let mut children = Vec::with_capacity(child_ids.len());
+        for child_id in child_ids {
+            if let Some(mut node) = node_map.remove(child_id) {
+                if depth < MAX_TREE_DEPTH {
+                    node.children =
+                        attach_children(child_id, children_by_parent, node_map, depth + 1);
                 }
+                children.push(node);
             }
         }
         children.sort_by_key(|a| a.event.created_at);
         children
     }
+
     for node in &mut root_replies {
-        node.children = attach_children(&node.event.id, &replies, &mut node_map, &parent_of);
+        node.children = attach_children(&node.event.id, &children_by_parent, &mut node_map, 1);
     }
-    // Classify any replies still in `node_map`:
-    //   1. "True orphan" — its parent is not in `replies` (parent was never
-    //      fetched). Render it at root level so users still see it.
-    //   2. Non-descendant — its parent IS in `replies` but is not a descendant
-    //      of `root_event_id`. This happens when the caller fetched the entire
-    //      thread root's replies (e.g. note_viewer, where the BFS resolves to
-    //      the thread root). Such replies are siblings/cousins of the active
-    //      note and must NOT be rendered under it.
+
+    // Classify remaining replies in `node_map`:
+    //   1. "True orphan" — its parent is not in `replies`. Promote it to root
+    //      level AND attach its own descendant subtree from `node_map`.
+    //   2. Non-descendant — its parent IS in `replies` (and not a descendant of
+    //      `root_event_id` or a true orphan). Drop to keep sibling branches out.
     let known_ids: HashSet<EventId> = replies.iter().map(|r| r.id).collect();
-    let mut true_orphans: Vec<ThreadNode> = Vec::new();
-    for orphan in node_map.into_values() {
-        let parent_in_replies = parent_of
-            .get(&orphan.event.id)
-            .copied()
-            .flatten()
-            .is_some_and(|p| known_ids.contains(&p));
-        if parent_in_replies {
-            log::debug!(
-                "Thread tree: skipping non-descendant reply {} (parent in thread but not under root {})",
-                orphan.event.id.to_hex(),
-                root_id_hex,
-            );
-        } else {
+    let true_orphan_ids: Vec<EventId> = node_map
+        .keys()
+        .copied()
+        .filter(|id| {
+            !parent_of
+                .get(id)
+                .copied()
+                .flatten()
+                .is_some_and(|p| known_ids.contains(&p))
+        })
+        .collect();
+    let mut true_orphans: Vec<ThreadNode> = Vec::with_capacity(true_orphan_ids.len());
+    for orphan_id in true_orphan_ids {
+        if let Some(mut orphan) = node_map.remove(&orphan_id) {
+            orphan.children =
+                attach_children(&orphan_id, &children_by_parent, &mut node_map, 1);
             true_orphans.push(orphan);
         }
     }
@@ -440,7 +467,7 @@ pub fn build_thread_tree(replies: Vec<Event>, root_event_id: &EventId) -> Vec<Th
             log::warn!("Thread tree cache mutex was poisoned, recovering");
             poisoned.into_inner()
         });
-        cache.insert(root_id_hex, root_replies.clone());
+        cache.insert(root_id_hex, fingerprint, root_replies.clone());
     }
     root_replies
 }

@@ -331,6 +331,7 @@ pub async fn retry(id: &str) {
     };
     if let Some(updated) = updated {
         let _ = persistence::update_queued_event(&updated).await;
+        processor::notify_queue();
     }
 }
 
@@ -370,6 +371,7 @@ pub async fn abort(id: &str) {
     };
     if let Some(updated) = updated {
         let _ = persistence::update_queued_event(&updated).await;
+        processor::notify_queue();
     }
 }
 
@@ -437,7 +439,7 @@ pub async fn drain_before_shutdown(deadline: std::time::Duration) -> usize {
     let started = instant::Instant::now();
     loop {
         let pending = pending_count();
-        if pending == 0 || started.elapsed() >= deadline {
+        if pending == 0 || processor::due_pending_count() == 0 || started.elapsed() >= deadline {
             return pending;
         }
         // No-ops while another processing pass holds the guard; that pass is

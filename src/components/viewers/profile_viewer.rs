@@ -144,27 +144,6 @@ pub fn ProfileViewer(pubkey: String) -> Element {
         pinned_events.set(Vec::new());
         pinned_loading.set(true);
         user_write_relays.set(Vec::new());
-        if let Some(client) = nostr_client::get_client() {
-            spawn(async move {
-                let all = client.relays().all().await;
-                let to_remove: Vec<String> = all
-                    .iter()
-                    .filter_map(|(url, r)| {
-                        let in_use =
-                            crate::stores::relay::coverage::is_ephemeral_relay(url.as_str());
-                        crate::stores::relay::is_ephemeral_subscription_relay(
-                            &r.capabilities().load(),
-                            in_use,
-                        )
-                        .then(|| url.to_string())
-                    })
-                    .collect();
-                if !to_remove.is_empty() {
-                    crate::stores::relay::coverage::cleanup_ephemeral_relays(&client, &to_remove)
-                        .await;
-                }
-            });
-        }
     }));
 
     use_effect(use_reactive(

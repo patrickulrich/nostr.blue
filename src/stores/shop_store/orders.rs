@@ -101,7 +101,7 @@ async fn restore_orders_from_db(db: &ShopDatabase) -> Result<bool> {
 
 /// Persist an order to IndexedDB
 pub async fn persist_order(order: &ShopOrder) -> Result<()> {
-    let db = SHOP_DB.read();
+    let db = SHOP_DB.read().clone();
     if let Some(db) = db.as_ref() {
         db.save_order(order)
             .await
@@ -113,7 +113,7 @@ pub async fn persist_order(order: &ShopOrder) -> Result<()> {
 
 /// Update a persisted order in IndexedDB
 pub async fn update_persisted_order(order: &ShopOrder) -> Result<()> {
-    let db = SHOP_DB.read();
+    let db = SHOP_DB.read().clone();
     if let Some(db) = db.as_ref() {
         db.update_order(order)
             .await

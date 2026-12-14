@@ -16,39 +16,11 @@
 //!   hand-rolled `subscribe + notifications() + loop + select!` boilerplate)
 //! - `spawn_stream_listener` - one listener for a caller-owned *set* of REQs
 //! - `FilterDiffTracker` - skip-when-unchanged diffing for re-targeting
-use nostr_sdk::relay::{ReqExitPolicy, SubscribeAutoCloseOptions};
+use nostr_sdk::relay::SubscribeAutoCloseOptions;
 use nostr_sdk::prelude::{Client, Filter, SubscriptionId};
 use nostr::types::url::RelayUrl;
 use std::sync::Arc;
 use std::time::Duration;
-/// Subscribe for real-time updates with auto-close after inactivity
-///
-/// The subscription will close automatically after the specified duration
-/// of inactivity following EOSE (End Of Stored Events). This prevents
-/// resource leaks while allowing real-time event streaming.
-///
-/// # Arguments
-/// * `client` - The Nostr client
-/// * `filter` - The subscription filter
-/// * `idle_timeout_secs` - Seconds of inactivity after EOSE before auto-close (default: 300)
-///
-/// # Returns
-/// The subscription ID for tracking and manual cleanup if needed
-pub async fn subscribe_realtime(
-    client: &Client,
-    filter: Filter,
-    idle_timeout_secs: Option<u64>,
-) -> Result<SubscriptionId, String> {
-    let timeout = Duration::from_secs(idle_timeout_secs.unwrap_or(300));
-    let auto_close = SubscribeAutoCloseOptions::default()
-        .exit_policy(ReqExitPolicy::WaitDurationAfterEOSE(timeout));
-    client
-        .subscribe(filter)
-        .close_on(auto_close)
-        .await
-        .map(|output| output.value)
-        .map_err(|e| format!("Failed to subscribe: {}", e))
-}
 /// Unsubscribe from a subscription
 ///
 /// Helper to cleanly unsubscribe and log the result
@@ -116,6 +88,11 @@ impl SpawnedSubscription {
         }
     }
 
+    /// Subscription ID registered with the relay pool / dispatcher.
+    pub fn id(&self) -> &SubscriptionId {
+        &self.sub_id
+    }
+
     /// Close the subscription everywhere (dispatcher unlisten + relay CLOSE).
     /// Idempotent-best-effort: safe to call more than once.
     pub async fn shutdown(mut self) {
@@ -148,7 +125,7 @@ impl Drop for SpawnedSubscription {
         let client = self.client.clone();
         let sub_id = self.sub_id.clone();
         let handle = self.handle.take();
-        crate::platform::spawn::spawn_catch_unwind("sub_drop", async move {
+        crate::platform::spawn::spawn_forever_catch_unwind("sub_drop", async move {
             if let Some(handle) = handle {
                 handle.unregister().await;
             }
@@ -229,29 +206,17 @@ pub async fn subscribe_target_with_id(
                         );
                     }
                     if member_urls.is_empty() {
-                        // Degrade to pool-auto with the UNION of the targets'
-                        // filters: `SubTarget::Targeted` carries per-relay
-                        // filter lists, and taking only the first relay's
-                        // first filter would silently drop every other
-                        // filter. Per-relay scoping is lost (every filter
-                        // goes to every READ relay) — logged, since all
-                        // current callers pass identical per-relay filters.
-                        let mut union: Vec<Filter> = Vec::new();
-                        for (_, fs) in &targets {
-                            for f in fs {
-                                if !union.contains(f) {
-                                    union.push(f.clone());
-                                }
-                            }
-                        }
-                        if union.is_empty() {
-                            return Err(nostr_sdk::error::Error::other("empty filters"));
-                        }
+                        // Fail closed: never broadcast targeted/privacy-scoped
+                        // filters (NIP-17 DMs, Mostro P2P, private groups, search)
+                        // to all public READ relays when none of the target URLs
+                        // are in the pool.
                         log::warn!(
-                            "spawn_subscription: no targeted URLs in pool; broadcasting {} merged filter(s) pool-wide (per-relay scoping lost)",
-                            union.len()
+                            "spawn_subscription: none of {} targeted URL(s) are in the pool; failing closed",
+                            targets.len()
                         );
-                        subscribe_auto_with_id(client, union, close_opts, id).await
+                        Err(nostr_sdk::error::Error::other(
+                            "none of the targeted relays are in the pool",
+                        ))
                     } else {
                         let retry: Vec<(RelayUrl, Vec<Filter>)> = targets
                             .into_iter()

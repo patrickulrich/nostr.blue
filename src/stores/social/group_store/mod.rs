@@ -697,6 +697,9 @@ pub fn group_messages_filter(group_id: &str, limit: usize, until: Option<u64>) -
     filter
 }
 
+/// Subscription filter for `#h`-tagged NIP-29 group messages, notes, reactions,
+/// moderation actions, and zaps. Relay-authored metadata (`39000`–`39003`) uses
+/// `#d` tags per NIP-29 and is subscribed via [`group_metadata_subscription_filter`].
 pub fn group_subscription_filter(group_id: &str) -> Filter {
     Filter::new()
         .kinds(vec![
@@ -711,12 +714,23 @@ pub fn group_subscription_filter(group_id: &str) -> Filter {
             Kind::Custom(KIND_DELETE_EVENT),
             Kind::Custom(KIND_JOIN_REQUEST),
             Kind::Custom(KIND_LEAVE_REQUEST),
-            Kind::Custom(KIND_GROUP_METADATA),
-            Kind::Custom(KIND_GROUP_ADMINS),
-            Kind::Custom(KIND_GROUP_MEMBERS),
             Kind::Custom(KIND_ZAP_RECEIPT),
         ])
         .custom_tag(SingleLetterTag::from_char('h').unwrap(), group_id)
+        .limit(0)
+}
+
+/// Subscription filter for `#d`-tagged NIP-29 relay-authored group state events
+/// (`39000` metadata, `39001` admins, `39002` members, `39003` roles).
+pub fn group_metadata_subscription_filter(group_id: &str) -> Filter {
+    Filter::new()
+        .kinds(vec![
+            Kind::Custom(KIND_GROUP_METADATA),
+            Kind::Custom(KIND_GROUP_ADMINS),
+            Kind::Custom(KIND_GROUP_MEMBERS),
+            Kind::Custom(KIND_GROUP_ROLES),
+        ])
+        .identifier(group_id)
         .limit(0)
 }
 

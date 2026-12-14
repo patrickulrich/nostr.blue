@@ -99,7 +99,7 @@ pub use pool::{
 };
 pub use room_relays::{
     active_room_relay_urls, cleanup_room_relays, diff_pool_membership, effective_room_relays,
-    ensure_room_relays, is_ephemeral_subscription_relay, is_gossip_only, normalize_relay_url_set,
+    ensure_room_relays, is_gossip_only, normalize_relay_url_set,
     user_nip65_relays, PoolMembershipDiff, RoomRelayMembership,
 };
 pub use signals::{

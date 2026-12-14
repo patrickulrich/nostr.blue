@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 type EventSender = tokio::sync::mpsc::UnboundedSender<Arc<nostr::event::Event>>;
-type SubscriberList = Vec<(u64, EventSender)>;
+/// `(callback_id, client_generation, sender)`
+type SubscriberList = Vec<(u64, u64, EventSender)>;
 
 /// Native-listener batching machinery (unused on wasm where the listener
 /// runs on the Dioxus runtime without the ndb caches).
@@ -133,17 +134,18 @@ impl NotificationDispatcher {
         sub_id: SubscriptionId,
     ) -> (u64, tokio::sync::mpsc::UnboundedReceiver<std::sync::Arc<nostr::event::Event>>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let client_gen = crate::stores::nostr_client::client_generation();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let id = inner.next_id;
         inner.next_id += 1;
-        inner.subscribers.entry(sub_id).or_default().push((id, tx));
+        inner.subscribers.entry(sub_id).or_default().push((id, client_gen, tx));
         (id, rx)
     }
 
     pub fn unsubscribe(&self, sub_id: &SubscriptionId, callback_id: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(senders) = inner.subscribers.get_mut(sub_id) {
-            senders.retain(|(id, _)| *id != callback_id);
+            senders.retain(|(id, _, _)| *id != callback_id);
             if senders.is_empty() {
                 inner.subscribers.remove(sub_id);
             }
@@ -300,7 +302,7 @@ impl NotificationDispatcher {
                                                 inner.subscribers.get(&subscription_id)
                                             {
                                                 let event = Arc::new((*event).clone());
-                                                for (_, tx) in senders {
+                                                for (_, _, tx) in senders {
                                                     let _ = tx.send(event.clone());
                                                 }
                                             }
@@ -320,6 +322,11 @@ impl NotificationDispatcher {
                                         }
                                         ControlFlow::Continue => {}
                                     }
+                                }
+                                _ = crate::stores::nostr_client::wait_for_client_rebuild(generation) => {
+                                    flush_batch(&mut batch);
+                                    log::info!("notification_dispatcher: client rebuilt (gen > {generation}), switching immediately");
+                                    break;
                                 }
                                 _ = tokio::time::sleep_until(batch_deadline) => {
                                     flush_batch(&mut batch);
@@ -358,7 +365,7 @@ impl NotificationDispatcher {
                         // is in place — event-driven, with a watchdog rather
                         // than a fixed sleep.
                         if let Some(dispatcher) = NotificationDispatcher::instance() {
-                            dispatcher.drain_subscribers(&client);
+                            dispatcher.drain_subscribers_up_to(generation);
                         }
                         crate::stores::nostr_client::wait_for_client_rebuild(generation).await;
                     }
@@ -381,7 +388,19 @@ impl NotificationDispatcher {
                 let mut notifications = client.notifications();
                 let mut recent = RecentEvents::new();
                 loop {
-                    match notifications.next().await {
+                    use futures::FutureExt;
+                    let next_notif = notifications.next().fuse();
+                    let rebuilt =
+                        crate::stores::nostr_client::wait_for_client_rebuild(generation).fuse();
+                    futures::pin_mut!(next_notif, rebuilt);
+                    let notif = futures::select! {
+                        item = next_notif => item,
+                        _ = rebuilt => {
+                            log::info!("notification_dispatcher: client rebuilt (gen > {generation}), switching immediately");
+                            break;
+                        }
+                    };
+                    match notif {
                         Some(ClientNotification::Event {
                             relay_url,
                             subscription_id,
@@ -398,7 +417,7 @@ impl NotificationDispatcher {
                             let inner = inner.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(senders) = inner.subscribers.get(&subscription_id) {
                                 let event = Arc::new(*event);
-                                for (_, tx) in senders {
+                                for (_, _, tx) in senders {
                                     let _ = tx.send(event.clone());
                                 }
                             }
@@ -470,7 +489,7 @@ impl NotificationDispatcher {
                                 let inner = inner.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(senders) = inner.subscribers.get(&**subscription_id) {
                                     let event = Arc::new((**event).clone());
-                                    for (_, tx) in senders {
+                                    for (_, _, tx) in senders {
                                         let _ = tx.send(event.clone());
                                     }
                                 }
@@ -487,10 +506,11 @@ impl NotificationDispatcher {
                         }
                     }
                 }
-                // See the native loop: drain subscribers so OnEnd hooks
-                // fire, then re-attach when the rebuilt client is in place.
+                // See the native loop: drain only subscribers registered on the
+                // shut-down generation so brand-new subscriptions on the rebuilt
+                // client survive intact.
                 if let Some(dispatcher) = NotificationDispatcher::instance() {
-                    dispatcher.drain_subscribers(&client);
+                    dispatcher.drain_subscribers_up_to(generation);
                 }
                 crate::stores::nostr_client::wait_for_client_rebuild(generation).await;
             }
@@ -498,24 +518,33 @@ impl NotificationDispatcher {
         }
     }
 
-    /// Drain every subscriber: dropping the sender of a subscriber channel
-    /// makes its `rx.recv()` return `None`, which is what runs its `OnEnd`
-    /// hook. Called when the client a subscription was made on shuts down
-    /// (rebuild) — without this, subscribers leaked across rebuilds and
-    /// their end-of-stream hooks never fired. Returns the number drained.
-    pub fn drain_subscribers(&self, client: &Client) -> usize {
-        let drained = {
+    /// Drain subscribers registered on client generations `<= max_generation`:
+    /// dropping the sender makes `rx.recv()` return `None`, firing each stale
+    /// subscriber's `OnEnd` hook while leaving newer subscriptions registered
+    /// against a rebuilt client untouched. Returns the number drained.
+    pub fn drain_subscribers_up_to(&self, max_generation: u64) -> usize {
+        let mut dropped_senders: Vec<EventSender> = Vec::new();
+        {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut inner.subscribers)
-        };
-        let count = drained.values().map(|list| list.len()).sum::<usize>();
-        for sub_id in drained.keys() {
-            let _ = client.unsubscribe(sub_id);
+            inner.subscribers.retain(|_, list| {
+                let mut keep = Vec::with_capacity(list.len());
+                for (id, entry_gen, tx) in std::mem::take(list) {
+                    if entry_gen <= max_generation {
+                        dropped_senders.push(tx);
+                    } else {
+                        keep.push((id, entry_gen, tx));
+                    }
+                }
+                *list = keep;
+                !list.is_empty()
+            });
         }
-        // Dropping the map drops every sender, which closes each subscriber.
-        drop(drained);
+        let count = dropped_senders.len();
+        drop(dropped_senders);
         if count > 0 {
-            log::info!("notification_dispatcher: drained {count} subscribers for the shut-down client");
+            log::info!(
+                "notification_dispatcher: drained {count} subscribers for client generation <= {max_generation}"
+            );
         }
         count
     }

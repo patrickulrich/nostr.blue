@@ -114,11 +114,19 @@ pub async fn cancel_scheduled_post(id: &str) {
     let _ = draft_store::delete_draft(&draft_d_tag(id)).await;
 }
 
+/// Re-entrancy guard preventing overlapping 30s ticker ticks from publishing
+/// the same scheduled post twice while an external signer prompt is open.
+static PUBLISH_DUE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Check for and publish any scheduled posts whose `publish_at_secs <= now`.
 pub async fn publish_due_scheduled_posts() {
+    let Ok(_lock) = PUBLISH_DUE_LOCK.try_lock() else {
+        return;
+    };
     if !auth_store::is_authenticated() || !*crate::stores::nostr_client::HAS_SIGNER.peek() {
         return;
     }
+    let session_gen = auth_store::session_generation();
     let Some(pk) = auth_store::get_pubkey() else {
         return;
     };
@@ -127,13 +135,21 @@ pub async fn publish_due_scheduled_posts() {
         return;
     }
     let now = timestamp::now_secs();
-    let (due, mut remaining) = partition_due_posts(all, now);
+    let (due, _initial_remaining) = partition_due_posts(all, now);
     if due.is_empty() {
         return;
     }
 
-    let mut published_count = 0usize;
+    let mut published_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for post in due {
+        // Abort immediately if the user switched accounts or logged out while
+        // a previous post was awaiting external signer approval.
+        if !auth_store::session_current(session_gen)
+            || auth_store::get_pubkey().as_deref() != Some(pk.as_str())
+        {
+            log::warn!("Scheduled post publish aborted: session changed mid-batch");
+            break;
+        }
         match publish_note_tracked(
             post.content.clone(),
             post.tags.clone(),
@@ -143,23 +159,31 @@ pub async fn publish_due_scheduled_posts() {
         .await
         {
             Ok(result) => {
-                if let Some(ev) = result.event {
-                    feed_cache::push_optimistic_feed_item(FeedItem::OriginalPost(ev));
+                if auth_store::session_current(session_gen) {
+                    if let Some(ev) = result.event {
+                        feed_cache::push_optimistic_feed_item(FeedItem::OriginalPost(ev));
+                    }
+                    let _ = draft_store::delete_draft(&draft_d_tag(&post.id)).await;
                 }
-                let _ = draft_store::delete_draft(&draft_d_tag(&post.id)).await;
-                published_count += 1;
+                published_ids.insert(post.id);
             }
             Err(e) => {
                 log::warn!("Scheduled post {} failed, keeping for retry: {e}", post.id);
-                remaining.push(post);
             }
         }
     }
-    save_scheduled_posts(&pk, &remaining);
-    if published_count > 0 {
-        notices::push_notice(UserNotice::ScheduledPublished {
-            count: published_count,
-        });
+    if !published_ids.is_empty() {
+        // Re-read storage under the same account key and remove only published
+        // IDs so posts newly scheduled during `.await` are never overwritten.
+        let key = storage_key_for(&pk);
+        let mut latest = storage::get::<Vec<ScheduledPost>>(&key).unwrap_or_default();
+        latest.retain(|p| !published_ids.contains(&p.id));
+        save_scheduled_posts(&pk, &latest);
+        if auth_store::session_current(session_gen) {
+            notices::push_notice(UserNotice::ScheduledPublished {
+                count: published_ids.len(),
+            });
+        }
     }
 }
 

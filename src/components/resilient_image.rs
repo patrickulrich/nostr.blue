@@ -6,14 +6,17 @@
 
 use crate::stores::media::active_media::{
     build_blossom_failover_urls, extract_blossom_sha256_and_ext, get_cached_aspect_tracked,
-    is_hex_sha256,
+    is_hex_sha256, record_aspect_ratio,
 };
-#[cfg(feature = "web")]
-use crate::stores::media::active_media::record_aspect_ratio;
 use crate::stores::media::{blossom_store, blossom_uri};
 use dioxus::prelude::*;
 use nostr::key::PublicKey;
 use nostrblue_protocol::media_placeholder::media_placeholder_data_url;
+#[cfg(not(feature = "web"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(not(feature = "web"))]
+static NEXT_IMG_DOM_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Props, Clone, PartialEq)]
 pub struct ResilientImageProps {
@@ -62,7 +65,8 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
         .map(|s| s.to_ascii_lowercase())
         .or_else(|| extract_blossom_sha256_and_ext(&url_prop).map(|(h, _)| h));
 
-    // Phase-1 failover chain: imeta fallbacks -> cached Blossom hit -> configured servers.
+    // Phase-1 failover chain builder (never subscribed from the reset effect so
+    // late `BLOSSOM_SERVERS` arrivals cannot reset already-loaded images).
     let initial_failovers = use_memo(use_reactive!(|url_prop, fallbacks_prop, sha_prop| {
         let sha_for_cache = sha_prop
             .as_deref()
@@ -82,17 +86,29 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
         )
     }));
 
+    let mut prev_url = use_signal(|| url_prop.clone());
     let mut active_src = use_signal(|| url_prop.clone());
     let mut failover_candidates = use_signal(move || initial_failovers.peek().clone());
     let mut next_candidate_idx = use_signal(|| 0usize);
     let mut author_servers_checked = use_signal(|| false);
     let mut loaded = use_signal(|| false);
     let mut failed = use_signal(|| false);
+    let stale = crate::hooks::use_stale_guard();
+    #[cfg(not(feature = "web"))]
+    let img_dom_id = use_hook(|| format!("ri-{}", NEXT_IMG_DOM_ID.fetch_add(1, Ordering::Relaxed)));
 
-    // Reset state when the primary URL changes (component reuse in feeds).
+    // Reset state ONLY when the primary URL actually changes (component reuse in feeds).
+    // Never subscribe to `initial_failovers()` (`BLOSSOM_SERVERS`), which would
+    // reset `loaded` to `false` without changing `<img src>` and trap cached
+    // BlurHash images permanently at `opacity-0`.
     use_effect(use_reactive!(|url_prop| {
+        if *prev_url.peek() == url_prop {
+            return;
+        }
+        prev_url.set(url_prop.clone());
+        let _ = stale.bump();
         active_src.set(url_prop.clone());
-        failover_candidates.set(initial_failovers());
+        failover_candidates.set(initial_failovers.peek().clone());
         next_candidate_idx.set(0);
         author_servers_checked.set(false);
         loaded.set(false);
@@ -134,6 +150,12 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
     let url_for_load = url_prop.clone();
     let sha_for_load = resolved_sha.clone();
     let src_for_load = current_src.clone();
+    #[cfg(not(feature = "web"))]
+    let needs_native_dim = props.dim.is_none() && effective_dim.is_none();
+    #[cfg(not(feature = "web"))]
+    let img_dom_id_for_attr = img_dom_id.clone();
+    #[cfg(not(feature = "web"))]
+    let img_dom_id_for_load = img_dom_id.clone();
     let url_for_err = url_prop.clone();
     let sha_for_err = resolved_sha.clone();
     let fallbacks_for_err = fallbacks_prop.clone();
@@ -170,6 +192,16 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                 }
             }
             img {
+                id: {
+                    #[cfg(not(feature = "web"))]
+                    {
+                        img_dom_id_for_attr
+                    }
+                    #[cfg(feature = "web")]
+                    {
+                        String::new()
+                    }
+                },
                 src: "{current_src}",
                 alt: "{props.alt}",
                 class: "{props.class} transition-opacity duration-200 {img_opacity}",
@@ -213,10 +245,46 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                             }
                         }
                     }
+                    #[cfg(not(feature = "web"))]
+                    if needs_native_dim {
+                        let dom_id = img_dom_id_for_load.clone();
+                        let url_key = url_for_load.clone();
+                        let req = stale.bump();
+                        spawn(async move {
+                            let dom_id_js =
+                                serde_json::to_string(&dom_id).unwrap_or_else(|_| "\"\"".to_string());
+                            let script = format!(
+                                "const el = document.getElementById({dom_id_js}); return el ? [el.naturalWidth || 0, el.naturalHeight || 0] : [0, 0];"
+                            );
+                            if let Ok(dims) = document::eval(&script).await {
+                                if !stale.is_stale(req) {
+                                    if let Some(arr) = dims.as_array() {
+                                        let w = arr.first().and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                        let h = arr.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                                        if w > 0 && h > 0 {
+                                            record_aspect_ratio(&url_key, w, h);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
                 },
                 onerror: move |_| {
                     let idx = *next_candidate_idx.peek();
-                    let candidates = failover_candidates.peek().clone();
+                    // On the first failure, refresh phase-1 candidates from the
+                    // latest Blossom server list without subscribing render/reset.
+                    let candidates = if idx == 0 {
+                        let fresh = initial_failovers.peek().clone();
+                        if !fresh.is_empty() {
+                            failover_candidates.set(fresh.clone());
+                            fresh
+                        } else {
+                            failover_candidates.peek().clone()
+                        }
+                    } else {
+                        failover_candidates.peek().clone()
+                    };
                     if let Some(next_url) = candidates.get(idx).cloned() {
                         next_candidate_idx.set(idx + 1);
                         active_src.set(next_url);
@@ -232,6 +300,7 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                             let primary = url_for_err.clone();
                             let fbs = fallbacks_for_err.clone();
                             let existing = candidates.clone();
+                            let req = stale.bump();
                             spawn(async move {
                                 if let Ok(pk) = PublicKey::from_hex(&author_hex) {
                                     let servers: Vec<String> =
@@ -240,6 +309,9 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                                             .into_iter()
                                             .map(|u| u.to_string())
                                             .collect();
+                                    if stale.is_stale(req) {
+                                        return;
+                                    }
                                     let extra: Vec<String> = build_blossom_failover_urls(
                                         &primary,
                                         &fbs,
@@ -261,6 +333,9 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                                             return;
                                         }
                                     }
+                                }
+                                if stale.is_stale(req) {
+                                    return;
                                 }
                                 failed.set(true);
                                 if let Some(handler) = on_all_failed {

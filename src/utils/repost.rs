@@ -35,6 +35,35 @@ pub fn extract_reposted_event(repost: &Event) -> Result<Event, String> {
             original.kind.as_u16()
         ));
     }
+    if repost.kind == Kind::GenericRepost {
+        // Reject private/sensitive event kinds from being unwrapped as public reposts.
+        match original.kind.as_u16() {
+            4 | 13 | 1059 | 7375 | 17375 | 30078 => {
+                return Err(format!(
+                    "Kind 16 repost cannot embed sensitive kind {}",
+                    original.kind.as_u16()
+                ));
+            }
+            _ => {}
+        }
+        // Per NIP-18, if a `k` tag is present, it must match the embedded event's kind.
+        if let Some(k_str) = repost
+            .tags
+            .iter()
+            .find(|t| t.kind() == "k")
+            .and_then(|t| t.content())
+        {
+            if let Ok(expected_kind) = k_str.parse::<u16>() {
+                if original.kind.as_u16() != expected_kind {
+                    return Err(format!(
+                        "Kind 16 repost k-tag ({}) does not match embedded kind ({})",
+                        expected_kind,
+                        original.kind.as_u16()
+                    ));
+                }
+            }
+        }
+    }
     Ok(original)
 }
 /// The `e`-tag reference to the original event of a repost whose `content`

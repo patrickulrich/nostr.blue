@@ -177,14 +177,16 @@ pub async fn ensure_room_relays(client: &nostr_sdk::client::Client, urls: &[Stri
 /// (READ/WRITE flags), it is left alone.
 pub async fn cleanup_room_relays(client: &nostr_sdk::client::Client, urls: &[String]) {
     let all = client.relays().all().await;
-    let gossip_only: HashSet<String> = all
+    let gossip_only: HashSet<RelayUrl> = all
         .iter()
         .filter(|(_, relay)| is_gossip_only(&relay.capabilities().load()))
-        .map(|(url, _)| url.as_str().to_string())
+        .map(|(url, _)| url.clone())
         .collect();
     for url in urls {
-        if gossip_only.contains(url.as_str()) {
-            let _ = client.remove_relay(url.as_str()).force().await;
+        if let Ok(parsed) = RelayUrl::parse(url) {
+            if gossip_only.contains(&parsed) {
+                let _ = client.remove_relay(parsed).force().await;
+            }
         }
     }
 }
@@ -212,6 +214,7 @@ pub fn is_gossip_only(caps: &RelayCapabilities) -> bool {
 /// shape those relays are actually created with — `GOSSIP` without
 /// `DISCOVERY` — so directory/indexer members are never force-removed by a
 /// profile change even if a stale claim pointed at one.
+#[cfg(test)]
 pub fn is_ephemeral_subscription_relay(caps: &RelayCapabilities, in_use: bool) -> bool {
     in_use && caps.has_all(RelayCapabilities::GOSSIP) && !caps.has_all(RelayCapabilities::DISCOVERY)
 }

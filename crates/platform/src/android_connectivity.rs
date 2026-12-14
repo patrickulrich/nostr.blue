@@ -6,6 +6,7 @@
 //! Rust code can react immediately without polling or touching Dioxus signals
 //! from JNI threads.
 
+use jni::objects::JString;
 use jni::sys::{jboolean, jlong};
 use std::sync::LazyLock;
 use tokio::sync::watch;
@@ -35,6 +36,14 @@ static NETWORK_WATCH: LazyLock<(
 static FOREGROUND_WATCH: LazyLock<(watch::Sender<bool>, watch::Receiver<bool>)> =
     LazyLock::new(|| watch::channel(true));
 
+type NotificationRouteChannel = (
+    watch::Sender<Option<String>>,
+    watch::Receiver<Option<String>>,
+);
+
+static NOTIFICATION_ROUTE_WATCH: LazyLock<NotificationRouteChannel> =
+    LazyLock::new(|| watch::channel(None));
+
 pub fn current_connectivity() -> AndroidNetworkState {
     *NETWORK_WATCH.1.borrow()
 }
@@ -49,6 +58,57 @@ pub fn is_app_in_foreground() -> bool {
 
 pub fn subscribe_foreground() -> watch::Receiver<bool> {
     FOREGROUND_WATCH.1.clone()
+}
+
+/// Subscribe to routes delivered when the user taps an Android local notification.
+pub fn subscribe_notification_route() -> watch::Receiver<Option<String>> {
+    NOTIFICATION_ROUTE_WATCH.1.clone()
+}
+
+/// Drain any cold-start notification route captured in `MainActivity.onCreate`
+/// before the native library was initialized.
+pub fn take_pending_notification_route() -> Option<String> {
+    if let Some(route) = NOTIFICATION_ROUTE_WATCH.1.borrow().clone() {
+        let _ = NOTIFICATION_ROUTE_WATCH.0.send(None);
+        return Some(route);
+    }
+    let res = crate::android_jni::with_attached_env(|env, context| {
+        let cls = crate::android_jni::find_app_class(
+            env,
+            context,
+            crate::android_jni::MAIN_ACTIVITY_CLASS,
+        )
+        .ok_or_else(|| "MainActivity class not found".to_string())?;
+        let obj = env
+            .call_static_method(
+                cls,
+                "takePendingNotificationRoute",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .map_err(|e| crate::android_jni::jni_err(env, e))?
+            .l()
+            .map_err(|e| crate::android_jni::jni_err(env, e))?;
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let jstr = JString::from(obj);
+        let route: String = env
+            .get_string(&jstr)
+            .map_err(|e| crate::android_jni::jni_err(env, e))?
+            .into();
+        Ok(sanitize_internal_route(&route))
+    });
+    res.ok().flatten()
+}
+
+fn sanitize_internal_route(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
 }
 
 #[no_mangle]
@@ -74,4 +134,18 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifyAppForegroundChan
     in_foreground: jboolean,
 ) {
     let _ = FOREGROUND_WATCH.0.send(in_foreground != 0);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifyNotificationRoute(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    route: JString,
+) {
+    if let Ok(raw) = env.get_string(&route) {
+        let s: String = raw.into();
+        if let Some(clean) = sanitize_internal_route(&s) {
+            let _ = NOTIFICATION_ROUTE_WATCH.0.send(Some(clean));
+        }
+    }
 }

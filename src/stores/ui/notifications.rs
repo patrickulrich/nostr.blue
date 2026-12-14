@@ -456,11 +456,19 @@ pub async fn start_realtime_subscription() {
         .await
         {
             Ok(guard) => {
+                if !realtime_generation_is_live(generation)
+                    || auth_store::get_pubkey().as_deref() != Some(my_pubkey_str.as_str())
+                {
+                    log::debug!(
+                        "Notification observe badge superseded during setup (gen {generation}); shutting down"
+                    );
+                    guard.shutdown().await;
+                    return;
+                }
                 log::info!("Notification badge observing (phase 6 staged)");
-                *OBSERVE_BADGE_GUARD.write() = Some(guard);
-                // Still run the e/q-tag helper subscriptions (client is
-                // consumed here; the re-arm loop below only runs when
-                // observe failed, in which case this spawn never happened).
+                if let Some(prev) = OBSERVE_BADGE_GUARD.write().replace(guard) {
+                    prev.shutdown().await;
+                }
                 let client_for_etag = client.clone();
                 spawn(async move {
                     spawn_etag_qtag_subscriptions(client_for_etag, my_pubkey, generation).await;
@@ -559,11 +567,19 @@ fn take_etag_qtag_subscriptions(
 async fn retire_realtime_subscriptions(generation: Option<u64>) {
     let sub = take_realtime_sub(generation);
     let helpers = take_etag_qtag_subscriptions(generation);
+    let observe_guard = if generation.is_none() {
+        OBSERVE_BADGE_GUARD.write().take()
+    } else {
+        None
+    };
     if let Some(sub) = &sub {
         clear_published_subscription_id(sub.sub_id());
     }
     if let Some(sub) = sub {
         sub.shutdown().await;
+    }
+    if let Some(guard) = observe_guard {
+        guard.shutdown().await;
     }
     for helper in helpers {
         helper.shutdown().await;

@@ -163,6 +163,7 @@ impl FiatAmount {
         }
     }
     /// Check if this fiat amount overlaps with a filter range
+    #[allow(dead_code)]
     pub fn overlaps(&self, filter_amount: f64, threshold: f64) -> bool {
         let filter_min = filter_amount * (1.0 - threshold);
         let filter_max = filter_amount * (1.0 + threshold);

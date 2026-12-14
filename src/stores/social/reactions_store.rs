@@ -110,22 +110,43 @@ pub static REACTIONS_STATE: GlobalSignal<Nip78LoadState> = Signal::global(Nip78L
 pub fn get_default_reaction() -> Option<PreferredReaction> {
     PREFERRED_REACTIONS.read().first().cloned()
 }
-/// Load cached reaction preferences from localStorage
-fn load_cached_reactions() -> Option<ReactionsData> {
+/// localStorage key scoped per account (falls back to legacy unscoped key on read)
+fn reactions_storage_key(pubkey: Option<&str>) -> String {
+    match pubkey {
+        Some(pk) if !pk.is_empty() => format!("{REACTIONS_LOCAL_STORAGE_KEY}:{pk}"),
+        _ => REACTIONS_LOCAL_STORAGE_KEY.to_string(),
+    }
+}
+
+/// Load cached reaction preferences from localStorage (pubkey-scoped with legacy fallback)
+fn load_cached_reactions(pubkey: Option<&str>) -> Option<ReactionsData> {
+    if let Some(pk) = pubkey.filter(|s| !s.is_empty()) {
+        let scoped_key = reactions_storage_key(Some(pk));
+        if let Some(data) = storage::get::<String>(&scoped_key)
+            .ok()
+            .and_then(|json| serde_json::from_str::<ReactionsData>(&json).ok())
+        {
+            return Some(data);
+        }
+    }
     storage::get::<String>(REACTIONS_LOCAL_STORAGE_KEY)
         .ok()
         .and_then(|json| serde_json::from_str(&json).ok())
 }
-/// Save reaction preferences to localStorage
-fn cache_reactions(data: &ReactionsData) {
+
+/// Save reaction preferences to localStorage (pubkey-scoped when logged in)
+fn cache_reactions(pubkey: Option<&str>, data: &ReactionsData) {
+    let key = reactions_storage_key(pubkey);
     if let Ok(json) = serde_json::to_string(data) {
-        let _ = storage::set(REACTIONS_LOCAL_STORAGE_KEY, &json);
+        let _ = storage::set(&key, &json);
     }
 }
+
 /// Initialize reactions from localStorage cache (synchronous, for instant UI)
 /// Call this during app init BEFORE async client initialization
 pub fn init_reactions_from_cache() {
-    if let Some(cached) = load_cached_reactions() {
+    let pk = auth_store::AUTH_STATE.peek().pubkey.clone();
+    if let Some(cached) = load_cached_reactions(pk.as_deref()) {
         if !cached.reactions.is_empty() {
             log::info!(
                 "Initialized {} reactions from localStorage",
@@ -151,18 +172,22 @@ pub async fn load_preferred_reactions() {
         *REACTIONS_STATE.write() = Nip78LoadState::Loading;
     }
     let generation = auth_store::session_generation();
+    let pubkey_str = auth_store::AUTH_STATE.read().pubkey.clone();
     log::info!("Loading preferred reactions...");
     let mut loaded_from_cache = false;
-    if let Some(cached) = load_cached_reactions() {
-        if !cached.reactions.is_empty() {
-            log::info!(
-                "Loaded {} reactions from localStorage",
-                cached.reactions.len()
-            );
-            let reactions: Vec<PreferredReaction> =
-                cached.reactions.into_iter().take(MAX_REACTIONS).collect();
-            *PREFERRED_REACTIONS.write() = reactions;
-            loaded_from_cache = true;
+    let unified_ts = *crate::stores::user_prefs::USER_PREFS_CREATED_AT.peek();
+    if unified_ts.is_none() {
+        if let Some(cached) = load_cached_reactions(pubkey_str.as_deref()) {
+            if !cached.reactions.is_empty() {
+                log::info!(
+                    "Loaded {} reactions from localStorage",
+                    cached.reactions.len()
+                );
+                let reactions: Vec<PreferredReaction> =
+                    cached.reactions.into_iter().take(MAX_REACTIONS).collect();
+                *PREFERRED_REACTIONS.write() = reactions;
+                loaded_from_cache = true;
+            }
         }
     }
     if !auth_store::is_authenticated() {
@@ -189,14 +214,13 @@ pub async fn load_preferred_reactions() {
             return;
         }
     };
-    let pubkey_str = auth_store::AUTH_STATE.read().pubkey.clone();
     let pubkey = match pubkey_str.as_ref() {
         Some(pk_str) => {
             match nostr::key::PublicKey::from_bech32(pk_str)
                 .or_else(|_| nostr::key::PublicKey::from_hex(pk_str))
             {
                 Ok(pk) => pk,
-                    Err(e) => {
+                Err(e) => {
                     log::error!("Invalid pubkey: {}", e);
                     *REACTIONS_STATE.write() = if loaded_from_cache {
                         Nip78LoadState::Loaded
@@ -223,19 +247,25 @@ pub async fn load_preferred_reactions() {
         .identifier(REACTIONS_D_TAG)
         .limit(1);
     if let Ok(db_events) = client.database().query(filter.clone()).await {
+        if !auth_store::session_current(generation) {
+            return;
+        }
+        let unified_ts = *crate::stores::user_prefs::USER_PREFS_CREATED_AT.peek();
         if let Some(event) = db_events.into_iter().max_by_key(|event| event.created_at) {
-            log::info!("Found reactions preference in local database: {}", event.id);
-            if let Ok(data) = serde_json::from_str::<ReactionsData>(&event.content) {
-                if !data.reactions.is_empty() {
-                    let reactions: Vec<PreferredReaction> = data
-                        .reactions
-                        .clone()
-                        .into_iter()
-                        .take(MAX_REACTIONS)
-                        .collect();
-                    *PREFERRED_REACTIONS.write() = reactions;
-                    cache_reactions(&data);
-                    loaded_from_cache = true;
+            if unified_ts.is_none_or(|uts| event.created_at.as_secs() > uts) {
+                log::info!("Found reactions preference in local database: {}", event.id);
+                if let Ok(data) = serde_json::from_str::<ReactionsData>(&event.content) {
+                    if !data.reactions.is_empty() {
+                        let reactions: Vec<PreferredReaction> = data
+                            .reactions
+                            .clone()
+                            .into_iter()
+                            .take(MAX_REACTIONS)
+                            .collect();
+                        *PREFERRED_REACTIONS.write() = reactions;
+                        cache_reactions(pubkey_str.as_deref(), &data);
+                        loaded_from_cache = true;
+                    }
                 }
             }
         }
@@ -247,6 +277,9 @@ pub async fn load_preferred_reactions() {
         "reactions_store::load_preferred_reactions",
     )
     .await;
+    if !auth_store::session_current(generation) {
+        return;
+    }
     let fetched = crate::stores::nostr_client::fetch_newest_with_quorum(
         &client,
         filter,
@@ -259,8 +292,18 @@ pub async fn load_preferred_reactions() {
         log::info!("Reactions load: session changed during fetch, not applying");
         return;
     }
+    let unified_ts = *crate::stores::user_prefs::USER_PREFS_CREATED_AT.peek();
     match fetched {
         Ok(Some(event)) => {
+            if unified_ts.is_some_and(|uts| event.created_at.as_secs() <= uts) {
+                log::info!(
+                    "Ignoring legacy reactions event {} older than unified prefs ({})",
+                    event.id,
+                    unified_ts.unwrap_or_default()
+                );
+                *REACTIONS_STATE.write() = Nip78LoadState::Loaded;
+                return;
+            }
             log::info!("Found reactions preference event from relays: {}", event.id);
             match serde_json::from_str::<ReactionsData>(&event.content) {
                 Ok(data) => {
@@ -276,7 +319,7 @@ pub async fn load_preferred_reactions() {
                             reactions.len()
                         );
                         *PREFERRED_REACTIONS.write() = reactions;
-                        cache_reactions(&data);
+                        cache_reactions(pubkey_str.as_deref(), &data);
                     }
                     *REACTIONS_STATE.write() = Nip78LoadState::Loaded;
                 }
@@ -324,21 +367,28 @@ pub async fn save_preferred_reactions(reactions: Vec<PreferredReaction>) -> Resu
     if reactions.len() > MAX_REACTIONS {
         return Err(format!("Too many reactions (max {})", MAX_REACTIONS));
     }
+    let generation = auth_store::session_generation();
+    let pubkey_str = auth_store::AUTH_STATE.read().pubkey.clone();
     let client = nostr_client::NOSTR_CLIENT
         .read()
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
     nostr_client::ensure_relays_ready(&client).await;
+    if !auth_store::session_current(generation) {
+        return Err("Session changed while saving reactions".to_string());
+    }
     let data = ReactionsData {
         reactions: reactions.clone(),
         version: 1,
     };
     log::info!("Reactions preferences saved via encrypted NIP-78 preferences");
-    cache_reactions(&data);
+    cache_reactions(pubkey_str.as_deref(), &data);
     *PREFERRED_REACTIONS.write() = reactions;
     // Publish strictly via the encrypted unified NIP-78 blob (no plaintext dual-publish).
     crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
-    *REACTIONS_STATE.write() = Nip78LoadState::Loaded;
+    if auth_store::session_current(generation) {
+        *REACTIONS_STATE.write() = Nip78LoadState::Loaded;
+    }
     Ok(())
 }

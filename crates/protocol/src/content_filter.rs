@@ -31,10 +31,14 @@ fn is_whole_word_match(text_lower: &str, word_lower: &str) -> bool {
     while let Some(pos) = text_lower[start..].find(word_lower) {
         let match_start = start + pos;
         let match_end = match_start + word_lower.len();
-        let before_is_boundary = match_start == 0
-            || !text_lower.as_bytes()[match_start - 1].is_ascii_alphanumeric();
-        let after_is_boundary =
-            match_end >= text_lower.len() || !text_lower.as_bytes()[match_end].is_ascii_alphanumeric();
+        let before_is_boundary = text_lower[..match_start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_is_boundary = text_lower[match_end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
         if before_is_boundary && after_is_boundary {
             return true;
         }
@@ -89,6 +93,16 @@ mod tests {
         let words = make_words(&["bit"]);
         assert!(!contains_muted_word("bitcoin is great", &[], &words));
         assert!(contains_muted_word("a bit of text", &[], &words));
+    }
+
+    #[test]
+    fn test_unicode_word_boundaries() {
+        let words = make_words(&["café", "bar"]);
+        assert!(contains_muted_word("hello café!", &[], &words));
+        assert!(!contains_muted_word("übercafé", &[], &words));
+        assert!(!contains_muted_word("caféé", &[], &words));
+        assert!(!contains_muted_word("überbar", &[], &words));
+        assert!(contains_muted_word("über bar", &[], &words));
     }
 
     #[test]

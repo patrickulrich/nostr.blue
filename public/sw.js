@@ -219,11 +219,16 @@ self.addEventListener('message', (event) => {
   // When received, trigger a backfill of active trades so the toast drainer
   // picks up any events that arrived while the tab was backgrounded.
   if (event.data && event.data.type === 'mostro-wake') {
-    console.log('[SW] Received mostro-wake, forwarding to clients');
-    // The actual backfill is handled by the app listening for this event
-    // via navigator.serviceWorker.addEventListener('message', ...). We just
-    // rebroadcast to ensure all open tabs pick it up.
-    event.source && event.source.postMessage({ type: 'mostro-wake' });
+    console.log('[SW] Received mostro-wake, broadcasting to all open clients');
+    event.waitUntil(
+      self.clients
+        .matchAll({ type: 'window', includeUncontrolled: true })
+        .then((clients) => {
+          for (const client of clients) {
+            client.postMessage({ type: 'mostro-wake' });
+          }
+        })
+    );
   }
 });
 

@@ -160,7 +160,6 @@ pub fn get_cached_aspect_tracked(url: &str) -> Option<(u32, u32)> {
 }
 
 /// Record discovered intrinsic `(width, height)` for `url`.
-#[cfg(feature = "web")]
 pub fn record_aspect_ratio(url: &str, width: u32, height: u32) {
     if width == 0 || height == 0 || dioxus_core::Runtime::try_current().is_none() {
         return;

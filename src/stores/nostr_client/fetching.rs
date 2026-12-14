@@ -498,12 +498,15 @@ fn newest_quorum_reached(eose_relays: usize, reached: usize, elapsed: Duration) 
         && elapsed >= NEWEST_MIN_COLLECT_WINDOW
 }
 
-/// Keep the newest event (by `created_at`) seen for this subscription.
+/// Keep the newest event (by `created_at`, NIP-01 tie-breaking equal
+/// timestamps by lexicographically lowest `event.id`) seen for this subscription.
 fn keep_newest(best: &mut Option<nostr::event::Event>, event: nostr::event::Event) {
     match best {
         None => *best = Some(event),
         Some(current) => {
-            if event.created_at > current.created_at {
+            if event.created_at > current.created_at
+                || (event.created_at == current.created_at && event.id < current.id)
+            {
                 *best = Some(event);
             }
         }
@@ -525,12 +528,16 @@ async fn collect_newest_with_quorum(
     // frames) is counted once.
     let mut answered: std::collections::HashSet<RelayUrl> = std::collections::HashSet::new();
     let threshold = newest_quorum_threshold(reached);
+    let min_quorum = threshold.max(NEWEST_MIN_EOSE_RELAYS);
     // A monotonic clock: the min-collect window is a duration, and a wall
     // clock can be adjusted underneath it.
     let started = instant::Instant::now();
 
     let deadline = crate::platform::timer::sleep(timeout);
     tokio::pin!(deadline);
+    let floor_timer = crate::platform::timer::sleep(NEWEST_MIN_COLLECT_WINDOW);
+    tokio::pin!(floor_timer);
+    let mut floor_elapsed = false;
 
     loop {
         tokio::select! {
@@ -540,6 +547,16 @@ async fn collect_newest_with_quorum(
                     answered.len()
                 );
                 break;
+            }
+            _ = &mut floor_timer, if !floor_elapsed => {
+                floor_elapsed = true;
+                if answered.len() >= min_quorum {
+                    log::debug!(
+                        "fetch_newest_with_quorum: floor elapsed with quorum (answered={}/{reached}, threshold={threshold})",
+                        answered.len()
+                    );
+                    break;
+                }
             }
             recv_result = notifications.next() => {
                 match recv_result {
@@ -1076,7 +1093,10 @@ pub async fn fetch_events_from_relays(
 ) -> std::result::Result<Vec<nostr::event::Event>, String> {
     let client = get_client().ok_or("Client not initialized")?;
     ensure_relays_ready(&client).await;
-    let relays = client.relays().await;
+    let relays = client
+        .relays()
+        .with_capabilities(RelayCapabilities::READ)
+        .await;
     let connected_count = relays
         .iter()
         .filter(|(_, r)| r.status() == nostr_sdk::relay::RelayStatus::Connected)
@@ -1365,7 +1385,10 @@ async fn fetch_events_from_connected_relays_inner(
         )
         .await;
     }
-    let relays = client.relays().await;
+    let relays = client
+        .relays()
+        .with_capabilities(RelayCapabilities::READ)
+        .await;
     let connected_urls: Vec<nostr::types::url::RelayUrl> = relays
         .iter()
         .filter(|(_, r)| r.status() == PoolRelayStatus::Connected)
@@ -1907,7 +1930,8 @@ pub async fn fetch_event_targeted(
             relay::coverage::RelayPurpose::Write,
         )
         .await;
-        let ephemeral = relay::coverage::connect_ephemeral_relays(&client, &relay_urls).await;
+        let ephemeral =
+            relay::coverage::connect_ephemeral_relays_guarded(&client, &relay_urls).await;
         if !ephemeral.connected.is_empty() {
             let result = relay::connection::fetch_events_from_relays(
                 &client,
@@ -1916,7 +1940,7 @@ pub async fn fetch_event_targeted(
                 timeout,
             )
             .await;
-            relay::coverage::cleanup_ephemeral_relays(&client, &ephemeral.newly_added).await;
+            ephemeral.cleanup().await;
             if let Ok(events) = result {
                 if let Some(event) = events.into_iter().next() {
                     log::debug!("fetch_event_targeted: Phase 3 author relays hit for {:?}", event_id.to_hex());
@@ -1925,6 +1949,8 @@ pub async fn fetch_event_targeted(
                     return Ok(Some(event));
                 }
             }
+        } else {
+            ephemeral.cleanup().await;
         }
     }
 
@@ -1937,7 +1963,7 @@ pub async fn fetch_event_targeted(
     }
     if !combined_hints.is_empty() {
         let ephemeral =
-            relay::coverage::connect_ephemeral_relays(&client, &combined_hints).await;
+            relay::coverage::connect_ephemeral_relays_guarded(&client, &combined_hints).await;
         if !ephemeral.connected.is_empty() {
             let result = relay::connection::fetch_events_from_relays(
                 &client,
@@ -1946,7 +1972,7 @@ pub async fn fetch_event_targeted(
                 timeout,
             )
             .await;
-            relay::coverage::cleanup_ephemeral_relays(&client, &ephemeral.newly_added).await;
+            ephemeral.cleanup().await;
             if let Ok(events) = result {
                 if let Some(event) = events.into_iter().next() {
                     log::debug!("fetch_event_targeted: Phase 4 relay hints hit for {:?}", event_id.to_hex());
@@ -1955,6 +1981,8 @@ pub async fn fetch_event_targeted(
                     return Ok(Some(event));
                 }
             }
+        } else {
+            ephemeral.cleanup().await;
         }
     }
 
@@ -1988,7 +2016,8 @@ pub async fn fetch_profile_events_targeted(
     .await;
 
     if !relay_urls.is_empty() {
-        let ephemeral = relay::coverage::connect_ephemeral_relays(&client, &relay_urls).await;
+        let ephemeral =
+            relay::coverage::connect_ephemeral_relays_guarded(&client, &relay_urls).await;
         if !ephemeral.connected.is_empty() {
             let result = relay::connection::fetch_events_from_relays(
                 &client,
@@ -1997,7 +2026,7 @@ pub async fn fetch_profile_events_targeted(
                 timeout,
             )
             .await;
-            relay::coverage::cleanup_ephemeral_relays(&client, &ephemeral.newly_added).await;
+            ephemeral.cleanup().await;
             if let Ok(events) = result {
                 if !events.is_empty() {
                     log::debug!(
@@ -2007,6 +2036,8 @@ pub async fn fetch_profile_events_targeted(
                     return Ok(events);
                 }
             }
+        } else {
+            ephemeral.cleanup().await;
         }
     }
 
@@ -2050,7 +2081,8 @@ pub async fn fetch_metadata_targeted(
     .await;
 
     if !relay_urls.is_empty() {
-        let ephemeral = relay::coverage::connect_ephemeral_relays(&client, &relay_urls).await;
+        let ephemeral =
+            relay::coverage::connect_ephemeral_relays_guarded(&client, &relay_urls).await;
         if !ephemeral.connected.is_empty() {
             let filter = Filter::new()
                 .author(public_key)
@@ -2063,7 +2095,7 @@ pub async fn fetch_metadata_targeted(
                 timeout,
             )
             .await;
-            relay::coverage::cleanup_ephemeral_relays(&client, &ephemeral.newly_added).await;
+            ephemeral.cleanup().await;
             // `min()` = first under `Ord for Event` (descending created_at,
             // then id) — the newest snapshot regardless of collection order.
             if let Ok(events) = result {
@@ -2079,6 +2111,8 @@ pub async fn fetch_metadata_targeted(
                     }
                 }
             }
+        } else {
+            ephemeral.cleanup().await;
         }
     }
 

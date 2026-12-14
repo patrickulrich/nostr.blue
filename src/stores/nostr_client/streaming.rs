@@ -148,12 +148,12 @@ where
     if batch_size == 0 {
         return Err("batch_size must be greater than 0".to_string());
     }
-    let client = get_client().ok_or("Client not initialized")?;
     crate::stores::relay::wait_for_user_relays(
         Duration::from_millis(500),
         "stream_events_with_batches",
     )
     .await;
+    let client = get_client().ok_or("Client not initialized")?;
     ensure_relays_ready(&client).await;
     let filter_authors = filter.authors.clone();
     let author_set: Option<std::collections::HashSet<_>> = filter_authors
@@ -228,7 +228,10 @@ where
     }
     let client = get_client().ok_or("Client not initialized")?;
     ensure_relays_ready(&client).await;
-    let relays = client.relays().await;
+    let relays = client
+        .relays()
+        .with_capabilities(RelayCapabilities::READ)
+        .await;
     let connected_urls: Vec<nostr::types::url::RelayUrl> = relays
         .iter()
         .filter(|(_, r)| r.status() == PoolRelayStatus::Connected)
@@ -333,8 +336,6 @@ where
     use futures::StreamExt;
     use nostr_sdk::relay::RelayStatus as PoolRelayStatus;
 
-    let client = get_client().ok_or(NostrBlueError::Other("Client not initialized".into()))?;
-
     // Wait for user relay lists if signer is present. No-op for callers
     // gated on USER_RELAYS_APPLIED (canonical pattern) and for logged-out
     // users; 5s matches the caller convention (notifications/use_feed) so
@@ -345,6 +346,7 @@ where
         "stream_events_immediate",
     )
     .await;
+    let client = get_client().ok_or(NostrBlueError::Other("Client not initialized".into()))?;
     ensure_relays_ready(&client).await;
 
     let filter_authors = filter.authors.clone();
@@ -450,7 +452,10 @@ where
 /// variant with an opaque error, so match on the `NotFound` kind plus the
 /// message ("relay not found" / "relay '<url>' not found").
 fn is_relay_not_found(e: &nostr_sdk::error::Error) -> bool {
-    e.kind() == nostr_sdk::error::ErrorKind::NotFound && e.to_string().contains("relay not found")
+    let msg = e.to_string().to_ascii_lowercase();
+    e.kind() == nostr_sdk::error::ErrorKind::NotFound
+        && (msg.contains("relay not found")
+            || (msg.contains("relay ") && msg.contains("not found")))
 }
 
 /// Stream profile events by merging multiple relay sources simultaneously.
@@ -491,8 +496,6 @@ where
     use futures::StreamExt;
     use nostr_sdk::relay::RelayStatus as PoolRelayStatus;
 
-    let client = get_client().ok_or(NostrBlueError::Other("Client not initialized".into()))?;
-
     // Gates: ensure relays are connected and user relay lists are applied
     // (5s defense-in-depth — see stream_events_immediate above).
     crate::stores::relay::wait_for_user_relays(
@@ -500,6 +503,7 @@ where
         "stream_profile_events",
     )
     .await;
+    let client = get_client().ok_or(NostrBlueError::Other("Client not initialized".into()))?;
     ensure_relays_ready(&client).await;
 
     // Extract author set for client-side filtering (defense-in-depth against
@@ -514,7 +518,10 @@ where
 
     // ── Source 1: Connected pool relays (immediate) ──
     {
-        let relays = client.relays().await;
+        let relays = client
+        .relays()
+        .with_capabilities(RelayCapabilities::READ)
+        .await;
         let connected_urls: Vec<nostr::types::url::RelayUrl> = relays
             .iter()
             .filter(|(_, r)| r.status() == PoolRelayStatus::Connected)
@@ -584,8 +591,10 @@ where
         let urls = write_relay_urls.to_vec();
         crate::platform::spawn::spawn_catch_unwind("profile_outbox_stream", async move {
             let ephemeral =
-                crate::stores::relay::coverage::connect_ephemeral_relays(&client, &urls).await;
+                crate::stores::relay::coverage::connect_ephemeral_relays_guarded(&client, &urls)
+                    .await;
             if ephemeral.connected.is_empty() {
+                ephemeral.cleanup().await;
                 return;
             }
             let connected: Vec<nostr::types::url::RelayUrl> = ephemeral
@@ -610,6 +619,7 @@ where
                 }
                 Err(e) => log::warn!("Outbox stream failed: {}", e),
             }
+            ephemeral.cleanup().await;
         });
     }
 

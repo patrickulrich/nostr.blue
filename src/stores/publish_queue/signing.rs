@@ -28,11 +28,17 @@ pub fn set_default_pow_difficulty(difficulty: u8) {
     let _ = crate::platform::storage::set(STORAGE_KEY_POW_DIFFICULTY, &clamped);
 }
 
-/// Cooperatively mine NIP-13 PoW on an [`UnsignedEvent`]:
-/// - On native targets: offloads to `tokio::task::spawn_blocking` via `SingleThreadPow`.
+/// Maximum wall-clock time spent mining NIP-13 PoW for a single event before
+/// aborting so high-difficulty settings cannot hang signing indefinitely.
+const MAX_POW_MINE_DURATION: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Cooperatively mine NIP-13 PoW on an [`UnsignedEvent`] with bounded timeout
+/// and periodic `created_at` refresh:
+/// - On native targets: offloads to `tokio::task::spawn_blocking` with a
+///   cooperative timeout/refresh loop.
 /// - On WASM: yields to the browser event loop every 2,048 iterations so the UI stays responsive.
 async fn mine_unsigned_event(
-    #[allow(unused_mut)] mut unsigned: UnsignedEvent,
+    mut unsigned: UnsignedEvent,
     difficulty: u8,
 ) -> Result<UnsignedEvent, String> {
     if difficulty == 0 {
@@ -40,17 +46,43 @@ async fn mine_unsigned_event(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let diff = std::num::NonZeroU8::new(difficulty).ok_or("Invalid PoW difficulty")?;
         tokio::task::spawn_blocking(move || {
-            unsigned
-                .mine(&nostr::nips::nip13::SingleThreadPow, diff)
-                .map_err(|e| format!("PoW mining failed: {e}"))
+            let started = instant::Instant::now();
+            let mut last_ts_refresh = started;
+            let mut nonce: u128 = 0;
+            unsigned.tags.push(nostr::event::Tag::pow(0, difficulty));
+            let pow_idx = unsigned.tags.len() - 1;
+            loop {
+                for _ in 0..8192u32 {
+                    nonce = nonce.wrapping_add(1);
+                    unsigned.tags[pow_idx] = nostr::event::Tag::pow(nonce, difficulty);
+                    let id = unsigned.compute_id();
+                    if id.check_pow(difficulty) {
+                        unsigned.id = Some(id);
+                        return Ok(unsigned);
+                    }
+                }
+                if started.elapsed() >= MAX_POW_MINE_DURATION {
+                    return Err(format!(
+                        "PoW mining (difficulty {difficulty}) timed out after {}s",
+                        MAX_POW_MINE_DURATION.as_secs()
+                    ));
+                }
+                if last_ts_refresh.elapsed() >= std::time::Duration::from_secs(5) {
+                    unsigned.created_at = nostr::types::Timestamp::from(
+                        crate::platform::timestamp::now_secs(),
+                    );
+                    last_ts_refresh = instant::Instant::now();
+                }
+            }
         })
         .await
         .map_err(|e| format!("PoW worker join failed: {e}"))?
     }
     #[cfg(target_arch = "wasm32")]
     {
+        let started = instant::Instant::now();
+        let mut last_ts_refresh = started;
         let mut nonce: u128 = 0;
         unsigned.tags.push(nostr::event::Tag::pow(0, difficulty));
         let pow_idx = unsigned.tags.len() - 1;
@@ -63,6 +95,18 @@ async fn mine_unsigned_event(
                     unsigned.id = Some(id);
                     return Ok(unsigned);
                 }
+            }
+            if started.elapsed() >= MAX_POW_MINE_DURATION {
+                return Err(format!(
+                    "PoW mining (difficulty {difficulty}) timed out after {}s",
+                    MAX_POW_MINE_DURATION.as_secs()
+                ));
+            }
+            if last_ts_refresh.elapsed() >= std::time::Duration::from_secs(5) {
+                unsigned.created_at = nostr::types::Timestamp::from(
+                    crate::platform::timestamp::now_secs(),
+                );
+                last_ts_refresh = instant::Instant::now();
             }
             crate::platform::timer::sleep_ms(0).await;
         }

@@ -134,6 +134,8 @@ pub enum VerifiedPublishError {
     /// The event found is not validly signed by its author.
     InvalidBase(String),
     Sign(String),
+    /// The event was enqueued in the publish queue but failed delivery or timed out.
+    DeliveryFailed(String),
 }
 
 impl std::fmt::Display for VerifiedPublishError {
@@ -150,6 +152,7 @@ impl std::fmt::Display for VerifiedPublishError {
             ),
             Self::InvalidBase(e) => write!(f, "The current list failed verification ({e}); nothing was changed."),
             Self::Sign(e) => write!(f, "Failed to sign the updated list: {e}"),
+            Self::DeliveryFailed(e) => write!(f, "Failed to deliver updated list to relays: {e}"),
         }
     }
 }
@@ -570,21 +573,27 @@ pub async fn publish_verified_replaceable(
             database = Some(published);
         }
     }
+    let pending_in_queue = database.as_ref().is_some_and(|db| {
+        still_queued(
+            &publish_queue::PUBLISH_QUEUE.read().events().read(),
+            &db.id.to_hex(),
+        )
+    });
     let connected_read_relays = connected_read_relays(&client).await;
-    let relay = match nostr_client::fetch_with_client(
-        &client,
-        FetchTarget::Auto(vec![filter]),
-        FetchProfile::Fast,
-    )
-    .await
-    {
-        // An empty answer only means "no such event" when a relay was there
-        // to give it.
-        Ok(events) if events.is_empty() && connected_read_relays == 0 => {
-            Err("No relay connected to verify the current list".to_string())
+    let relay = if connected_read_relays == 0 {
+        Err("No relay connected to verify the current list".to_string())
+    } else {
+        match nostr_client::fetch_newest_with_quorum(&client, filter, Duration::from_secs(5)).await
+        {
+            Ok(Some(event)) => Ok(Some(event)),
+            Ok(None) if pending_in_queue => {
+                // Mutation 1 is still pending delivery in PUBLISH_QUEUE — treat
+                // the local pending copy as our base rather than self-aborting.
+                Err("Previous update still pending delivery in publish queue".to_string())
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
         }
-        Ok(events) => Ok(events.into_iter().max_by_key(|event| event.created_at)),
-        Err(e) => Err(e.to_string()),
     };
     let base = decide_base(relay, database)?;
     let rebased = matches!(base, Base::Unverified(_));
@@ -611,7 +620,13 @@ pub async fn publish_verified_replaceable(
         record_rebase(&key, &added);
     }
 
-    let builder = EventBuilder::new(kind, content).tags(tags.clone());
+    let next_ts = base_event
+        .as_ref()
+        .map(|b| Timestamp::now().max(b.created_at + 1))
+        .unwrap_or_else(Timestamp::now);
+    let builder = EventBuilder::new(kind, content)
+        .tags(tags.clone())
+        .custom_created_at(next_ts);
     let event = publish_queue::signing::sign_event_builder(builder)
         .await
         .map_err(VerifiedPublishError::Sign)?;
@@ -720,19 +735,25 @@ pub async fn publish_verified_private_list_mutation(
             database = Some(published);
         }
     }
+    let pending_in_queue = database.as_ref().is_some_and(|db| {
+        still_queued(
+            &publish_queue::PUBLISH_QUEUE.read().events().read(),
+            &db.id.to_hex(),
+        )
+    });
     let connected_read_relays = connected_read_relays(&client).await;
-    let relay = match nostr_client::fetch_with_client(
-        &client,
-        FetchTarget::Auto(vec![filter]),
-        FetchProfile::Fast,
-    )
-    .await
-    {
-        Ok(events) if events.is_empty() && connected_read_relays == 0 => {
-            Err("No relay connected to verify the current list".to_string())
+    let relay = if connected_read_relays == 0 {
+        Err("No relay connected to verify the current list".to_string())
+    } else {
+        match nostr_client::fetch_newest_with_quorum(&client, filter, Duration::from_secs(5)).await
+        {
+            Ok(Some(event)) => Ok(Some(event)),
+            Ok(None) if pending_in_queue => {
+                Err("Previous update still pending delivery in publish queue".to_string())
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
         }
-        Ok(events) => Ok(events.into_iter().max_by_key(|event| event.created_at)),
-        Err(e) => Err(e.to_string()),
     };
     let base = decide_base(relay, database)?;
     let rebased = matches!(base, Base::Unverified(_));
@@ -779,11 +800,22 @@ pub async fn publish_verified_private_list_mutation(
             });
         }
     }
+    if rebased {
+        let mut added: Vec<Tag> = mutation.add.clone();
+        added.extend(mutation.add_unless.iter().map(|(tag, _)| tag.clone()));
+        record_rebase(&key, &added);
+    }
 
     let encrypted_content = crate::utils::list_encryption::encrypt_private_tags(&private_tags)
         .await
         .map_err(VerifiedPublishError::Sign)?;
-    let builder = EventBuilder::new(kind, encrypted_content).tags(public_tags.clone());
+    let next_ts = base_event
+        .as_ref()
+        .map(|b| Timestamp::now().max(b.created_at + 1))
+        .unwrap_or_else(Timestamp::now);
+    let builder = EventBuilder::new(kind, encrypted_content)
+        .tags(public_tags.clone())
+        .custom_created_at(next_ts);
     let event = publish_queue::signing::sign_event_builder(builder)
         .await
         .map_err(VerifiedPublishError::Sign)?;
@@ -1021,17 +1053,35 @@ fn still_queued(queued: &[QueuedEvent], event_id: &str) -> bool {
     })
 }
 
-/// Wait, bounded, for the publish queue to deliver (or give up on) the
+/// Wait, bounded, for the publish queue to deliver (or fail on) the
 /// event a verified publish returned, so the next change resolves its base
-/// with this one already in the database: the queue saves an event right
-/// before broadcasting it. `list` names the list, for the log.
-pub async fn wait_for_delivery(event_id: EventId, list: &str) {
+/// with this one already in the database and callers can roll back on terminal
+/// delivery failures.
+pub async fn wait_for_delivery(event_id: EventId, list: &str) -> Result<(), String> {
     let event_id = event_id.to_hex();
     let mut waited = Duration::ZERO;
-    while still_queued(&publish_queue::PUBLISH_QUEUE.read().events().read(), &event_id) {
+    loop {
+        let terminal_outcome: Option<Result<(), String>> = {
+            let queue = publish_queue::PUBLISH_QUEUE.read();
+            let events_sig = queue.events();
+            let events = events_sig.read();
+            match events.iter().find(|e| e.event_id == event_id) {
+                None => Some(Ok(())),
+                Some(e) => match &e.status {
+                    QueueEventStatus::Pending | QueueEventStatus::Publishing => None,
+                    QueueEventStatus::Success | QueueEventStatus::PartialFailure => Some(Ok(())),
+                    QueueEventStatus::Failed { error }
+                    | QueueEventStatus::MaxRetriesExceeded { error } => Some(Err(error.clone())),
+                    QueueEventStatus::Aborted => Some(Err("Publish was aborted".to_string())),
+                },
+            }
+        };
+        if let Some(outcome) = terminal_outcome {
+            return outcome;
+        }
         if waited >= DELIVERY_WAIT {
             log::warn!("{list} event {event_id} is still queued after {waited:?}; continuing");
-            return;
+            return Ok(());
         }
         crate::platform::timer::sleep(DELIVERY_POLL).await;
         waited += DELIVERY_POLL;
@@ -1096,17 +1146,27 @@ impl<L: OptimisticList> OptimisticListSync<L> {
                 result => break result,
             }
         };
-        match &result {
+        match result {
             Ok(published) => {
-                wait_for_delivery(published.event_id, L::NAME).await;
+                if let Err(err) = wait_for_delivery(published.event_id, L::NAME).await {
+                    let delivery_err = VerifiedPublishError::DeliveryFailed(err);
+                    L::set_status(ListSyncStatus::Failed {
+                        error: delivery_err.to_string(),
+                        retry_count,
+                    });
+                    return Err(delivery_err);
+                }
                 L::set_status(ListSyncStatus::Idle);
+                Ok(published)
             }
-            Err(error) => L::set_status(ListSyncStatus::Failed {
-                error: error.to_string(),
-                retry_count,
-            }),
+            Err(error) => {
+                L::set_status(ListSyncStatus::Failed {
+                    error: error.to_string(),
+                    retry_count,
+                });
+                Err(error)
+            }
         }
-        result
     }
 
     /// Dismiss the failure: the failed changes stay undone and are

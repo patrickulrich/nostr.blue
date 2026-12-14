@@ -5,6 +5,7 @@ use super::types::{
 use super::PUBLISH_QUEUE;
 use dioxus::prelude::*;
 
+static PROCESSOR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PROCESSOR_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -75,6 +76,30 @@ fn classify_publish_error(error: &str) -> PublishFailureKind {
             }
         }
     }
+}
+
+/// Returns the number of queued events that are currently `Publishing` or
+/// `Pending` and immediately due for dispatch (i.e. NOT waiting in future retry
+/// backoff). Used by `drain_before_shutdown` so logout never spins waiting out
+/// a multi-second backoff timer.
+pub(super) fn due_pending_count() -> usize {
+    let now = crate::platform::timestamp::now_secs();
+    let queue = PUBLISH_QUEUE.read();
+    let events_sig = queue.events();
+    let events = events_sig.read();
+    events
+        .iter()
+        .filter(|e| match e.status {
+            QueueEventStatus::Publishing => true,
+            QueueEventStatus::Pending => match e.last_retry_at {
+                Some(last) if e.retry_count > 0 => {
+                    now >= last.saturating_add(retry_backoff_secs(e.retry_count))
+                }
+                _ => true,
+            },
+            _ => false,
+        })
+        .count()
 }
 
 /// Milliseconds until the earliest pending item becomes eligible for dispatch,
@@ -159,32 +184,71 @@ async fn send_routed(
             .cloned()
             .collect();
         let mut sender = client.send_event(event_obj);
+        let mut ephemeral_guard: Option<crate::stores::relay::coverage::EphemeralGuard> = None;
         if let Some(targets) = &strict_targets {
-            crate::stores::relay::coverage::connect_ephemeral_relays(
+            let target_strs: Vec<String> = targets.iter().map(|t| t.as_str().to_string()).collect();
+            let eph = crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
                 client,
-                &targets.iter().map(|t| t.as_str().to_string()).collect::<Vec<_>>(),
+                &target_strs,
             )
             .await;
-            log::info!(
-                "[PQ] Strict-target send of {} to {} relays",
-                event.event_id,
-                targets.len()
-            );
-            sender = sender.to(targets.clone());
-        } else if let Some(ref urls) = event.target_relays {
-            let pool_urls: Vec<nostr::types::url::RelayUrl> = urls
+            let connected_urls: Vec<nostr::types::url::RelayUrl> = eph
+                .connected
                 .iter()
                 .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+                .collect();
+            if connected_urls.is_empty() {
+                eph.cleanup().await;
+                return Err(nostr_sdk::error::Error::other(format!(
+                    "No strict-target relays reachable for {}",
+                    event.event_id
+                )));
+            }
+            log::info!(
+                "[PQ] Strict-target send of {} to {}/{} reachable relays",
+                event.event_id,
+                connected_urls.len(),
+                targets.len()
+            );
+            sender = sender.to(connected_urls);
+            ephemeral_guard = Some(eph);
+        } else if let Some(ref urls) = event.target_relays {
+            let parsed_targets: Vec<nostr::types::url::RelayUrl> = urls
+                .iter()
+                .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+                .collect();
+            let missing_strs: Vec<String> = parsed_targets
+                .iter()
+                .filter(|u| !current_write.contains(u))
+                .map(|u| u.as_str().to_string())
+                .collect();
+            let mut send_urls: Vec<nostr::types::url::RelayUrl> = parsed_targets
+                .into_iter()
                 .filter(|u| current_write.contains(u))
                 .collect();
-            if pool_urls.is_empty() {
+            if !missing_strs.is_empty() {
+                let eph = crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
+                    client,
+                    &missing_strs,
+                )
+                .await;
+                for u in &eph.connected {
+                    if let Ok(parsed) = nostr::types::url::RelayUrl::parse(u) {
+                        if !send_urls.contains(&parsed) {
+                            send_urls.push(parsed);
+                        }
+                    }
+                }
+                ephemeral_guard = Some(eph);
+            }
+            if send_urls.is_empty() {
                 if current_write.is_empty() {
                     sender = sender.broadcast();
                 } else {
                     sender = sender.to(current_write);
                 }
             } else {
-                sender = sender.to(pool_urls);
+                sender = sender.to(send_urls);
             }
         } else if current_write.is_empty() {
             // No WRITE relays: plain send resolves URLs via gossip routing.
@@ -203,7 +267,11 @@ async fn send_routed(
         if skip_local_save {
             sender = sender.save_into_database(false);
         }
-        sender.ok_timeout(send_timeout).await
+        let send_res = sender.ok_timeout(send_timeout).await;
+        if let Some(eph) = ephemeral_guard {
+            eph.cleanup().await;
+        }
+        send_res
     };
     match crate::platform::future::with_timeout_ms(inner, (SEND_TIMEOUT_SECS * 1000) as u32).await {
         Ok(result) => result.map_err(|e| e.to_string()),
@@ -308,18 +376,27 @@ pub fn start_publish_queue_processor() {
         log::debug!("Publish queue processor already running");
         return;
     }
+    let my_gen = PROCESSOR_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     // Event-driven loop on every platform: runs a pass immediately, then sleeps
     // until either `notify_queue()` wakes it (on enqueue / connectivity change)
     // or the earliest retry backoff / idle watchdog expires.
-    dioxus_core::spawn_forever(async {
+    dioxus_core::spawn_forever(async move {
         use futures::FutureExt;
         loop {
-            if !PROCESSOR_RUNNING.load(Ordering::SeqCst) {
-                log::info!("Publish queue processor stopped");
+            if !PROCESSOR_RUNNING.load(Ordering::SeqCst)
+                || PROCESSOR_GEN.load(Ordering::SeqCst) != my_gen
+            {
+                log::info!("Publish queue processor (gen {my_gen}) stopped");
                 break;
             }
             if let Err(e) = process_once_guarded().await {
                 log::error!("Publish queue processor error: {}", e);
+            }
+            if !PROCESSOR_RUNNING.load(Ordering::SeqCst)
+                || PROCESSOR_GEN.load(Ordering::SeqCst) != my_gen
+            {
+                log::info!("Publish queue processor (gen {my_gen}) stopped");
+                break;
             }
             let delay_ms = next_wakeup_delay_ms();
             let notified = QUEUE_NOTIFY.notified().fuse();
@@ -331,7 +408,7 @@ pub fn start_publish_queue_processor() {
             }
         }
     });
-    log::info!("Started event-driven publish queue processor");
+    log::info!("Started event-driven publish queue processor (gen {my_gen})");
 }
 
 pub async fn process_once_guarded() -> Result<(), String> {
@@ -638,30 +715,49 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
     // reached reliably.
     let planned_urls = crate::stores::relay::hints::plan_publish_relays(&client, event_obj).await;
     let ephemeral = if !planned_urls.is_empty() {
-        Some(crate::stores::relay::coverage::connect_ephemeral_relays(&client, &planned_urls).await)
+        Some(
+            crate::stores::relay::coverage::connect_ephemeral_relays_guarded(
+                &client,
+                &planned_urls,
+            )
+            .await,
+        )
     } else {
         None
     };
     let propagated = crate::platform::future::with_timeout_ms(
         async {
             if let Some(ref eph) = ephemeral {
+                let all_relays = client.relays().all().await;
                 let targets: Vec<nostr::types::url::RelayUrl> = eph
                     .connected
                     .iter()
                     .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
                     .filter(|u| !crate::stores::relay::refusal::is_rate_limited(u))
+                    .filter(|u| {
+                        all_relays
+                            .get(u)
+                            .is_some_and(|r| r.capabilities().load().can_write())
+                    })
                     .collect();
                 if !targets.is_empty() {
-                    return client.send_event(event_obj).to(targets).await;
+                    return client
+                        .send_event(event_obj)
+                        .to(targets)
+                        .save_into_database(false)
+                        .await;
                 }
             }
-            client.send_event(event_obj).await
+            client
+                .send_event(event_obj)
+                .save_into_database(false)
+                .await
         },
         (GOSSIP_PROPAGATION_TIMEOUT_SECS * 1000) as u32,
     )
     .await;
     if let Some(eph) = ephemeral {
-        crate::stores::relay::coverage::cleanup_ephemeral_relays(&client, &eph.newly_added).await;
+        eph.cleanup().await;
     }
     let output = match propagated {
         Ok(Ok(output)) => output,
@@ -937,6 +1033,7 @@ pub async fn deque(id: &str) {
 
 pub fn stop_processor() {
     use std::sync::atomic::Ordering;
+    PROCESSOR_GEN.fetch_add(1, Ordering::SeqCst);
     PROCESSOR_RUNNING.store(false, Ordering::SeqCst);
     notify_queue();
 }

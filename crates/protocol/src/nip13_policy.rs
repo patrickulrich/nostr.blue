@@ -14,14 +14,26 @@ use nostr::nips::nip13::{get_leading_zero_bits, Nip13Tag};
 pub const MAX_POW_DIFFICULTY: u8 = 40;
 
 /// Kinds that must NEVER be PoW-mined (protocol handshakes, auth tokens,
-/// ephemeral RPCs, drafts, and replaceable config/list events).
+/// ephemeral RPCs, drafts, Cashu wallet events, NIP-57 zaps, deletions,
+/// NIP-29 group actions, Marmot MLS group frames, and replaceable config/list events).
 pub fn is_never_mine_kind(kind: Kind) -> bool {
     let k = kind.as_u16();
     matches!(
         k,
         0 | 3
+            | 5
             | 13
+            | 62
+            | 443
+            | 444
+            | 445
             | 1059
+            | 7374
+            | 7375
+            | 7376
+            | 9321
+            | 9734
+            | 9735
             | 13194
             | 22242
             | 23194
@@ -31,7 +43,8 @@ pub fn is_never_mine_kind(kind: Kind) -> bool {
             | 27235
             | 30078
             | 31234
-    ) || (10_000..=19_999).contains(&k)
+    ) || (9_000..=9_022).contains(&k)
+        || (10_000..=19_999).contains(&k)
         || (20_000..=29_999).contains(&k)
         || (30_000..=30_009).contains(&k)
 }
@@ -48,9 +61,11 @@ pub fn clamp_difficulty(requested: u8, kind: Kind) -> u8 {
 
 /// Verify an event's NIP-13 Proof-of-Work commitment.
 ///
-/// Returns `Some(actual_leading_zero_bits)` iff the event carries a valid
+/// Returns `Some(committed.min(actual))` iff the event carries a valid
 /// `["nonce", <nonce>, <committed_difficulty>]` tag AND `event.id` actually
 /// satisfies at least `committed_difficulty` leading zero bits (and > 0).
+/// Capping at `committed` follows NIP-13 so random lucky leading zeros cannot
+/// exceed the author's committed target difficulty.
 pub fn verified_pow_difficulty(event: &Event) -> Option<u8> {
     let committed = event.tags.iter().find_map(|tag| {
         if let Ok(Nip13Tag::Nonce { difficulty, .. }) = Nip13Tag::try_from(tag) {
@@ -62,7 +77,8 @@ pub fn verified_pow_difficulty(event: &Event) -> Option<u8> {
     if committed == 0 || !event.check_pow(committed) {
         return None;
     }
-    Some(get_leading_zero_bits(event.id.as_bytes()))
+    let actual = get_leading_zero_bits(event.id.as_bytes());
+    Some(committed.min(actual))
 }
 
 #[cfg(test)]

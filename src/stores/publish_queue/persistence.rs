@@ -95,32 +95,51 @@ mod native {
     }
 
     pub async fn add_queued_event(event: &QueuedEvent) -> Result<(), String> {
-        let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut queue = load_queue();
-        queue.retain(|e| e.id != event.id);
-        queue.push(event.clone());
-        save_queue(&queue)
+        let event = event.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queue = load_queue();
+            queue.retain(|e| e.id != event.id);
+            queue.push(event);
+            save_queue(&queue)
+        })
+        .await
+        .map_err(|e| format!("publish queue persist join error: {e}"))?
     }
 
     pub async fn get_all_queued_events() -> Result<Vec<QueuedEvent>, String> {
-        let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(load_queue())
+        tokio::task::spawn_blocking(|| {
+            let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(load_queue())
+        })
+        .await
+        .map_err(|e| format!("publish queue load join error: {e}"))?
     }
 
     pub async fn remove_queued_event(event_id: &str) -> Result<(), String> {
-        let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut queue = load_queue();
-        queue.retain(|e| e.id != event_id);
-        save_queue(&queue)
+        let event_id = event_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queue = load_queue();
+            queue.retain(|e| e.id != event_id);
+            save_queue(&queue)
+        })
+        .await
+        .map_err(|e| format!("publish queue remove join error: {e}"))?
     }
 
     pub async fn update_queued_event(event: &QueuedEvent) -> Result<(), String> {
-        let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut queue = load_queue();
-        if let Some(existing) = queue.iter_mut().find(|e| e.id == event.id) {
-            *existing = event.clone();
-        }
-        save_queue(&queue)
+        let event = event.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queue = load_queue();
+            if let Some(existing) = queue.iter_mut().find(|e| e.id == event.id) {
+                *existing = event;
+            }
+            save_queue(&queue)
+        })
+        .await
+        .map_err(|e| format!("publish queue update join error: {e}"))?
     }
 }
 

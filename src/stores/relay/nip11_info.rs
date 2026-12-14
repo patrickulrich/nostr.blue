@@ -35,6 +35,9 @@ pub struct Nip11RowInfo {
     pub min_pow_difficulty: Option<u8>,
     /// Advertised `supported_nips` list, when the relay publishes one.
     pub supported_nips: Option<Vec<u16>>,
+    /// Relay's NIP-11 public key (lowercase hex), used e.g. to verify NIP-29
+    /// relay-signed group metadata/admin/member/role events (`39000`–`39003`).
+    pub pubkey: Option<String>,
     /// Unix timestamp (seconds) when this document was fetched.
     pub fetched_at: u64,
 }
@@ -60,6 +63,7 @@ impl Nip11RowInfo {
                 .and_then(|l| l.min_pow_difficulty)
                 .and_then(|v| u8::try_from(v).ok()),
             supported_nips: doc.supported_nips.clone(),
+            pubkey: doc.pubkey.as_ref().map(|pk| pk.to_hex()),
             fetched_at: now_secs_safe(),
         }
     }
@@ -156,6 +160,11 @@ fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
     let Some(obj) = value.as_object() else {
         return Err("Relay metadata JSON is not an object".to_string());
     };
+    let pubkey = obj
+        .get("pubkey")
+        .and_then(|v| v.as_str())
+        .and_then(|s| nostr::key::PublicKey::parse(s).ok())
+        .map(|pk| pk.to_hex());
     let name = obj
         .get("name")
         .and_then(|v| v.as_str())
@@ -204,6 +213,7 @@ fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
     Ok(Nip11RowInfo {
         name,
         icon,
+        pubkey,
         paid,
         auth_required,
         max_subscriptions,
@@ -297,6 +307,46 @@ pub fn ensure_nip11_for(relay_urls: Vec<String>) {
             })
             .await;
     });
+}
+
+/// Return the cached NIP-11 `pubkey` for `relay_url`, if known.
+pub fn cached_relay_pubkey(relay_url: &str) -> Option<nostr::key::PublicKey> {
+    let normalized = normalize_known_relay_url(relay_url);
+    let cache = NIP11_INFO.peek();
+    cache
+        .docs
+        .get(&normalized)
+        .and_then(|info| info.pubkey.as_deref())
+        .and_then(|hex| nostr::key::PublicKey::from_hex(hex).ok())
+}
+
+/// Resolve `relay_url`'s NIP-11 `pubkey`, fetching and caching the NIP-11
+/// document once on cache miss. Returns `None` if the relay does not advertise
+/// a pubkey or NIP-11 is unreachable (e.g. missing CORS headers on web).
+pub async fn fetch_relay_pubkey(relay_url: &str) -> Option<nostr::key::PublicKey> {
+    let normalized = normalize_known_relay_url(relay_url);
+    if let Some(pk) = cached_relay_pubkey(&normalized) {
+        return Some(pk);
+    }
+    let already_known_or_failed = {
+        let cache = NIP11_INFO.peek();
+        let now = now_secs_safe();
+        cache.docs.contains_key(&normalized)
+            || cache.failed.get(&normalized).is_some_and(|f| {
+                f.last_failed_at > 0 && now.saturating_sub(f.last_failed_at) < NEGATIVE_TTL_SECS
+            })
+    };
+    if already_known_or_failed {
+        return None;
+    }
+    let outcome = fetch_one(&normalized).await;
+    let pk = outcome
+        .as_ref()
+        .ok()
+        .and_then(|info| info.pubkey.as_deref())
+        .and_then(|hex| nostr::key::PublicKey::from_hex(hex).ok());
+    record_outcome(normalized, outcome);
+    pk
 }
 
 /// Record a fetch outcome: success inserts into the cache; failure bumps the

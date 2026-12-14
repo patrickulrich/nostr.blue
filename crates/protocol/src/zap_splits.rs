@@ -29,7 +29,8 @@ pub struct ZapSplitAllocation {
 /// Invalid pubkeys and zero-weight entries are skipped. If no tag specifies a
 /// weight, each valid recipient receives equal weight (`1`).
 pub fn parse_zap_splits(tags: &[Tag]) -> Vec<ZapSplit> {
-    let mut raw: Vec<(String, Option<String>, Option<u64>)> = Vec::new();
+    const FRACTIONAL_SCALE: f64 = 1_000_000.0;
+    let mut raw: Vec<(String, Option<String>, Option<f64>)> = Vec::new();
     for tag in tags {
         let slice = tag.as_slice();
         if slice.first().map(String::as_str) != Some("zap") {
@@ -48,8 +49,7 @@ pub fn parse_zap_splits(tags: &[Tag]) -> Vec<ZapSplit> {
         let weight = slice
             .get(3)
             .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|w| w.is_finite() && *w >= 0.0)
-            .map(|w| w.round() as u64);
+            .filter(|w| w.is_finite() && *w >= 0.0);
         raw.push((pk.to_hex(), relay_hint, weight));
     }
 
@@ -58,10 +58,29 @@ pub fn parse_zap_splits(tags: &[Tag]) -> Vec<ZapSplit> {
     }
 
     let any_explicit = raw.iter().any(|(_, _, w)| w.is_some());
+    // Use fixed-point scaling only when any explicit weight is fractional (so
+    // weights like `0.7 / 0.3` or `0.4 / 0.4 / 0.2` never round down to 0, while
+    // integer weights retain their exact original integer magnitudes).
+    let any_fractional = raw
+        .iter()
+        .filter_map(|(_, _, w)| *w)
+        .any(|w| w > 0.0 && (w.fract().abs() > f64::EPSILON));
+
     let mut out = Vec::with_capacity(raw.len());
     for (pubkey_hex, relay_hint, weight_opt) in raw {
-        let weight = match weight_opt {
-            Some(w) if w > 0 => w,
+        let weight: u64 = match weight_opt {
+            Some(w) if w > 0.0 => {
+                if any_fractional {
+                    let scaled = (w * FRACTIONAL_SCALE).round();
+                    if scaled >= (u64::MAX as f64) {
+                        u64::MAX / 1024
+                    } else {
+                        (scaled as u64).max(1)
+                    }
+                } else {
+                    (w.round() as u64).max(1)
+                }
+            }
             Some(_) => continue, // explicit 0 weight excluded per NIP-57
             None if !any_explicit => 1,
             None => continue,

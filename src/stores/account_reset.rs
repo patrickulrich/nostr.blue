@@ -394,7 +394,6 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/relay/nip65.rs", "OUTBOX_RELAYS", "stores/account_reset.rs"),
     ("stores/relay/nip65.rs", "OWN_LIST_APPLIED_AT", "stores/relay/nip65.rs"),
     ("stores/relay/nip65.rs", "PROXY_RELAYS", "stores/account_reset.rs"),
-    ("stores/relay/nip65.rs", "RELAY_LIST_LISTENER_TASK", "stores/relay/nip65.rs"),
     ("stores/relay/nip65.rs", "RELAY_LIST_SUBSCRIPTION_ID", "stores/relay/nip65.rs"),
     ("stores/relay/nip65.rs", "SEARCH_RELAYS", "stores/account_reset.rs"),
     ("stores/relay/nip65.rs", "TRUSTED_RELAYS", "stores/account_reset.rs"),

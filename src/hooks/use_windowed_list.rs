@@ -193,11 +193,21 @@ fn read_metrics_web(w: &web_sys::Window, fallback_h: f64) -> (f64, f64, f64) {
 }
 
 #[cfg(not(feature = "web"))]
+static NEXT_NATIVE_SCROLL_OBSERVER_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(not(feature = "web"))]
 const NATIVE_SCROLL_OBSERVER_JS: &str = r#"
 (function() {
+  const observerId = __OBSERVER_ID__;
+  window.__nbScrollObservers = window.__nbScrollObservers || {};
+  if (typeof window.__nbScrollObservers[observerId] === 'function') {
+    window.__nbScrollObservers[observerId]();
+  }
   let lastY = -1;
   let lastVh = 900;
   let rafPending = false;
+  let disposed = false;
   function measureAvgHeight(fallback) {
     const els = document.querySelectorAll('.nb-virtual-item');
     const n = Math.min(els.length, 40);
@@ -210,6 +220,7 @@ const NATIVE_SCROLL_OBSERVER_JS: &str = r#"
   }
   function emit(force) {
     rafPending = false;
+    if (disposed) return;
     const y = window.scrollY || 0;
     const vh = window.innerHeight || 900;
     const avg = measureAvgHeight(__FALLBACK_H__);
@@ -220,6 +231,7 @@ const NATIVE_SCROLL_OBSERVER_JS: &str = r#"
     }
   }
   function onEvent() {
+    if (disposed) return;
     if (!rafPending) {
       rafPending = true;
       requestAnimationFrame(() => emit(false));
@@ -228,8 +240,16 @@ const NATIVE_SCROLL_OBSERVER_JS: &str = r#"
   window.addEventListener('scroll', onEvent, { passive: true });
   window.addEventListener('resize', onEvent, { passive: true });
   emit(true);
-  // Keep eval channel alive until Rust drops the future / component unmounts.
-  return new Promise(() => {});
+  return new Promise((resolve) => {
+    window.__nbScrollObservers[observerId] = () => {
+      if (disposed) return;
+      disposed = true;
+      window.removeEventListener('scroll', onEvent);
+      window.removeEventListener('resize', onEvent);
+      delete window.__nbScrollObservers[observerId];
+      resolve();
+    };
+  });
 })();
 "#;
 
@@ -277,11 +297,16 @@ pub fn use_windowed_list_anchored(
 
     #[cfg(not(feature = "web"))]
     {
+        let observer_id = use_hook(|| {
+            NEXT_NATIVE_SCROLL_OBSERVER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        });
         use_effect(move || {
-            let script = NATIVE_SCROLL_OBSERVER_JS.replace(
-                "__FALLBACK_H__",
-                &format!("{:.1}", cfg.estimated_item_height_px),
-            );
+            let script = NATIVE_SCROLL_OBSERVER_JS
+                .replace("__OBSERVER_ID__", &observer_id.to_string())
+                .replace(
+                    "__FALLBACK_H__",
+                    &format!("{:.1}", cfg.estimated_item_height_px),
+                );
             spawn(async move {
                 let mut eval = document::eval(&script);
                 while let Ok(metrics) = eval.recv::<Vec<f64>>().await {
@@ -294,6 +319,12 @@ pub fn use_windowed_list_anchored(
                     }
                 }
             });
+        });
+        use_drop(move || {
+            let id_js = serde_json::to_string(&observer_id).unwrap_or_else(|_| "0".to_string());
+            let _ = document::eval(&format!(
+                "if (window.__nbScrollObservers && typeof window.__nbScrollObservers[{id_js}] === 'function') {{ window.__nbScrollObservers[{id_js}](); }}"
+            ));
         });
     }
 

@@ -23,13 +23,23 @@ use nostr_sdk::prelude::*;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::Duration;
 
-/// Tracks relay URLs that are being connected or have been connected by
-/// `connect_ephemeral_relays`. Prevents concurrent callers (e.g. the profile
-/// metadata fetch and the profile tab-events stream both connecting to the
-/// same author's write relays) from each tracking the URL as "newly added"
-/// and then racing to clean it up while the other is still using it.
-static EPHEMERAL_IN_USE: LazyLock<StdMutex<std::collections::HashSet<String>>> =
-    LazyLock::new(|| StdMutex::new(std::collections::HashSet::new()));
+/// Tracks relay URLs claimed by `connect_ephemeral_relays`, scoped to the
+/// active `client_generation` with per-URL reference counts so concurrent
+/// callers safely share ephemeral relays and never evict a relay while another
+/// caller still holds a claim.
+static EPHEMERAL_IN_USE: LazyLock<StdMutex<(u64, std::collections::HashMap<String, usize>)>> =
+    LazyLock::new(|| StdMutex::new((0, std::collections::HashMap::new())));
+
+fn lock_ephemeral_in_use(
+) -> std::sync::MutexGuard<'static, (u64, std::collections::HashMap<String, usize>)> {
+    let mut guard = EPHEMERAL_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+    let cur_gen = crate::stores::nostr_client::client_generation();
+    if guard.0 != cur_gen {
+        guard.0 = cur_gen;
+        guard.1.clear();
+    }
+    guard
+}
 
 /// Per-pubkey NIP-65 relay entry preserving read vs write marker semantics so
 /// Tier-1 lookups for `RelayPurpose::Read` never poison `RelayPurpose::Write`.
@@ -37,6 +47,8 @@ static EPHEMERAL_IN_USE: LazyLock<StdMutex<std::collections::HashSet<String>>> =
 pub struct UserRelayEntry {
     pub read: Vec<String>,
     pub write: Vec<String>,
+    /// Source kind-10002 `created_at` timestamp (0 for unmarked/fallback entries).
+    pub created_at: u64,
 }
 
 impl UserRelayEntry {
@@ -44,10 +56,14 @@ impl UserRelayEntry {
         Self {
             read: urls.clone(),
             write: urls,
+            created_at: 0,
         }
     }
 
-    fn from_configs(configs: &[crate::stores::relay::nip65::RelayConfig]) -> Self {
+    fn from_configs_with_ts(
+        configs: &[crate::stores::relay::nip65::RelayConfig],
+        created_at: u64,
+    ) -> Self {
         let mut read = Vec::new();
         let mut write = Vec::new();
         for cfg in configs {
@@ -61,7 +77,11 @@ impl UserRelayEntry {
                 write.push(cfg.url.clone());
             }
         }
-        Self { read, write }
+        Self {
+            read,
+            write,
+            created_at,
+        }
     }
 
     fn from_relays_map(
@@ -83,7 +103,11 @@ impl UserRelayEntry {
                 write.push(url_str);
             }
         }
-        Self { read, write }
+        Self {
+            read,
+            write,
+            created_at: 0,
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -422,9 +446,12 @@ async fn fetch_10002_from_network(pubkey: &str, purpose: RelayPurpose) -> Option
     let result = super::nip65::fetch_events_from_indexers(&client, filter, Duration::from_secs(5)).await;
     match result {
         Ok(events) => {
-            if let Some(event) = events.into_iter().next() {
+            if let Some(event) = events
+                .into_iter()
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+            {
                 let relays = parse_relay_list_event(&event);
-                let entry = UserRelayEntry::from_configs(&relays);
+                let entry = UserRelayEntry::from_configs_with_ts(&relays, event.created_at.as_secs());
                 if !entry.is_empty() {
                     let matched = entry.for_purpose(purpose);
                     record_user_relay_entry(pubkey, entry);
@@ -451,9 +478,12 @@ async fn refresh_10002_from_network(pubkey: &str) -> Option<Vec<String>> {
     let filter = Filter::new().author(pk).kind(Kind::RelayList).limit(1);
     match super::nip65::fetch_events_from_indexers(&client, filter, Duration::from_secs(5)).await {
         Ok(events) => {
-            if let Some(event) = events.into_iter().next() {
+            if let Some(event) = events
+                .into_iter()
+                .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+            {
                 let relays = parse_relay_list_event(&event);
-                let entry = UserRelayEntry::from_configs(&relays);
+                let entry = UserRelayEntry::from_configs_with_ts(&relays, event.created_at.as_secs());
                 if !entry.is_empty() {
                     let urls = entry.all_urls();
                     record_user_relay_entry(pubkey, entry);
@@ -494,7 +524,15 @@ fn record_user_relay_entry(pubkey: &str, entry: UserRelayEntry) {
     if entry.is_empty() {
         return;
     }
-    let mut coverage = RELAY_COVERAGE.write();
+    if let Some(existing) = RELAY_COVERAGE.peek().user_relays.get(pubkey) {
+        if existing.created_at > entry.created_at && entry.created_at > 0 {
+            return;
+        }
+        if *existing == entry {
+            return;
+        }
+    }
+    let mut coverage = RELAY_COVERAGE.write_unchecked();
     evict_if_at_cap(&mut coverage.user_relays, pubkey);
     coverage.user_relays.insert(pubkey.to_string(), entry);
 }
@@ -628,10 +666,18 @@ pub fn known_coverage_urls() -> Vec<String> {
 
 /// Record event provenance: which relay delivered an event by this author.
 pub fn record_provenance(pubkey: &str, relay_url: &str) {
-    let mut coverage = RELAY_COVERAGE.write();
+    if RELAY_COVERAGE
+        .peek()
+        .provenance
+        .get(pubkey)
+        .is_some_and(|list| list.iter().any(|u| u == relay_url))
+    {
+        return;
+    }
+    let mut coverage = RELAY_COVERAGE.write_unchecked();
     evict_if_at_cap(&mut coverage.provenance, pubkey);
     let entry = coverage.provenance.entry(pubkey.to_string()).or_default();
-    if !entry.contains(&relay_url.to_string()) {
+    if !entry.iter().any(|u| u == relay_url) {
         entry.push(relay_url.to_string());
         if entry.len() > 5 {
             entry.remove(0);
@@ -651,7 +697,15 @@ pub fn record_relay_hint(pubkey: &str, relay_url: &str) {
     if !is_connectable_relay_url(&url) {
         return;
     }
-    let mut coverage = RELAY_COVERAGE.write();
+    if RELAY_COVERAGE
+        .peek()
+        .hints
+        .get(pubkey)
+        .is_some_and(|list| list.iter().any(|u| u == &url))
+    {
+        return;
+    }
+    let mut coverage = RELAY_COVERAGE.write_unchecked();
     evict_if_at_cap(&mut coverage.hints, pubkey);
     let entry = coverage.hints.entry(pubkey.to_string()).or_default();
     if !entry.contains(&url) {
@@ -668,7 +722,7 @@ pub fn record_relay_list_from_event(event: &nostr::event::Event) {
         return;
     }
     let relays = parse_relay_list_event(event);
-    let entry = UserRelayEntry::from_configs(&relays);
+    let entry = UserRelayEntry::from_configs_with_ts(&relays, event.created_at.as_secs());
     if !entry.is_empty() {
         record_user_relay_entry(&event.pubkey.to_hex(), entry);
     }
@@ -741,13 +795,18 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
         .map(|u| crate::utils::relay::normalize_known_relay_url(u.as_str()))
         .collect();
     let mut already_connected: Vec<String> = Vec::new();
+    let mut shared_ephemeral_claims: Vec<String> = Vec::new();
     let mut to_add: Vec<nostr::types::url::Url> = Vec::new();
 
-    // Atomic check-and-claim: check pool connected + EPHEMERAL_IN_USE and claim
-    // in one lock scope so concurrent callers on different threads (desktop)
-    // can't both see in_use=false and both claim the same URL (TOCTOU).
+    // Atomic check-and-claim with refcounting: if another caller already owns
+    // an ephemeral claim on `normalized`, bump its refcount and return it in
+    // `newly_added` so our cleanup decrements the refcount without prematurely
+    // removing the relay from under the first caller. Pre-existing persistent
+    // pool members (in `members` and NOT in `EPHEMERAL_IN_USE`) are never
+    // claimed or evicted.
     {
-        let mut in_use = EPHEMERAL_IN_USE.lock().unwrap();
+        let mut guard = lock_ephemeral_in_use();
+        let in_use = &mut guard.1;
         for raw_url in urls {
             let url = crate::utils::relay::upgrade_to_secure_relay_url(raw_url);
             let Ok(parsed) = nostr::types::url::Url::parse(&url) else {
@@ -759,23 +818,15 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
             {
                 continue;
             }
-            // Status-agnostic membership: a pool member that is currently
-            // reconnecting or sleeping is still a member. The old test
-            // required a *connected* relay and compared raw strings, so a
-            // member that was mid-reconnect (or spelled without its trailing
-            // slash) was treated as absent, claimed here, and then
-            // force-removed by the failed-connect reclaim below — evicting the
-            // user's own persistent relays.
-            // insert() returns false if already present = atomic check-and-claim.
-            // Normalize so insert/remove/lookup all use the same string form —
-            // Url::parse adds a trailing "/" to bare host URLs (e.g. "wss://nos.lol"
-            // → "wss://nos.lol/"), matching the normalized strings produced by
-            // url.to_string() in newly_connected and pool RelayUrl::as_str().
             let normalized = crate::utils::relay::normalize_known_relay_url(&url);
-            let in_pool = members.contains(&normalized);
-            if in_pool || !in_use.insert(normalized) {
+            if let Some(count) = in_use.get_mut(&normalized) {
+                *count = count.saturating_add(1);
+                already_connected.push(url.clone());
+                shared_ephemeral_claims.push(url);
+            } else if members.contains(&normalized) {
                 already_connected.push(url);
             } else {
+                in_use.insert(normalized, 1);
                 to_add.push(parsed);
             }
         }
@@ -784,30 +835,10 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
     if to_add.is_empty() {
         return EphemeralResult {
             connected: already_connected,
-            newly_added: Vec::new(),
+            newly_added: shared_ephemeral_claims,
         };
     }
 
-    // GOSSIP-only capability: the default capability set (READ|WRITE) makes
-    // these relays visible in `client.relays()` snapshots — and
-    // `stream_events_immediate` / `fetch_events_from_connected_relays`
-    // snapshot then target that set, so a `remove_relay(url).force()` from
-    // `cleanup_ephemeral_relays` landing between snapshot and use makes the
-    // SDK's targeted stream fail the WHOLE call with a "relay not found"
-    // error (one removed relay poisons all targets).
-    // GOSSIP-only relays are excluded from those snapshots
-    // (default `relays()` filters to READ|WRITE) while remaining reachable
-    // by targeted URL calls (`can_read()` includes GOSSIP) — they also stop
-    // inheriting pool broadcast subscriptions (a READ behavior).
-    // `pool.connect()`/`try_connect_relay` connect every member regardless
-    // of capabilities, and our cleanup uses `remove_relay(url).force()`
-    // (which bypasses the SDK's re-insert-GOSSIP guard on non-force
-    // removal), so lifecycle is unchanged.
-    //
-    // Idle eviction: 0.45 replaced `RelayOptions::idle_timeout` with
-    // `sleep_when_idle(SleepWhenIdle::Enabled { timeout })`; relays that
-    // never connect are reclaimed by the failed-connect path below, and
-    // dormant connected ones by `cleanup_gossip_relays`.
     // `Ok(true)` means this call added the relay; `Ok(false)` means it was
     // already a member. Only relays this call added may be force-removed
     // again — a pre-existing member's connection failure is its own business.
@@ -850,51 +881,123 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
         .collect()
         .await;
 
-    // Reclaim failed connections: URLs we claimed in EPHEMERAL_IN_USE and
-    // added to the pool but whose try_connect_relay failed. Without this,
-    // the URL stays claimed forever (never reaches cleanup_ephemeral_relays)
-    // and lingers in the pool as a dormant entry, silently breaking all
-    // future connect attempts to that URL.
+    // Reclaim failed connections and drop claims for pre-existing pool members
+    // (`added_by_us == false`) so we never evict a relay we did not add.
     let newly_set: std::collections::HashSet<&String> = newly_connected.iter().collect();
-    for (url, added_by_us) in to_add.iter().zip(added_by_us.iter()) {
+    let mut newly_added_owned: Vec<String> = shared_ephemeral_claims;
+    for (url, &we_added) in to_add.iter().zip(added_by_us.iter()) {
         let url_str = url.to_string();
-        if !newly_set.contains(&url_str) {
-            let normalized = crate::utils::relay::normalize_known_relay_url(&url_str);
-            EPHEMERAL_IN_USE.lock().unwrap().remove(&normalized);
-            if *added_by_us {
-                let _ = client.remove_relay(url.as_str()).force().await;
-            } else {
-                log::debug!(
-                    "connect_ephemeral_relays: {url_str} is a pre-existing member; left in the pool"
-                );
-            }
+        let normalized = crate::utils::relay::normalize_known_relay_url(&url_str);
+        let did_connect = newly_set.contains(&url_str);
+        if did_connect && we_added {
+            newly_added_owned.push(url_str);
+            continue;
+        }
+        let should_force_remove = {
+            let mut guard = lock_ephemeral_in_use();
+            let remove_zero = match guard.1.get_mut(&normalized) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    guard.1.remove(&normalized);
+                    true
+                }
+                None => false,
+            };
+            remove_zero && !did_connect && we_added
+        };
+        if should_force_remove {
+            let _ = client.remove_relay(url.as_str()).force().await;
+        } else if !did_connect && !we_added {
+            log::debug!(
+                "connect_ephemeral_relays: {url_str} is a pre-existing member; left in the pool"
+            );
         }
     }
 
     let mut connected = already_connected;
-    connected.extend(newly_connected.clone());
+    connected.extend(newly_connected);
     EphemeralResult {
         connected,
-        newly_added: newly_connected,
+        newly_added: newly_added_owned,
     }
 }
 
-/// Remove ephemeral relays from the pool after a targeted fetch.
-/// Also clears the `EPHEMERAL_IN_USE` claim so future calls can re-add.
+/// RAII guard for ephemeral relays connected via [`connect_ephemeral_relays_guarded`].
+/// Dropping the guard without calling [`cleanup`](Self::cleanup) automatically
+/// schedules cleanup on the root scope so cancelled futures never leak pool slots
+/// or `EPHEMERAL_IN_USE` refcounts.
+pub struct EphemeralGuard {
+    client: Client,
+    pub connected: Vec<String>,
+    newly_added: Vec<String>,
+}
+
+impl EphemeralGuard {
+    pub async fn cleanup(mut self) {
+        let to_clean = std::mem::take(&mut self.newly_added);
+        if !to_clean.is_empty() {
+            cleanup_ephemeral_relays(&self.client, &to_clean).await;
+        }
+    }
+}
+
+impl Drop for EphemeralGuard {
+    fn drop(&mut self) {
+        if self.newly_added.is_empty() || std::thread::panicking() {
+            return;
+        }
+        let client = self.client.clone();
+        let to_clean = std::mem::take(&mut self.newly_added);
+        crate::platform::spawn::spawn_forever_catch_unwind("ephemeral_guard_drop", async move {
+            cleanup_ephemeral_relays(&client, &to_clean).await;
+        });
+    }
+}
+
+/// Connect ephemeral relays and return an RAII [`EphemeralGuard`] ensuring
+/// refcounts and pool slots are always released on completion, error, or cancel.
+pub async fn connect_ephemeral_relays_guarded(client: &Client, urls: &[String]) -> EphemeralGuard {
+    let eph = connect_ephemeral_relays(client, urls).await;
+    EphemeralGuard {
+        client: client.clone(),
+        connected: eph.connected,
+        newly_added: eph.newly_added,
+    }
+}
+
+/// Release one refcount per URL in `urls`, force-removing a relay from the pool
+/// only when its last ephemeral claim drops to zero.
 pub async fn cleanup_ephemeral_relays(client: &Client, urls: &[String]) {
     for url in urls {
-        let _ = client.remove_relay(url.as_str()).force().await;
         let normalized = crate::utils::relay::normalize_known_relay_url(url);
-        EPHEMERAL_IN_USE.lock().unwrap().remove(&normalized);
+        let should_remove = {
+            let mut guard = lock_ephemeral_in_use();
+            match guard.1.get_mut(&normalized) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    guard.1.remove(&normalized);
+                    true
+                }
+                None => false,
+            }
+        };
+        if should_remove {
+            let _ = client.remove_relay(url.as_str()).force().await;
+        }
     }
 }
 
-/// Check whether a relay URL was added by `connect_ephemeral_relays` and is
-/// still tracked (not yet cleaned up). Used by the profile-viewer reset effect
-/// to identify which relays to remove on profile change.
+/// Check whether a relay URL is currently claimed by at least one active
+/// `connect_ephemeral_relays` caller on the current client generation.
 pub fn is_ephemeral_relay(url: &str) -> bool {
     let normalized = crate::utils::relay::normalize_known_relay_url(url);
-    EPHEMERAL_IN_USE.lock().unwrap().contains(&normalized)
+    lock_ephemeral_in_use().1.contains_key(&normalized)
 }
 
 /// Whether a GOSSIP-only pool member is dormant and may be swept.
@@ -1387,6 +1490,7 @@ mod bound_tests {
                 UserRelayEntry {
                     read: vec![],
                     write: vec!["wss://shared.example.com".to_string(), unique.to_string()],
+                    created_at: 0,
                 },
             );
         }

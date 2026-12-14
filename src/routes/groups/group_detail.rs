@@ -110,11 +110,64 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
     let subscription_filter = group_relays_ready
         .peek()
         .then(|| crate::stores::social::group_store::group_subscription_filter(&group_id));
+    let metadata_subscription_filter = group_relays_ready
+        .peek()
+        .then(|| crate::stores::social::group_store::group_metadata_subscription_filter(&group_id));
+    // Live `#d`-tagged relay-authored metadata/admin/member/role updates (39000..=39003),
+    // verified against the relay's NIP-11 pubkey when available.
     {
-        let mut messages_signal = messages;
         let mut group_signal = group;
         let mut members_signal = members_list;
         let mut admins_signal = admins_list;
+        let sub_relay = relay_url.clone();
+        let sub_group_id = group_id.clone();
+        use_relay_subscription_to(
+            metadata_subscription_filter,
+            None,
+            vec![relay_url.clone()],
+            move |event| {
+                if let Some(relay_pk) =
+                    crate::stores::relay::nip11_info::cached_relay_pubkey(&sub_relay)
+                {
+                    if event.pubkey != relay_pk {
+                        return;
+                    }
+                }
+                match event.kind.as_u16() {
+                    39000 => {
+                        if let Some(g) =
+                            crate::stores::social::group_store::parse_group_metadata(event, &sub_relay)
+                        {
+                            let is_newer = group_signal
+                                .peek()
+                                .as_ref()
+                                .is_none_or(|cur| g.created_at >= cur.created_at);
+                            if is_newer {
+                                group_signal.set(Some(g));
+                            }
+                        }
+                    }
+                    39001 => {
+                        let admins = crate::stores::social::group_store::parse_group_admins(event);
+                        admins_signal.set(admins);
+                    }
+                    39002 => {
+                        let members: Vec<String> =
+                            crate::stores::social::group_store::parse_group_members(event);
+                        members_signal.set(members);
+                    }
+                    39003 => {
+                        let roles: Vec<GroupRole> =
+                            crate::stores::social::group_store::parse_group_roles(event);
+                        cache_roles(&sub_relay, &sub_group_id, roles);
+                    }
+                    _ => {}
+                }
+            },
+        );
+    }
+    {
+        let mut messages_signal = messages;
         let mut membership_signal = membership;
         let mut notes_signal = notes_list;
         let user_pk = user_pubkey.clone();
@@ -209,27 +262,6 @@ pub fn GroupDetail(encoded_relay: String, group_id: String) -> Element {
                             },
                         );
                     }
-                }
-                39000 => {
-                    if let Some(g) =
-                        crate::stores::social::group_store::parse_group_metadata(event, &sub_relay)
-                    {
-                        group_signal.set(Some(g));
-                    }
-                }
-                39001 => {
-                    let admins = crate::stores::social::group_store::parse_group_admins(event);
-                    admins_signal.set(admins);
-                }
-                39002 => {
-                    let members: Vec<String> =
-                        crate::stores::social::group_store::parse_group_members(event);
-                    members_signal.set(members);
-                }
-                39003 => {
-                    let roles: Vec<GroupRole> =
-                        crate::stores::social::group_store::parse_group_roles(event);
-                    cache_roles(&sub_relay, &sub_group_id, roles);
                 }
                 9000 => {
                     if let Some(ref pk) = user_pk {

@@ -410,7 +410,7 @@ pub async fn toggle_favorite(
         )
         .await
         .map_err(|e| e.to_string())?;
-        wait_for_delivery(published.event_id, "radio favorites").await;
+        wait_for_delivery(published.event_id, "radio favorites").await?;
         (favorites_from_tags(published.tags.iter()), published.event_id)
     };
     log::info!("Favorites list {d_tag} is event {event_id}");

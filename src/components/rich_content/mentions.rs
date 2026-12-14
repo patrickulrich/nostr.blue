@@ -25,7 +25,7 @@ use crate::utils::recipe::{extract_metadata as extract_recipe_metadata, is_recip
 use crate::stores::ui::emoji_store::parse_emoji_set;
 use dioxus::prelude::*;
 use nostr::nips::nip19::Nip19;
-use nostr_sdk::prelude::{Event, EventId, FromBech32, Kind, Metadata};
+use nostr_sdk::prelude::{Event, EventId, FromBech32, Kind, Metadata, PublicKey};
 
 
 use super::RichContent;
@@ -315,38 +315,77 @@ pub fn EventMentionRenderer(
     });
     if is_depth_capped_or_cycle {
         if let Some(event_id) = event_id_result {
-            let event_hex = event_id.to_hex();
-            let short = if event_hex.len() > 16 {
-                format!(
-                    "{}...{}",
-                    &event_hex[..8],
-                    &event_hex[event_hex.len() - 4..]
-                )
-            } else {
-                event_hex.clone()
-            };
-            let author_hex = author_hint.map(|pk| pk.to_hex());
             return rsx! {
-                Link {
-                    to: Route::AddressViewer {
-                        address: crate::utils::nips::nip19_urls::note_route_id_with_kind(
-                            &event_hex,
-                            author_hex.as_deref(),
-                            kind_hint,
-                        ),
-                    },
-                    class: "my-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground hover:bg-accent/40 transition",
-                    onclick: move |e: MouseEvent| e.stop_propagation(),
-                    span { class: "truncate", "Quoted note ({short})" }
-                    span { class: "shrink-0 font-medium text-foreground", "View →" }
+                CollapsedEventMentionLink {
+                    event_id,
+                    author_hint,
+                    kind_hint,
                 }
             };
         }
     }
-    let identifier_owned = identifier.to_string();
+    rsx! {
+        EventMentionLoader {
+            mention,
+            identifier: identifier.to_string(),
+            event_id_result,
+            author_hint,
+            kind_hint,
+            quote_depth,
+            ancestor_event_ids,
+        }
+    }
+}
+
+#[component]
+fn CollapsedEventMentionLink(
+    event_id: EventId,
+    author_hint: Option<PublicKey>,
+    kind_hint: Option<Kind>,
+) -> Element {
+    let event_hex = event_id.to_hex();
+    let short = if event_hex.len() > 16 {
+        format!(
+            "{}...{}",
+            &event_hex[..8],
+            &event_hex[event_hex.len() - 4..]
+        )
+    } else {
+        event_hex.clone()
+    };
+    let author_hex = author_hint.map(|pk| pk.to_hex());
+    rsx! {
+        Link {
+            to: Route::AddressViewer {
+                address: crate::utils::nips::nip19_urls::note_route_id_with_kind(
+                    &event_hex,
+                    author_hex.as_deref(),
+                    kind_hint,
+                ),
+            },
+            class: "my-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground hover:bg-accent/40 transition",
+            onclick: move |e: MouseEvent| e.stop_propagation(),
+            span { class: "truncate", "Quoted note ({short})" }
+            span { class: "shrink-0 font-medium text-foreground", "View →" }
+        }
+    }
+}
+
+#[component]
+fn EventMentionLoader(
+    mention: String,
+    identifier: String,
+    event_id_result: Option<EventId>,
+    author_hint: Option<PublicKey>,
+    kind_hint: Option<Kind>,
+    quote_depth: u8,
+    ancestor_event_ids: Vec<String>,
+) -> Element {
     let mut embedded_event = use_signal(|| None::<Event>);
     let mut author_metadata = use_signal(|| None::<Metadata>);
     let mut loading = use_signal(|| event_id_result.is_some());
+    let mut loaded_identifier = use_signal(|| identifier.clone());
+    let stale = crate::hooks::use_stale_guard();
     // Event fetch: the facade's store-first id ladder (SDK DB → feed cache →
     // broadcast → author outbox via the nevent's author TLV → relay hints
     // with ephemeral connect → gossip). The old hand-rolled fetch checked
@@ -357,22 +396,32 @@ pub fn EventMentionRenderer(
     // The reactive gate reads follow the AGENTS.md readiness pattern: for
     // signed-in users the fetch waits for the NIP-65 pool to land (and the
     // effect re-runs once it does) instead of firing at an incomplete pool.
-    use_effect(move || {
+    let id_prop = identifier.clone();
+    use_effect(use_reactive!(|id_prop, event_id_result| {
+        if *loaded_identifier.peek() != id_prop {
+            loaded_identifier.set(id_prop.clone());
+            embedded_event.set(None);
+            author_metadata.set(None);
+            loading.set(event_id_result.is_some());
+        }
         let has_signer = *nostr_client::HAS_SIGNER.read();
         let user_relays_applied = *crate::stores::relay::USER_RELAYS_APPLIED.read();
         if has_signer && !user_relays_applied {
             return;
         }
-        if event_id_result.is_none() || embedded_event.read().is_some() {
+        if event_id_result.is_none() || embedded_event.peek().is_some() {
             return;
         }
         loading.set(true);
-        let id_input = identifier_owned.clone();
+        let id_input = id_prop.clone();
+        let req = stale.bump();
         spawn(async move {
             match nostr_client::fetch_event_by_id(&id_input, nostr_client::FetchProfile::Ui).await
             {
                 Ok(Some(located)) => {
-                    embedded_event.set(Some(located.event));
+                    if !stale.is_stale(req) {
+                        embedded_event.set(Some(located.event));
+                    }
                 }
                 Ok(None) => {
                     log::debug!("Embedded event reference not found: {}", id_input);
@@ -381,11 +430,13 @@ pub fn EventMentionRenderer(
                     log::debug!("Embedded event fetch failed for {}: {}", id_input, e);
                 }
             }
-            loading.set(false);
+            if !stale.is_stale(req) {
+                loading.set(false);
+            }
         });
-    });
+    }));
     // O(1) per-pubkey reactive author lookup for embedded event mentions.
-    use_effect(move || {
+    use_effect(use_reactive!(|author_hint| {
         if author_metadata.read().is_some() {
             return;
         }
@@ -402,7 +453,7 @@ pub fn EventMentionRenderer(
             return;
         }
         profiles::queue_profile_request(pk_hex);
-    });
+    }));
     if let Some(event_id) = event_id_result {
         let event_clone = embedded_event.read().clone();
         let metadata_clone = author_metadata.read().clone();

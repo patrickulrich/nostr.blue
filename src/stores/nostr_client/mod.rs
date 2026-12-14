@@ -842,7 +842,8 @@ pub async fn apply_proxy_change() -> std::result::Result<(), String> {
         return Ok(());
     }
     let authenticator = get_signer().map(|s| crate::stores::signer::BlueAuthenticator(s.as_nostr_signer()));
-    rebuild_client(authenticator).await?;
+    let new_client = rebuild_client(authenticator).await?;
+    crate::stores::relay::nip65::reapply_cached_relays_to_client(new_client).await;
     Ok(())
 }
 
@@ -926,6 +927,10 @@ fn base_client_builder(
 /// client. Uses granular `AddRelay` methods (never `.opts(...)`) so the
 /// client-level native SOCKS5/Tor proxy and idle-sleep config are preserved.
 async fn bootstrap_relay_pool(client: &Client) {
+    // Synchronize the admission policy's AUTH-approved and blocked-relay
+    // mirrors synchronously before adding/connecting any relay so early
+    // NIP-42 AUTH challenges never race the background reactive mirror sync.
+    crate::services::admission_policy::refresh_relay_mirrors();
     if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
         log::info!("E2E mode active: routing all bootstrap + discovery traffic to {e2e_url}");
         let status = match client

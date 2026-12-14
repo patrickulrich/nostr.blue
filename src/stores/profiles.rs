@@ -271,6 +271,16 @@ fn update_exhaustion(found: &HashSet<String>, not_found: impl Iterator<Item = St
         entry.0 = entry.0.saturating_add(1);
         entry.1 = now;
     }
+    const MAX_EXHAUSTED_ENTRIES: usize = 5000;
+    if exh.len() > MAX_EXHAUSTED_ENTRIES {
+        let mut by_age: Vec<(String, instant::Instant)> =
+            exh.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
+        by_age.sort_by_key(|(_, ts)| *ts);
+        let to_drop = exh.len() - MAX_EXHAUSTED_ENTRIES;
+        for (k, _) in by_age.into_iter().take(to_drop) {
+            exh.remove(&k);
+        }
+    }
 }
 /// Clear all profile-exhaustion entries, re-enabling fetches for every
 /// suppressed pubkey. Called when the indexer state fundamentally changes —
@@ -1055,29 +1065,15 @@ pub fn metadata_to_profile(pubkey: String, metadata: &Metadata) -> Profile {
 pub fn get_cached_profile(pubkey: &str) -> Option<Profile> {
     PROFILE_CACHE.read().peek(pubkey).cloned()
 }
-/// Fetch multiple profiles in a single query (much more efficient than individual fetches)
+/// Fetch multiple profiles in a single query, delegating to the optimized
+/// DB-first + indexer + outbox-rescue pipeline (`fetch_profiles_batch_native`).
 pub async fn fetch_profiles_batch(
     pubkeys: Vec<String>,
 ) -> Result<HashMap<String, Profile>, String> {
     if pubkeys.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut results = HashMap::new();
-    let mut missing = Vec::new();
-    for pk in &pubkeys {
-        if let Some(cached) = PROFILE_CACHE.read().peek(pk) {
-            if !cached.needs_revalidation() {
-                results.insert(pk.clone(), cached.clone());
-                continue;
-            }
-        }
-        missing.push(pk.clone());
-    }
-    if missing.is_empty() {
-        return Ok(results);
-    }
-    log::info!("Batch fetching {} profiles", missing.len());
-    let authors: Vec<PublicKey> = missing
+    let parsed_pks: HashSet<PublicKey> = pubkeys
         .iter()
         .filter_map(|pk| {
             PublicKey::from_bech32(pk)
@@ -1085,33 +1081,15 @@ pub async fn fetch_profiles_batch(
                 .ok()
         })
         .collect();
-    if authors.is_empty() {
-        return Ok(results);
+    if parsed_pks.is_empty() {
+        return Ok(HashMap::new());
     }
-    let filter = Filter::new().kind(Kind::Metadata).authors(authors);
-    match nostr_client::fetch_events_aggregated_outbox(filter, Duration::from_secs(10)).await {
-        Ok(events) => {
-            let mut inserted = 0u32;
-            for event in events {
-                if let Ok(profile) = parse_profile_event(&event) {
-                    PROFILE_CACHE
-                        .write()
-                        .put(profile.pubkey.clone(), profile.clone());
-                    mirror_profile_to_registry(&profile);
-                    results.insert(profile.pubkey.clone(), profile);
-                    inserted += 1;
-                }
-            }
-            if inserted > 0 {
-                bump_cache_version();
-            }
-            Ok(results)
-        }
-        Err(e) => {
-            log::error!("Failed to batch fetch profiles: {}", e);
-            Err(format!("Failed to batch fetch profiles: {}", e))
-        }
+    let native = fetch_profiles_batch_native(parsed_pks).await?;
+    let mut results = HashMap::with_capacity(native.len());
+    for (pk, profile) in native {
+        results.insert(pk.to_hex(), profile);
     }
+    Ok(results)
 }
 /// Prefetch multiple profiles (useful for loading conversation lists)
 pub async fn prefetch_profiles(pubkeys: Vec<String>) {
