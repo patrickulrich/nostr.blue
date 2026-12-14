@@ -140,7 +140,8 @@ pub use profile::{publish_metadata, publish_metadata_tracked};
 pub use reactions::{publish_reaction, publish_reaction_tracked};
 pub use relay_publishing::{
     broadcast_presigned_event,
-    publish_vanish_request_scoped, send_presigned_event_to_relays,
+    publish_vanish_request_scoped, send_presigned_event_confirmed,
+    send_presigned_event_to_relays,
 };
 pub use reposts::{delete_repost, publish_repost, publish_repost_tracked};
 pub use signals::{

@@ -27,9 +27,9 @@ maplit = "1.0"
 nostr = { version = "0.45.5", default-features = false, features = ["std", "nip04", "nip06", "nip44", "nip59", "nip47", "nip49", "nip98", "os-rng"] }
 nostr-blossom = "0.45.1"
 once_cell = "1.19"
-openmls = "0.10.0-rc.2"
+openmls = { version = "0.10.0-rc.2", features = ["extensions-draft"] }
 openmls_basic_credential = "0.7.0-rc.2"
-openmls_memory_storage = { version = "0.7.0-rc.2", features = ["persistence"] }
+openmls_memory_storage = { version = "0.7.0-rc.2", features = ["persistence", "extensions-draft"] }
 openmls_rust_crypto = "0.7.0-rc.2"
 openmls_traits = "0.7.0-rc.2"
 pulldown-cmark = "0.13"
@@ -47,4 +47,4 @@ zeroize = "1.8"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
-openmls = { version = "0.10.0-rc.2", features = ["js"] }
+openmls = { version = "0.10.0-rc.2", features = ["js", "extensions-draft"] }

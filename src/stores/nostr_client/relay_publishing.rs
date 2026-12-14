@@ -190,6 +190,68 @@ pub async fn send_presigned_event_to_relays(
     Ok(result)
 }
 
+/// Send a pre-signed event directly to specific relays and await per-relay
+/// `OK` / rejection acknowledgments.
+///
+/// Used where the caller MUST confirm at least one relay accepted an event
+/// before advancing irreversible local state (e.g. MLS publish-before-apply
+/// commits in `marmot_store`).
+pub async fn send_presigned_event_confirmed(
+    event: nostr::event::Event,
+    relay_urls: Vec<String>,
+) -> std::result::Result<PublishResult, String> {
+    let client = get_client().ok_or("Client not initialized")?;
+    refuse_protected_rebroadcast(&event)?;
+    let urls = parse_relay_urls(&relay_urls)?;
+    let event_id = event.id.to_hex();
+
+    let mut successful_relays = Vec::new();
+    let mut failed_relays: Vec<(String, String)> = Vec::new();
+    let mut futs = Vec::with_capacity(urls.len());
+    for url in urls {
+        let client_clone = client.clone();
+        let ev_clone = event.clone();
+        futs.push(async move {
+            let url_str = url.to_string();
+            let _ = client_clone.add_relay(url.clone()).await;
+            let _ = client_clone.connect_relay(url.clone()).await;
+            #[allow(clippy::disallowed_methods)]
+            // Publish-before-apply MLS commits require real per-relay OK confirmation before merging epoch state.
+            match client_clone
+                .send_event(&ev_clone)
+                .to([url.clone()])
+                .await
+            {
+                Ok(output) => {
+                    if output.success.contains_key(&url) {
+                        (url_str, Ok(()))
+                    } else if let Some(err) = output.failed.get(&url) {
+                        (url_str, Err(err.clone()))
+                    } else {
+                        (url_str, Err("Relay did not acknowledge OK".to_string()))
+                    }
+                }
+                Err(e) => (url_str, Err(e.to_string())),
+            }
+        });
+    }
+    for (url_str, res) in join_all(futs).await {
+        match res {
+            Ok(()) => successful_relays.push(url_str),
+            Err(e) => failed_relays.push((url_str, e)),
+        }
+    }
+
+    Ok(PublishResult {
+        event_id,
+        queue_id: None,
+        queued: false,
+        successful_relays,
+        failed_relays,
+        event: Some(event),
+    })
+}
+
 /// Broadcast an existing signed event to additional relays.
 pub async fn broadcast_presigned_event(
     event: nostr::event::Event,

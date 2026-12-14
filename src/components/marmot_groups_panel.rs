@@ -114,20 +114,25 @@ pub fn MarmotGroupsSidebar(
                         button {
                             r#type: "button",
                             class: "px-2.5 py-1 text-xs rounded bg-primary text-primary-foreground font-medium disabled:opacity-50",
-                            disabled: new_name.read().trim().is_empty(),
+                            disabled: *busy.read() || new_name.read().trim().is_empty(),
                             onclick: move |_| {
                                 let name = new_name.read().clone();
                                 let desc = new_desc.read().clone();
-                                match marmot_store::create_group(name, desc) {
-                                    Ok(created) => {
-                                        selected_group_id.set(Some(created.mls_group_id_hex));
-                                        new_name.set(String::new());
-                                        new_desc.set(String::new());
-                                        show_create.set(false);
-                                        status_msg.set(Some("MLS group created".to_string()));
+                                spawn(async move {
+                                    busy.set(true);
+                                    status_msg.set(None);
+                                    match marmot_store::create_group(name, desc).await {
+                                        Ok(created) => {
+                                            selected_group_id.set(Some(created.mls_group_id_hex));
+                                            new_name.set(String::new());
+                                            new_desc.set(String::new());
+                                            show_create.set(false);
+                                            status_msg.set(Some("MLS group created".to_string()));
+                                        }
+                                        Err(e) => status_msg.set(Some(e)),
                                     }
-                                    Err(e) => status_msg.set(Some(e)),
-                                }
+                                    busy.set(false);
+                                });
                             },
                             "Create"
                         }
@@ -159,25 +164,37 @@ pub fn MarmotGroupsSidebar(
                                         "{time::format_relative_time(nostr::types::Timestamp::from(w.created_at))}"
                                     }
                                 }
-                                button {
-                                    r#type: "button",
-                                    class: "shrink-0 px-2.5 py-1 text-[11px] rounded bg-primary text-primary-foreground font-medium disabled:opacity-50",
-                                    disabled: *busy.read(),
-                                    onclick: move |_| {
-                                        let id = wid.clone();
-                                        spawn(async move {
-                                            busy.set(true);
-                                            match marmot_store::accept_welcome(&id).await {
-                                                Ok(joined) => {
-                                                    selected_group_id.set(Some(joined.mls_group_id_hex));
-                                                    status_msg.set(Some(format!("Joined {}", joined.name)));
+                                div { class: "flex items-center gap-1.5 shrink-0",
+                                    button {
+                                        r#type: "button",
+                                        class: "px-2 py-1 text-[11px] rounded border border-border text-muted-foreground hover:text-foreground transition",
+                                        disabled: *busy.read(),
+                                        onclick: {
+                                            let id = wid.clone();
+                                            move |_| marmot_store::dismiss_welcome(&id)
+                                        },
+                                        "Dismiss"
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "px-2.5 py-1 text-[11px] rounded bg-primary text-primary-foreground font-medium disabled:opacity-50",
+                                        disabled: *busy.read(),
+                                        onclick: move |_| {
+                                            let id = wid.clone();
+                                            spawn(async move {
+                                                busy.set(true);
+                                                match marmot_store::accept_welcome(&id).await {
+                                                    Ok(joined) => {
+                                                        selected_group_id.set(Some(joined.mls_group_id_hex));
+                                                        status_msg.set(Some(format!("Joined {}", joined.name)));
+                                                    }
+                                                    Err(e) => status_msg.set(Some(e)),
                                                 }
-                                                Err(e) => status_msg.set(Some(e)),
-                                            }
-                                            busy.set(false);
-                                        });
-                                    },
-                                    "Accept"
+                                                busy.set(false);
+                                            });
+                                        },
+                                        "Accept"
+                                    }
                                 }
                             }
                         }

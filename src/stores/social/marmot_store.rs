@@ -1,24 +1,32 @@
 //! Marmot / MLS (RFC 9420) encrypted group chat store.
 //!
 //! Manages the signed-in account's [`MarmotEngine`] inside account-scoped
-//! encrypted storage, publishes kind `30443` KeyPackages, sends and unwraps
-//! NIP-59 gift-wrapped kind `444` Welcomes, and encrypts/decrypts ephemeral-
-//! signed kind `445` group events.
+//! encrypted storage, signs mandatory `0x8009` account identity proofs,
+//! publishes current-profile kind `30443` KeyPackages to NIP-65 write relays,
+//! sends and unwraps NIP-59 gift-wrapped kind `444` Welcomes strictly over
+//! kind `10050` inbox relays, enforces publish-before-apply for MLS Commits,
+//! buffers out-of-order future-epoch kind `445` events, and encrypts/decrypts
+//! group events.
 
 use crate::platform::{secure_storage, timestamp};
 use crate::stores::publish_queue::types::QueueEventType;
-use crate::stores::{auth_store, nostr_client, publish_queue, relay, signer};
+use crate::stores::{auth_store, dms, nostr_client, publish_queue, relay, signer};
 use dioxus::prelude::*;
 use nostr::prelude::{Event, Filter, Kind, PublicKey, SingleLetterTag, UnsignedEvent};
 use nostrblue_protocol::marmot::{
-    DecryptedMarmotMessage, MarmotEngine, MarmotGroupSummary, MarmotProcessedEvent,
-    KIND_GROUP_MESSAGE, KIND_KEY_PACKAGE, KIND_LEGACY_KEY_PACKAGE, KIND_WELCOME_RUMOR,
+    validate_kind_445_tags, DecryptedMarmotMessage, MarmotEngine, MarmotGroupSummary,
+    MarmotProcessedEvent, KIND_GROUP_MESSAGE, KIND_KEY_PACKAGE, KIND_LEGACY_KEY_PACKAGE,
+    KIND_WELCOME_RUMOR,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 const MAX_MESSAGES_PER_GROUP: usize = 500;
+const MAX_PENDING_FUTURE_PER_GROUP: usize = 64;
+const KEY_PACKAGE_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 const DEFAULT_KP_SLOT: &str = "nostr-blue-default";
+const LEGACY_KP_RELAY_LIST_KIND: u16 = 10051;
 
 /// An incoming NIP-59 unwrapped Marmot kind-444 Welcome invite awaiting user acceptance.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +54,9 @@ pub static MARMOT_KEY_PACKAGE_REF: GlobalSignal<Option<String>> = Signal::global
 
 static ENGINE: OnceLock<Mutex<Option<MarmotEngine>>> = OnceLock::new();
 static SEEN_EVENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// Future-epoch / out-of-order kind-445 events buffered per `nostr_group_id_hex`
+/// until an intervening Commit advances the local epoch.
+static PENDING_FUTURE_EVENTS: OnceLock<Mutex<HashMap<String, Vec<Event>>>> = OnceLock::new();
 
 fn engine_lock() -> &'static Mutex<Option<MarmotEngine>> {
     ENGINE.get_or_init(|| Mutex::new(None))
@@ -53,6 +64,10 @@ fn engine_lock() -> &'static Mutex<Option<MarmotEngine>> {
 
 fn seen_events_lock() -> &'static Mutex<HashSet<String>> {
     SEEN_EVENTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn pending_future_lock() -> &'static Mutex<HashMap<String, Vec<Event>>> {
+    PENDING_FUTURE_EVENTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn state_storage_key(pubkey_hex: &str) -> String {
@@ -83,6 +98,18 @@ fn refresh_group_signal_locked(engine: &MarmotEngine) {
     *MARMOT_GROUPS.write() = engine.list_groups();
 }
 
+fn fallback_group_relays() -> Vec<String> {
+    let mut urls = relay::nip65::get_write_relays();
+    if urls.is_empty() {
+        urls = nostr_client::DEFAULT_RELAYS
+            .iter()
+            .take(3)
+            .map(|s| (*s).to_string())
+            .collect();
+    }
+    urls
+}
+
 /// Reset all in-memory Marmot MLS state on logout or account switch.
 pub fn reset() {
     if let Ok(mut guard) = engine_lock().lock() {
@@ -90,6 +117,9 @@ pub fn reset() {
     }
     if let Ok(mut seen) = seen_events_lock().lock() {
         seen.clear();
+    }
+    if let Ok(mut pending) = pending_future_lock().lock() {
+        pending.clear();
     }
     *MARMOT_GROUPS.write() = Vec::new();
     *MARMOT_MESSAGES.write() = HashMap::new();
@@ -137,11 +167,48 @@ pub fn ensure_initialized() -> Result<(), String> {
     Ok(())
 }
 
-/// Create and publish a kind-`30443` Marmot KeyPackage so other users can invite
-/// this account into MLS encrypted groups.
-pub async fn publish_key_package() -> Result<String, String> {
+/// Ensure the local MLS leaf key carries a signed `0x8009` AccountIdentityProofV2
+/// (unpublished `kind 450` Schnorr authorization, signed once per MLS leaf key).
+async fn ensure_account_identity_proof_signed() -> Result<(), String> {
     ensure_initialized()?;
-    let relays = relay::nip65::get_write_relays();
+    let now = timestamp::now_secs();
+    let unsigned_req = {
+        let guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| "MLS engine not initialized".to_string())?;
+        if engine.has_account_identity_proof() {
+            return Ok(());
+        }
+        engine.account_identity_proof_request(now)?
+    };
+
+    let active_signer = signer::get_signer()
+        .ok_or_else(|| "No active signer available to authorize MLS leaf key".to_string())?
+        .as_nostr_signer();
+    let signed = active_signer
+        .sign_event(unsigned_req)
+        .await
+        .map_err(|e| format!("Failed to sign kind-450 MLS identity proof: {e}"))?;
+
+    let mut guard = engine_lock()
+        .lock()
+        .map_err(|_| "MLS engine lock poisoned".to_string())?;
+    let engine = guard
+        .as_mut()
+        .ok_or_else(|| "MLS engine not initialized".to_string())?;
+    engine.set_signed_account_identity_proof(&signed)?;
+    persist_engine_locked(engine)?;
+    Ok(())
+}
+
+/// Create and publish a current-profile kind-`30443` Marmot KeyPackage to the
+/// account's NIP-65 write relays so other users can invite this account.
+pub async fn publish_key_package() -> Result<String, String> {
+    ensure_account_identity_proof_signed().await?;
+    let write_relays = fallback_group_relays();
     let now = timestamp::now_secs();
 
     let (builder, kp_ref_hex, pubkey_hex) = {
@@ -151,26 +218,34 @@ pub async fn publish_key_package() -> Result<String, String> {
         let engine = guard
             .as_ref()
             .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let (builder, kp_ref_hex) = engine.create_key_package_event(DEFAULT_KP_SLOT, &relays, now)?;
+        let (builder, kp_ref_hex) = engine.create_key_package_event(DEFAULT_KP_SLOT, now)?;
         persist_engine_locked(engine)?;
         (builder, kp_ref_hex, engine.identity_pubkey_hex().to_string())
     };
 
-    publish_queue::enqueue_builder(builder, QueueEventType::Group).await?;
+    let signed_event = publish_queue::signing::sign_event_builder(builder).await?;
+    publish_queue::enqueue_targeted(
+        signed_event,
+        QueueEventType::Group,
+        write_relays,
+        HashMap::new(),
+    )
+    .await?;
+
     let _ = secure_storage::set_secret(&kp_ref_storage_key(&pubkey_hex), &kp_ref_hex);
     *MARMOT_KEY_PACKAGE_REF.write() = Some(kp_ref_hex.clone());
     Ok(kp_ref_hex)
 }
 
-/// Create a new Marmot MLS encrypted group locally with the signed-in account
-/// as founding admin.
-pub fn create_group(name: String, description: String) -> Result<MarmotGroupSummary, String> {
+/// Create a new current-profile Marmot MLS encrypted group locally with the
+/// signed-in account as founding admin.
+pub async fn create_group(name: String, description: String) -> Result<MarmotGroupSummary, String> {
     let trimmed = name.trim().to_string();
     if trimmed.is_empty() {
         return Err("Group name cannot be empty".to_string());
     }
-    ensure_initialized()?;
-    let relays = relay::nip65::get_write_relays();
+    ensure_account_identity_proof_signed().await?;
+    let relays = fallback_group_relays();
 
     let mut guard = engine_lock()
         .lock()
@@ -184,29 +259,145 @@ pub fn create_group(name: String, description: String) -> Result<MarmotGroupSumm
     Ok(summary)
 }
 
-/// Fetch a peer's newest kind-`30443` (or legacy `443`) KeyPackage, add them
-/// to the MLS group, publish the kind-`445` Commit, and send them a NIP-59
-/// gift-wrapped kind-`444` Welcome invite.
+/// Resolve candidate relays where `peer_pk` publishes kind-`30443` KeyPackages:
+/// canonical NIP-65 `kind 10002` write relays, unioned with legacy `kind 10051`
+/// KeyPackage relay lists (read-only compatibility).
+async fn resolve_peer_key_package_relays(
+    client: &nostr_sdk::client::Client,
+    peer_pk: PublicKey,
+) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+    let filter = Filter::new()
+        .author(peer_pk)
+        .kinds([Kind::RelayList, Kind::Custom(LEGACY_KP_RELAY_LIST_KIND)])
+        .limit(4);
+
+    let mut relay_list_events: Vec<Event> = client
+        .database()
+        .query(filter.clone())
+        .await
+        .map(|es| es.into_iter().collect())
+        .unwrap_or_default();
+
+    let indexer_urls = relay::nip65::get_indexer_relay_urls();
+    if !indexer_urls.is_empty() {
+        if let Ok(fetched) = relay::connection::fetch_events_from_relays(
+            client,
+            filter,
+            indexer_urls,
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            relay_list_events.extend(fetched);
+        }
+    }
+
+    // Extract newest kind-10002 write relays
+    if let Some(newest_10002) = relay_list_events
+        .iter()
+        .filter(|e| e.kind == Kind::RelayList)
+        .max_by_key(|e| e.created_at)
+    {
+        for tag in newest_10002.tags.iter() {
+            let slice = tag.as_slice();
+            if slice.first().map(String::as_str) == Some("r") {
+                let marker = slice.get(2).map(String::as_str);
+                if matches!(marker, None | Some("write")) {
+                    if let Some(u) = slice.get(1) {
+                        if !u.is_empty() && !urls.contains(u) {
+                            urls.push(u.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Union legacy kind-10051 relays for backwards compatibility
+    if let Some(newest_10051) = relay_list_events
+        .iter()
+        .filter(|e| e.kind.as_u16() == LEGACY_KP_RELAY_LIST_KIND)
+        .max_by_key(|e| e.created_at)
+    {
+        for tag in newest_10051.tags.iter() {
+            let slice = tag.as_slice();
+            if slice.first().map(String::as_str) == Some("relay") {
+                if let Some(u) = slice.get(1) {
+                    if !u.is_empty() && !urls.contains(u) {
+                        urls.push(u.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    urls
+}
+
+/// Fetch a peer's newest valid kind-`30443` (or legacy `443`) KeyPackage from
+/// their NIP-65 write relays + pool, verify their kind-`10050` inbox relays,
+/// stage + publish-confirm the kind-`445` Commit (publish-before-apply), merge
+/// locally, and send a NIP-59 gift-wrapped kind-`444` Welcome strictly to
+/// their kind-`10050` inbox relays.
 pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<String, String> {
-    ensure_initialized()?;
+    ensure_account_identity_proof_signed().await?;
     let peer_pk = PublicKey::parse(peer_input.trim())
         .map_err(|e| format!("Invalid peer npub or hex pubkey: {e}"))?;
+    let client = nostr_client::get_client().ok_or_else(|| "Client not initialized".to_string())?;
 
-    let filter = Filter::new()
+    // 1. Verify peer has kind-10050 inbox relays BEFORE staging any MLS commit
+    //    so we never advance the epoch for an unreachable invitee.
+    let inbox_urls: Vec<String> = dms::inbox_relay_urls_for(&client, peer_pk)
+        .await
+        .into_iter()
+        .map(|u| u.to_string())
+        .collect();
+    if inbox_urls.is_empty() {
+        return Err(
+            "Peer has no NIP-17 inbox relays (kind 10050) configured, so their MLS Welcome cannot be delivered privately."
+                .to_string(),
+        );
+    }
+
+    // 2. Fetch peer KeyPackages from peer's NIP-65 write relays (∪ legacy 10051) + pool.
+    let kp_filter = Filter::new()
         .author(peer_pk)
         .kinds([
             Kind::Custom(KIND_KEY_PACKAGE),
             Kind::Custom(KIND_LEGACY_KEY_PACKAGE),
         ])
-        .limit(10);
-
-    let events = nostr_client::fetch(filter, nostr_client::FetchProfile::Std)
+        .limit(20);
+    let peer_kp_relays = resolve_peer_key_package_relays(&client, peer_pk).await;
+    let mut kp_events: Vec<Event> = Vec::new();
+    if !peer_kp_relays.is_empty() {
+        if let Ok(targeted) = relay::connection::fetch_events_from_relays(
+            &client,
+            kp_filter.clone(),
+            peer_kp_relays,
+            Duration::from_secs(8),
+        )
         .await
-        .map_err(|e| format!("Failed to fetch peer KeyPackage: {e}"))?;
+        {
+            kp_events.extend(targeted);
+        }
+    }
+    if kp_events.is_empty() {
+        if let Ok(pool_events) =
+            nostr_client::fetch(kp_filter, nostr_client::FetchProfile::Std).await
+        {
+            kp_events.extend(pool_events);
+        }
+    }
 
-    let mut kp_events: Vec<Event> = events.into_iter().collect();
+    let now = timestamp::now_secs();
+    // Deduplicate by event ID, drop expired (>30d) packages, and prefer modern kind 30443.
+    let mut seen_ids = HashSet::new();
+    kp_events.retain(|e| {
+        seen_ids.insert(e.id)
+            && now.saturating_sub(e.created_at.as_secs()) <= KEY_PACKAGE_MAX_AGE_SECS
+    });
     kp_events.sort_by(|a, b| {
-        // Prefer modern kind 30443 over legacy 443, then newest created_at
         let a_modern = a.kind.as_u16() == KIND_KEY_PACKAGE;
         let b_modern = b.kind.as_u16() == KIND_KEY_PACKAGE;
         b_modern
@@ -214,43 +405,84 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
             .then_with(|| b.created_at.cmp(&a.created_at))
     });
 
-    let peer_kp_event = kp_events.into_iter().next().ok_or_else(|| {
-        "Peer has not published a Marmot MLS KeyPackage (kind 30443/443) yet".to_string()
-    })?;
+    if kp_events.is_empty() {
+        return Err(
+            "Peer has not published a fresh Marmot MLS KeyPackage (kind 30443) yet".to_string(),
+        );
+    }
 
-    let now = timestamp::now_secs();
-    let (bundle, group_relays) = {
+    // 3. Stage the Add commit (publish-before-apply: does NOT merge locally yet).
+    let (bundle, commit_relays) = {
         let mut guard = engine_lock()
             .lock()
             .map_err(|_| "MLS engine lock poisoned".to_string())?;
         let engine = guard
             .as_mut()
             .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let group_relays = engine
+        let mut group_relays = engine
             .group_summary(mls_group_id_hex)
             .map(|g| g.relays)
             .unwrap_or_default();
-        let bundle = engine.add_member(mls_group_id_hex, &peer_kp_event, now)?;
-        persist_engine_locked(engine)?;
-        refresh_group_signal_locked(engine);
+        if group_relays.is_empty() {
+            group_relays = fallback_group_relays();
+        }
+        let mut last_err = String::from("No compatible peer KeyPackage found");
+        let mut staged = None;
+        for candidate in &kp_events {
+            match engine.stage_add_member(mls_group_id_hex, candidate, now) {
+                Ok(b) => {
+                    staged = Some(b);
+                    break;
+                }
+                Err(e) => {
+                    log::debug!("Skipping peer KeyPackage {}: {e}", candidate.id);
+                    last_err = e;
+                }
+            }
+        }
+        let bundle = staged.ok_or(last_err)?;
         (bundle, group_relays)
     };
 
-    // 1. Publish kind-445 Commit to group relays
-    let commit_relays = if group_relays.is_empty() {
-        None
-    } else {
-        Some(group_relays)
-    };
-    publish_queue::enqueue(
-        bundle.commit_event_445,
-        QueueEventType::Group,
-        commit_relays,
-        HashMap::new(),
-    )
-    .await;
+    // 4. Publish kind-445 Commit to group relays and confirm >=1 relay OK BEFORE merging.
+    let commit_id_hex = bundle.commit_event_445.id.to_hex();
+    let publish_res =
+        nostr_client::send_presigned_event_confirmed(bundle.commit_event_445, commit_relays).await;
+    let commit_accepted = publish_res.as_ref().is_ok_and(|r| r.is_success());
+    if !commit_accepted {
+        if let Ok(mut guard) = engine_lock().lock() {
+            if let Some(engine) = guard.as_mut() {
+                let _ = engine.abort_pending_commit(mls_group_id_hex);
+            }
+        }
+        let detail = match publish_res {
+            Err(e) => e,
+            Ok(r) => format!(
+                "No group relay accepted the MLS Commit ({} failed)",
+                r.failed_relays.len()
+            ),
+        };
+        return Err(format!("Invite aborted before epoch advance: {detail}"));
+    }
 
-    // 2. NIP-59 gift-wrap the kind-444 Welcome rumor and deliver to the invited peer
+    // 5. Commit confirmed by relay — advance local epoch & persist.
+    if let Ok(mut seen) = seen_events_lock().lock() {
+        seen.insert(commit_id_hex);
+    }
+    {
+        let mut guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let engine = guard
+            .as_mut()
+            .ok_or_else(|| "MLS engine not initialized".to_string())?;
+        engine.commit_pending(mls_group_id_hex)?;
+        persist_engine_locked(engine)?;
+        refresh_group_signal_locked(engine);
+    }
+
+    // 6. NIP-59 gift-wrap the kind-444 Welcome rumor and deliver strictly to peer's
+    //    kind-10050 inbox relays via `enqueue_targeted`.
     let active_signer = signer::get_signer()
         .ok_or_else(|| "No active signer available to seal Welcome invite".to_string())?
         .as_nostr_signer();
@@ -258,33 +490,25 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
         .await
         .map_err(|e| format!("Failed to NIP-59 gift-wrap Welcome: {e}"))?;
 
-    let target_relays = relay::coverage::get_relays_for_pubkey(&peer_pk.to_hex());
-    let wrap_relays = if target_relays.is_empty() {
-        None
-    } else {
-        Some(target_relays)
-    };
-    publish_queue::enqueue(
+    publish_queue::enqueue_targeted(
         wrapped_welcome,
         QueueEventType::Group,
-        wrap_relays,
+        inbox_urls,
         HashMap::new(),
     )
-    .await;
+    .await?;
 
     Ok(bundle.invited_pubkey_hex)
 }
 
-/// Encrypt and publish a chat message to a Marmot MLS group as an ephemeral-
-/// key-signed kind-`445` event.
-pub async fn send_message(
+/// Encrypt and publish a `kind 9` chat message (or arbitrary inner app event)
+/// to a Marmot MLS group as an ephemeral-key-signed kind-`445` event.
+pub async fn send_app_event(
     mls_group_id_hex: &str,
-    plaintext: &str,
+    inner_kind: u16,
+    content: &str,
+    tags: Vec<Vec<String>>,
 ) -> Result<DecryptedMarmotMessage, String> {
-    let trimmed = plaintext.trim();
-    if trimmed.is_empty() {
-        return Err("Message cannot be empty".to_string());
-    }
     ensure_initialized()?;
     let now = timestamp::now_secs();
 
@@ -295,12 +519,15 @@ pub async fn send_message(
         let engine = guard
             .as_mut()
             .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let group_relays = engine
+        let mut group_relays = engine
             .group_summary(mls_group_id_hex)
             .map(|g| g.relays)
             .unwrap_or_default();
+        if group_relays.is_empty() {
+            group_relays = fallback_group_relays();
+        }
         let (outer_event, local_msg) =
-            engine.encrypt_group_message(mls_group_id_hex, trimmed, now)?;
+            engine.encrypt_group_app_event(mls_group_id_hex, inner_kind, content, tags, now)?;
         persist_engine_locked(engine)?;
         (outer_event, local_msg, group_relays)
     };
@@ -310,49 +537,232 @@ pub async fn send_message(
     }
     append_decrypted_message(local_msg.clone());
 
-    let relays = if group_relays.is_empty() {
-        None
-    } else {
-        Some(group_relays)
-    };
-    publish_queue::enqueue(outer_event, QueueEventType::Group, relays, HashMap::new()).await;
+    publish_queue::enqueue_targeted(
+        outer_event,
+        QueueEventType::Group,
+        group_relays,
+        HashMap::new(),
+    )
+    .await?;
 
     Ok(local_msg)
 }
 
-/// Rotate group encryption keys via MLS SelfUpdate (post-compromise security).
+/// Encrypt and publish a plaintext chat message (`kind 9`) to a Marmot MLS group.
+pub async fn send_message(
+    mls_group_id_hex: &str,
+    plaintext: &str,
+) -> Result<DecryptedMarmotMessage, String> {
+    let trimmed = plaintext.trim();
+    if trimmed.is_empty() {
+        return Err("Message cannot be empty".to_string());
+    }
+    send_app_event(
+        mls_group_id_hex,
+        nostrblue_protocol::marmot::KIND_INNER_CHAT_RUMOR,
+        trimmed,
+        Vec::new(),
+    )
+    .await
+}
+
+/// Publish a staged Commit event to group relays with publish-before-apply
+/// semantics: merge locally only if ≥1 relay returns `OK`, otherwise roll back.
+async fn publish_and_commit_staged(
+    mls_group_id_hex: &str,
+    commit_event: Event,
+    group_relays: Vec<String>,
+) -> Result<MarmotGroupSummary, String> {
+    let commit_id = commit_event.id.to_hex();
+    let res = nostr_client::send_presigned_event_confirmed(commit_event, group_relays).await;
+    let accepted = res.as_ref().is_ok_and(|r| r.is_success());
+    if !accepted {
+        if let Ok(mut guard) = engine_lock().lock() {
+            if let Some(engine) = guard.as_mut() {
+                let _ = engine.abort_pending_commit(mls_group_id_hex);
+            }
+        }
+        let detail = match res {
+            Err(e) => e,
+            Ok(r) => format!(
+                "No group relay accepted the MLS Commit ({} failed)",
+                r.failed_relays.len()
+            ),
+        };
+        return Err(detail);
+    }
+
+    if let Ok(mut seen) = seen_events_lock().lock() {
+        seen.insert(commit_id);
+    }
+    let mut guard = engine_lock()
+        .lock()
+        .map_err(|_| "MLS engine lock poisoned".to_string())?;
+    let engine = guard
+        .as_mut()
+        .ok_or_else(|| "MLS engine not initialized".to_string())?;
+    let summary = engine.commit_pending(mls_group_id_hex)?;
+    persist_engine_locked(engine)?;
+    refresh_group_signal_locked(engine);
+    Ok(summary)
+}
+
+/// Rotate group encryption keys via publish-before-apply MLS SelfUpdate (PCS).
 pub async fn rotate_group_keys(mls_group_id_hex: &str) -> Result<u64, String> {
     ensure_initialized()?;
     let now = timestamp::now_secs();
-
-    let (commit_event, new_epoch, group_relays) = {
+    let (commit_event, group_relays) = {
         let mut guard = engine_lock()
             .lock()
             .map_err(|_| "MLS engine lock poisoned".to_string())?;
         let engine = guard
             .as_mut()
             .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let group_relays = engine
+        let mut group_relays = engine
             .group_summary(mls_group_id_hex)
             .map(|g| g.relays)
             .unwrap_or_default();
-        let (commit_event, new_epoch) = engine.self_update(mls_group_id_hex, now)?;
+        if group_relays.is_empty() {
+            group_relays = fallback_group_relays();
+        }
+        let (commit_event, _target_epoch) = engine.stage_self_update(mls_group_id_hex, now)?;
+        (commit_event, group_relays)
+    };
+
+    let summary = publish_and_commit_staged(mls_group_id_hex, commit_event, group_relays).await?;
+    Ok(summary.epoch)
+}
+
+/// Remove a member (all of their leaves + admin seat) via publish-before-apply Commit.
+#[allow(dead_code)]
+pub async fn remove_member(
+    mls_group_id_hex: &str,
+    target_pubkey_hex: &str,
+) -> Result<MarmotGroupSummary, String> {
+    ensure_initialized()?;
+    let now = timestamp::now_secs();
+    let (commit_event, group_relays) = {
+        let mut guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let engine = guard
+            .as_mut()
+            .ok_or_else(|| "MLS engine not initialized".to_string())?;
+        let mut group_relays = engine
+            .group_summary(mls_group_id_hex)
+            .map(|g| g.relays)
+            .unwrap_or_default();
+        if group_relays.is_empty() {
+            group_relays = fallback_group_relays();
+        }
+        let (commit_event, _) =
+            engine.stage_remove_member(mls_group_id_hex, target_pubkey_hex, now)?;
+        (commit_event, group_relays)
+    };
+    publish_and_commit_staged(mls_group_id_hex, commit_event, group_relays).await
+}
+
+/// Update group metadata (name, description, relays, admins, or irreversible
+/// disband) via publish-before-apply `AppDataUpdate` Commit.
+#[allow(dead_code)]
+pub async fn update_group_metadata(
+    mls_group_id_hex: &str,
+    name: Option<String>,
+    description: Option<String>,
+    relays: Option<Vec<String>>,
+    admin_pubkeys: Option<Vec<String>>,
+    disband: bool,
+) -> Result<MarmotGroupSummary, String> {
+    ensure_initialized()?;
+    let now = timestamp::now_secs();
+    let (commit_event, group_relays) = {
+        let mut guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let engine = guard
+            .as_mut()
+            .ok_or_else(|| "MLS engine not initialized".to_string())?;
+        let mut group_relays = engine
+            .group_summary(mls_group_id_hex)
+            .map(|g| g.relays)
+            .unwrap_or_default();
+        if group_relays.is_empty() {
+            group_relays = fallback_group_relays();
+        }
+        let (commit_event, _) = engine.stage_update_group_metadata(
+            mls_group_id_hex,
+            name,
+            description,
+            relays,
+            admin_pubkeys,
+            disband,
+            now,
+        )?;
+        (commit_event, group_relays)
+    };
+    publish_and_commit_staged(mls_group_id_hex, commit_event, group_relays).await
+}
+
+/// Leave a Marmot MLS group via `SelfRemove` proposal (`kind 445`) and wipe
+/// local state for the group.
+#[allow(dead_code)]
+pub async fn leave_group(mls_group_id_hex: &str) -> Result<(), String> {
+    ensure_initialized()?;
+    let now = timestamp::now_secs();
+    let (self_remove_event, group_relays) = {
+        let mut guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let engine = guard
+            .as_mut()
+            .ok_or_else(|| "MLS engine not initialized".to_string())?;
+        let mut group_relays = engine
+            .group_summary(mls_group_id_hex)
+            .map(|g| g.relays)
+            .unwrap_or_default();
+        if group_relays.is_empty() {
+            group_relays = fallback_group_relays();
+        }
+        let ev = engine.create_self_remove(mls_group_id_hex, now)?;
+        (ev, group_relays)
+    };
+
+    let _ = publish_queue::enqueue_targeted(
+        self_remove_event,
+        QueueEventType::Group,
+        group_relays,
+        HashMap::new(),
+    )
+    .await;
+
+    reset_group_local_state(mls_group_id_hex)
+}
+
+/// Drop local MLS state & cached messages for a group (used when leaving or
+/// recovering from an unrecoverable epoch desync before requesting re-invite).
+#[allow(dead_code)]
+pub fn reset_group_local_state(mls_group_id_hex: &str) -> Result<(), String> {
+    ensure_initialized()?;
+    {
+        let mut guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let engine = guard
+            .as_mut()
+            .ok_or_else(|| "MLS engine not initialized".to_string())?;
+        engine.forget_local_group(mls_group_id_hex);
         persist_engine_locked(engine)?;
         refresh_group_signal_locked(engine);
-        (commit_event, new_epoch, group_relays)
-    };
-
-    if let Ok(mut seen) = seen_events_lock().lock() {
-        seen.insert(commit_event.id.to_hex());
     }
-    let relays = if group_relays.is_empty() {
-        None
-    } else {
-        Some(group_relays)
-    };
-    publish_queue::enqueue(commit_event, QueueEventType::Group, relays, HashMap::new()).await;
+    MARMOT_MESSAGES.write().remove(mls_group_id_hex);
+    Ok(())
+}
 
-    Ok(new_epoch)
+/// Dismiss / reject a pending Welcome invite without joining.
+pub fn dismiss_welcome(wrap_event_id: &str) {
+    MARMOT_PENDING_WELCOMES
+        .write()
+        .retain(|w| w.wrap_event_id != wrap_event_id);
 }
 
 /// Accept a pending kind-`444` Welcome invite, join the MLS group, and sync its
@@ -399,10 +809,6 @@ pub async fn sync_welcomes_and_messages() -> Result<usize, String> {
 
 /// Ingest an already-unwrapped NIP-59 gift wrap if its inner rumor is a
 /// Marmot kind-`444` Welcome. Returns `true` if a new pending invite was added.
-///
-/// Called by the shared NIP-59 dispatcher in `dms.rs` and by
-/// `sync_pending_welcomes` so gift wraps are never unwrapped twice across
-/// stores.
 pub fn ingest_unwrapped_welcome(
     wrap_event_id: String,
     unwrapped: &nostr::nips::nip59::UnwrappedGift,
@@ -442,18 +848,34 @@ pub fn ingest_unwrapped_welcome(
 async fn sync_pending_welcomes() -> Result<usize, String> {
     let pubkey_hex = active_pubkey_hex()?;
     let our_pk = PublicKey::parse(&pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
+    let client = nostr_client::get_client().ok_or_else(|| "Client not initialized".to_string())?;
     let active_signer = signer::get_signer()
         .ok_or_else(|| "No active signer to unwrap Welcomes".to_string())?
         .as_nostr_signer();
 
+    // Target the user's GOSSIP kind-10050 DM inbox relays (not the general READ pool!).
+    let dm_relays = relay::specialty::ensure_dm_relays_connected(&client).await;
     let filter = Filter::new()
         .kind(Kind::GiftWrap)
         .pubkey(our_pk)
-        .limit(50);
+        .limit(100);
 
-    let wraps = nostr_client::fetch(filter, nostr_client::FetchProfile::Std)
+    let wraps: Vec<Event> = if !dm_relays.is_empty() {
+        relay::connection::fetch_events_from_relays(
+            &client,
+            filter,
+            dm_relays,
+            Duration::from_secs(10),
+        )
         .await
-        .map_err(|e| format!("Fetch Welcome gift wraps failed: {e}"))?;
+        .map_err(|e| format!("Fetch Welcome gift wraps failed: {e}"))?
+    } else {
+        nostr_client::fetch(filter, nostr_client::FetchProfile::Std)
+            .await
+            .map_err(|e| format!("Fetch Welcome gift wraps failed: {e}"))?
+            .into_iter()
+            .collect()
+    };
 
     let mut added = 0usize;
     for wrap in wraps {
@@ -465,8 +887,7 @@ async fn sync_pending_welcomes() -> Result<usize, String> {
         if already_seen {
             continue;
         }
-        let Ok(unwrapped) = crate::stores::dms::unwrap_gift_wrap_cached(&*active_signer, &wrap).await
-        else {
+        let Ok(unwrapped) = dms::unwrap_gift_wrap_cached(&*active_signer, &wrap).await else {
             continue;
         };
         if ingest_unwrapped_welcome(wrap_id, &unwrapped) {
@@ -477,27 +898,13 @@ async fn sync_pending_welcomes() -> Result<usize, String> {
     Ok(added)
 }
 
-async fn sync_group_messages() -> Result<usize, String> {
-    let h_tags: Vec<String> = MARMOT_GROUPS
-        .peek()
-        .iter()
-        .map(|g| g.nostr_group_id_hex.clone())
-        .collect();
-    if h_tags.is_empty() {
-        return Ok(0);
+/// Process a single incoming `kind 445` group event (from live subscriptions or
+/// batch sync), buffering undecryptable future-epoch events and replaying them
+/// automatically whenever an intervening Commit advances the epoch.
+pub fn process_incoming_group_events(mut ordered: Vec<Event>) -> usize {
+    if ordered.is_empty() {
+        return 0;
     }
-
-    let filter = Filter::new()
-        .kind(Kind::Custom(KIND_GROUP_MESSAGE))
-        .custom_tags(SingleLetterTag::from_char('h').expect("h is ASCII"), h_tags)
-        .limit(200);
-
-    let events = nostr_client::fetch(filter, nostr_client::FetchProfile::Std)
-        .await
-        .map_err(|e| format!("Fetch kind-445 group messages failed: {e}"))?;
-
-    let mut ordered: Vec<Event> = events.into_iter().collect();
-    // Ascending chronological order so MLS epoch commits process before subsequent messages.
     ordered.sort_by_key(|e| (e.created_at, e.id));
 
     let mut new_messages = Vec::new();
@@ -505,12 +912,14 @@ async fn sync_group_messages() -> Result<usize, String> {
     let mut processed = 0usize;
 
     {
-        let mut guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let Some(engine) = guard.as_mut() else {
-            return Ok(0);
+        let Ok(mut guard) = engine_lock().lock() else {
+            return 0;
         };
+        let Some(engine) = guard.as_mut() else {
+            return 0;
+        };
+
+        let mut advanced_groups: HashSet<String> = HashSet::new();
 
         for event in ordered {
             let eid = event.id.to_hex();
@@ -530,8 +939,17 @@ async fn sync_group_messages() -> Result<usize, String> {
                     state_changed = true;
                     processed += 1;
                 }
-                Ok(MarmotProcessedEvent::EpochAdvanced { .. })
-                | Ok(MarmotProcessedEvent::ProposalQueued { .. }) => {
+                Ok(MarmotProcessedEvent::EpochAdvanced { .. }) => {
+                    if let Ok(mut seen) = seen_events_lock().lock() {
+                        seen.insert(eid);
+                    }
+                    if let Ok(h_tag) = validate_kind_445_tags(&event) {
+                        advanced_groups.insert(h_tag);
+                    }
+                    state_changed = true;
+                    processed += 1;
+                }
+                Ok(MarmotProcessedEvent::ProposalQueued { .. }) => {
                     if let Ok(mut seen) = seen_events_lock().lock() {
                         seen.insert(eid);
                     }
@@ -544,7 +962,78 @@ async fn sync_group_messages() -> Result<usize, String> {
                     }
                 }
                 Err(e) => {
-                    log::debug!("Skipping kind-445 event {eid}: {e}");
+                    // Buffer future-epoch / undecryptable outer events up to 64 per group.
+                    if let Ok(h_tag) = validate_kind_445_tags(&event) {
+                        if let Ok(mut pending_map) = pending_future_lock().lock() {
+                            let buf = pending_map.entry(h_tag).or_default();
+                            if !buf.iter().any(|existing| existing.id == event.id) {
+                                buf.push(event);
+                                if buf.len() > MAX_PENDING_FUTURE_PER_GROUP {
+                                    let excess = buf.len() - MAX_PENDING_FUTURE_PER_GROUP;
+                                    buf.drain(0..excess);
+                                }
+                            }
+                        }
+                    }
+                    log::debug!("Buffered/skipped kind-445 event {eid}: {e}");
+                }
+            }
+        }
+
+        // Fixed-point replay of buffered future-epoch events for any group whose
+        // epoch just advanced.
+        while !advanced_groups.is_empty() {
+            let to_replay: Vec<String> = advanced_groups.drain().collect();
+            for h_tag in to_replay {
+                let candidates = pending_future_lock()
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&h_tag))
+                    .unwrap_or_default();
+                if candidates.is_empty() {
+                    continue;
+                }
+                let mut still_pending = Vec::new();
+                for ev in candidates {
+                    let eid = ev.id.to_hex();
+                    match engine.process_group_event(&ev) {
+                        Ok(MarmotProcessedEvent::ApplicationMessage(msg)) => {
+                            if let Ok(mut seen) = seen_events_lock().lock() {
+                                seen.insert(eid);
+                            }
+                            new_messages.push(msg);
+                            state_changed = true;
+                            processed += 1;
+                        }
+                        Ok(MarmotProcessedEvent::EpochAdvanced { .. }) => {
+                            if let Ok(mut seen) = seen_events_lock().lock() {
+                                seen.insert(eid);
+                            }
+                            advanced_groups.insert(h_tag.clone());
+                            state_changed = true;
+                            processed += 1;
+                        }
+                        Ok(MarmotProcessedEvent::ProposalQueued { .. }) => {
+                            if let Ok(mut seen) = seen_events_lock().lock() {
+                                seen.insert(eid);
+                            }
+                            state_changed = true;
+                            processed += 1;
+                        }
+                        Ok(MarmotProcessedEvent::Ignored) => {
+                            if let Ok(mut seen) = seen_events_lock().lock() {
+                                seen.insert(eid);
+                            }
+                        }
+                        Err(_) => {
+                            still_pending.push(ev);
+                        }
+                    }
+                }
+                if !still_pending.is_empty() {
+                    if let Ok(mut map) = pending_future_lock().lock() {
+                        map.insert(h_tag, still_pending);
+                    }
                 }
             }
         }
@@ -559,7 +1048,61 @@ async fn sync_group_messages() -> Result<usize, String> {
         append_decrypted_message(msg);
     }
 
-    Ok(processed)
+    processed
+}
+
+async fn sync_group_messages() -> Result<usize, String> {
+    let groups = MARMOT_GROUPS.peek().clone();
+    if groups.is_empty() {
+        return Ok(0);
+    }
+    let client = nostr_client::get_client().ok_or_else(|| "Client not initialized".to_string())?;
+
+    // Group active MLS rooms by their relay list so every group fetches
+    // directly from the relays advertised in its `0x8004` routing component.
+    let mut all_events: Vec<Event> = Vec::new();
+    let mut seen_fetch_ids: HashSet<nostr::event::EventId> = HashSet::new();
+    let default_relays = fallback_group_relays();
+
+    for group in &groups {
+        let target_relays = if group.relays.is_empty() {
+            default_relays.clone()
+        } else {
+            group.relays.clone()
+        };
+        let filter = Filter::new()
+            .kind(Kind::Custom(KIND_GROUP_MESSAGE))
+            .custom_tag(
+                SingleLetterTag::from_char('h').expect("h is ASCII"),
+                group.nostr_group_id_hex.clone(),
+            )
+            .limit(200);
+
+        match relay::connection::fetch_events_from_relays(
+            &client,
+            filter,
+            target_relays,
+            Duration::from_secs(10),
+        )
+        .await
+        {
+            Ok(events) => {
+                for ev in events {
+                    if seen_fetch_ids.insert(ev.id) {
+                        all_events.push(ev);
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    "Failed to sync kind-445 events for group {}: {e}",
+                    group.name
+                );
+            }
+        }
+    }
+
+    Ok(process_incoming_group_events(all_events))
 }
 
 fn append_decrypted_message(msg: DecryptedMarmotMessage) {
