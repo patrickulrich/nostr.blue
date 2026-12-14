@@ -99,6 +99,37 @@ test('cold boot signs in as Alice and renders Bob note with zero panics and zero
   await expect(page.getByText('Goal (sats):')).toBeHidden();
   await expect(page.getByText('Split:')).toBeHidden();
 
+  // Right-clicking a post's reaction button must open the reaction selector panel
+  // visibly near the button (not clipped or offset by feed-item containment).
+  const reactBtn = page.locator('button[aria-label="Add reaction"]').first();
+  await expect(reactBtn).toBeVisible({ timeout: 10_000 });
+  await reactBtn.click({ button: 'right' });
+  const customizeBtn = page.locator('button[title="Customize reactions"]').first();
+  await expect(customizeBtn).toBeVisible({ timeout: 5_000 });
+  const btnBox = await reactBtn.boundingBox();
+  const pickerBox = await customizeBtn.boundingBox();
+  expect(btnBox).not.toBeNull();
+  expect(pickerBox).not.toBeNull();
+  // Picker must sit near the button (within 100px vertically) and actually be hit-testable (not clipped by contain: paint)
+  expect(Math.abs(pickerBox!.y - btnBox!.y)).toBeLessThan(100);
+  const hitVisible = await customizeBtn.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return hit !== null && (hit === el || el.contains(hit));
+  });
+  expect(hitVisible).toBe(true);
+  // Clicking the gear icon opens the fixed ReactionDefaultsModal cleanly across the viewport
+  await customizeBtn.click();
+  const defaultsHeading = page.getByRole('heading', { name: 'Customize Reactions' }).first();
+  await expect(defaultsHeading).toBeVisible({ timeout: 5_000 });
+  await page.keyboard.press('Escape');
+  await expect(defaultsHeading).toBeHidden({ timeout: 5_000 });
+  // Right-click again and dismiss via viewport backdrop click at top-left corner
+  await reactBtn.click({ button: 'right' });
+  await expect(customizeBtn).toBeVisible({ timeout: 5_000 });
+  await page.mouse.click(10, 10);
+  await expect(customizeBtn).toBeHidden({ timeout: 5_000 });
+
   // Verify no raw WASM/JS error details leak into the rendered DOM (e.g. from failed Trends API)
   const bodyText = await page.locator('body').innerText();
   expect(bodyText).not.toContain('JsValue(');
