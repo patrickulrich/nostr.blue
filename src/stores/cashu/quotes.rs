@@ -79,16 +79,16 @@ pub fn format_expiry(expiry: Option<u64>) -> String {
 }
 /// Get all pending mint quotes
 pub fn get_pending_mint_quotes() -> Vec<MintQuoteInfo> {
-    PENDING_MINT_QUOTES.read().data().read().clone()
+    PENDING_MINT_QUOTES.resolve().data().read().clone()
 }
 /// Get all pending melt quotes
 pub fn get_pending_melt_quotes() -> Vec<MeltQuoteInfo> {
-    PENDING_MELT_QUOTES.read().data().read().clone()
+    PENDING_MELT_QUOTES.resolve().data().read().clone()
 }
 /// Get expired mint quotes
 pub fn get_expired_mint_quotes() -> Vec<MintQuoteInfo> {
     PENDING_MINT_QUOTES
-        .read()
+        .resolve()
         .data()
         .read()
         .iter()
@@ -99,7 +99,7 @@ pub fn get_expired_mint_quotes() -> Vec<MintQuoteInfo> {
 /// Get expired melt quotes
 pub fn get_expired_melt_quotes() -> Vec<MeltQuoteInfo> {
     PENDING_MELT_QUOTES
-        .read()
+        .resolve()
         .data()
         .read()
         .iter()
@@ -110,7 +110,7 @@ pub fn get_expired_melt_quotes() -> Vec<MeltQuoteInfo> {
 /// Get quotes expiring soon
 pub fn get_expiring_mint_quotes() -> Vec<MintQuoteInfo> {
     PENDING_MINT_QUOTES
-        .read()
+        .resolve()
         .data()
         .read()
         .iter()
@@ -121,7 +121,7 @@ pub fn get_expiring_mint_quotes() -> Vec<MintQuoteInfo> {
 /// Get quotes expiring soon
 pub fn get_expiring_melt_quotes() -> Vec<MeltQuoteInfo> {
     PENDING_MELT_QUOTES
-        .read()
+        .resolve()
         .data()
         .read()
         .iter()
@@ -132,7 +132,7 @@ pub fn get_expiring_melt_quotes() -> Vec<MeltQuoteInfo> {
 /// Remove expired mint quotes from pending list
 pub fn cleanup_expired_mint_quotes() -> usize {
     let expired_ids: Vec<String> = PENDING_MINT_QUOTES
-        .read()
+        .resolve()
         .data()
         .read()
         .iter()
@@ -144,14 +144,14 @@ pub fn cleanup_expired_mint_quotes() -> usize {
     }
     let count = expired_ids.len();
     log::info!("Cleaning up {} expired mint quotes", count);
-    let mut data = PENDING_MINT_QUOTES.read().data();
+    let mut data = PENDING_MINT_QUOTES.resolve().data();
     data.write().retain(|q| !expired_ids.contains(&q.quote_id));
     count
 }
 /// Remove expired melt quotes from pending list
 pub fn cleanup_expired_melt_quotes() -> usize {
     let expired_ids: Vec<String> = PENDING_MELT_QUOTES
-        .read()
+        .resolve()
         .data()
         .read()
         .iter()
@@ -163,7 +163,7 @@ pub fn cleanup_expired_melt_quotes() -> usize {
     }
     let count = expired_ids.len();
     log::info!("Cleaning up {} expired melt quotes", count);
-    let mut data = PENDING_MELT_QUOTES.read().data();
+    let mut data = PENDING_MELT_QUOTES.resolve().data();
     data.write().retain(|q| !expired_ids.contains(&q.quote_id));
     count
 }
@@ -175,18 +175,18 @@ pub fn cleanup_all_expired_quotes() -> (usize, usize) {
 }
 /// Remove a specific mint quote by ID
 pub fn remove_mint_quote(quote_id: &str) {
-    let mut data = PENDING_MINT_QUOTES.read().data();
+    let mut data = PENDING_MINT_QUOTES.resolve().data();
     data.write().retain(|q| q.quote_id != quote_id);
 }
 /// Remove a specific melt quote by ID
 pub fn remove_melt_quote(quote_id: &str) {
-    let mut data = PENDING_MELT_QUOTES.read().data();
+    let mut data = PENDING_MELT_QUOTES.resolve().data();
     data.write().retain(|q| q.quote_id != quote_id);
 }
 /// Find a mint quote by ID
 pub fn find_mint_quote(quote_id: &str) -> Option<MintQuoteInfo> {
     PENDING_MINT_QUOTES
-        .read()
+        .resolve()
         .data()
         .read()
         .iter()
@@ -196,7 +196,7 @@ pub fn find_mint_quote(quote_id: &str) -> Option<MintQuoteInfo> {
 /// Find a melt quote by ID
 pub fn find_melt_quote(quote_id: &str) -> Option<MeltQuoteInfo> {
     PENDING_MELT_QUOTES
-        .read()
+        .resolve()
         .data()
         .read()
         .iter()
@@ -227,8 +227,8 @@ pub struct QuoteStats {
 }
 /// Get current quote statistics
 pub fn get_quote_stats() -> QuoteStats {
-    let mint_quotes = PENDING_MINT_QUOTES.read().data().read().clone();
-    let melt_quotes = PENDING_MELT_QUOTES.read().data().read().clone();
+    let mint_quotes = PENDING_MINT_QUOTES.resolve().data().read().clone();
+    let melt_quotes = PENDING_MELT_QUOTES.resolve().data().read().clone();
     let expired_mint = mint_quotes
         .iter()
         .filter(|q| is_quote_expired(q.expiry))

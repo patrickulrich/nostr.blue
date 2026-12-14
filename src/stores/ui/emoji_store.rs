@@ -61,14 +61,14 @@ pub struct EmojiPackRefsStore {
 pub struct DiscoverableEmojiPacksStore {
     pub data: Vec<DiscoverableEmojiPack>,
 }
-pub static CUSTOM_EMOJIS: GlobalSignal<Store<CustomEmojisStore>> =
-    Signal::global(|| Store::new(CustomEmojisStore::default()));
-pub static EMOJI_SETS: GlobalSignal<Store<EmojiSetsStore>> =
-    Signal::global(|| Store::new(EmojiSetsStore::default()));
-pub static EMOJI_PACK_REFS: GlobalSignal<Store<EmojiPackRefsStore>> =
-    Signal::global(|| Store::new(EmojiPackRefsStore::default()));
-pub static DISCOVERABLE_EMOJI_PACKS: GlobalSignal<Store<DiscoverableEmojiPacksStore>> =
-    Signal::global(|| Store::new(DiscoverableEmojiPacksStore::default()));
+pub static CUSTOM_EMOJIS: dioxus_stores::GlobalStore<CustomEmojisStore> =
+    Global::new(CustomEmojisStore::default);
+pub static EMOJI_SETS: dioxus_stores::GlobalStore<EmojiSetsStore> =
+    Global::new(EmojiSetsStore::default);
+pub static EMOJI_PACK_REFS: dioxus_stores::GlobalStore<EmojiPackRefsStore> =
+    Global::new(EmojiPackRefsStore::default);
+pub static DISCOVERABLE_EMOJI_PACKS: dioxus_stores::GlobalStore<DiscoverableEmojiPacksStore> =
+    Global::new(DiscoverableEmojiPacksStore::default);
 pub static EMOJI_FETCH_TIME: GlobalSignal<Option<Timestamp>> = Signal::global(|| None);
 pub static DISCOVERABLE_EMOJI_PACKS_FETCH_TIME: GlobalSignal<Option<Timestamp>> =
     Signal::global(|| None);
@@ -332,9 +332,9 @@ pub async fn fetch_custom_emojis(pubkey: String) {
     }
 
     log::info!("Loaded {} emoji sets with emojis", emoji_sets.len());
-    *CUSTOM_EMOJIS.read().data().write() = custom_emojis;
-    *EMOJI_SETS.read().data().write() = emoji_sets;
-    *EMOJI_PACK_REFS.read().data().write() = parsed_pack_refs;
+    *CUSTOM_EMOJIS.resolve().data().write() = custom_emojis;
+    *EMOJI_SETS.resolve().data().write() = emoji_sets;
+    *EMOJI_PACK_REFS.resolve().data().write() = parsed_pack_refs;
     *EMOJI_FETCH_TIME.write() = Some(Timestamp::now());
 }
 /// Initialize emoji fetching for the authenticated user
@@ -352,15 +352,15 @@ pub fn init_emoji_fetch() {
 /// is published from what is in memory here, so the next account's first
 /// toggle must not carry this account's emojis and pack references.
 pub fn reset_custom_emojis() {
-    CUSTOM_EMOJIS.peek().data().write().clear();
-    EMOJI_SETS.peek().data().write().clear();
-    EMOJI_PACK_REFS.peek().data().write().clear();
+    CUSTOM_EMOJIS.resolve().data().write().clear();
+    EMOJI_SETS.resolve().data().write().clear();
+    EMOJI_PACK_REFS.resolve().data().write().clear();
     *EMOJI_FETCH_TIME.write() = None;
 }
 
 pub fn is_pack_installed(coordinate: &str) -> bool {
     EMOJI_PACK_REFS
-        .read()
+        .resolve()
         .data()
         .read()
         .iter()
@@ -412,8 +412,8 @@ pub async fn toggle_emoji_pack(coordinate: String) -> std::result::Result<(), St
         .clone()
         .ok_or("No authenticated user found")?;
 
-    let inline_emojis = CUSTOM_EMOJIS.read().data().read().clone();
-    let current_refs = EMOJI_PACK_REFS.read().data().read().clone();
+    let inline_emojis = CUSTOM_EMOJIS.resolve().data().read().clone();
+    let current_refs = EMOJI_PACK_REFS.resolve().data().read().clone();
     let mut next_refs: Vec<String> = current_refs
         .iter()
         .map(|pack| pack.coordinate.clone())
@@ -457,7 +457,7 @@ pub async fn fetch_discoverable_emoji_packs(limit: usize) -> std::result::Result
 
     packs.sort_by_key(|b| std::cmp::Reverse(b.created_at));
 
-    *DISCOVERABLE_EMOJI_PACKS.read().data().write() = packs;
+    *DISCOVERABLE_EMOJI_PACKS.resolve().data().write() = packs;
     *DISCOVERABLE_EMOJI_PACKS_FETCH_TIME.write() = Some(Timestamp::now());
     *DISCOVERABLE_EMOJI_PACKS_LOADING.write() = false;
 

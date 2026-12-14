@@ -42,7 +42,7 @@ pub async fn fetch_history() -> Result<(), String> {
         .as_ref()
         .map(|s| s.last_history_sync)
         .unwrap_or(0);
-    let history_is_empty = WALLET_HISTORY.read().data().read().is_empty();
+    let history_is_empty = WALLET_HISTORY.resolve().data().read().is_empty();
     let is_incremental = last_sync_ts > 0 && !history_is_empty;
     if is_incremental {
         log::info!(
@@ -181,7 +181,7 @@ pub async fn fetch_history() -> Result<(), String> {
             }
             if is_incremental {
                 let new_history_count = history.len();
-                let existing_history = WALLET_HISTORY.read().data().read().clone();
+                let existing_history = WALLET_HISTORY.resolve().data().read().clone();
                 let existing_event_ids: HashSet<String> = existing_history
                     .iter()
                     .map(|h| h.event_id.clone())
@@ -198,11 +198,11 @@ pub async fn fetch_history() -> Result<(), String> {
                     merged_history.len(),
                     new_history_count
                 );
-                *WALLET_HISTORY.read().data().write() = merged_history;
+                *WALLET_HISTORY.resolve().data().write() = merged_history;
             } else {
                 history.sort_by_key(|b| std::cmp::Reverse(b.created_at));
                 log::info!("Full history sync: {} items", history.len());
-                *WALLET_HISTORY.read().data().write() = history;
+                *WALLET_HISTORY.resolve().data().write() = history;
             }
             let new_sync_ts = Timestamp::now().as_secs();
             let new_sync_state = SyncState {

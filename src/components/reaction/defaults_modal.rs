@@ -50,7 +50,7 @@ pub fn ReactionDefaultsModal(props: ReactionDefaultsModalProps) -> Element {
         }
         let reaction = if input.starts_with(':') && input.ends_with(':') && input.len() > 2 {
             let shortcode = input[1..input.len() - 1].to_string();
-            let custom_emojis_store = CUSTOM_EMOJIS.read();
+            let custom_emojis_store = CUSTOM_EMOJIS.resolve();
             let custom_emojis_data = custom_emojis_store.data();
             let custom_emojis_list = custom_emojis_data.read();
             let found_emoji = custom_emojis_list.iter().find(|e| e.shortcode == shortcode);

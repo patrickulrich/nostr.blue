@@ -128,7 +128,7 @@ pub async fn promote_mostro_mnemonic_to_funds_key() -> Result<(), String> {
 
 /// Group all currently spendable proofs in `WALLET_TOKENS` by normalized mint URL.
 fn spendable_proofs_by_mint() -> HashMap<String, Vec<ProofData>> {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mut by_mint: HashMap<String, Vec<ProofData>> = HashMap::new();
@@ -195,7 +195,7 @@ pub fn unswept_legacy_stats() -> (usize, u64) {
     if tracked.is_empty() {
         return (0, 0);
     }
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mut live_secrets: HashSet<String> = HashSet::new();
@@ -213,7 +213,6 @@ pub fn unswept_legacy_stats() -> (usize, u64) {
         }
     }
     drop(tokens);
-    drop(store);
     onboarding::prune_unswept_legacy_secrets(&live_secrets);
     (count, total_sats)
 }
@@ -311,7 +310,7 @@ pub async fn run_legacy_wallet_conversion(
                 .to_string(),
         );
     }
-    let has_pending_quotes = !PENDING_MINT_QUOTES.peek().data().peek().is_empty();
+    let has_pending_quotes = !PENDING_MINT_QUOTES.resolve().data().peek().is_empty();
     if has_pending_quotes {
         return Err(
             "Unsettled Lightning mint quotes are still pending. Please settle or clear them before converting."

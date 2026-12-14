@@ -50,9 +50,158 @@ use dioxus::prelude::*;
 #[cfg(feature = "web")]
 use gloo_events::EventListener;
 use nostr_sdk::prelude::{EventId, Kind};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use types::FeedType;
+
+static NEXT_HOME_OBSERVER_ID: AtomicU64 = AtomicU64::new(1);
+
+const HOME_ENGAGEMENT_OBSERVER_JS: &str = r#"
+(function() {
+  const observerId = __OBSERVER_ID__;
+  window.__nbHomeEngagementCleanups = window.__nbHomeEngagementCleanups || {};
+  if (typeof window.__nbHomeEngagementCleanups[observerId] === 'function') {
+    window.__nbHomeEngagementCleanups[observerId]();
+  }
+  const seen = new Set();
+  let pending = [];
+  let flushTimer = null;
+  let disposed = false;
+
+  function flush() {
+    flushTimer = null;
+    if (disposed || pending.length === 0) return;
+    const batch = pending.splice(0, 30);
+    dioxus.send(batch);
+    if (pending.length > 0) {
+      flushTimer = setTimeout(flush, 150);
+    }
+  }
+
+  function queueId(id) {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    pending.push(id);
+    if (pending.length >= 20) {
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      flush();
+    } else if (!flushTimer) {
+      flushTimer = setTimeout(flush, 250);
+    }
+  }
+
+  const io = typeof IntersectionObserver !== 'undefined'
+    ? new IntersectionObserver((entries) => {
+        if (disposed) return;
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const id = entry.target.getAttribute('data-event-id');
+            queueId(id);
+            io.unobserve(entry.target);
+          }
+        }
+      }, { rootMargin: '200px 0px' })
+    : null;
+
+  function observeElement(el) {
+    if (!el || !io) return;
+    const id = el.getAttribute && el.getAttribute('data-event-id');
+    if (id && !seen.has(id)) {
+      io.observe(el);
+    }
+  }
+
+  function scanExisting() {
+    if (!io) return;
+    const els = document.querySelectorAll('[data-event-id]');
+    for (const el of els) {
+      observeElement(el);
+    }
+  }
+
+  const mo = typeof MutationObserver !== 'undefined' && document.body
+    ? new MutationObserver((mutations) => {
+        if (disposed) return;
+        for (const m of mutations) {
+          for (const node of m.addedNodes) {
+            if (node.nodeType !== 1) continue;
+            if (node.hasAttribute && node.hasAttribute('data-event-id')) {
+              observeElement(node);
+            }
+            if (node.querySelectorAll) {
+              const nested = node.querySelectorAll('[data-event-id]');
+              for (const child of nested) {
+                observeElement(child);
+              }
+            }
+          }
+        }
+      })
+    : null;
+
+  if (mo && document.body) {
+    mo.observe(document.body, { childList: true, subtree: true });
+  }
+  scanExisting();
+
+  return new Promise((resolve) => {
+    window.__nbHomeEngagementCleanups[observerId] = () => {
+      if (disposed) return;
+      disposed = true;
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+      if (io) io.disconnect();
+      if (mo) mo.disconnect();
+      delete window.__nbHomeEngagementCleanups[observerId];
+      resolve();
+    };
+  });
+})();
+"#;
+
+#[cfg(not(feature = "web"))]
+const HOME_SCROLL_TRACKER_JS: &str = r#"
+(function() {
+  const observerId = __OBSERVER_ID__;
+  window.__nbHomeScrollCleanups = window.__nbHomeScrollCleanups || {};
+  if (typeof window.__nbHomeScrollCleanups[observerId] === 'function') {
+    window.__nbHomeScrollCleanups[observerId]();
+  }
+  let disposed = false;
+  let timer = null;
+  let lastSent = -1;
+  function sendY() {
+    timer = null;
+    if (disposed) return;
+    const y = window.scrollY || 0;
+    window.__nostrBlueLastScrollY = y;
+    if (y !== lastSent) {
+      lastSent = y;
+      dioxus.send(y);
+    }
+  }
+  function onScroll() {
+    if (disposed) return;
+    window.__nostrBlueLastScrollY = window.scrollY || 0;
+    if (!timer) {
+      timer = setTimeout(sendY, 150);
+    }
+  }
+  window.addEventListener('scroll', onScroll, { passive: true });
+  sendY();
+  return new Promise((resolve) => {
+    window.__nbHomeScrollCleanups[observerId] = () => {
+      if (disposed) return;
+      disposed = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      window.removeEventListener('scroll', onScroll);
+      delete window.__nbHomeScrollCleanups[observerId];
+      resolve();
+    };
+  });
+})();
+"#;
 
 #[component]
 pub fn Home(list: String) -> Element {
@@ -433,9 +582,9 @@ pub fn Home(list: String) -> Element {
             log::debug!("Waiting for user relays before starting realtime subscription");
             return;
         }
-        if *realtime_started.read() {
+        if *realtime_started.peek() {
             let contacts_version = *nostr_client::CONTACTS_VERSION.read();
-            if *realtime_contacts_version.read() == Some(contacts_version) {
+            if *realtime_contacts_version.peek() == Some(contacts_version) {
                 return;
             }
             log::info!(
@@ -492,31 +641,68 @@ pub fn Home(list: String) -> Element {
         });
     }
 
-    // Scroll position tracking
-    let last_scroll_y: Signal<f64> = use_signal(|| 0.0);
+    // Passive event-driven scroll position tracking (zero idle polling;
+    // updates even when scrolling back to y == 0.0).
+    let last_scroll_y: Rc<Cell<f64>> = use_hook(|| Rc::new(Cell::new(0.0)));
+    let home_observer_id = use_hook(|| NEXT_HOME_OBSERVER_ID.fetch_add(1, Ordering::Relaxed));
+    #[cfg(feature = "web")]
     {
-        let mut sy = last_scroll_y;
-        use_future(move || async move {
-            loop {
-                crate::platform::timer::sleep_ms(200).await;
-                let y = scroll_restore::get_scroll_y().await;
-                if y > 0.0 {
-                    sy.set(y);
+        let mut scroll_listener: Signal<Option<EventListener>> = use_signal(|| None);
+        let sy = Rc::clone(&last_scroll_y);
+        use_effect(move || {
+            if let Some(window) = web_sys::window() {
+                sy.set(window.scroll_y().unwrap_or(0.0));
+                let win_clone = window.clone();
+                let sy_clone = Rc::clone(&sy);
+                let listener = EventListener::new(&window, "scroll", move |_| {
+                    sy_clone.set(win_clone.scroll_y().unwrap_or(0.0));
+                });
+                scroll_listener.set(Some(listener));
+            }
+        });
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        let sy = Rc::clone(&last_scroll_y);
+        use_future(move || {
+            let sy = Rc::clone(&sy);
+            async move {
+                scroll_restore::setup_scroll_tracker().await;
+                let script = HOME_SCROLL_TRACKER_JS
+                    .replace("__OBSERVER_ID__", &home_observer_id.to_string());
+                let mut eval = document::eval(&script);
+                while let Ok(y) = eval.recv::<f64>().await {
+                    sy.set(y.max(0.0));
                 }
             }
         });
     }
 
-    // Save scroll position + teardown live subscriptions on unmount
+    // Save scroll position + teardown live subscriptions & DOM observers on unmount
+    let scroll_y_for_drop = Rc::clone(&last_scroll_y);
     use_drop(move || {
-        let scroll_y = *last_scroll_y.read();
+        #[cfg(feature = "web")]
+        let scroll_y = web_sys::window()
+            .and_then(|w| w.scroll_y().ok())
+            .unwrap_or_else(|| scroll_y_for_drop.get());
+        #[cfg(not(feature = "web"))]
+        let scroll_y = scroll_y_for_drop.get();
         if scroll_y > 0.0 {
             let mut anchor = scroll_restore::HOME_SCROLL_ANCHOR.write();
             anchor.scroll_y = scroll_y;
             anchor.is_set = true;
-            anchor.feed_type_label = feed_type.read().label();
+            anchor.feed_type_label = feed_type.peek().label();
             log::debug!("Saved scroll position (sync): y={}", scroll_y);
+        } else {
+            let mut anchor = scroll_restore::HOME_SCROLL_ANCHOR.write();
+            anchor.scroll_y = 0.0;
+            anchor.is_set = false;
         }
+        let id_js = serde_json::to_string(&home_observer_id).unwrap_or_else(|_| "0".to_string());
+        let _ = document::eval(&format!(
+            "if (window.__nbHomeEngagementCleanups && typeof window.__nbHomeEngagementCleanups[{id_js}] === 'function') {{ window.__nbHomeEngagementCleanups[{id_js}](); }} \
+             if (window.__nbHomeScrollCleanups && typeof window.__nbHomeScrollCleanups[{id_js}] === 'function') {{ window.__nbHomeScrollCleanups[{id_js}](); }}"
+        ));
         crate::platform::spawn::spawn_forever_catch_unwind(
             "home_unmount",
             live.take(Keep::NOTHING).close("unmount"),
@@ -548,84 +734,40 @@ pub fn Home(list: String) -> Element {
         }
     });
 
-    // Viewport-aware engagement
+    // Viewport-aware engagement via IntersectionObserver + MutationObserver
+    // (zero periodic getBoundingClientRect reflow polls when idle).
     {
         use crate::hooks::use_viewport_engagement;
         let viewport_pending = pending_count_flush;
         let viewport_nonce = count_flush_nonce;
         use_future(move || async move {
-            let mut pending: Vec<String> = Vec::new();
-            let mut ticks_since_flush: u32 = 0;
-            loop {
-                crate::platform::timer::sleep_ms(300).await;
-                ticks_since_flush += 1;
-                let skip_scan = {
+            let script = HOME_ENGAGEMENT_OBSERVER_JS
+                .replace("__OBSERVER_ID__", &home_observer_id.to_string());
+            let mut eval = document::eval(&script);
+            while let Ok(visible_ids) = eval.recv::<Vec<String>>().await {
+                let unengaged: Vec<String> = {
                     let engaged = use_viewport_engagement::ENGAGED_IDS.peek();
-                    match &*feed_state.peek() {
-                        DataState::Loaded(items) => {
-                            !items.is_empty()
-                                && engaged.len() >= items.len()
-                                && items
-                                    .iter()
-                                    .all(|item| engaged.contains(&item.event().id.to_string()))
-                        }
-                        _ => true,
-                    }
-                };
-                let unengaged: Vec<String> = if skip_scan {
-                    Vec::new()
-                } else {
-                    let engaged = use_viewport_engagement::ENGAGED_IDS.read().clone();
-                    let script = r#"
-                        const els = document.querySelectorAll('[data-event-id]');
-                        const vh = window.innerHeight;
-                        const results = [];
-                        for (const el of els) {
-                            const rect = el.getBoundingClientRect();
-                            if (rect.bottom >= -200 && rect.top <= vh + 200) {
-                                results.push(el.getAttribute('data-event-id'));
-                            }
-                            if (results.length >= 30) break;
-                        }
-                        return JSON.stringify(results);
-                    "#;
-                    let result = match document::eval(script).await {
-                        Ok(v) => v.as_str().unwrap_or_default().to_string(),
-                        Err(_) => continue,
-                    };
-                    let visible_ids: Vec<String> = match serde_json::from_str(&result) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
                     visible_ids
                         .into_iter()
                         .filter(|id| !engaged.contains(id))
                         .collect()
                 };
-                if !unengaged.is_empty() {
-                    use_viewport_engagement::ENGAGED_IDS
-                        .write()
-                        .extend(unengaged.iter().cloned());
-                    for id in unengaged {
-                        if !pending.contains(&id) {
-                            pending.push(id);
-                        }
-                    }
+                if unengaged.is_empty() {
+                    continue;
                 }
-                if !pending.is_empty() && (ticks_since_flush >= 3 || pending.len() >= 20) {
-                    let batch = std::mem::take(&mut pending);
-                    ticks_since_flush = 0;
-                    log::debug!(
-                        "Viewport engagement: debounced enqueue for {} events",
-                        batch.len()
-                    );
-                    use_viewport_engagement::enqueue_counts_for_visible(
-                        batch,
-                        viewport_pending,
-                        viewport_nonce,
-                    )
-                    .await;
-                }
+                use_viewport_engagement::ENGAGED_IDS
+                    .write()
+                    .extend(unengaged.iter().cloned());
+                log::debug!(
+                    "Viewport engagement (IntersectionObserver): enqueue for {} events",
+                    unengaged.len()
+                );
+                use_viewport_engagement::enqueue_counts_for_visible(
+                    unengaged,
+                    viewport_pending,
+                    viewport_nonce,
+                )
+                .await;
             }
         });
     }
@@ -653,8 +795,9 @@ pub fn Home(list: String) -> Element {
         feed_reset_generation,
     );
 
-    let flush_nonce = count_flush_nonce.track();
-    use_effect(use_reactive(&flush_nonce, move |nonce: u64| {
+    // Track `count_flush_nonce` INSIDE the effect so bumps never re-render `Home`.
+    use_effect(move || {
+        let nonce = count_flush_nonce.track();
         spawn_count_flush_round(
             nonce,
             count_flush_nonce,
@@ -662,7 +805,7 @@ pub fn Home(list: String) -> Element {
             pending_count_flush,
             count_flush_failures,
         );
-    }));
+    });
 
     use_effect(move || {
         let optimistic = feed_cache::OPTIMISTIC_FEED_INSERTS.read().clone();
@@ -817,7 +960,6 @@ pub fn Home(list: String) -> Element {
                         }
                         FeedListBody {
                             items: feed_items.clone(),
-                            counts_signal: interaction_counts,
                             cached_muted_posts: cached_muted_posts.read().clone(),
                             cached_blocked_users: cached_blocked_users.read().clone(),
                             cached_muted_words: cached_muted_words.read().clone(),

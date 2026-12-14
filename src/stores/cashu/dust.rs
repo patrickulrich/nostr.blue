@@ -37,7 +37,7 @@ pub struct DustStats {
 /// Find dust proofs for a mint
 pub fn find_dust_proofs(mint_url: &str, threshold: u64) -> Vec<ProofData> {
     let normalized = normalize_mint_url(mint_url);
-    let store = WALLET_TOKENS();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -73,7 +73,7 @@ pub fn get_dust_stats(mint_url: &str, threshold: u64) -> DustStats {
 }
 /// Get dust statistics for all mints
 pub fn get_all_dust_stats(threshold: u64) -> HashMap<String, DustStats> {
-    let store = WALLET_TOKENS();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mints: Vec<String> = tokens.iter().map(|t| t.mint.clone()).collect();

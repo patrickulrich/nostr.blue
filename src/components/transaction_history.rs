@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 use nostr::nips::nip60::TransactionDirection;
 #[component]
 pub fn TransactionHistory() -> Element {
-    let history = WALLET_HISTORY.read();
+    let history = WALLET_HISTORY.resolve();
     if history.data().read().is_empty() {
         return rsx! {
             div { class: "bg-card border border-border rounded-lg p-8 text-center",

@@ -95,7 +95,7 @@ pub async fn transfer_between_mints(
     // if polling times out or the app crashes after source melt settles.
     let pending_mint_quote = super::types::MintQuoteInfo::from_cdk(&mint_quote, target_mint.clone());
     super::signals::PENDING_MINT_QUOTES
-        .read()
+        .resolve()
         .data()
         .write()
         .push(pending_mint_quote);
@@ -148,7 +148,7 @@ pub async fn transfer_between_mints(
     log::info!("Preparing proofs for melt");
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::Melting);
     let (all_proofs, event_ids_to_delete) = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mint_tokens: Vec<_> = tokens
@@ -234,7 +234,7 @@ pub async fn transfer_between_mints(
         }
     }
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
         tokens.retain(|t| !event_ids_to_delete.contains(&t.event_id));
@@ -329,7 +329,7 @@ pub async fn transfer_between_mints(
         event_id
     };
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
         let target_proof_data: Vec<ProofData> =
@@ -345,7 +345,7 @@ pub async fn transfer_between_mints(
         register_proofs_in_event_map(&target_event_id, &target_proof_data);
     }
     super::signals::PENDING_MINT_QUOTES
-        .read()
+        .resolve()
         .data()
         .write()
         .retain(|q| q.quote_id != mint_quote.id);

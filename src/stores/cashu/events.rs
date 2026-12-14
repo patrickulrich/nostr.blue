@@ -242,7 +242,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
     // NIP-60 event IDs yet), force a full kind-7375 sync so prior token event
     // IDs are never lost across reloads.
     let has_synced_nip60_tokens = WALLET_TOKENS
-        .read()
+        .resolve()
         .data()
         .read()
         .iter()
@@ -417,7 +417,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
             }
             if is_incremental {
                 let new_token_count = tokens.len();
-                let existing_tokens = WALLET_TOKENS.read().data().read().clone();
+                let existing_tokens = WALLET_TOKENS.resolve().data().read().clone();
                 let existing_event_ids: HashSet<String> =
                     existing_tokens.iter().map(|t| t.event_id.clone()).collect();
                 let mut merged_tokens: Vec<TokenData> = existing_tokens
@@ -448,20 +448,20 @@ pub async fn fetch_tokens() -> Result<(), String> {
                     total_balance,
                     new_token_count
                 );
-                *WALLET_TOKENS.read().data().write() = merged_tokens;
+                *WALLET_TOKENS.resolve().data().write() = merged_tokens;
             } else {
                 log::info!(
                     "Full sync: {} token events with {} sats",
                     tokens.len(),
                     total_balance
                 );
-                *WALLET_TOKENS.read().data().write() = tokens;
+                *WALLET_TOKENS.resolve().data().write() = tokens;
             }
             super::proofs::rebuild_proof_event_map();
             super::signals::update_wallet_balances();
             let new_sync_ts = Timestamp::now().as_secs().saturating_sub(300);
             let known_ids: HashSet<String> = WALLET_TOKENS
-                .read()
+                .resolve()
                 .data()
                 .read()
                 .iter()

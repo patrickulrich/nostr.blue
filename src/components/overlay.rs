@@ -169,7 +169,9 @@ pub(crate) fn OverlayShown(overlay: Overlay) -> Element {
     });
     use_drop(move || {
         leave(id);
-        shown.set(false);
+        if let Ok(mut w) = shown.try_write() {
+            *w = false;
+        }
     });
     rsx! {}
 }

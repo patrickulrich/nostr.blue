@@ -19,11 +19,10 @@
 
 use crate::components::{ArticleCard, CardErrorBoundary, NoteCard};
 use crate::hooks::{use_windowed_list_anchored, WindowConfig};
-use crate::services::aggregation::InteractionCounts;
 use crate::utils::FeedItem;
 use dioxus::prelude::*;
 use nostr::event::Kind;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 #[derive(Props, Clone)]
@@ -31,25 +30,17 @@ pub struct FeedListBodyProps {
     /// The whole feed, newest first, shared with the signal's `Rc` (a
     /// parent render clones a refcount, not the events).
     pub items: Rc<Vec<FeedItem>>,
-    /// Interaction counts map signal. Passed THROUGH (never read here):
-    /// signal props compare by handle identity, so this never re-renders
-    /// `FeedListBody`. Each `NoteCard` subscribes its own tiny counts-sync
-    /// leaf to this signal — a count write re-renders only those leaves,
-    /// not this list body or any card body.
-    pub counts_signal: Signal<HashMap<String, InteractionCounts>>,
     pub cached_muted_posts: Option<Rc<HashSet<String>>>,
     pub cached_blocked_users: Option<Rc<HashSet<String>>>,
     pub cached_muted_words: Option<Rc<HashSet<String>>>,
 }
 
 // Hand-written instead of derived: the items fast path is pointer equality
-// (a fresh Rc is only allocated when the list changed), the counts signal
-// compares by handle identity (same signal every render), and the mute and
+// (a fresh Rc is only allocated when the list changed), and the mute and
 // block caches are rare-changing `Rc`s.
 impl PartialEq for FeedListBodyProps {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.items, &other.items)
-            && self.counts_signal == other.counts_signal
             && self.cached_muted_posts == other.cached_muted_posts
             && self.cached_blocked_users == other.cached_blocked_users
             && self.cached_muted_words == other.cached_muted_words
@@ -93,7 +84,7 @@ pub fn FeedListBody(props: FeedListBodyProps) -> Element {
                                     event: event.clone(),
                                     repost_info,
                                     repost_others_count,
-                                    counts_signal: props.counts_signal,
+                                    managed_counts: true,
                                     collapsible: true,
                                     cached_muted_posts: props.cached_muted_posts.clone(),
                                     cached_blocked_users: props.cached_blocked_users.clone(),

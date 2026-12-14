@@ -374,16 +374,23 @@ pub async fn sync_ui_signals(client: &Client) {
         ));
     }
 
+    let connected_urls: std::collections::HashSet<nostr::types::url::RelayUrl> = relays
+        .iter()
+        .filter(|(_, relay)| relay.status().is_connected())
+        .map(|(url, _)| url.clone())
+        .collect();
+    crate::stores::subscription_coordinator::prune_disconnected_cursors(&connected_urls);
+
     // Sort deterministically by URL before comparing so HashMap iteration order
     // does not churn RELAY_POOL and trigger 30s re-renders across subscribers.
     relay_infos.sort_by(|a, b| a.url.cmp(&b.url));
 
     // Only write RELAY_POOL if the data actually changed, to avoid
     // re-rendering every UI component subscribed to it every 30s.
-    let current = super::signals::RELAY_POOL.peek().data().read().clone();
+    let current = super::signals::RELAY_POOL.resolve().data().read().clone();
     if current != relay_infos {
         super::signals::RELAY_POOL
-            .read()
+            .resolve()
             .data()
             .write()
             .clone_from(&relay_infos);

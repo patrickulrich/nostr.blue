@@ -15,6 +15,7 @@ use dioxus::prelude::*;
 use dioxus_primitives::toast::{consume_toast, ToastOptions};
 use nostr::nips::nip19::ToBech32;
 use nostr_sdk::prelude::*;
+use std::rc::Rc;
 use std::time::Duration;
 use crate::components::{ShareModal, ShareTarget};
 
@@ -51,8 +52,9 @@ pub struct NoteMenuProps {
     pub author_pubkey: String,
     /// Event ID of the note
     pub event_id: String,
-    /// Full signed event for manual rebroadcasting
-    pub event: nostr::event::Event,
+    /// Full signed event for manual rebroadcasting (Rc-shared to avoid cloning per render)
+    #[props(into)]
+    pub event: Rc<nostr::event::Event>,
 }
 #[component]
 pub fn NoteMenu(props: NoteMenuProps) -> Element {
@@ -72,7 +74,15 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let mut show_delete_confirm = use_signal(|| false);
     let mut is_deleting = use_signal(|| false);
     let toast = consume_toast();
-    let event = props.event.clone();
+    let author_pubkey = props.author_pubkey.clone();
+    let event_id = props.event_id.clone();
+    let event = Rc::clone(&props.event);
+    let follow = use_follow_action(author_pubkey.clone());
+    let event_id_pin_check = event_id.clone();
+    use_effect(use_reactive(&event_id_pin_check, move |eid| {
+        let pinned = pinned_notes::is_pinned(&eid);
+        is_pinned.set(pinned);
+    }));
     let parsed_author = PublicKey::parse(&props.author_pubkey).ok();
     let parsed_event_id = crate::utils::nips::nip19::parse_event_id(&props.event_id)
         .map(|parsed| parsed.event_id);
@@ -96,9 +106,6 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
             }
         };
     }
-    let author_pubkey = props.author_pubkey.clone();
-    let event_id = props.event_id.clone();
-    let follow = use_follow_action(author_pubkey.clone());
     let author_pubkey_block = author_pubkey.clone();
     let author_pubkey_modal = author_pubkey.clone();
     let author_pubkey_modal_list = author_pubkey.clone();
@@ -108,26 +115,21 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let event_id_modal_report = event_id.clone();
     let event_id_modal_list = event_id.clone();
     let event_id_copy = event_id.clone();
-    let event_content_copy = event.content.clone();
-    let event_share = event.clone();
+    let event_content_copy = Rc::clone(&event);
+    let event_share = Rc::clone(&event);
     // BUD-09: hashes extracted once, used by the report modal below.
-    let event_for_report = event.clone();
-    let event_nevent_copy = event.clone();
+    let event_for_report = Rc::clone(&event);
+    let event_nevent_copy = Rc::clone(&event);
     let event_id_pin = event_id.clone();
-    let event_id_pin_check = event_id.clone();
     let event_id_pin_board = event_id.clone();
-    let event_broadcast = event.clone();
-    let event_edit = event.clone();
+    let event_broadcast = Rc::clone(&event);
+    let event_edit = Rc::clone(&event);
     let event_kind_delete = event.kind.as_u16();
     let event_id_delete = event_id.clone();
     let is_own_note = auth_store::get_pubkey()
         .and_then(|pubkey| PublicKey::parse(&pubkey).ok())
         .map(|pubkey| pubkey == event.pubkey)
         .unwrap_or(false);
-    use_effect(use_reactive(&event_id_pin_check, move |eid| {
-        let pinned = pinned_notes::is_pinned(&eid);
-        is_pinned.set(pinned);
-    }));
     rsx! {
         div { class: "relative",
             ActionMenuTrigger {
@@ -282,7 +284,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
                             is_open.set(false);
-                            let content = event_content_copy.clone();
+                            let content = event_content_copy.content.clone();
                             let toast_api = toast;
                             spawn(async move {
                                 match copy_to_clipboard(&content).await {
@@ -392,7 +394,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                     );
                                     return;
                                 }
-                                let event = event_broadcast.clone();
+                                let event = (*event_broadcast).clone();
                                 is_broadcasting.set(true);
                                 is_open.set(false);
                                 spawn(async move {
@@ -531,7 +533,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
         }
         if *show_share_modal.read() {
             ShareModal {
-                target: ShareTarget::event(&event_share.clone(), None),
+                target: ShareTarget::event(&event_share, None),
                 on_close: move |_| show_share_modal.set(false),
             }
         }
@@ -574,14 +576,14 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
         }
         if *show_edit_modal.read() {
             EditPostView {
-                original_event: event_edit.clone(),
+                original_event: (*event_edit).clone(),
                 on_close: move |_| show_edit_modal.set(false),
                 on_success: move |_| show_edit_modal.set(false),
             }
         }
         if *show_propose_modal.read() {
             EditPostView {
-                original_event: event_edit.clone(),
+                original_event: (*event_edit).clone(),
                 is_proposal: true,
                 on_close: move |_| show_propose_modal.set(false),
                 on_success: move |_| show_propose_modal.set(false),

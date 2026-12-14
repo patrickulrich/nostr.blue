@@ -4,34 +4,22 @@ use nostr_sdk::prelude::*;
 
 /// A component's view of one author's profile metadata (kind 0).
 ///
-/// Seeded from the profile cache at mount, so the first paint already carries
-/// cached metadata and nothing is written during render, and kept current by
-/// an effect that re-runs when the cache content changes — the effect, not the
-/// component body, subscribes to `PROFILE_CACHE_VERSION`.
-///
-/// A missing profile is enqueued for the app-shell batch drain (one request
-/// per batch of pubkeys) instead of being fetched with one request per
-/// component.
+/// Subscribes O(1) strictly to this pubkey's hashed child selector in
+/// [`profiles::PROFILE_REGISTRY`] (never the coarse global
+/// `PROFILE_CACHE_VERSION`), so unrelated profile arrivals cause zero
+/// re-renders. A missing or sparse profile is enqueued for the app-shell
+/// coalesced batch drain.
 pub fn use_author_metadata(pubkey: String) -> Signal<Option<Metadata>> {
     let pubkey_for_seed = pubkey.clone();
     let mut metadata = use_signal(move || profiles::get_profile(&pubkey_for_seed));
     use_effect(use_reactive(&pubkey, move |pk: String| {
-        // The version is read *inside* the effect — only the effect re-runs
-        // on a bump — and its guard is dropped at the end of this line, before
-        // `queue_profile_request` -> `bump_cache_version` -> `with_mut` could
-        // alias it.
-        let _version = *profiles::PROFILE_CACHE_VERSION.read();
         if pk.is_empty() {
             return;
         }
-        match profiles::get_profile(&pk) {
+        // O(1) per-pubkey reactive read via `PROFILE_REGISTRY` SelectorScope.
+        match profiles::get_profile_tracked(&pk) {
             Some(p) => {
-                // A sparse cached entry (no renderable identity) renders
-                // as-is but still gets a background refresh; the queue's
-                // dedup and exhaustion guards keep this cheap.
                 let sparse = !profiles::metadata_has_identity(&p);
-                // Equality-guarded: every bump used to re-render the
-                // component for an identical profile.
                 if *metadata.peek() != Some(p.clone()) {
                     metadata.set(Some(p));
                 }
@@ -39,7 +27,12 @@ pub fn use_author_metadata(pubkey: String) -> Signal<Option<Metadata>> {
                     profiles::queue_profile_request(pk);
                 }
             }
-            None => profiles::queue_profile_request(pk),
+            None => {
+                if metadata.peek().is_some() {
+                    metadata.set(None);
+                }
+                profiles::queue_profile_request(pk);
+            }
         }
     }));
     metadata

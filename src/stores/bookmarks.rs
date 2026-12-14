@@ -8,6 +8,7 @@
 //! name is carried over, so relay hints, `a` bookmarks and another device's
 //! changes survive an edit. The local signal is updated optimistically and
 //! reverted exactly for the change whose publish failed.
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::replaceable_publish::{
     ListChange, ListMutation, ListSyncCell, ListSyncStatus, OptimisticList, OptimisticListSync,
@@ -15,7 +16,7 @@ use crate::stores::replaceable_publish::{
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
-use dioxus_stores::Store;
+use dioxus_stores::{GlobalStore, Store};
 use nostr::nips::nip01::Coordinate;
 use nostr_sdk::prelude::{Event, EventId, Filter, Kind, PublicKey, Tag, Tags};
 use std::collections::HashSet;
@@ -27,12 +28,31 @@ pub struct BookmarkedEventsStore {
     /// Event IDs (hex) and `kind:pubkey:d` coordinates, as written on the wire.
     pub data: Vec<String>,
 }
-/// Global signal to track bookmarked references
-pub static BOOKMARKED_EVENTS: GlobalSignal<Store<BookmarkedEventsStore>> =
-    Signal::global(|| Store::new(BookmarkedEventsStore::default()));
+/// Global store to track bookmarked references in list order.
+pub static BOOKMARKED_EVENTS: GlobalStore<BookmarkedEventsStore> =
+    Global::new(BookmarkedEventsStore::default);
+/// O(1) per-key reactive bookmark lookup table synced with [`BOOKMARKED_EVENTS`].
+/// Subscribing to `is_bookmarked(id)` only dirties that specific event's card.
+pub static BOOKMARKED_SET: GlobalEntityStore<String, bool> =
+    Global::new(|| EntityMap::new(4_096));
 /// Global signal to track bookmark sync status
 pub static BOOKMARK_SYNC_STATUS: GlobalSignal<ListSyncStatus> =
     Signal::global(|| ListSyncStatus::Idle);
+
+fn set_bookmarks_list(bookmarks: Vec<String>) {
+    let prev = BOOKMARKED_EVENTS.resolve().data().peek().clone();
+    *BOOKMARKED_EVENTS.resolve().data().write() = bookmarks.clone();
+    let set_store = BOOKMARKED_SET.resolve();
+    let next_set: HashSet<&str> = bookmarks.iter().map(String::as_str).collect();
+    for old_id in &prev {
+        if !next_set.contains(old_id.as_str()) {
+            set_store.remove_entry(old_id.as_str());
+        }
+    }
+    for id in bookmarks {
+        set_store.insert_entry(id, true);
+    }
+}
 
 /// Whether `reference` is a `kind:pubkey:d` coordinate rather than an event ID.
 fn is_coordinate(reference: &str) -> bool {
@@ -115,7 +135,7 @@ pub async fn init_bookmarks() -> Result<(), String> {
                 .map(|event| bookmark_refs_from_tags(&event.tags))
                 .unwrap_or_default();
             log::info!("Loaded {} bookmarks", bookmarks.len());
-            *BOOKMARKED_EVENTS.peek().data().write() = bookmarks;
+            set_bookmarks_list(bookmarks);
             Ok(())
         }
         Err(e) => {
@@ -125,26 +145,22 @@ pub async fn init_bookmarks() -> Result<(), String> {
     }
 }
 
-/// Check if an event is bookmarked (reactive — subscribes the calling component
-/// or memo to bookmark updates).
+/// Check if an event is bookmarked (O(1) per-key reactive lookup — subscribes
+/// the calling component ONLY to this `event_id`'s bookmark status).
 pub fn is_bookmarked(event_id: &str) -> bool {
-    BOOKMARKED_EVENTS
-        .read()
-        .data()
-        .read()
-        .iter()
-        .any(|id| id == event_id)
+    BOOKMARKED_SET
+        .resolve()
+        .get_tracked(event_id)
+        .unwrap_or(false)
 }
 
 /// Untracked check for non-reactive async/store paths (e.g. click handlers and
 /// optimistic list mutations).
 pub fn is_bookmarked_peek(event_id: &str) -> bool {
-    BOOKMARKED_EVENTS
-        .peek()
-        .data()
-        .peek()
-        .iter()
-        .any(|id| id == event_id)
+    BOOKMARKED_SET
+        .resolve()
+        .peek_entry(event_id)
+        .unwrap_or(false)
 }
 
 /// The bookmark list as [`OptimisticListSync`] drives it.
@@ -162,10 +178,10 @@ impl OptimisticList for BookmarkList {
     const NAME: &'static str = "bookmark list";
 
     fn read() -> Vec<String> {
-        BOOKMARKED_EVENTS.peek().data().peek().clone()
+        BOOKMARKED_EVENTS.resolve().data().peek().clone()
     }
     fn write(bookmarks: Vec<String>) {
-        *BOOKMARKED_EVENTS.peek().data().write() = bookmarks;
+        set_bookmarks_list(bookmarks);
     }
     fn set_status(status: ListSyncStatus) {
         *BOOKMARK_SYNC_STATUS.write() = status;
@@ -218,7 +234,8 @@ pub async fn unbookmark_event(event_id: String) -> Result<(), String> {
 /// be retried, and so published, under the next account's key. The
 /// kind-10003 event on the relays is untouched; the next login reloads it.
 pub fn reset_bookmarks() {
-    *BOOKMARKED_EVENTS.peek().data().write() = Vec::new();
+    *BOOKMARKED_EVENTS.resolve().data().write() = Vec::new();
+    BOOKMARKED_SET.resolve().clear_entries();
     ListSync::dismiss()
 }
 /// Fetch bookmarked events with pagination support
@@ -235,7 +252,7 @@ pub async fn fetch_bookmarked_events_paginated(
     limit: Option<usize>,
 ) -> Result<Vec<Event>, String> {
     let event_id_bookmarks: Vec<String> = BOOKMARKED_EVENTS
-        .peek()
+        .resolve()
         .data()
         .peek()
         .iter()
@@ -312,7 +329,7 @@ pub async fn fetch_bookmarked_events_paginated(
 
 /// Get the total number of bookmarks
 pub fn get_bookmarks_count() -> usize {
-    BOOKMARKED_EVENTS.peek().data().peek().len()
+    BOOKMARKED_EVENTS.resolve().data().peek().len()
 }
 
 #[cfg(test)]

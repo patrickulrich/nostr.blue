@@ -79,6 +79,16 @@ pub fn use_mute_block_cache() -> (MuteBlockCache, MuteBlockCache, MuteBlockCache
                         && current_invalidate == invalidate_token_snapshot
                         && auth_pubkey_snapshot.is_some()
                     {
+                        if let Some(ref pk) = auth_pubkey_snapshot {
+                            *crate::stores::nostr_client::MUTE_LIST_CACHE.write() =
+                                Some(crate::stores::nostr_client::SharedMuteList {
+                                    pubkey: pk.clone(),
+                                    invalidate_token: invalidate_token_snapshot,
+                                    muted_posts: std::sync::Arc::new(data.muted_posts.clone()),
+                                    blocked_users: std::sync::Arc::new(data.blocked_users.clone()),
+                                    muted_words: std::sync::Arc::new(data.muted_words.clone()),
+                                });
+                        }
                         cached_muted_posts.set(Some(Rc::new(data.muted_posts)));
                         cached_blocked_users.set(Some(Rc::new(data.blocked_users)));
                         cached_muted_words.set(Some(Rc::new(data.muted_words)));

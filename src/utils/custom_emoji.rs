@@ -40,11 +40,11 @@ pub fn is_valid_shortcode(shortcode: &str) -> bool {
 }
 
 pub fn installed_custom_emoji_with_set() -> HashMap<String, (String, Option<Coordinate>)> {
-    let custom_store = CUSTOM_EMOJIS.read();
+    let custom_store = CUSTOM_EMOJIS.resolve();
     let custom_data = custom_store.data();
     let custom_list = custom_data.read();
 
-    let sets_store = EMOJI_SETS.read();
+    let sets_store = EMOJI_SETS.resolve();
     let sets_data = sets_store.data();
     let sets_list = sets_data.read();
 

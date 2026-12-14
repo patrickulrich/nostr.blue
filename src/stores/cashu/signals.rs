@@ -3,16 +3,16 @@
 //! All Dioxus GlobalSignal definitions for wallet state management.
 use super::types::*;
 use dioxus::prelude::*;
-use dioxus_stores::Store;
+use dioxus_stores::GlobalStore;
 use std::collections::{HashMap, HashSet};
 /// Global signal for wallet state (privkey, mints list)
 pub static WALLET_STATE: GlobalSignal<Option<WalletState>> = Signal::global(|| None);
-/// Global signal for tokens (NIP-60 token events)
-pub static WALLET_TOKENS: GlobalSignal<Store<WalletTokensStore>> =
-    Signal::global(|| Store::new(WalletTokensStore::default()));
-/// Global signal for transaction history
-pub static WALLET_HISTORY: GlobalSignal<Store<WalletHistoryStore>> =
-    Signal::global(|| Store::new(WalletHistoryStore::default()));
+/// Global store for tokens (NIP-60 token events)
+pub static WALLET_TOKENS: GlobalStore<WalletTokensStore> =
+    Global::new(WalletTokensStore::default);
+/// Global store for transaction history
+pub static WALLET_HISTORY: GlobalStore<WalletHistoryStore> =
+    Global::new(WalletHistoryStore::default);
 /// Global signal for wallet status (loading state)
 pub static WALLET_STATUS: GlobalSignal<WalletStatus> =
     Signal::global(|| WalletStatus::Uninitialized);
@@ -210,7 +210,7 @@ pub fn atomic_token_update<F>(mutate_fn: F) -> Result<u64, String>
 where
     F: FnOnce(&mut Vec<super::types::TokenData>) -> Result<(), String>,
 {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let mut data = store.data();
     let mut tokens_write = data.write();
     let mut working_copy = tokens_write.clone();
@@ -261,7 +261,7 @@ pub fn atomic_token_replace(
 /// token mutations. Use this function for explicit balance refresh; use
 /// atomic_token_update/atomic_token_replace for transactional token changes.
 pub fn update_wallet_balances() {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let (available, pending) =
@@ -422,13 +422,13 @@ pub static PENDING_NOSTR_EVENTS: GlobalSignal<Vec<PendingNostrEvent>> = Signal::
 /// native `Transaction` ledger durably cover unissued quotes; `recovery_union`
 /// merges both views. Once the dual-read has soaked, this store becomes an
 /// ephemeral UI projection only (removal staged with S4).
-pub static PENDING_MINT_QUOTES: GlobalSignal<Store<PendingMintQuotesStore>> =
-    Signal::global(|| Store::new(PendingMintQuotesStore::default()));
-/// Global signal for pending melt quotes (lightning send)
+pub static PENDING_MINT_QUOTES: GlobalStore<PendingMintQuotesStore> =
+    Global::new(PendingMintQuotesStore::default);
+/// Global store for pending melt quotes (lightning send)
 ///
 /// DEPRECATION TRACK (native saga adoption S3): see PENDING_MINT_QUOTES.
-pub static PENDING_MELT_QUOTES: GlobalSignal<Store<PendingMeltQuotesStore>> =
-    Signal::global(|| Store::new(PendingMeltQuotesStore::default()));
+pub static PENDING_MELT_QUOTES: GlobalStore<PendingMeltQuotesStore> =
+    Global::new(PendingMeltQuotesStore::default);
 /// Global signal for melt progress (lightning payment progress)
 pub static MELT_PROGRESS: GlobalSignal<Option<MeltProgress>> = Signal::global(|| None);
 /// Global signal for transfer progress (cross-mint transfer)
@@ -530,12 +530,12 @@ pub fn clear_shared_localstore() {
 pub fn reset_wallet_state() {
     *WALLET_STATE.write() = None;
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         data.write().clear();
     }
     {
-        let store = WALLET_HISTORY.read();
+        let store = WALLET_HISTORY.resolve();
         let mut data = store.data();
         data.write().clear();
     }
@@ -562,12 +562,12 @@ pub fn reset_wallet_state() {
     *PAYMENT_REQUEST_PROGRESS.write() = None;
     PENDING_PAYMENT_REQUESTS.write().clear();
     {
-        let store = PENDING_MINT_QUOTES.read();
+        let store = PENDING_MINT_QUOTES.resolve();
         let mut data = store.data();
         data.write().clear();
     }
     {
-        let store = PENDING_MELT_QUOTES.read();
+        let store = PENDING_MELT_QUOTES.resolve();
         let mut data = store.data();
         data.write().clear();
     }

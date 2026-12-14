@@ -1004,18 +1004,56 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_handleAndroidBackPresse
 /// or Mostro restore state never re-render the app shell or `<Outlet />`.
 #[component]
 fn LayoutBackgroundWatchers() -> Element {
-    // Drain PROFILE_REQUEST_QUEUE whenever a NoteCard enqueues a missing
-    // pubkey (200ms debounce collapses bursts to a single batched REQ).
-    let drain_version = *crate::stores::profiles::PROFILE_QUEUE_VERSION.read();
-    use_effect(use_reactive(
-        &drain_version,
-        move |_v: u64| {
-            spawn(async move {
-                crate::platform::timer::sleep_ms(200).await;
-                crate::stores::profiles::drain_profile_queue().await;
-            });
-        },
-    ));
+    // Drain PROFILE_REQUEST_QUEUE via a single Notify-driven coalescing task
+    // (zero component re-renders, zero stacked timers).
+    let _profile_drain_task = use_future(|| async move {
+        loop {
+            crate::stores::profiles::PROFILE_QUEUE_NOTIFY.notified().await;
+            crate::platform::timer::sleep_ms(150).await;
+            crate::stores::profiles::drain_profile_queue().await;
+        }
+    });
+
+    // Drain off-runtime ingested events from NotificationDispatcher / publish_queue
+    // into the central GlobalEntityStore graph (`NOTES`, `ADDRESSABLES`, `PROFILES`, `WOT`).
+    let _event_ingest_task = use_future(|| async move {
+        loop {
+            crate::stores::event_cache::INGEST_NOTIFY.notified().await;
+            // Brief 16ms coalesce so backfill bursts batch cleanly on the UI thread.
+            crate::platform::timer::sleep_ms(16).await;
+            crate::stores::event_cache::drain_ingested_events();
+        }
+    });
+
+    // Screen-scoped SubscriptionCoordinator coalescers (profile, engagement, event refs)
+    // plus lifecycle-aware visibility watcher (pauses coalescers after 30s in background).
+    let _coord_profiles = use_future(crate::stores::subscription_coordinator::run_profile_finder_loop);
+    let _coord_engagement = use_future(crate::stores::subscription_coordinator::run_engagement_finder_loop);
+    let _coord_event_refs = use_future(crate::stores::subscription_coordinator::run_event_ref_finder_loop);
+    let _visibility_watcher = use_future(|| async move {
+        let mut eval = document::eval(
+            r#"
+            (function() {
+              if (window.__nbVisibilityCleanup) window.__nbVisibilityCleanup();
+              function sendState() {
+                dioxus.send(document.hidden === true);
+              }
+              document.addEventListener('visibilitychange', sendState);
+              sendState();
+              return new Promise((resolve) => {
+                window.__nbVisibilityCleanup = () => {
+                  document.removeEventListener('visibilitychange', sendState);
+                  delete window.__nbVisibilityCleanup;
+                  resolve();
+                };
+              });
+            })();
+            "#,
+        );
+        while let Ok(hidden) = eval.recv::<bool>().await {
+            crate::stores::subscription_coordinator::set_app_visibility(hidden);
+        }
+    });
 
     // Global Mostro session subscription across all routes.
     crate::hooks::use_mostro_session::use_mostro_session();

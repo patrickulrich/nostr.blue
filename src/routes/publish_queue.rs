@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 #[component]
 pub fn PublishQueue() -> Element {
     let events = {
-        let queue = publish_queue::PUBLISH_QUEUE.read();
+        let queue = publish_queue::PUBLISH_QUEUE.resolve();
         queue.events().read().clone()
     };
 

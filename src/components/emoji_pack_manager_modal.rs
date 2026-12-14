@@ -22,8 +22,8 @@ pub fn EmojiPackManagerModal(props: EmojiPackManagerModalProps) -> Element {
     let mut pending_any_toggle = use_signal(|| false);
     let mut error_message = use_signal(|| None::<String>);
 
-    let installed_sets = EMOJI_SETS.read();
-    let discoverable_packs = DISCOVERABLE_EMOJI_PACKS.read();
+    let installed_sets = EMOJI_SETS.resolve();
+    let discoverable_packs = DISCOVERABLE_EMOJI_PACKS.resolve();
     let discoverable_loading = *DISCOVERABLE_EMOJI_PACKS_LOADING.read();
     let is_authenticated = auth_store::is_authenticated();
 

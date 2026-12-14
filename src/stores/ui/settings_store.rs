@@ -254,7 +254,7 @@ pub async fn load_settings() -> Result<(), String> {
                     theme_store::set_theme_internal(theme);
                     crate::stores::ui::i18n::apply_locale_from_settings(settings.locale.as_deref());
                     if !settings.blossom_servers.is_empty() {
-                        *blossom_store::BLOSSOM_SERVERS.read().data().write() =
+                        *blossom_store::BLOSSOM_SERVERS.resolve().data().write() =
                             settings.blossom_servers.clone();
                     }
                     cache_settings(&settings);
@@ -309,7 +309,7 @@ pub async fn save_settings(settings: &AppSettings) -> Result<(), String> {
         .ok_or("Client not initialized")?
         .clone();
     let mut settings_to_save = settings.clone();
-    settings_to_save.blossom_servers = blossom_store::BLOSSOM_SERVERS.read().data().read().clone();
+    settings_to_save.blossom_servers = blossom_store::BLOSSOM_SERVERS.resolve().data().read().clone();
     cache_settings(&settings_to_save);
     // Write the signal FIRST, then enqueue the encrypted unified-blob sidecar
     // so `UserPrefsBlob::snapshot` reads the updated `SETTINGS`.

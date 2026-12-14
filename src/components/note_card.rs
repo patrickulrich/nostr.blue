@@ -24,7 +24,7 @@ use dioxus::prelude::*;
 use nostr::nips::nip48::Protocol;
 use nostr::nips::nip19::Nip19Event;
 use nostr_sdk::prelude::{Event as NostrEvent, Kind, PublicKey, Timestamp, ToBech32};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 #[cfg(feature = "web")]
@@ -39,7 +39,6 @@ pub(crate) enum NoteModal {
     None,
     Reply,
     Zap,
-    RepostMenu,
     UndoRepostConfirm,
 }
 
@@ -50,17 +49,13 @@ pub fn NoteCard(
     #[props(default = 0)] repost_others_count: usize,
     /// Batch-fetched interaction counts, passed as a prop (memoized). When
     /// supplied, the card copies counts into its local action signals via a
-    /// card-scope effect. Prefer `counts_signal` for large feed lists: it
-    /// keeps the counts read out of every parent's render scope.
+    /// card-scope effect.
     #[props(default = None)] precomputed_counts: Option<InteractionCounts>,
-    /// Counts map signal (e.g. the home feed's `interaction_counts`). When
-    /// supplied, `precomputed_counts` is ignored and count propagation is
-    /// handled by a `NoteCountsSync` leaf inside this card: count writes then
-    /// re-render only that leaf (plus the `NoteActionBar` leaf), never this
-    /// card's body. Signal props compare by handle identity, so passing the
-    /// map through intermediate components (e.g. `FeedListBody`) never
-    /// re-renders them.
-    #[props(default = None)] counts_signal: Option<Signal<HashMap<String, InteractionCounts>>>,
+    /// True when the parent feed owns interaction batching & live streaming
+    /// into `INTERACTION_REGISTRY` (e.g. `Home` viewport engagement + local DB
+    /// counts). Suppresses `UseGlobalInteraction`'s duplicate micro-batch REQ
+    /// while subscribing O(1) per-event to `INTERACTION_REGISTRY` in a leaf.
+    #[props(default = false)] managed_counts: bool,
     #[props(default = true)] collapsible: bool,
     #[props(default = None)] cached_muted_posts: Option<Rc<HashSet<String>>>,
     #[props(default = None)] cached_blocked_users: Option<Rc<HashSet<String>>>,
@@ -75,7 +70,6 @@ pub fn NoteCard(
     let created_at = event.created_at;
     let event_id = event.id.to_string();
     let event_id_like = event_id.clone();
-    let event_id_counts = event_id.clone();
     let event_id_sync = event_id.clone();
     let mut is_reposting = use_signal(|| false);
     let mut is_reposted = use_signal(|| false);
@@ -91,7 +85,7 @@ pub fn NoteCard(
         event_id_like.clone(),
         author_pubkey_like.clone(),
         precomputed_counts.as_ref(),
-        precomputed_counts.is_some() || counts_signal.is_some(),
+        precomputed_counts.is_some() || managed_counts,
     );
     // Author + reposter metadata.
     //
@@ -176,11 +170,13 @@ pub fn NoteCard(
     }));
     // Count propagation, two paths:
     //
-    // * `counts_signal` (large feed lists): a `NoteCountsSync` leaf below
-    //   owns the map→signal copy so count writes never re-run this body.
     // * `precomputed_counts` prop (embedded/thread surfaces): card-scope
-    //   effect below, unchanged.
-    let signal_fed = counts_signal.is_some();
+    //   effect below.
+    // * Global `INTERACTION_REGISTRY` (Home + standalone cards): an O(1)
+    //   per-key `NoteGlobalCountsSync` leaf below subscribes ONLY to this
+    //   event's key so count updates never re-render the card body or any
+    //   other card.
+    let has_precomputed = precomputed_counts.is_some();
     // R4 review: ratchet only until the first counts row paints; accept
     // later rows verbatim. A permanent ratchet fights the viewer's
     // relay-truth replace (deletions / un-likes converge counts DOWNWARD
@@ -190,9 +186,6 @@ pub fn NoteCard(
     use_effect(use_reactive(
         &precomputed_counts,
         move |counts_opt| {
-            if signal_fed {
-                return;
-            }
             if let Some(counts) = counts_opt {
                 if *counts_painted.peek() {
                     // Post-first-paint: track the incoming row verbatim —
@@ -234,40 +227,7 @@ pub fn NoteCard(
             }
         },
     ));
-    let has_precomputed = precomputed_counts.is_some();
     let event_id_for_global = event_id.clone();
-    use_effect(use_reactive(
-        &(event_id_counts, has_precomputed),
-        move |(event_id_for_counts, has_precomputed)| {
-            if signal_fed || has_precomputed {
-                return;
-            }
-            if let Some(global_counts) = get_global_interaction(&event_id_for_counts) {
-                reply_count.set(global_counts.replies);
-                repost_count.set(global_counts.reposts);
-                zap_amount_sats.set(global_counts.zap_amount_sats);
-                is_reposted.set(global_counts.user_reposted.unwrap_or(false));
-                user_repost_id.set(global_counts.user_repost_id.clone());
-                is_zapped.set(global_counts.user_zapped.unwrap_or(false));
-            } else {
-                // Zero-fallback for cards with no counts data. Spare the
-                // optimistic repost state while it is live (`is_reposting`
-                // / `user_repost_id` set): the counts map is extended for
-                // OTHER ids as flushes land, which re-runs this effect for
-                // every signal-absent card — wiping `user_repost_id` here
-                // breaks the undo-repost flow (R2 review; mirrors how the
-                // signal-fed branch spares `is_liked`/`like_count`).
-                reply_count.set(0);
-                zap_amount_sats.set(0);
-                is_zapped.set(false);
-                if !*is_reposting.peek() && user_repost_id.peek().is_none() {
-                    repost_count.set(0);
-                    is_reposted.set(false);
-                    user_repost_id.set(None);
-                }
-            }
-        },
-    ));
     let content_filter = use_content_filter(
         event_id.clone(),
         author_pubkey.clone(),
@@ -341,11 +301,12 @@ pub fn NoteCard(
     let event_id_nav = event_id.clone();
     let is_hidden = content_filter.hidden();
     rsx! {
-        UseGlobalInteraction { event_id: event_id_for_global }
-        if let Some(counts_sig) = counts_signal {
-            NoteCountsSync {
+        if !managed_counts && !has_precomputed {
+            UseGlobalInteraction { event_id: event_id_for_global }
+        }
+        if !has_precomputed {
+            NoteGlobalCountsSync {
                 event_id: event_id_sync.clone(),
-                counts: counts_sig,
                 reply_count,
                 repost_count,
                 zap_amount_sats,
@@ -486,7 +447,7 @@ pub fn NoteCard(
                             NoteMenu {
                                 author_pubkey: author_pubkey.clone(),
                                 event_id: event_id.clone(),
-                                event: (*event).clone(),
+                                event: Rc::clone(&event),
                             }
                         }
                         // Topic badge for kind 1111 posts with NIP-73 hashtag
@@ -590,7 +551,7 @@ pub fn NoteCard(
                             }
                         }
                         NoteActionBar {
-                            event: (*event).clone(),
+                            event: Rc::clone(&event),
                             event_id: event_id.clone(),
                             has_signer,
                             active_modal,
@@ -761,27 +722,15 @@ fn plan_count_writes(
     writes
 }
 
-/// Invisible leaf owning count propagation for signal-fed cards (R3a).
+/// Invisible O(1) leaf owning count propagation from `INTERACTION_REGISTRY`.
 ///
-/// Reads the feed's counts map *in its own scope* and copies this event's
-/// row into the card's local action signals — so a count-batch write
-/// re-runs only this tiny leaf (and the `NoteActionBar` leaf whose signals
-/// it sets), never the whole `NoteCard` body.
-///
-/// While the map does not yet hold this event, falls back to the global
-/// interaction cache (local-DB counts enqueued by `UseGlobalInteraction`)
-/// so cards paint instant local counts before the batch lands — mirroring
-/// the old card-scope fallback effect. Dynamic effect subscriptions mean
-/// the global cache is only subscribed while the fallback path is taken.
-///
-/// Every signal write is equality-guarded via [`plan_count_writes`]: this
-/// leaf re-runs for every card on every counts-map write, and an
-/// unconditional `set` re-renders the action row even when the row is
-/// unchanged.
+/// Subscribes strictly to this event's key via `get_global_interaction` so
+/// writes for any other event never trigger this leaf, the card body, or any
+/// sibling card. Every signal write is equality-guarded via
+/// [`plan_count_writes`].
 #[component]
-fn NoteCountsSync(
+fn NoteGlobalCountsSync(
     event_id: String,
-    counts: Signal<HashMap<String, InteractionCounts>>,
     reply_count: Signal<usize>,
     repost_count: Signal<usize>,
     zap_amount_sats: Signal<u64>,
@@ -801,12 +750,8 @@ fn NoteCountsSync(
     let mut is_liked = is_liked;
     let mut like_count = like_count;
     let mut user_reaction = user_reaction;
-    use_effect(move || {
-        let fetched = counts
-            .read()
-            .get(&event_id)
-            .cloned()
-            .or_else(|| get_global_interaction(&event_id));
+    use_effect(use_reactive(&event_id, move |eid| {
+        let fetched = get_global_interaction(&eid);
         // Untracked peeks: the local signals are compared, not subscribed —
         // reading them here would widen the effect's dependency set.
         let current = LocalCounts {
@@ -828,11 +773,8 @@ fn NoteCountsSync(
             }
         }
         if let Some(c) = &fetched {
-            // Mirror `use_reaction`'s seed merge semantics: counts only
-            // ever raise the optimistic like count; liked/reaction state
-            // applies when the batch actually checked it.
             let current_likes = *like_count.peek();
-            if c.likes > current_likes {
+            if c.likes != current_likes && (c.likes > current_likes || c.user_liked == Some(false)) {
                 like_count.set(c.likes);
             }
             if let Some(liked) = c.user_liked {
@@ -840,13 +782,17 @@ fn NoteCountsSync(
                     is_liked.set(liked);
                 }
             }
-            if let Some(emoji) = reaction_emoji_from_counts(c) {
+            if c.user_liked == Some(false) {
+                if user_reaction.peek().is_some() {
+                    user_reaction.set(None);
+                }
+            } else if let Some(emoji) = reaction_emoji_from_counts(c) {
                 if user_reaction.peek().as_ref() != Some(&emoji) {
                     user_reaction.set(Some(emoji));
                 }
             }
         }
-    });
+    }));
     rsx! {}
 }
 
@@ -858,7 +804,7 @@ fn NoteCountsSync(
 /// and not when its parent re-renders.
 #[component]
 fn NoteActionBar(
-    event: NostrEvent,
+    event: Rc<NostrEvent>,
     event_id: String,
     has_signer: bool,
     active_modal: Signal<NoteModal>,
@@ -874,6 +820,7 @@ fn NoteActionBar(
     reaction: UseReaction,
 ) -> Element {
     let mut active_modal = active_modal;
+    let mut show_repost_menu = use_signal(|| false);
     let mut is_reposting = is_reposting;
     let mut is_reposted = is_reposted;
     let mut user_repost_id = user_repost_id;
@@ -932,11 +879,8 @@ fn NoteActionBar(
                     onclick: move |e: MouseEvent| {
                         e.stop_propagation();
                         if has_signer && !*is_reposting.read() {
-                        if *active_modal.read() == NoteModal::RepostMenu {
-                            active_modal.set(NoteModal::None);
-                        } else {
-                            active_modal.set(NoteModal::RepostMenu);
-                        }
+                            let next = !*show_repost_menu.peek();
+                            show_repost_menu.set(next);
                         }
                     },
                     Repeat2Icon {
@@ -956,12 +900,12 @@ fn NoteActionBar(
                         }
                     }
                 }
-                if *active_modal.read() == NoteModal::RepostMenu {
+                if *show_repost_menu.read() {
                     div {
                         class: "fixed inset-0 z-40",
                         onclick: move |e: MouseEvent| {
                             e.stop_propagation();
-                            active_modal.set(NoteModal::None);
+                            show_repost_menu.set(false);
                         },
                     }
                     div {
@@ -971,6 +915,7 @@ fn NoteActionBar(
                             class: "w-full px-3 py-2 text-left hover:bg-accent text-sm flex items-center gap-2",
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
+                                show_repost_menu.set(false);
                                 if *is_reposted.read() {
                                     active_modal.set(NoteModal::UndoRepostConfirm);
                                 } else {
@@ -1008,7 +953,7 @@ fn NoteActionBar(
                             class: "w-full px-3 py-2 text-left hover:bg-accent text-sm flex items-center gap-2",
                             onclick: move |e: MouseEvent| {
                                 e.stop_propagation();
-                                active_modal.set(NoteModal::None);
+                                show_repost_menu.set(false);
                                 let nevent = Nip19Event::new(event.id).author(event.pubkey);
                                 match nevent.to_bech32() {
                                     Ok(nevent_str) => {

@@ -580,7 +580,7 @@ pub async fn discover_returning_user_state() -> OnboardingDiscovery {
     {
         use crate::stores::blossom_store::BlossomServersStoreStoreExt;
         result.has_blossom_servers = !crate::stores::blossom_store::BLOSSOM_SERVERS
-            .peek()
+            .resolve()
             .data()
             .peek()
             .is_empty();

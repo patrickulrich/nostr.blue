@@ -173,25 +173,52 @@ pub(super) fn spawn_home_realtime_session(
             return;
         }
 
-        let pubkey_str = match auth_store::get_pubkey() {
-            Some(pk) => pk,
-            None => return,
-        };
-        let contacts = match nostr_client::fetch_contacts(pubkey_str.clone()).await {
-            Ok(c) => c,
-            Err(e) => {
-                log::error!("Failed to fetch contacts for real-time subscription: {}", e);
-                return;
+        let authors: Vec<PublicKey> = match &current_feed_type {
+            FeedType::PeopleList(list) => {
+                match crate::utils::list_encryption::get_all_list_members(&list.event).await {
+                    Ok(members) if !members.is_empty() => members,
+                    Ok(_) => {
+                        log::info!(
+                            "People list '{}' has no members to subscribe to for real-time updates",
+                            list.name
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        log::error!(
+                            "Failed to extract people list '{}' members for real-time subscription: {}",
+                            list.name,
+                            e
+                        );
+                        return;
+                    }
+                }
+            }
+            _ => {
+                let pubkey_str = match auth_store::get_pubkey() {
+                    Some(pk) => pk,
+                    None => return,
+                };
+                let contacts = match nostr_client::fetch_contacts(pubkey_str.clone()).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        log::error!(
+                            "Failed to fetch contacts for real-time subscription: {}",
+                            e
+                        );
+                        return;
+                    }
+                };
+                if contacts.is_empty() {
+                    log::info!("No contacts to subscribe to for real-time updates");
+                    return;
+                }
+                contacts
+                    .iter()
+                    .filter_map(|contact| PublicKey::parse(contact).ok())
+                    .collect()
             }
         };
-        if contacts.is_empty() {
-            log::info!("No contacts to subscribe to for real-time updates");
-            return;
-        }
-        let authors: Vec<PublicKey> = contacts
-            .iter()
-            .filter_map(|contact| PublicKey::parse(contact).ok())
-            .collect();
         if authors.is_empty() {
             return;
         }
@@ -200,24 +227,20 @@ pub(super) fn spawn_home_realtime_session(
             None => return,
         };
         const BATCH_SIZE: usize = 50;
-        const BATCH_DELAY_MS: u64 = 100;
+        const BATCH_DELAY_MS: u32 = 100;
         let total_authors = authors.len();
         let num_batches = total_authors.div_ceil(BATCH_SIZE);
         log::info!(
-            "Starting batched real-time subscription for {} followed users in {} batches using gossip",
-            contacts.len(),
+            "Starting batched real-time subscription for {} authors in {} batches using gossip",
+            total_authors,
             num_batches
         );
 
         #[cfg(feature = "native")]
         if !rt_stale.is_stale(rt_token) {
-            let ndb_authors: Vec<PublicKey> = contacts
-                .iter()
-                .filter_map(|c| PublicKey::parse(c).ok())
-                .collect();
             let ndb_filter = Filter::new()
                 .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Comment])
-                .authors(ndb_authors)
+                .authors(authors.clone())
                 .since(since_timestamp)
                 .limit(0);
             let filter_jsons =
@@ -267,8 +290,8 @@ pub(super) fn spawn_home_realtime_session(
             let client = client.clone();
             let batch_num = batch_idx + 1;
             if batch_idx > 0 {
-                let delay = (batch_idx as u32) * (BATCH_DELAY_MS as u32);
-                crate::platform::timer::sleep_ms(delay).await;
+                // Constant inter-batch pacing (linear O(N), not quadratic O(N^2)).
+                crate::platform::timer::sleep_ms(BATCH_DELAY_MS).await;
             }
             let filter = Filter::new()
                 .kinds(vec![Kind::TextNote, Kind::Repost, Kind::Comment])

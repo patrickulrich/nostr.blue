@@ -294,6 +294,9 @@ impl NotificationDispatcher {
                                                 continue;
                                             }
                                             events_seen += 1;
+                                            crate::stores::event_cache::enqueue_ingested_event(
+                                                (*event).clone(),
+                                            );
                                             #[cfg(feature = "native")]
                                             batch.push((*event).clone());
                                             let inner =
@@ -414,6 +417,7 @@ impl NotificationDispatcher {
                             if !recent.insert((subscription_id.clone(), event.id)) {
                                 continue;
                             }
+                            crate::stores::event_cache::enqueue_ingested_event((*event).clone());
                             let inner = inner.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(senders) = inner.subscribers.get(&subscription_id) {
                                 let event = Arc::new(*event);
@@ -486,6 +490,7 @@ impl NotificationDispatcher {
                                 if !recent.insert(key) {
                                     continue;
                                 }
+                                crate::stores::event_cache::enqueue_ingested_event((**event).clone());
                                 let inner = inner.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(senders) = inner.subscribers.get(&**subscription_id) {
                                     let event = Arc::new((**event).clone());

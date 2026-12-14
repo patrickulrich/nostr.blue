@@ -112,7 +112,7 @@ pub fn is_keyset_active(mint_url: &str, keyset_id: &str) -> bool {
 }
 /// Get proofs grouped by keyset ID
 pub fn get_proofs_by_keyset(mint_url: &str) -> HashMap<String, Vec<ProofData>> {
-    let store = WALLET_TOKENS();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mut by_keyset: HashMap<String, Vec<ProofData>> = HashMap::new();
@@ -129,7 +129,7 @@ pub fn get_proofs_by_keyset(mint_url: &str) -> HashMap<String, Vec<ProofData>> {
 /// Get proofs from inactive keysets that should be migrated
 pub fn get_proofs_to_migrate(mint_url: &str) -> Vec<ProofData> {
     let active_keysets = get_active_keyset_ids(mint_url);
-    let store = WALLET_TOKENS();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -143,7 +143,7 @@ pub fn get_proofs_to_migrate(mint_url: &str) -> Vec<ProofData> {
 /// Count proofs by keyset active status
 pub fn count_proofs_by_status(mint_url: &str) -> (usize, usize, u64, u64) {
     let active_keysets = get_active_keyset_ids(mint_url);
-    let store = WALLET_TOKENS();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mut active_count = 0usize;
@@ -297,7 +297,7 @@ pub async fn migrate_inactive_proofs(mint_url: &str) -> Result<KeysetMigrationRe
         return Err("No valid inactive proofs could be parsed for migration".to_string());
     }
     let event_ids_to_delete: Vec<String> = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         tokens
@@ -371,7 +371,7 @@ pub async fn migrate_inactive_proofs(mint_url: &str) -> Result<KeysetMigrationRe
         None
     };
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
         tokens.retain(|t| !mint_matches(&t.mint, &mint_url));

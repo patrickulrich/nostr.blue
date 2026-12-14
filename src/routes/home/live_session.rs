@@ -56,7 +56,7 @@ impl Keep {
 impl Live {
     /// Whether any subscription work exists.
     pub(super) fn is_live(&self) -> bool {
-        !self.ids.peek().is_empty() || !self.guards.read().is_empty()
+        !self.ids.peek().is_empty() || !self.guards.peek().is_empty()
     }
 
     /// Take everything off the signals, except what `keep` leaves — so

@@ -83,7 +83,7 @@ pub async fn create_onchain_deposit_quote(
     };
     // Reuse the pending-mint-quote tracking so startup recovery sweeps
     // unfinished on-chain deposits alongside lightning topups.
-    PENDING_MINT_QUOTES.read().data().write().push(MintQuoteInfo {
+    PENDING_MINT_QUOTES.resolve().data().write().push(MintQuoteInfo {
         quote_id: deposit.quote_id.clone(),
         invoice: deposit.address.clone(),
         amount: deposit.amount.unwrap_or(0),
@@ -245,7 +245,7 @@ pub async fn withdraw_onchain(
     // `invoice` field holds the destination BTC address here (the history
     // event labels it "lightning_melt", accepted for this flow).
     PENDING_MELT_QUOTES
-        .read()
+        .resolve()
         .data()
         .write()
         .push(MeltQuoteInfo::from_cdk(&selected, mint_url.to_string()));

@@ -1107,7 +1107,7 @@ pub async fn redeem_nutzap(event_id: &str) -> Result<NutzapRedeemResult, String>
 }
 /// Get CDK proofs for a specific mint and unit (only spendable proofs)
 fn get_proofs_for_mint(mint_url: &str, unit: &str) -> Result<Vec<cdk::nuts::Proof>, String> {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mut all_proofs = Vec::new();
@@ -1125,7 +1125,7 @@ fn get_proofs_for_mint(mint_url: &str, unit: &str) -> Result<Vec<cdk::nuts::Proo
 }
 /// Get event IDs for a specific mint and unit's tokens
 fn get_event_ids_for_mint(mint_url: &str, unit: &str) -> Vec<String> {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -1252,7 +1252,7 @@ fn load_redeemed_nutzap_ids(pubkey_hex: &str) -> std::collections::HashSet<Strin
     .collect();
     // Also union with NIP-60 kind-7376 history "redeemed" tags already synced
     // into WALLET_HISTORY so fresh logins skip already-redeemed nutzaps too.
-    let history = super::signals::WALLET_HISTORY.read().data().read().clone();
+    let history = super::signals::WALLET_HISTORY.resolve().data().read().clone();
     for item in history {
         for redeemed_id in item.redeemed_events {
             set.insert(redeemed_id);

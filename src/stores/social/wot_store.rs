@@ -5,6 +5,7 @@
 //! NIP-85 assertions, and kind-1984 reports authored by direct follows — zero
 //! third-party tracking API calls required.
 
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
 use crate::stores::{auth_store, nostr_client};
 use dioxus::prelude::*;
 use nostr::event::{Event, Kind};
@@ -117,69 +118,78 @@ impl WotIndex {
         }
     }
 
+    fn ingest_single_report(&mut self, ev: &Event) -> (Vec<String>, Vec<String>) {
+        let mut touched_events = Vec::new();
+        let mut touched_pubkeys = Vec::new();
+        if ev.kind != Kind::Reporting {
+            return (touched_events, touched_pubkeys);
+        }
+        let reporter = ev.pubkey.to_hex();
+        let is_trusted_reporter = self.self_pubkey.as_deref() == Some(reporter.as_str())
+            || self.follows.contains(&reporter);
+        if !is_trusted_reporter {
+            return (touched_events, touched_pubkeys);
+        }
+        // Per NIP-56, an event report carries an `e` tag alongside an
+        // unmarked `p` tag identifying the reported note's author. Do not
+        // misattribute an unmarked `p` tag on an event report as a separate
+        // profile-level `"other"` report.
+        let has_event_tag = ev.tags.iter().any(|t| {
+            let s = t.as_slice();
+            s.first().map(String::as_str) == Some("e")
+                && s.get(1).is_some_and(|v| v.trim().len() == 64)
+        });
+        for tag in ev.tags.iter() {
+            let slice = tag.as_slice();
+            let Some(kind) = slice.first().map(String::as_str) else {
+                continue;
+            };
+            let Some(target) = slice.get(1).map(|s| s.trim().to_ascii_lowercase()) else {
+                continue;
+            };
+            let explicit_report_type = slice
+                .get(2)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            match kind {
+                "e" if target.len() == 64 => {
+                    let report_type =
+                        explicit_report_type.unwrap_or_else(|| "other".to_string());
+                    let list = self.event_reports.entry(target.clone()).or_default();
+                    if !list.iter().any(|r| r.reporter_pubkey == reporter) {
+                        list.push(FollowReport {
+                            reporter_pubkey: reporter.clone(),
+                            report_type,
+                        });
+                        touched_events.push(target);
+                    }
+                }
+                "p" if target.len() == 64 => {
+                    if has_event_tag && explicit_report_type.is_none() {
+                        continue;
+                    }
+                    let report_type =
+                        explicit_report_type.unwrap_or_else(|| "other".to_string());
+                    let list = self.pubkey_reports.entry(target.clone()).or_default();
+                    if !list.iter().any(|r| r.reporter_pubkey == reporter) {
+                        list.push(FollowReport {
+                            reporter_pubkey: reporter.clone(),
+                            report_type,
+                        });
+                        touched_pubkeys.push(target);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (touched_events, touched_pubkeys)
+    }
+
     fn ingest_follow_reports(&mut self, report_events: &[Event]) {
         self.event_reports.clear();
         self.pubkey_reports.clear();
         for ev in report_events {
-            if ev.kind != Kind::Reporting {
-                continue;
-            }
-            let reporter = ev.pubkey.to_hex();
-            let is_trusted_reporter =
-                self.self_pubkey.as_deref() == Some(reporter.as_str()) || self.follows.contains(&reporter);
-            if !is_trusted_reporter {
-                continue;
-            }
-            // Per NIP-56, an event report carries an `e` tag alongside an
-            // unmarked `p` tag identifying the reported note's author. Do not
-            // misattribute an unmarked `p` tag on an event report as a separate
-            // profile-level `"other"` report.
-            let has_event_tag = ev.tags.iter().any(|t| {
-                let s = t.as_slice();
-                s.first().map(String::as_str) == Some("e")
-                    && s.get(1).is_some_and(|v| v.trim().len() == 64)
-            });
-            for tag in ev.tags.iter() {
-                let slice = tag.as_slice();
-                let Some(kind) = slice.first().map(String::as_str) else {
-                    continue;
-                };
-                let Some(target) = slice.get(1).map(|s| s.trim().to_ascii_lowercase()) else {
-                    continue;
-                };
-                let explicit_report_type = slice
-                    .get(2)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                match kind {
-                    "e" if target.len() == 64 => {
-                        let report_type =
-                            explicit_report_type.unwrap_or_else(|| "other".to_string());
-                        let list = self.event_reports.entry(target).or_default();
-                        if !list.iter().any(|r| r.reporter_pubkey == reporter) {
-                            list.push(FollowReport {
-                                reporter_pubkey: reporter.clone(),
-                                report_type,
-                            });
-                        }
-                    }
-                    "p" if target.len() == 64 => {
-                        if has_event_tag && explicit_report_type.is_none() {
-                            continue;
-                        }
-                        let report_type =
-                            explicit_report_type.unwrap_or_else(|| "other".to_string());
-                        let list = self.pubkey_reports.entry(target).or_default();
-                        if !list.iter().any(|r| r.reporter_pubkey == reporter) {
-                            list.push(FollowReport {
-                                reporter_pubkey: reporter.clone(),
-                                report_type,
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let _ = self.ingest_single_report(ev);
         }
     }
 
@@ -232,14 +242,73 @@ static WOT_INDEX: OnceLock<RwLock<WotIndex>> = OnceLock::new();
 /// index updates, so Dioxus views (e.g. `/dms` Known/Requests tabs) re-render.
 pub static WOT_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 
+/// O(1) per-event reactive store of follow-authored NIP-56 event reports.
+pub static WOT_EVENT_REPORTS: GlobalEntityStore<String, Vec<FollowReport>> =
+    Global::new(|| EntityMap::new(2_048));
+
+/// O(1) per-pubkey reactive store of follow-authored NIP-56 profile reports.
+pub static WOT_PUBKEY_REPORTS: GlobalEntityStore<String, Vec<FollowReport>> =
+    Global::new(|| EntityMap::new(2_048));
+
 fn index() -> &'static RwLock<WotIndex> {
     WOT_INDEX.get_or_init(|| RwLock::new(WotIndex::default()))
+}
+
+fn sync_reports_to_registries(idx: &WotIndex) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let ev_store = WOT_EVENT_REPORTS.resolve();
+    ev_store.clear_entries();
+    for (k, v) in &idx.event_reports {
+        ev_store.insert_entry(k.clone(), v.clone());
+    }
+    let pk_store = WOT_PUBKEY_REPORTS.resolve();
+    pk_store.clear_entries();
+    for (k, v) in &idx.pubkey_reports {
+        pk_store.insert_entry(k.clone(), v.clone());
+    }
+}
+
+/// Incrementally ingest a single live NIP-56 report event from `event_cache`
+/// into `WOT_INDEX` and the O(1) per-key report registries.
+pub fn ingest_live_report(event: &Event) {
+    let (touched_events, touched_pubkeys, event_updates, pubkey_updates) = {
+        let mut guard = index().write().unwrap_or_else(|e| e.into_inner());
+        let (te, tp) = guard.ingest_single_report(event);
+        let ev_up: Vec<(String, Vec<FollowReport>)> = te
+            .iter()
+            .filter_map(|k| guard.event_reports.get(k).map(|v| (k.clone(), v.clone())))
+            .collect();
+        let pk_up: Vec<(String, Vec<FollowReport>)> = tp
+            .iter()
+            .filter_map(|k| guard.pubkey_reports.get(k).map(|v| (k.clone(), v.clone())))
+            .collect();
+        (te, tp, ev_up, pk_up)
+    };
+    if touched_events.is_empty() && touched_pubkeys.is_empty() {
+        return;
+    }
+    if dioxus_core::Runtime::try_current().is_some() {
+        let ev_store = WOT_EVENT_REPORTS.resolve();
+        for (k, v) in event_updates {
+            ev_store.insert_entry(k, v);
+        }
+        let pk_store = WOT_PUBKEY_REPORTS.resolve();
+        for (k, v) in pubkey_updates {
+            pk_store.insert_entry(k, v);
+        }
+    }
 }
 
 /// Clear all per-account WoT, NIP-85, and follow-report state (called on logout).
 pub fn clear_wot_state() {
     *index().write().unwrap_or_else(|e| e.into_inner()) = WotIndex::default();
-    *WOT_VERSION.write() = 0;
+    if dioxus_core::Runtime::try_current().is_some() {
+        WOT_EVENT_REPORTS.resolve().clear_entries();
+        WOT_PUBKEY_REPORTS.resolve().clear_entries();
+        *WOT_VERSION.write() = 0;
+    }
 }
 
 /// Return local hop distance (`0` = self, `1` = follow, `2` = 2nd-hop, `None` = out-of-network).
@@ -272,23 +341,39 @@ pub fn is_known_or_trusted(pubkey_hex: &str) -> bool {
 }
 
 /// Return follow-authored NIP-56 reports targeting `event_id_hex`.
+/// Subscribes O(1) to this event's key in [`WOT_EVENT_REPORTS`] when called
+/// inside a Dioxus reactive scope.
 pub fn follow_reports_for_event(event_id_hex: &str) -> Vec<FollowReport> {
+    let key = event_id_hex.to_ascii_lowercase();
+    if dioxus_core::Runtime::try_current().is_some() {
+        if let Some(reports) = WOT_EVENT_REPORTS.resolve().get_tracked(&key) {
+            return reports;
+        }
+    }
     index()
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .event_reports
-        .get(event_id_hex)
+        .get(&key)
         .cloned()
         .unwrap_or_default()
 }
 
 /// Return follow-authored NIP-56 reports targeting `pubkey_hex`.
+/// Subscribes O(1) to this pubkey's key in [`WOT_PUBKEY_REPORTS`] when called
+/// inside a Dioxus reactive scope.
 pub fn follow_reports_for_pubkey(pubkey_hex: &str) -> Vec<FollowReport> {
+    let key = pubkey_hex.to_ascii_lowercase();
+    if dioxus_core::Runtime::try_current().is_some() {
+        if let Some(reports) = WOT_PUBKEY_REPORTS.resolve().get_tracked(&key) {
+            return reports;
+        }
+    }
     index()
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .pubkey_reports
-        .get(pubkey_hex)
+        .get(&key)
         .cloned()
         .unwrap_or_default()
 }
@@ -414,6 +499,7 @@ pub async fn refresh_local_wot_from_db() {
     next.ingest_follow_contacts(&second_hop_events);
     next.ingest_follow_reports(&report_events);
     next.ingest_user_assertions(&user_assertions);
+    sync_reports_to_registries(&next);
     *index().write().unwrap_or_else(|e| e.into_inner()) = next;
     let next_ver = WOT_VERSION.peek().wrapping_add(1);
     *WOT_VERSION.write() = next_ver;

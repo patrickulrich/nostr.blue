@@ -84,7 +84,7 @@ fn classify_publish_error(error: &str) -> PublishFailureKind {
 /// a multi-second backoff timer.
 pub(super) fn due_pending_count() -> usize {
     let now = crate::platform::timestamp::now_secs();
-    let queue = PUBLISH_QUEUE.read();
+    let queue = PUBLISH_QUEUE.resolve();
     let events_sig = queue.events();
     let events = events_sig.read();
     events
@@ -106,7 +106,7 @@ pub(super) fn due_pending_count() -> usize {
 /// or `IDLE_WATCHDOG_MS` if no items are pending.
 fn next_wakeup_delay_ms() -> u32 {
     let now = crate::platform::timestamp::now_secs();
-    let queue = PUBLISH_QUEUE.read();
+    let queue = PUBLISH_QUEUE.resolve();
     let events_sig = queue.events();
     let events = events_sig.read();
     let mut min_wait_secs: Option<u64> = None;
@@ -448,7 +448,7 @@ pub async fn process_once() -> Result<(), String> {
 
     let now_secs = crate::platform::timestamp::now_secs();
     let pending: Vec<QueuedEvent> = {
-        let queue = PUBLISH_QUEUE.read();
+        let queue = PUBLISH_QUEUE.resolve();
         queue
             .events()
             .read()
@@ -582,6 +582,7 @@ pub async fn process_once() -> Result<(), String> {
                             "Event {} already stored on relays (duplicate OK)",
                             event.event_id
                         );
+                        crate::stores::event_cache::enqueue_ingested_event(event_obj.clone());
                         set_status(&event.id, QueueEventStatus::Success).await;
                         schedule_auto_remove(&event.id, 30);
                         continue;
@@ -618,6 +619,7 @@ pub async fn process_once() -> Result<(), String> {
                     let needs_gossip = has_p_tags && event.target_relays.is_none();
 
                     set_status(&event.id, QueueEventStatus::Success).await;
+                    crate::stores::event_cache::enqueue_ingested_event(event_obj.clone());
 
                     if needs_gossip {
                         log::info!(
@@ -651,7 +653,7 @@ pub async fn process_once() -> Result<(), String> {
 
 async fn recover_stuck_publishing() {
     let stuck_ids: Vec<String> = {
-        let queue = PUBLISH_QUEUE.read();
+        let queue = PUBLISH_QUEUE.resolve();
         let now_ts = chrono::Utc::now().timestamp();
         queue
             .events()
@@ -808,7 +810,7 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
 pub fn resume_gossip_propagation() {
     spawn(async move {
         let events: Vec<QueuedEvent> = {
-            let queue = PUBLISH_QUEUE.read();
+            let queue = PUBLISH_QUEUE.resolve();
             queue
                 .events()
                 .read()
@@ -930,7 +932,7 @@ async fn handle_failure(event: &QueuedEvent, error: &str, kind: PublishFailureKi
             retry_backoff_secs(new_retry),
             error
         );
-        let queue = PUBLISH_QUEUE.write();
+        let queue = PUBLISH_QUEUE.resolve();
         let mut events = queue.events();
         let mut events_guard = events.write();
         if let Some(queued) = events_guard.iter_mut().find(|e| e.id == event.id) {
@@ -939,7 +941,6 @@ async fn handle_failure(event: &QueuedEvent, error: &str, kind: PublishFailureKi
             queued.last_retry_at = Some(crate::platform::timestamp::now_secs());
             let updated = queued.clone();
             drop(events_guard);
-            drop(queue);
             let _ = persistence::update_queued_event(&updated).await;
         }
     }
@@ -970,27 +971,25 @@ fn event_type_label(event_type: &QueueEventType) -> String {
 }
 
 async fn set_status(id: &str, status: QueueEventStatus) {
-    let queue = PUBLISH_QUEUE.write();
+    let queue = PUBLISH_QUEUE.resolve();
     let mut events = queue.events();
     let mut events_guard = events.write();
     if let Some(event) = events_guard.iter_mut().find(|e| e.id == id) {
         event.status = status.clone();
         let updated = event.clone();
         drop(events_guard);
-        drop(queue);
         let _ = persistence::update_queued_event(&updated).await;
     }
 }
 
 async fn set_metadata(id: &str, key: &str, value: &str) {
-    let queue = PUBLISH_QUEUE.write();
+    let queue = PUBLISH_QUEUE.resolve();
     let mut events = queue.events();
     let mut events_guard = events.write();
     if let Some(event) = events_guard.iter_mut().find(|e| e.id == id) {
         event.metadata.insert(key.to_string(), value.to_string());
         let updated = event.clone();
         drop(events_guard);
-        drop(queue);
         let _ = persistence::update_queued_event(&updated).await;
     }
 }
@@ -1001,7 +1000,7 @@ fn schedule_auto_remove(id: &str, delay_secs: u64) {
     let _ = auto_remove_ts;
 
     {
-        let queue = PUBLISH_QUEUE.write();
+        let queue = PUBLISH_QUEUE.resolve();
         let mut events = queue.events();
         let mut events_guard = events.write();
         if let Some(event) = events_guard.iter_mut().find(|e| e.id == id) {
@@ -1011,7 +1010,6 @@ fn schedule_auto_remove(id: &str, delay_secs: u64) {
             );
             let updated = event.clone();
             drop(events_guard);
-            drop(queue);
             spawn(async move {
                 let _ = persistence::update_queued_event(&updated).await;
             });
@@ -1025,9 +1023,8 @@ fn schedule_auto_remove(id: &str, delay_secs: u64) {
 }
 
 pub async fn deque(id: &str) {
-    let queue = PUBLISH_QUEUE.write();
+    let queue = PUBLISH_QUEUE.resolve();
     queue.events().write().retain(|e| e.id != id);
-    drop(queue);
     let _ = persistence::remove_queued_event(id).await;
 }
 

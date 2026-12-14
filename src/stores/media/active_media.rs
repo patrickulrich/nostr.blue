@@ -197,6 +197,12 @@ const VIDEO_COORDINATOR_JS: &str = r#"
   let rafPending = false;
   let audioFocusTaken = false;
 
+  function programmaticPause(el) {
+    if (!el || el.paused) return;
+    el.dataset.nbProgrammaticPause = "true";
+    el.pause();
+  }
+
   function pickCenterVideo() {
     rafPending = false;
     if (document.hidden || audioFocusTaken) {
@@ -238,7 +244,7 @@ const VIDEO_COORDINATOR_JS: &str = r#"
           if (p && typeof p.catch === "function") p.catch(() => {});
         }
       } else if (!el.paused) {
-        el.pause();
+        programmaticPause(el);
       }
     }
   }
@@ -254,7 +260,7 @@ const VIDEO_COORDINATOR_JS: &str = r#"
     for (const id of observed.keys()) {
       const el = document.getElementById(id);
       if (el && !el.paused) {
-        el.pause();
+        programmaticPause(el);
       }
     }
   }
@@ -286,11 +292,19 @@ const VIDEO_COORDINATOR_JS: &str = r#"
         el.addEventListener("play", () => {
           audioFocusTaken = false;
           delete el.dataset.nbUserPaused;
+          delete el.dataset.nbProgrammaticPause;
           for (const otherId of observed.keys()) {
             if (otherId !== id) {
               const other = document.getElementById(otherId);
-              if (other && !other.paused) other.pause();
+              if (other && !other.paused) programmaticPause(other);
             }
+          }
+        });
+        el.addEventListener("pause", () => {
+          if (el.dataset.nbProgrammaticPause === "true") {
+            delete el.dataset.nbProgrammaticPause;
+          } else if (!el.ended) {
+            el.dataset.nbUserPaused = "true";
           }
         });
         el.addEventListener("volumechange", () => {

@@ -213,7 +213,7 @@ pub async fn execute_mpp_melt(
         _mint_locks.push(guard);
     }
     let event_ids_by_mint: HashMap<String, Vec<String>> = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
@@ -376,7 +376,7 @@ pub async fn execute_mpp_melt(
             }
         }
         {
-            let store = WALLET_TOKENS.read();
+            let store = WALLET_TOKENS.resolve();
             let mut data = store.data();
             let mut tokens_write = data.write();
             tokens_write.retain(|t| !all_event_ids_to_delete.contains(&t.event_id));

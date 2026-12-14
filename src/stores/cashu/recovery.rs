@@ -606,7 +606,7 @@ pub async fn sync_orphaned_cdk_proofs_to_nostr() -> CashuResult<OrphanSyncResult
     log::info!("Checking for orphaned CDK proofs not in NIP-60...");
     let mut result = OrphanSyncResult::default();
     let mut known_ys: HashSet<String> = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         tokens
@@ -1014,7 +1014,7 @@ fn record_recovered_token(event_id: &str, mint_url: &str, proofs: &[ProofData]) 
     let recovered_secrets: std::collections::HashSet<&str> =
         proofs.iter().map(|p| p.secret.as_str()).collect();
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
         for token in tokens.iter_mut() {
@@ -1381,7 +1381,7 @@ async fn recover_melt_change_deduplicated(
         .await
         .map_err(|e| format!("Failed to get proofs: {}", e))?;
     let existing_ys: HashSet<String> = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         tokens
@@ -2023,7 +2023,7 @@ pub enum QuoteState {
 /// Returns tuple of (quotes_checked, quotes_paid, amount_minted).
 pub async fn process_pending_mint_quotes() -> Result<(usize, usize, u64), String> {
     use crate::stores::cashu_cdk_bridge;
-    let store = PENDING_MINT_QUOTES();
+    let store = PENDING_MINT_QUOTES.resolve();
     let quotes: Vec<MintQuoteInfo> = store.data().read().clone();
     if quotes.is_empty() {
         return Ok((0, 0, 0));
@@ -2135,7 +2135,7 @@ pub async fn process_pending_mint_quotes() -> Result<(usize, usize, u64), String
 ///
 /// Returns tuple of (quotes_checked, quotes_completed, quotes_expired).
 pub async fn process_pending_melt_quotes() -> Result<(usize, usize, usize), String> {
-    let store = PENDING_MELT_QUOTES();
+    let store = PENDING_MELT_QUOTES.resolve();
     let quotes: Vec<MeltQuoteInfo> = store.data().read().clone();
     if quotes.is_empty() {
         return Ok((0, 0, 0));
@@ -2159,7 +2159,7 @@ pub async fn process_pending_melt_quotes() -> Result<(usize, usize, usize), Stri
 /// Remove an expired mint quote from pending
 fn remove_expired_mint_quote(quote_id: &str) {
     use dioxus::prelude::WritableExt;
-    let store = PENDING_MINT_QUOTES();
+    let store = PENDING_MINT_QUOTES.resolve();
     let mut binding = store.data();
     let mut data = binding.write();
     data.retain(|q: &MintQuoteInfo| q.quote_id != quote_id);
@@ -2167,7 +2167,7 @@ fn remove_expired_mint_quote(quote_id: &str) {
 /// Remove a paid mint quote from pending
 fn remove_paid_mint_quote(quote_id: &str) {
     use dioxus::prelude::WritableExt;
-    let store = PENDING_MINT_QUOTES();
+    let store = PENDING_MINT_QUOTES.resolve();
     let mut binding = store.data();
     let mut data = binding.write();
     data.retain(|q: &MintQuoteInfo| q.quote_id != quote_id);
@@ -2175,7 +2175,7 @@ fn remove_paid_mint_quote(quote_id: &str) {
 /// Remove an expired melt quote from pending
 fn remove_expired_melt_quote(quote_id: &str) {
     use dioxus::prelude::WritableExt;
-    let store = PENDING_MELT_QUOTES();
+    let store = PENDING_MELT_QUOTES.resolve();
     let mut binding = store.data();
     let mut data = binding.write();
     data.retain(|q: &MeltQuoteInfo| q.quote_id != quote_id);
@@ -2490,7 +2490,7 @@ pub async fn mint_all_pending_quotes() -> (usize, u64) {
                             .await
                             {
                                 Ok(event_id) => {
-                                    let store = super::signals::WALLET_TOKENS.read();
+                                    let store = super::signals::WALLET_TOKENS.resolve();
                                     let mut data = store.data();
                                     data.write().push(super::types::TokenData {
                                         event_id: event_id.clone(),

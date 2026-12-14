@@ -40,6 +40,7 @@ pub async fn fetch_and_stream_interactions(
 
     let local_counts = fetch_local_db_counts(&event_ids).await;
     if !local_counts.is_empty() && !stale.is_stale(token) {
+        crate::hooks::merge_global_interactions_batch(&local_counts);
         // Monotonic merge, not a wholesale set: on epoch restarts
         // (refresh/page wake) the signal still holds the previous
         // epoch's live-incremented values, and the local DB lags them
@@ -77,6 +78,7 @@ pub async fn fetch_and_stream_interactions(
         // Empty result = backfill disabled (Option B) or nothing fetched:
         // keep the already-painted local-DB counts rather than wiping them.
         if !counts.is_empty() {
+            crate::hooks::merge_global_interactions_batch(&counts);
             // Monotonic merge for the same reason as the local paint
             // above: the backfill's relay observation can trail the live
             // signal, and truncation makes rows under-counts (see

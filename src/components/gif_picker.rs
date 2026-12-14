@@ -42,9 +42,9 @@ pub fn GifPicker(props: GifPickerProps) -> Element {
     let mut show_upload_modal = use_signal(|| false);
     let mut initialized = use_signal(|| false);
     let mut search_query = use_signal(String::new);
-    let gif_results = GIF_RESULTS.read();
+    let gif_results = GIF_RESULTS.resolve();
     let gif_loading = GIF_LOADING.read();
-    let recent_gifs = RECENT_GIFS.read();
+    let recent_gifs = RECENT_GIFS.resolve();
     let handle_search = use_callback(move |_: ()| {
         if *GIF_LOADING.read() {
             return;

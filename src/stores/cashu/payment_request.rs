@@ -214,7 +214,7 @@ pub async fn pay_payment_request(
     let _lock = try_acquire_mint_lock(&mint_url)
         .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
     let (all_proofs, event_ids_to_delete) = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mint_tokens: Vec<_> = tokens
@@ -402,7 +402,7 @@ pub async fn pay_payment_request(
         super::events::publish_deletion_request(&deleted, "").await?;
     }
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
         tokens.retain(|t| !event_ids_to_delete.contains(&t.event_id));
@@ -573,7 +573,7 @@ async fn receive_payment_proofs(mint_url: &str, proofs: Vec<ProofData>) -> Resul
     let new_event_id =
         super::events::publish_token_event(&mint_url, "sat", &proof_data, vec![], None).await?;
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
         let event_id = new_event_id;

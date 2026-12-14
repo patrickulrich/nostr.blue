@@ -20,7 +20,12 @@ pub struct Birthday {
 impl Birthday {
 }
 /// User profile metadata from Kind 0 events
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Implements custom [`PartialEq`] that intentionally excludes freshness
+/// bookkeeping timestamps (`fetched_at`, `last_revalidated_at`) so
+/// `PROFILE_REGISTRY`'s `EntityMap` suppresses no-op re-renders whenever a
+/// background revalidation confirms identical profile metadata.
+#[derive(Clone, Debug)]
 pub struct Profile {
     pub pubkey: String,
     pub name: Option<String>,
@@ -51,6 +56,25 @@ pub struct Profile {
     /// Raw metadata JSON for preserving unknown fields during updates
     /// This prevents loss of custom metadata fields when updating profile picture/banner
     pub raw_metadata_json: Option<String>,
+}
+
+impl PartialEq for Profile {
+    fn eq(&self, other: &Self) -> bool {
+        self.pubkey == other.pubkey
+            && self.name == other.name
+            && self.display_name == other.display_name
+            && self.about == other.about
+            && self.picture == other.picture
+            && self.banner == other.banner
+            && self.nip05 == other.nip05
+            && self.lud16 == other.lud16
+            && self.lud06 == other.lud06
+            && self.website == other.website
+            && self.bot == other.bot
+            && self.birthday == other.birthday
+            && self.event_created_at == other.event_created_at
+            && self.raw_metadata_json == other.raw_metadata_json
+    }
 }
 impl Profile {
     /// Display name falling back to `name`, treating empty or whitespace-only
@@ -173,6 +197,10 @@ pub static PROFILE_REQUEST_QUEUE: GlobalSignal<HashSet<String>> =
 /// [`take_profile_queue`]; a duplicate enqueue (already pending, or an
 /// exhausted pubkey) moves neither version.
 pub static PROFILE_QUEUE_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
+/// Event-driven notifier waking the single app-shell profile-queue drainer
+/// without spawning overlapping timer tasks on every version bump.
+pub static PROFILE_QUEUE_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
 /// Cooldown after which an exhausted pubkey becomes eligible for retry again.
 const PROFILE_EXHAUSTED_COOLDOWN: Duration = Duration::from_secs(300); // 5 min
 /// Max indexer-fetch attempts before a pubkey is considered exhausted.
@@ -315,6 +343,7 @@ pub fn queue_profile_request(pubkey: String) {
     if q.insert(pubkey) {
         drop(q);
         bump_queue_version();
+        PROFILE_QUEUE_NOTIFY.notify_one();
     }
 }
 /// Record pubkeys whose batch chunk errored with the indexers-not-connected
@@ -779,6 +808,32 @@ pub fn cache_profile(pubkey: &str, metadata: &Metadata, event_created_at: Option
         .put(profile.pubkey.clone(), profile.clone());
     mirror_profile_to_registry(&profile);
     PROFILE_EXHAUSTED.write().remove(pubkey);
+    bump_cache_version();
+}
+
+/// Ingest a kind-0 metadata event directly into `PROFILE_CACHE` and
+/// `PROFILE_REGISTRY` (newest-wins by `event_created_at`). Called by the
+/// central `event_cache::ingest_event` funnel on the Dioxus runtime.
+pub fn upsert_profile_from_event(event: &Event) {
+    if event.kind != Kind::Metadata || dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let Ok(profile) = parse_profile_event(event) else {
+        return;
+    };
+    let incoming_ts = event.created_at.as_secs();
+    let is_stale = PROFILE_CACHE
+        .peek()
+        .peek(&profile.pubkey)
+        .and_then(|cur| cur.event_created_at)
+        .is_some_and(|cur_ts| cur_ts > incoming_ts);
+    if is_stale {
+        return;
+    }
+    let pubkey = profile.pubkey.clone();
+    PROFILE_CACHE.write().put(pubkey.clone(), profile.clone());
+    mirror_profile_to_registry(&profile);
+    PROFILE_EXHAUSTED.write().remove(&pubkey);
     bump_cache_version();
 }
 

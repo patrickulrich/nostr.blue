@@ -23,9 +23,9 @@ use std::future::Future;
 pub struct PinnedEventsStore {
     pub data: Vec<String>,
 }
-/// Global signal to track pinned event IDs (current user's pins)
-pub static PINNED_EVENTS: GlobalSignal<Store<PinnedEventsStore>> =
-    Signal::global(|| Store::new(PinnedEventsStore::default()));
+/// Global store to track pinned event IDs (current user's pins)
+pub static PINNED_EVENTS: dioxus_stores::GlobalStore<PinnedEventsStore> =
+    Global::new(PinnedEventsStore::default);
 /// Global signal to track pinned notes sync status
 pub static PINNED_SYNC_STATUS: GlobalSignal<ListSyncStatus> =
     Signal::global(|| ListSyncStatus::Idle);
@@ -64,10 +64,10 @@ impl OptimisticList for PinList {
     const NAME: &'static str = "pin list";
 
     fn read() -> Vec<String> {
-        PINNED_EVENTS.peek().data().peek().clone()
+        PINNED_EVENTS.resolve().data().peek().clone()
     }
     fn write(pins: Vec<String>) {
-        *PINNED_EVENTS.peek().data().write() = pins;
+        *PINNED_EVENTS.resolve().data().write() = pins;
     }
     fn set_status(status: ListSyncStatus) {
         *PINNED_SYNC_STATUS.write() = status;
@@ -119,7 +119,7 @@ pub async fn init_pinned_notes() -> Result<(), String> {
                 .map(|event| event.tags.event_ids().map(|id| id.to_hex()).collect())
                 .unwrap_or_default();
             log::info!("Loaded {} pinned notes", pinned.len());
-            *PINNED_EVENTS.peek().data().write() = pinned;
+            *PINNED_EVENTS.resolve().data().write() = pinned;
             Ok(())
         }
         Err(e) => {
@@ -175,7 +175,7 @@ pub async fn fetch_pinned_notes_for_user(
 /// Check if an event is pinned by the current user
 pub fn is_pinned(event_id: &str) -> bool {
     PINNED_EVENTS
-        .read()
+        .resolve()
         .data()
         .read()
         .contains(&event_id.to_string())
@@ -210,13 +210,13 @@ pub async fn unpin_event(event_id: String) -> Result<(), String> {
 /// be retried, and so published, under the next account's key. The
 /// kind-10001 event on the relays is untouched; the next login reloads it.
 pub fn reset_pinned_notes() {
-    *PINNED_EVENTS.peek().data().write() = Vec::new();
+    *PINNED_EVENTS.resolve().data().write() = Vec::new();
     ListSync::dismiss()
 }
 /// Get the total number of pinned notes
 #[cfg(test)]
 pub fn get_pinned_count() -> usize {
-    PINNED_EVENTS.peek().data().peek().len()
+    PINNED_EVENTS.resolve().data().peek().len()
 }
 
 #[cfg(test)]

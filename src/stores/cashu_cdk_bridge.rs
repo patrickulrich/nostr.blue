@@ -191,7 +191,7 @@ pub async fn sync_wallet_state() -> Result<(), String> {
         .list_proofs()
         .await
         .map_err(|e| format!("Failed to list proofs: {}", e))?;
-    let existing_tokens = WALLET_TOKENS.read().data().read().clone();
+    let existing_tokens = WALLET_TOKENS.resolve().data().read().clone();
     // Map every proof secret currently tracked under a NIP-60 event_id back to
     // its owning TokenData metadata so reconciling CDK proofs preserves
     // distinct NIP-60 event IDs, created_at timestamps, and currency units
@@ -262,7 +262,7 @@ pub async fn sync_wallet_state() -> Result<(), String> {
             });
         }
     }
-    *WALLET_TOKENS.read().data().write() = tokens;
+    *WALLET_TOKENS.resolve().data().write() = tokens;
     super::cashu::proofs::rebuild_proof_event_map();
     super::cashu::signals::update_wallet_balances();
     *WALLET_STATUS.write() = WalletStatus::Ready;
@@ -285,7 +285,7 @@ pub fn sync_balance_only() -> u64 {
 pub fn clear_multi_wallet() {
     *MULTI_WALLET.write() = None;
     *WALLET_BALANCES.write() = WalletBalances::default();
-    *WALLET_TOKENS.read().data().write() = Vec::new();
+    *WALLET_TOKENS.resolve().data().write() = Vec::new();
     *WALLET_STATUS.write() = WalletStatus::Uninitialized;
     *WALLET_STATE.write() = None;
     log::info!("Cleared WalletRepository and all wallet signals");

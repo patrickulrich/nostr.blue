@@ -204,7 +204,7 @@ pub async fn find_cheapest_mint(
 /// Get fee summary for a mint
 pub async fn get_mint_fee_summary(mint_url: &str) -> Result<MintFeeSummary, String> {
     let fee_ppk = get_mint_fee_ppk(mint_url).await?;
-    let store = WALLET_TOKENS();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let proof_count: usize = tokens

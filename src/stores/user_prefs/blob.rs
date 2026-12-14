@@ -272,7 +272,7 @@ impl PrefsBlob for UserPrefsBlob {
         if !settings.blossom_servers.is_empty() {
             use crate::stores::blossom_store::BlossomServersStoreStoreExt;
             *crate::stores::blossom_store::BLOSSOM_SERVERS
-                .read()
+                .resolve()
                 .data()
                 .write() = settings.blossom_servers.clone();
         }

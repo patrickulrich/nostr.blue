@@ -615,7 +615,7 @@ pub(crate) async fn validate_proofs_with_mint(
         );
         cleanup_spent_proofs_internal(mint_url).await?;
         let fresh_proofs = {
-            let store = WALLET_TOKENS.read();
+            let store = WALLET_TOKENS.resolve();
             let data = store.data();
             let tokens = data.read();
             let mut proofs = Vec::new();
@@ -661,7 +661,7 @@ fn fully_spent_event_ids(
 pub(crate) async fn cleanup_spent_proofs_internal(mint_url: &str) -> Result<(usize, u64), String> {
     log::info!("Checking for spent proofs on {}", mint_url);
     let (cdk_proofs, event_secrets, all_mint_proofs, unit) = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mint_tokens: Vec<_> = tokens
@@ -969,7 +969,7 @@ pub(crate) async fn inject_nip60_proofs_to_cdk() -> Result<(), String> {
     use cdk::mint_url::MintUrl as CdkMintUrl;
     use cdk::types::ProofInfo;
     let localstore = get_shared_localstore().await?;
-    let tokens = WALLET_TOKENS.read().data().read().clone();
+    let tokens = WALLET_TOKENS.resolve().data().read().clone();
     if tokens.is_empty() {
         log::debug!("No NIP-60 proofs to inject into CDK");
         return Ok(());

@@ -6,7 +6,8 @@ use super::contacts::EnrichedContact;
 use crate::stores::signer::SignerType;
 use dioxus::prelude::*;
 use nostr_sdk::client::Client;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 /// Global Nostr client instance (None until initialized)
 pub static NOSTR_CLIENT: GlobalSignal<Option<Arc<Client>>> = Signal::global(|| None);
@@ -115,6 +116,96 @@ pub static MUTE_BLOCK_INVALIDATE: GlobalSignal<u32> = Signal::global(|| 0);
 /// without REQ churn (plan wave B3; an app-level reactive
 /// follows-per-relay chain).
 pub static CONTACTS_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
+/// Shared reactive snapshot of the signed-in user's NIP-51 kind-10000 mute/block list.
+/// Stored behind `Arc` sets so any card or hook reads O(1) without cloning sets
+/// or spawning per-card async fetches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedMuteList {
+    pub pubkey: String,
+    pub invalidate_token: u32,
+    pub muted_posts: Arc<HashSet<String>>,
+    pub blocked_users: Arc<HashSet<String>>,
+    pub muted_words: Arc<HashSet<String>>,
+}
+
+/// Global reactive mute/block list cache hydrated once per login / invalidation.
+pub static MUTE_LIST_CACHE: GlobalSignal<Option<SharedMuteList>> = Signal::global(|| None);
+
+static MUTE_LIST_FETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static MUTE_LIST_LAST_ERROR_SECS: AtomicU64 = AtomicU64::new(0);
+const MUTE_LIST_ERROR_COOLDOWN_SECS: u64 = 30;
+
+/// Coalesced single-flight hydrator for [`MUTE_LIST_CACHE`].
+/// Safe to call from any mounted card or hook: guarantees at most ONE relay/DB
+/// fetch is in flight for the current `(pubkey, MUTE_BLOCK_INVALIDATE)` tuple.
+pub fn ensure_mute_list_hydrated() {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    if !*CLIENT_INITIALIZED.peek() {
+        return;
+    }
+    let Some(pubkey) = crate::stores::auth_store::AUTH_STATE.peek().pubkey.clone() else {
+        if MUTE_LIST_CACHE.peek().is_some() {
+            *MUTE_LIST_CACHE.write() = None;
+        }
+        return;
+    };
+    let token = *MUTE_BLOCK_INVALIDATE.peek();
+    let already_fresh = MUTE_LIST_CACHE
+        .peek()
+        .as_ref()
+        .is_some_and(|c| c.pubkey == pubkey && c.invalidate_token == token);
+    if already_fresh {
+        return;
+    }
+    let last_err = MUTE_LIST_LAST_ERROR_SECS.load(Ordering::Relaxed);
+    if last_err > 0
+        && crate::platform::timestamp::now_secs().saturating_sub(last_err)
+            < MUTE_LIST_ERROR_COOLDOWN_SECS
+    {
+        return;
+    }
+    if MUTE_LIST_FETCH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    dioxus_core::spawn_forever(async move {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                MUTE_LIST_FETCH_IN_FLIGHT.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = ResetGuard;
+        match super::muting::get_mute_list_data().await {
+            Ok(data) => {
+                let current_pk = crate::stores::auth_store::AUTH_STATE.peek().pubkey.clone();
+                let current_tok = *MUTE_BLOCK_INVALIDATE.peek();
+                if current_pk.as_deref() == Some(pubkey.as_str()) && current_tok == token {
+                    MUTE_LIST_LAST_ERROR_SECS.store(0, Ordering::Relaxed);
+                    *MUTE_LIST_CACHE.write() = Some(SharedMuteList {
+                        pubkey,
+                        invalidate_token: token,
+                        muted_posts: Arc::new(data.muted_posts),
+                        blocked_users: Arc::new(data.blocked_users),
+                        muted_words: Arc::new(data.muted_words),
+                    });
+                }
+            }
+            Err(e) => {
+                log::warn!("Coalesced mute list hydration failed: {e}");
+                MUTE_LIST_LAST_ERROR_SECS.store(
+                    crate::platform::timestamp::now_secs(),
+                    Ordering::Relaxed,
+                );
+            }
+        }
+    });
+}
+
 /// Invalidate mute/block caches across all components
 /// Call after mute_post, unmute_post, block_user, unblock_user succeed.
 ///
@@ -123,6 +214,8 @@ pub static CONTACTS_VERSION: GlobalSignal<u64> = Signal::global(|| 0);
 /// and `.write()` overlap on the same signal (same trap as `bump_cache_version`
 /// in `stores/profiles.rs`).
 pub fn invalidate_mute_block_cache() {
+    MUTE_LIST_LAST_ERROR_SECS.store(0, Ordering::Relaxed);
+    *MUTE_LIST_CACHE.write() = None;
     MUTE_BLOCK_INVALIDATE.with_mut(|v| *v = v.wrapping_add(1));
     log::debug!("Mute/block cache invalidated");
 }

@@ -13,13 +13,13 @@ use std::time::Duration;
 pub struct WebBookmarksStore {
     pub data: Vec<Event>,
 }
-pub static WEB_BOOKMARKS: GlobalSignal<Store<WebBookmarksStore>> =
-    Signal::global(|| Store::new(WebBookmarksStore::default()));
+pub static WEB_BOOKMARKS: dioxus_stores::GlobalStore<WebBookmarksStore> =
+    Global::new(WebBookmarksStore::default);
 
 /// Reset the bookmarks store (logout): the kind-39701 list is re-fetched for
 /// the next account.
 pub fn reset() {
-    WEB_BOOKMARKS.read().data().write().clear();
+    WEB_BOOKMARKS.resolve().data().write().clear();
 }
 /// Add a new web bookmark
 ///
@@ -112,9 +112,9 @@ pub async fn delete_webbookmark(event: &Event) -> Result<(), String> {
     .await
     .map_err(|e| format!("Failed to sign: {}", e))?;
     log::info!("Web bookmark deleted");
-    let mut bookmarks = WEB_BOOKMARKS.read().data().read().clone();
+    let mut bookmarks = WEB_BOOKMARKS.resolve().data().read().clone();
     bookmarks.retain(|e| e.id != event.id);
-    *WEB_BOOKMARKS.read().data().write() = bookmarks;
+    *WEB_BOOKMARKS.resolve().data().write() = bookmarks;
     Ok(())
 }
 /// The `t` tags that mark a bookmark as a favorite, or as archived.

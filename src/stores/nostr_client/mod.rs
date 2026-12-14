@@ -146,9 +146,10 @@ pub use relay_publishing::{
 };
 pub use reposts::{delete_repost, publish_repost, publish_repost_tracked};
 pub use signals::{
-    get_client, get_contacts_cache, invalidate_contacts_cache, invalidate_mute_block_cache,
-    set_nostr_client, CLIENT_INITIALIZED, CONTACTS_VERSION, CURRENT_SIGNER, HAS_SIGNER,
-    MUTE_BLOCK_INVALIDATE, NOSTR_CLIENT,
+    ensure_mute_list_hydrated, get_client, get_contacts_cache, invalidate_contacts_cache,
+    invalidate_mute_block_cache, set_nostr_client, SharedMuteList, CLIENT_INITIALIZED,
+    CONTACTS_VERSION, CURRENT_SIGNER, HAS_SIGNER, MUTE_BLOCK_INVALIDATE, MUTE_LIST_CACHE,
+    NOSTR_CLIENT,
 };
 pub use streaming::{
     stream_events_batched, stream_events_from,
@@ -954,7 +955,7 @@ async fn bootstrap_relay_pool(client: &Client) {
             }
         };
         RELAY_POOL
-            .read()
+            .resolve()
             .data()
             .write()
             .clone_from(&vec![RelayInfo::new(e2e_url, status)]);
@@ -989,7 +990,7 @@ async fn bootstrap_relay_pool(client: &Client) {
         })
         .collect();
     let relay_infos: Vec<RelayInfo> = join_all(relay_futures).await;
-    RELAY_POOL.read().data().write().clone_from(&relay_infos);
+    RELAY_POOL.resolve().data().write().clone_from(&relay_infos);
 
     // P2P/Mostro relays are NOT pre-added here — they're added lazily by
     // `ensure_p2p_relays_connected` when P2P routes mount (post-login,

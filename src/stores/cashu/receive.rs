@@ -392,7 +392,7 @@ pub async fn receive_tokens_with_options(
         super::events::publish_token_event(&mint_url, "sat", &proof_data, vec![], None).await?;
     log::info!("Queued token event: {}", event_id);
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
         tokens.push(TokenData {

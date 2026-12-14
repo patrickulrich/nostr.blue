@@ -376,7 +376,7 @@ pub fn effective_room_relays(
 /// subscription layer will skip them if it can't connect, but the user
 /// explicitly listed them so we honor the intent.
 pub fn user_nip65_relays() -> Vec<String> {
-    let pool = RELAY_POOL.read();
+    let pool = RELAY_POOL.resolve();
     pool.data()
         .read()
         .iter()

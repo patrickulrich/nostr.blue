@@ -50,10 +50,10 @@ pub fn load_servers_from_storage() -> Option<Vec<String>> {
 pub struct BlossomServersStore {
     pub data: Vec<String>,
 }
-pub static BLOSSOM_SERVERS: GlobalSignal<Store<BlossomServersStore>> = Signal::global(|| {
-    Store::new(BlossomServersStore {
+pub static BLOSSOM_SERVERS: dioxus_stores::GlobalStore<BlossomServersStore> = Global::new(|| {
+    BlossomServersStore {
         data: vec![DEFAULT_SERVER.to_string()],
-    })
+    }
 });
 /// Track if servers have been loaded from Nostr
 pub static SERVERS_LOADED: GlobalSignal<bool> = Signal::global(|| false);
@@ -204,7 +204,7 @@ fn is_valid_sha256(hash: &str) -> bool {
 /// Add a custom Blossom server
 pub fn add_server(url: String) -> Result<String, String> {
     let normalized = crate::utils::validation::validate_blossom_server_url(&url)?;
-    let store = BLOSSOM_SERVERS.read();
+    let store = BLOSSOM_SERVERS.resolve();
     let mut data = store.data();
     let mut servers = data.write();
     if !servers.contains(&normalized) {
@@ -215,7 +215,7 @@ pub fn add_server(url: String) -> Result<String, String> {
 }
 /// Remove a Blossom server
 pub fn remove_server(url: &str) {
-    let store = BLOSSOM_SERVERS.read();
+    let store = BLOSSOM_SERVERS.resolve();
     let mut data = store.data();
     let mut servers = data.write();
     servers.retain(|s| s != url);
@@ -227,7 +227,7 @@ pub fn remove_server(url: &str) {
 /// Get the first server from the list (primary upload target)
 pub fn get_primary_server() -> String {
     let server = BLOSSOM_SERVERS
-        .read()
+        .resolve()
         .data()
         .read()
         .first()
@@ -238,13 +238,13 @@ pub fn get_primary_server() -> String {
 }
 /// Get all configured Blossom servers
 pub fn get_servers() -> Vec<String> {
-    BLOSSOM_SERVERS.read().data().read().clone()
+    BLOSSOM_SERVERS.resolve().data().read().clone()
 }
 /// Set a server as preferred (moves to first position in list)
 /// Changes are persisted to local storage immediately, and to Nostr via `publish_user_servers()`
 pub fn set_as_preferred(url: &str) {
     log::info!("set_as_preferred called with: {}", url);
-    let store = BLOSSOM_SERVERS.read();
+    let store = BLOSSOM_SERVERS.resolve();
     let mut data = store.data();
     let mut servers = data.write();
     log::info!("Current servers before reorder: {:?}", *servers);
@@ -1290,7 +1290,7 @@ fn parse_server_tags(tags: &nostr::event::Tags) -> Vec<String> {
 }
 /// Set all servers (replaces existing list)
 pub fn set_servers(servers: Vec<String>) {
-    let store = BLOSSOM_SERVERS.read();
+    let store = BLOSSOM_SERVERS.resolve();
     let mut data = store.data();
     let mut current = data.write();
     current.clear();
@@ -1307,7 +1307,7 @@ pub fn set_servers(servers: Vec<String>) {
 /// deleted by `logout` and the published list stays on the relays; the next
 /// login re-fetches both.
 pub fn clear_in_memory_state() {
-    *BLOSSOM_SERVERS.peek().data().write() = vec![DEFAULT_SERVER.to_string()];
+    *BLOSSOM_SERVERS.resolve().data().write() = vec![DEFAULT_SERVER.to_string()];
     *SERVERS_LOADED.write() = false;
     MEDIA_ITEMS.with_mut(|items| items.clear());
     *MEDIA_LOADING.write() = false;
@@ -1318,7 +1318,7 @@ pub fn clear_in_memory_state() {
 pub async fn publish_user_servers() -> Result<String, String> {
     let _client = nostr_client::get_client().ok_or("Client not initialized")?;
     let signer = nostr_client::get_signer().ok_or("No signer available")?;
-    let servers = BLOSSOM_SERVERS.read().data().read().clone();
+    let servers = BLOSSOM_SERVERS.resolve().data().read().clone();
     log::info!("Publishing {} Blossom servers to kind 10063", servers.len());
     let tags: Vec<Tag> = servers
         .iter()

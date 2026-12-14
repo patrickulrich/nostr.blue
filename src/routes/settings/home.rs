@@ -57,7 +57,7 @@ fn DownloadsSettingsCard() -> Element {
 #[component]
 pub fn Settings() -> Element {
     let theme = theme_store::THEME.read();
-    let blossom_servers = blossom_store::BLOSSOM_SERVERS.read();
+    let blossom_servers = blossom_store::BLOSSOM_SERVERS.resolve();
     let mut new_server_input = use_signal(String::new);
     let mut server_error = use_signal(|| None::<String>);
     let mut show_reactions_modal = use_signal(|| false);

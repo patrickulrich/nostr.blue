@@ -342,7 +342,7 @@ pub async fn fetch_nip11_body(url: &str) -> Result<String, String> {
 
 pub async fn check_nip42_support() -> bool {
     let write_relays: Vec<String> = {
-        let pool = RELAY_POOL.read();
+        let pool = RELAY_POOL.resolve();
         pool.data()
             .read()
             .iter()

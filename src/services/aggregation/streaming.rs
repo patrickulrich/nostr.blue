@@ -477,7 +477,8 @@ async fn stream_interaction_counts_since_inner(
                 None
             };
             for (referenced_id, is_quote) in referenced_ids {
-                if let Some(updated_counts) = increment_cached_counts(
+                let delta = counter_delta(event.kind, content, is_quote, zap_amount);
+                let updated_counts = if let Some(cached_updated) = increment_cached_counts(
                     &referenced_id,
                     event.kind,
                     content,
@@ -486,37 +487,52 @@ async fn stream_interaction_counts_since_inner(
                     repost_id.as_deref(),
                     is_quote,
                 ) {
-                    // R4 review: record the applied increment in the
-                    // caller's delta ledger BEFORE merging, so a later
-                    // relay-truth batch replace can re-apply it
-                    // (only increments actually applied are recorded
-                    // — a missing L2 entry merges nothing and must
-                    // not re-appear on top of a replaced baseline).
-                    if let Some(record) = delta_ledger.as_ref() {
-                        record(
-                            &referenced_id,
-                            counter_delta(event.kind, content, is_quote, zap_amount),
-                        );
-                    }
-                    // Merge, never overwrite: the L2 entry can lag
-                    // the signal map (batch attribution happened
-                    // before later merges), and a replace would
-                    // lower painted counters — the count-flicker
-                    // regression.
-                    let mut map = interaction_counts.write();
-                    match map.get_mut(&referenced_id) {
-                        Some(existing) => existing.merge_max(&updated_counts),
-                        None => {
-                            map.insert(referenced_id.clone(), updated_counts);
-                        }
-                    }
-                    log::debug!(
-                        "Streamed interaction update for {}: kind={} quote={}",
-                        safe_slice(&referenced_id, 8),
-                        event.kind.as_u16(),
-                        is_quote
+                    crate::hooks::merge_global_interaction_max(&referenced_id, &cached_updated);
+                    cached_updated
+                } else {
+                    // L2 cache miss (e.g. Home where COUNTS_FIRST_LOAD_BACKFILL=false, or
+                    // right after `use_reaction` invalidated L2): apply the delta directly to
+                    // `INTERACTION_REGISTRY` seeded from the current signal map, and populate
+                    // L2 so subsequent live ticks accumulate seamlessly instead of dropping.
+                    let seed = interaction_counts.peek().get(&referenced_id).cloned();
+                    let next = crate::hooks::apply_global_interaction_delta(
+                        &referenced_id,
+                        &delta,
+                        event.kind,
+                        content,
+                        is_current_user,
+                        repost_id.as_deref(),
+                        is_quote,
+                        seed.as_ref(),
                     );
+                    {
+                        let mut cache = get_counts_cache().lock().unwrap_or_else(|poisoned| {
+                            log::warn!("Counts cache mutex was poisoned, recovering");
+                            poisoned.into_inner()
+                        });
+                        cache.insert(referenced_id.clone(), next.clone());
+                    }
+                    next
+                };
+                // R4 review: record the applied increment in the caller's delta ledger
+                // BEFORE merging, so a later relay-truth batch replace can re-apply it.
+                if let Some(record) = delta_ledger.as_ref() {
+                    record(&referenced_id, delta);
                 }
+                // Merge, never overwrite: a lower snapshot must never regress painted counts.
+                let mut map = interaction_counts.write();
+                match map.get_mut(&referenced_id) {
+                    Some(existing) => existing.merge_max(&updated_counts),
+                    None => {
+                        map.insert(referenced_id.clone(), updated_counts);
+                    }
+                }
+                log::debug!(
+                    "Streamed interaction update for {}: kind={} quote={}",
+                    safe_slice(&referenced_id, 8),
+                    event.kind.as_u16(),
+                    is_quote
+                );
                 if event.kind.as_u16() == 1010 {
                     if let Ok(original_id) = nostr::event::EventId::from_hex(&referenced_id)
                     {

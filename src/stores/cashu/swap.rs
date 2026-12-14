@@ -674,7 +674,7 @@ pub async fn swap_refresh(mint_url: &str) -> Result<SwapResult, String> {
 }
 /// Get all proofs for a mint from local storage
 fn get_proofs_for_mint(mint_url: &str) -> Result<Vec<ProofData>, String> {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let normalized_url = normalize_mint_url(mint_url);

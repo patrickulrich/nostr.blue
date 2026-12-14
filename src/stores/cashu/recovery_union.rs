@@ -195,7 +195,7 @@ pub async fn collect_pending_operations() -> Vec<PendingOperation> {
     use super::types::{PendingMeltQuotesStoreStoreExt, PendingMintQuotesStoreStoreExt};
 
     let mint_signals: Vec<SignalQuoteRef> = {
-        let store = PENDING_MINT_QUOTES.read();
+        let store = PENDING_MINT_QUOTES.resolve();
         let data = store.data();
         let quotes: Vec<MintQuoteInfo> = data.read().clone();
         quotes
@@ -207,7 +207,7 @@ pub async fn collect_pending_operations() -> Vec<PendingOperation> {
             .collect()
     };
     let melt_signals: Vec<SignalQuoteRef> = {
-        let store = PENDING_MELT_QUOTES.read();
+        let store = PENDING_MELT_QUOTES.resolve();
         let data = store.data();
         let quotes: Vec<MeltQuoteInfo> = data.read().clone();
         quotes

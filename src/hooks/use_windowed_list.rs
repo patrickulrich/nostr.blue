@@ -8,7 +8,11 @@
 //! normal lists below `activation_threshold` (120).
 
 use dioxus::prelude::*;
+use std::cell::{Cell, RefCell};
+#[cfg(feature = "web")]
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 
 /// Configuration for a sliding top-down list window.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,7 +152,13 @@ pub fn compute_chat_tail_window(total: usize, visible_limit: usize) -> (Range<us
 }
 
 #[cfg(feature = "web")]
-fn measure_avg_item_height_web(fallback: f64) -> f64 {
+const MAX_MEASURED_HEIGHT_KEYS: usize = 512;
+
+#[cfg(feature = "web")]
+fn measure_avg_item_height_web(
+    fallback: f64,
+    measured_heights: &Rc<RefCell<HashMap<String, f64>>>,
+) -> f64 {
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
         return fallback;
     };
@@ -159,6 +169,7 @@ fn measure_avg_item_height_web(fallback: f64) -> f64 {
     if len == 0 {
         return fallback;
     }
+    let mut cache = measured_heights.borrow_mut();
     let mut sum = 0.0_f64;
     let mut count = 0u32;
     for i in 0..len {
@@ -170,25 +181,46 @@ fn measure_avg_item_height_web(fallback: f64) -> f64 {
             if (32.0..=4000.0).contains(&h) {
                 sum += h;
                 count += 1;
+                if let Some(key) = el
+                    .get_attribute("data-virtual-key")
+                    .or_else(|| {
+                        el.query_selector("[data-event-id]")
+                            .ok()
+                            .flatten()
+                            .and_then(|child| child.get_attribute("data-event-id"))
+                    })
+                {
+                    if cache.len() >= MAX_MEASURED_HEIGHT_KEYS && !cache.contains_key(&key) {
+                        cache.clear();
+                    }
+                    cache.insert(key, h);
+                }
             }
         }
     }
     if count >= 4 {
         (sum / count as f64).clamp(60.0, 1200.0)
+    } else if cache.len() >= 4 {
+        let total: f64 = cache.values().sum();
+        (total / cache.len() as f64).clamp(60.0, 1200.0)
     } else {
         fallback
     }
 }
 
 #[cfg(feature = "web")]
-fn read_metrics_web(w: &web_sys::Window, fallback_h: f64) -> (f64, f64, f64) {
+fn read_metrics_web(
+    w: &web_sys::Window,
+    fallback_h: f64,
+    measured_heights: &Rc<RefCell<HashMap<String, f64>>>,
+) -> (f64, f64, f64) {
     let y = w.scroll_y().unwrap_or(0.0);
     let vh = w
         .inner_height()
         .ok()
         .and_then(|v| v.as_f64())
         .unwrap_or(900.0);
-    let avg = measure_avg_item_height_web(fallback_h);
+    let avg = measure_avg_item_height_web(fallback_h, measured_heights);
     (y, vh, avg)
 }
 
@@ -269,27 +301,46 @@ pub fn use_windowed_list_anchored(
 ) -> WindowSlice {
     // `(scroll_y_px, viewport_height_px, measured_avg_item_height_px)`
     let mut scroll_state = use_signal(|| (0.0_f64, 900.0_f64, cfg.estimated_item_height_px));
-    let mut last_start = use_signal(|| 0usize);
-    let mut prev_head = use_signal(|| (total_items, head_item_key.clone()));
+    // Plain non-reactive interior state so render NEVER calls `.set()` on any signal.
+    let last_start: Rc<Cell<usize>> = use_hook(|| Rc::new(Cell::new(0usize)));
+    let prev_head: Rc<RefCell<(usize, Option<String>)>> =
+        use_hook(|| Rc::new(RefCell::new((total_items, head_item_key.clone()))));
+    #[cfg(feature = "web")]
+    let measured_heights: Rc<RefCell<HashMap<String, f64>>> =
+        use_hook(|| Rc::new(RefCell::new(HashMap::new())));
     #[cfg(feature = "web")]
     let mut scroll_listener: Signal<Option<gloo_events::EventListener>> = use_signal(|| None);
 
     #[cfg(feature = "web")]
     {
+        let heights_for_effect = Rc::clone(&measured_heights);
         use_effect(move || {
             let Some(window) = web_sys::window() else {
                 return;
             };
             let fallback_h = cfg.estimated_item_height_px;
-            scroll_state.set(read_metrics_web(&window, fallback_h));
+            scroll_state.set(read_metrics_web(&window, fallback_h, &heights_for_effect));
             let win_clone = window.clone();
+            let raf_pending = Rc::new(Cell::new(false));
+            let heights_for_cb = Rc::clone(&heights_for_effect);
             let listener = gloo_events::EventListener::new(&window, "scroll", move |_| {
-                let (next_y, next_vh, next_avg) = read_metrics_web(&win_clone, fallback_h);
-                let (cur_y, _, cur_avg) = *scroll_state.peek();
-                let step = cur_avg.max(60.0) * 0.5;
-                if (next_y - cur_y).abs() >= step || (next_y <= 1.0 && cur_y > 1.0) {
-                    scroll_state.set((next_y, next_vh, next_avg));
+                if raf_pending.replace(true) {
+                    return;
                 }
+                let raf_flag = Rc::clone(&raf_pending);
+                let win_raf = win_clone.clone();
+                let heights_raf = Rc::clone(&heights_for_cb);
+                let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+                    raf_flag.set(false);
+                    let (next_y, next_vh, next_avg) =
+                        read_metrics_web(&win_raf, fallback_h, &heights_raf);
+                    let (cur_y, _, cur_avg) = *scroll_state.peek();
+                    let step = cur_avg.max(60.0) * 0.5;
+                    if (next_y - cur_y).abs() >= step || (next_y <= 1.0 && cur_y > 1.0) {
+                        scroll_state.set((next_y, next_vh, next_avg));
+                    }
+                });
+                let _ = win_clone.request_animation_frame(wasm_bindgen::JsCast::unchecked_ref(&cb));
             });
             scroll_listener.set(Some(listener));
         });
@@ -328,38 +379,54 @@ pub fn use_windowed_list_anchored(
         });
     }
 
-    // Detect top-of-feed prepends and preserve the scrolled window anchor.
-    {
-        let (prev_total, prev_key) = prev_head.peek().clone();
-        if prev_total != total_items || prev_key != head_item_key {
-            let prepended = if head_item_key.is_some()
-                && prev_key.is_some()
-                && head_item_key != prev_key
-                && total_items > prev_total
-            {
-                total_items - prev_total
-            } else {
-                0
-            };
-            if prepended > 0 {
-                let prev_start = *last_start.peek();
-                if prev_start > 0 {
-                    let anchored = adjust_start_on_prepend(prev_start, prepended, total_items);
-                    last_start.set(anchored);
-                    let (sy, vh, avg) = *scroll_state.peek();
-                    scroll_state.set((sy + (prepended as f64) * avg, vh, avg));
+    // Detect top-of-feed prepends inside an effect (never writing signals during
+    // render) and shift the real scroll offset via `window.scrollBy` when scrolled.
+    let prev_head_for_effect = Rc::clone(&prev_head);
+    let last_start_for_effect = Rc::clone(&last_start);
+    use_effect(use_reactive!(|total_items, head_item_key| {
+        let mut prev = prev_head_for_effect.borrow_mut();
+        if prev.0 == total_items && prev.1 == head_item_key {
+            return;
+        }
+        let prepended = if head_item_key.is_some()
+            && prev.1.is_some()
+            && head_item_key != prev.1
+            && total_items > prev.0
+        {
+            total_items - prev.0
+        } else {
+            0
+        };
+        *prev = (total_items, head_item_key);
+        drop(prev);
+
+        if prepended > 0 {
+            let prev_start = last_start_for_effect.get();
+            if prev_start > 0 {
+                let anchored = adjust_start_on_prepend(prev_start, prepended, total_items);
+                last_start_for_effect.set(anchored);
+                let (sy, vh, avg) = *scroll_state.peek();
+                let delta_px = (prepended as f64) * avg;
+                scroll_state.set((sy + delta_px, vh, avg));
+                #[cfg(feature = "web")]
+                if let Some(window) = web_sys::window() {
+                    window.scroll_by_with_x_and_y(0.0, delta_px);
+                }
+                #[cfg(not(feature = "web"))]
+                {
+                    let delta_js = serde_json::to_string(&delta_px).unwrap_or_else(|_| "0".to_string());
+                    let _ = document::eval(&format!("window.scrollBy(0, {delta_js});"));
                 }
             }
-            prev_head.set((total_items, head_item_key));
         }
-    }
+    }));
 
     let (scroll_y, viewport_h, measured_h) = *scroll_state.read();
     let effective_cfg = WindowConfig {
         estimated_item_height_px: measured_h.clamp(60.0, 1200.0),
         ..cfg
     };
-    let prev = *last_start.peek();
+    let prev = last_start.get();
     let slice = compute_scroll_window(total_items, scroll_y, viewport_h, prev, effective_cfg);
     if slice.start != prev {
         last_start.set(slice.start);

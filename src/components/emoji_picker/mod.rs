@@ -182,11 +182,11 @@ fn entry_unrenderable(entry: &NativeEmojiEntry, support: Option<&[bool]>) -> boo
 
 
 fn installed_custom_search_items() -> Vec<(String, String, Option<String>)> {
-    let custom_store = CUSTOM_EMOJIS.read();
+    let custom_store = CUSTOM_EMOJIS.resolve();
     let custom_data = custom_store.data();
     let custom_list = custom_data.read();
 
-    let sets_store = EMOJI_SETS.read();
+    let sets_store = EMOJI_SETS.resolve();
     let sets_data = sets_store.data();
     let sets_list = sets_data.read();
 
@@ -420,8 +420,8 @@ pub fn EmojiPicker(props: EmojiPickerProps) -> Element {
         " — right-click or long-press for skin tones"
     };
 
-    let custom_emojis = CUSTOM_EMOJIS.read();
-    let emoji_sets = EMOJI_SETS.read();
+    let custom_emojis = CUSTOM_EMOJIS.resolve();
+    let emoji_sets = EMOJI_SETS.resolve();
     let recent_emojis = RECENT_EMOJIS.read();
 
     let installed_custom_items = use_memo(installed_custom_search_items);

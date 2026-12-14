@@ -337,7 +337,7 @@ pub fn get_wallet_pubkey() -> Result<String, String> {
 }
 /// Get CDK proofs for a specific mint
 fn get_proofs_for_mint(mint_url: &str) -> Result<Vec<cdk::nuts::Proof>, String> {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mut all_proofs = Vec::new();
@@ -350,7 +350,7 @@ fn get_proofs_for_mint(mint_url: &str) -> Result<Vec<cdk::nuts::Proof>, String> 
 }
 /// Get event IDs for a specific mint's tokens
 fn get_event_ids_for_mint(mint_url: &str) -> Vec<String> {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens

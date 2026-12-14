@@ -31,6 +31,114 @@ pub fn get_global_interaction(event_id: &str) -> Option<InteractionCounts> {
         .get_tracked(&event_id.to_string())
 }
 
+/// Untracked lookup for non-reactive async/store paths.
+pub fn peek_global_interaction(event_id: &str) -> Option<InteractionCounts> {
+    dioxus_core::Runtime::try_current()?;
+    INTERACTION_REGISTRY
+        .resolve()
+        .peek_entry(&event_id.to_string())
+}
+
+/// Monotonically merge a single event's counts into `INTERACTION_REGISTRY`,
+/// dirtying ONLY that event's O(1) hashed child selector.
+pub fn merge_global_interaction_max(event_id: &str, counts: &InteractionCounts) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let registry = INTERACTION_REGISTRY.resolve();
+    let key = event_id.to_string();
+    let mut merged = registry.peek_entry(&key).unwrap_or_default();
+    merged.merge_max(counts);
+    registry.insert_entry(key, merged);
+}
+
+/// Monotonically merge a whole batch of interaction counts into `INTERACTION_REGISTRY`.
+pub fn merge_global_interactions_batch(batch: &std::collections::HashMap<String, InteractionCounts>) {
+    if dioxus_core::Runtime::try_current().is_none() || batch.is_empty() {
+        return;
+    }
+    let registry = INTERACTION_REGISTRY.resolve();
+    for (id, counts) in batch {
+        let mut merged = registry.peek_entry(id).unwrap_or_default();
+        merged.merge_max(counts);
+        registry.insert_entry(id.clone(), merged);
+    }
+}
+
+/// Apply an incremental streamed delta (plus optional current-user flags)
+/// directly to `INTERACTION_REGISTRY`, returning the updated `InteractionCounts`.
+/// Works even when L2 `COUNTS_CACHE` had no prior entry (fixing H-26).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_global_interaction_delta(
+    event_id: &str,
+    delta: &InteractionCounts,
+    kind: nostr::event::Kind,
+    content: Option<&str>,
+    is_current_user: bool,
+    repost_event_id: Option<&str>,
+    is_quote: bool,
+    seed: Option<&InteractionCounts>,
+) -> InteractionCounts {
+    let key = event_id.to_string();
+    let mut current = peek_global_interaction(event_id)
+        .or_else(|| seed.cloned())
+        .unwrap_or_default();
+    current.add_counters(delta);
+    if !is_quote && is_current_user {
+        match kind {
+            nostr::event::Kind::Reaction => {
+                let c = content.unwrap_or("+");
+                if c == "-" {
+                    current.user_liked = Some(false);
+                    current.user_reaction = None;
+                    current.user_reaction_url = None;
+                } else {
+                    current.user_liked = Some(true);
+                    current.user_reaction = Some(c.to_string());
+                }
+            }
+            nostr::event::Kind::Repost | nostr::event::Kind::GenericRepost => {
+                current.user_reposted = Some(true);
+                if let Some(id) = repost_event_id {
+                    current.user_repost_id = Some(id.to_string());
+                }
+            }
+            nostr::event::Kind::ZapReceipt => {
+                current.user_zapped = Some(true);
+            }
+            _ => {}
+        }
+    }
+    if dioxus_core::Runtime::try_current().is_some() {
+        INTERACTION_REGISTRY
+            .resolve()
+            .insert_entry(key, current.clone());
+    }
+    current
+}
+
+/// Optimistically update the current user's reaction state inside
+/// `INTERACTION_REGISTRY` so every mounted view of `event_id` stays in sync.
+pub fn update_global_user_reaction(
+    event_id: &str,
+    liked: bool,
+    like_count: usize,
+    reaction: Option<String>,
+    reaction_url: Option<String>,
+) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+    let registry = INTERACTION_REGISTRY.resolve();
+    let key = event_id.to_string();
+    let mut current = registry.peek_entry(&key).unwrap_or_default();
+    current.likes = like_count;
+    current.user_liked = Some(liked);
+    current.user_reaction = reaction;
+    current.user_reaction_url = reaction_url;
+    registry.insert_entry(key, current);
+}
+
 pub fn enqueue_interaction_fetch(event_id: &str) {
     // v2 boot-stall plan: don't re-enqueue ids the processor already
     // resolved — feed-state resets remount every card and previously
@@ -121,12 +229,22 @@ pub fn GlobalInteractionProcessor() -> Element {
 
 #[component]
 pub fn UseGlobalInteraction(event_id: String) -> Element {
-    let event_id_drop = event_id.clone();
-    use_hook(move || {
-        enqueue_interaction_fetch(&event_id);
-    });
+    let mut active_id = use_signal(String::new);
+    use_effect(use_reactive(&event_id, move |next_id: String| {
+        let prev = active_id.peek().clone();
+        if prev != next_id {
+            if !prev.is_empty() {
+                remove_from_interaction_queue(&prev);
+            }
+            active_id.set(next_id.clone());
+            enqueue_interaction_fetch(&next_id);
+        }
+    }));
     use_drop(move || {
-        remove_from_interaction_queue(&event_id_drop);
+        let cur = active_id.peek().clone();
+        if !cur.is_empty() {
+            remove_from_interaction_queue(&cur);
+        }
     });
 
     rsx! {}

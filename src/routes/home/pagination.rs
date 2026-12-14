@@ -372,6 +372,7 @@ pub(super) fn spawn_count_flush_round(
                     queue.retain(|id| !taken.contains(id));
                 }
                 if !new_counts.is_empty() {
+                    crate::hooks::merge_global_interactions_batch(&new_counts);
                     let mut map = counts_signal.write();
                     crate::services::aggregation::merge_counts_monotonic(&mut map, new_counts);
                 }

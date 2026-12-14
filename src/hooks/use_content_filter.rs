@@ -104,81 +104,69 @@ pub fn use_content_filter(
     )| {
         let event_id = event_id_mute_check.clone();
         let author_pubkey = author_pubkey_block_check.clone();
-        if let Some(ref muted_set) = cached_muted_posts {
-            if let Ok(muted) = nostr_client::is_post_muted_cached(&event_id, muted_set) {
-                is_muted.set(Some(muted));
-            }
-        }
-        if let Some(ref blocked_set) = cached_blocked_users {
-            if let Ok(blocked) = nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set) {
-                is_author_blocked.set(Some(blocked));
-            }
-        }
-        if let Some(ref words_set) = cached_muted_words {
-            if author_pubkey != my_pubkey_for_filter
-                && crate::utils::content_filter::contains_muted_word(
-                    &content_for_word_filter,
-                    &hashtags_for_word_filter,
-                    words_set,
-                )
-            {
-                is_word_filtered.set(Some(true));
-            } else {
-                is_word_filtered.set(Some(false));
-            }
-        }
-        if cached_muted_posts.is_none()
+        let need_global = cached_muted_posts.is_none()
             || cached_blocked_users.is_none()
-            || cached_muted_words.is_none()
-        {
-            let need_muted = cached_muted_posts.is_none();
-            let need_blocked = cached_blocked_users.is_none();
-            let need_words = cached_muted_words.is_none();
-            let my_pubkey = my_pubkey_for_filter.clone();
-            let content = content_for_word_filter.clone();
-            let hashtags = hashtags_for_word_filter.clone();
-            spawn(async move {
-                match nostr_client::get_mute_list_data().await {
-                    Ok(data) => {
-                        if need_muted {
-                            let muted = nostr_client::is_post_muted_cached(
-                                &event_id,
-                                &data.muted_posts,
-                            )
-                            .unwrap_or(false);
-                            is_muted.set(Some(muted));
-                        }
-                        if need_blocked {
-                            let blocked = nostr_client::is_user_blocked_cached(
-                                &author_pubkey,
-                                &data.blocked_users,
-                            )
-                            .unwrap_or(false);
-                            is_author_blocked.set(Some(blocked));
-                        }
-                        if need_words {
-                            let word_filtered = author_pubkey != my_pubkey
-                                && crate::utils::content_filter::contains_muted_word(
-                                    &content,
-                                    &hashtags,
-                                    &data.muted_words,
-                                );
-                            is_word_filtered.set(Some(word_filtered));
-                        }
-                    }
-                    Err(_) => {
-                        if need_muted {
-                            is_muted.set(Some(false));
-                        }
-                        if need_blocked {
-                            is_author_blocked.set(Some(false));
-                        }
-                        if need_words {
-                            is_word_filtered.set(Some(false));
-                        }
-                    }
+            || cached_muted_words.is_none();
+
+        let global_cache = if need_global {
+            let current_pk = crate::stores::auth_store::AUTH_STATE.read().pubkey.clone();
+            let _client_ready = *nostr_client::CLIENT_INITIALIZED.read();
+            let _inv_tok = *nostr_client::MUTE_BLOCK_INVALIDATE.read();
+            let cached = nostr_client::MUTE_LIST_CACHE.read().clone();
+            match (&current_pk, &cached) {
+                (Some(pk), Some(entry)) if entry.pubkey == *pk => cached,
+                (Some(_), _) => {
+                    nostr_client::ensure_mute_list_hydrated();
+                    None
                 }
-            });
+                (None, _) => None,
+            }
+        } else {
+            None
+        };
+
+        let muted = if let Some(ref muted_set) = cached_muted_posts {
+            nostr_client::is_post_muted_cached(&event_id, muted_set).unwrap_or(false)
+        } else if let Some(ref global) = global_cache {
+            nostr_client::is_post_muted_cached(&event_id, &global.muted_posts).unwrap_or(false)
+        } else {
+            false
+        };
+        if *is_muted.peek() != Some(muted) {
+            is_muted.set(Some(muted));
+        }
+
+        let blocked = if let Some(ref blocked_set) = cached_blocked_users {
+            nostr_client::is_user_blocked_cached(&author_pubkey, blocked_set).unwrap_or(false)
+        } else if let Some(ref global) = global_cache {
+            nostr_client::is_user_blocked_cached(&author_pubkey, &global.blocked_users)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if *is_author_blocked.peek() != Some(blocked) {
+            is_author_blocked.set(Some(blocked));
+        }
+
+        let word_filtered = if author_pubkey == my_pubkey_for_filter {
+            false
+        } else if let Some(ref words_set) = cached_muted_words {
+            crate::utils::content_filter::contains_muted_word(
+                &content_for_word_filter,
+                &hashtags_for_word_filter,
+                words_set,
+            )
+        } else if let Some(ref global) = global_cache {
+            crate::utils::content_filter::contains_muted_word(
+                &content_for_word_filter,
+                &hashtags_for_word_filter,
+                &global.muted_words,
+            )
+        } else {
+            false
+        };
+        if *is_word_filtered.peek() != Some(word_filtered) {
+            is_word_filtered.set(Some(word_filtered));
         }
     }));
 

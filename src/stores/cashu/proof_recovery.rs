@@ -40,7 +40,7 @@ pub struct TrackedProofState {
 pub fn detect_stuck_proofs(timeout_secs: u64) -> Vec<TrackedProofState> {
     let now = now_secs();
     let mut stuck_proofs = Vec::new();
-    let store = WALLET_TOKENS();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     for token in tokens.iter() {
@@ -66,7 +66,7 @@ pub fn detect_stuck_proofs(timeout_secs: u64) -> Vec<TrackedProofState> {
 }
 /// Find proofs in Reserved state (available for debugging/external use)
 pub fn find_reserved_proofs() -> Vec<(String, ProofData)> {
-    let store = WALLET_TOKENS();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mut reserved = Vec::new();
@@ -81,7 +81,7 @@ pub fn find_reserved_proofs() -> Vec<(String, ProofData)> {
 }
 /// Find proofs in PendingSpent state
 pub fn find_pending_spent_proofs() -> Vec<(String, ProofData)> {
-    let store = WALLET_TOKENS();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mut pending_spent = Vec::new();
@@ -216,7 +216,7 @@ pub async fn recover_reserved_proofs() -> ProofRecoveryResult {
     );
     let mut result = ProofRecoveryResult::default();
     let proof_data_by_mint: std::collections::HashMap<String, Vec<ProofData>> = {
-        let store = WALLET_TOKENS();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mut by_mint: std::collections::HashMap<String, Vec<ProofData>> =
@@ -354,7 +354,7 @@ async fn check_and_recover_proofs(
         }
     }
     {
-        let store = WALLET_TOKENS();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
         for token in tokens.iter_mut() {
@@ -472,7 +472,7 @@ pub fn get_wallet_health_stats() -> WalletHealthStats {
     let spendable = crate::stores::cashu_cdk_bridge::WALLET_BALANCES
         .read()
         .available;
-    let store = WALLET_TOKENS();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mut pending_balance = 0u64;

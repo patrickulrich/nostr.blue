@@ -575,7 +575,7 @@ pub async fn publish_verified_replaceable(
     }
     let pending_in_queue = database.as_ref().is_some_and(|db| {
         still_queued(
-            &publish_queue::PUBLISH_QUEUE.read().events().read(),
+            &publish_queue::PUBLISH_QUEUE.resolve().events().read(),
             &db.id.to_hex(),
         )
     });
@@ -737,7 +737,7 @@ pub async fn publish_verified_private_list_mutation(
     }
     let pending_in_queue = database.as_ref().is_some_and(|db| {
         still_queued(
-            &publish_queue::PUBLISH_QUEUE.read().events().read(),
+            &publish_queue::PUBLISH_QUEUE.resolve().events().read(),
             &db.id.to_hex(),
         )
     });
@@ -1062,7 +1062,7 @@ pub async fn wait_for_delivery(event_id: EventId, list: &str) -> Result<(), Stri
     let mut waited = Duration::ZERO;
     loop {
         let terminal_outcome: Option<Result<(), String>> = {
-            let queue = publish_queue::PUBLISH_QUEUE.read();
+            let queue = publish_queue::PUBLISH_QUEUE.resolve();
             let events_sig = queue.events();
             let events = events_sig.read();
             match events.iter().find(|e| e.event_id == event_id) {

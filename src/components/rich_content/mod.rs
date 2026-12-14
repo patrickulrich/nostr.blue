@@ -40,6 +40,16 @@ use dioxus::prelude::*;
 use nostr::event::Tag;
 use nostr::nips::nip30::Nip30Tag;
 use std::collections::HashMap;
+use std::rc::Rc;
+
+#[derive(Clone, PartialEq)]
+struct ParsedRichContent {
+    tokens: Vec<ContentToken>,
+    emoji_map: HashMap<String, String>,
+    imeta_map: HashMap<String, ImetaEntry>,
+    is_long_content: bool,
+}
+
 #[component]
 pub fn RichContent(
     content: String,
@@ -50,73 +60,79 @@ pub fn RichContent(
     #[props(default = 0)] quote_depth: u8,
     #[props(default)] ancestor_event_ids: Vec<String>,
 ) -> Element {
-    let tokens = use_memo(use_reactive!(|content, tags| parse_content(&content, &tags)));
-    let emoji_map = use_memo(use_reactive!(|tags| custom_emoji_map(&tags)));
-    let imeta_map = use_memo(use_reactive!(|tags| media::parse_imeta_map(&tags)));
+    let parsed_memo = use_memo(use_reactive!(|content, tags, collapsible| {
+        let tokens = parse_content(&content, &tags);
+        let emoji_map = custom_emoji_map(&tags);
+        let imeta_map = media::parse_imeta_map(&tags);
+        let is_long_content = if collapsible {
+            let char_count = content.chars().count();
+            let media_count = tokens
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t,
+                        ContentToken::Image(_)
+                            | ContentToken::Video(_)
+                            | ContentToken::BlossomUri(_)
+                            | ContentToken::WavlakeTrack(_)
+                            | ContentToken::WavlakeAlbum(_)
+                            | ContentToken::TwitterTweet(_)
+                            | ContentToken::TwitchStream(_)
+                            | ContentToken::TwitchClip(_)
+                            | ContentToken::TwitchVod(_)
+                            | ContentToken::EventMention(_)
+                            | ContentToken::CashuToken(_)
+                            | ContentToken::NostrBlueLiveStream(_)
+                            | ContentToken::NostrBlueVideo(_)
+                            | ContentToken::NostrBluePhoto(_)
+                            | ContentToken::NostrBluePodcastShow(_)
+                            | ContentToken::NostrBluePodcastEpisode(_)
+                            | ContentToken::NostrBlueArticle(_)
+                            | ContentToken::NostrBlueRecipe(_)
+                            | ContentToken::NostrBlueWiki(_)
+                            | ContentToken::NostrBluePublication(_)
+                            | ContentToken::NostrBluePinboard(_)
+                            | ContentToken::NostrBlueProduct(_)
+                            | ContentToken::NostrBlueCodeRepo(_)
+                            | ContentToken::NostrBlueVoice(_)
+                            | ContentToken::NostrBlueMusicPlaylist(_)
+                            | ContentToken::NostrBlueRadioStation(_)
+                            | ContentToken::NostrBlueNote(_)
+                            | ContentToken::NostrBlueProfile(_)
+                            | ContentToken::NostrBlueCalendarEvent(_)
+                            | ContentToken::NostrBlueBadge(_)
+                            | ContentToken::NostrBlueChannel(_)
+                            | ContentToken::NostrBlueRssPodcastEpisode(_, _)
+                            | ContentToken::NostrBlueRssPodcastShow(_)
+                            | ContentToken::NostrBlueRssMusicAlbum(_)
+                            | ContentToken::NostrBlueTrack(_)
+                            | ContentToken::NostrBlueAlbum(_)
+                            | ContentToken::NostrBlueArtist(_)
+                    )
+                })
+                .count();
+            char_count > 800 || (media_count > 0 && char_count > 200)
+        } else {
+            false
+        };
+        Rc::new(ParsedRichContent {
+            tokens,
+            emoji_map,
+            imeta_map,
+            is_long_content,
+        })
+    }));
     let mut is_expanded = use_signal(|| false);
-    let tokens_val = tokens();
-    let is_long_content = if collapsible {
-        let char_count = content.chars().count();
-        let media_count = tokens_val
-            .iter()
-            .filter(|t| {
-                matches!(
-                    t,
-                    ContentToken::Image(_)
-                        | ContentToken::Video(_)
-                        | ContentToken::BlossomUri(_)
-                        | ContentToken::WavlakeTrack(_)
-                        | ContentToken::WavlakeAlbum(_)
-                        | ContentToken::TwitterTweet(_)
-                        | ContentToken::TwitchStream(_)
-                        | ContentToken::TwitchClip(_)
-                        | ContentToken::TwitchVod(_)
-                        | ContentToken::EventMention(_)
-                        | ContentToken::CashuToken(_)
-                        | ContentToken::NostrBlueLiveStream(_)
-                        | ContentToken::NostrBlueVideo(_)
-                        | ContentToken::NostrBluePhoto(_)
-                        | ContentToken::NostrBluePodcastShow(_)
-                        | ContentToken::NostrBluePodcastEpisode(_)
-                        | ContentToken::NostrBlueArticle(_)
-                        | ContentToken::NostrBlueRecipe(_)
-                        | ContentToken::NostrBlueWiki(_)
-                        | ContentToken::NostrBluePublication(_)
-                        | ContentToken::NostrBluePinboard(_)
-                        | ContentToken::NostrBlueProduct(_)
-                        | ContentToken::NostrBlueCodeRepo(_)
-                        | ContentToken::NostrBlueVoice(_)
-                        | ContentToken::NostrBlueMusicPlaylist(_)
-                        | ContentToken::NostrBlueRadioStation(_)
-                        | ContentToken::NostrBlueNote(_)
-                        | ContentToken::NostrBlueProfile(_)
-                        | ContentToken::NostrBlueCalendarEvent(_)
-                        | ContentToken::NostrBlueBadge(_)
-                        | ContentToken::NostrBlueChannel(_)
-                        | ContentToken::NostrBlueRssPodcastEpisode(_, _)
-                        | ContentToken::NostrBlueRssPodcastShow(_)
-                        | ContentToken::NostrBlueRssMusicAlbum(_)
-                        | ContentToken::NostrBlueTrack(_)
-                        | ContentToken::NostrBlueAlbum(_)
-                        | ContentToken::NostrBlueArtist(_)
-                )
-            })
-            .count();
-        char_count > 800 || (media_count > 0 && char_count > 200)
-    } else {
-        false
-    };
-    let groups = group_tokens(&tokens_val, interactive_media);
-    let emoji_val = emoji_map();
-    let imeta_val = imeta_map();
+    let parsed = parsed_memo.read();
+    let groups = group_tokens(&parsed.tokens, interactive_media);
     let render_ctx = TokenRenderCtx {
-        emoji_map: &emoji_val,
-        imeta_map: &imeta_val,
+        emoji_map: &parsed.emoji_map,
+        imeta_map: &parsed.imeta_map,
         author_pubkey: author_pubkey.as_deref(),
         quote_depth,
         ancestor_event_ids: &ancestor_event_ids,
     };
-    if collapsible && is_long_content {
+    if collapsible && parsed.is_long_content {
         rsx! {
             div { class: "relative",
                 div { class: if *is_expanded.read() { "whitespace-pre-wrap break-words" } else { "whitespace-pre-wrap break-words max-h-[24em] overflow-hidden" },
@@ -124,8 +140,10 @@ pub fn RichContent(
                         match group {
                             TokenGroup::Inline(items) => rsx! {
                                 span { key: "inline-{items.first().map(|(i, _)| *i).unwrap_or(0)}",
-                                    for (_idx , token) in items.iter() {
-                                        {render_token(token, &render_ctx)}
+                                    for (idx, token) in items.iter() {
+                                        span { key: "{token_key(token, *idx)}",
+                                            {render_token(token, &render_ctx)}
+                                        }
                                     }
                                 }
                             },
@@ -139,7 +157,7 @@ pub fn RichContent(
                             TokenGroup::ImageGallery(items) => rsx! {
                                 div { key: "{image_gallery_key(items)}",
                                     crate::components::CardErrorBoundary {
-                                        {render_image_gallery(items, &imeta_val, author_pubkey.as_deref())}
+                                        {render_image_gallery(items, &parsed.imeta_map, author_pubkey.as_deref())}
                                     }
                                 }
                             },
@@ -167,8 +185,10 @@ pub fn RichContent(
                     match group {
                         TokenGroup::Inline(items) => rsx! {
                                 span { key: "inline-{items.first().map(|(i, _)| *i).unwrap_or(0)}",
-                                    for (_idx , token) in items.iter() {
-                                        {render_token(token, &render_ctx)}
+                                    for (idx, token) in items.iter() {
+                                        span { key: "{token_key(token, *idx)}",
+                                            {render_token(token, &render_ctx)}
+                                        }
                                     }
                                 }
                             },
@@ -182,7 +202,7 @@ pub fn RichContent(
                             TokenGroup::ImageGallery(items) => rsx! {
                                 div { key: "{image_gallery_key(items)}",
                                     crate::components::CardErrorBoundary {
-                                        {render_image_gallery(items, &imeta_val, author_pubkey.as_deref())}
+                                        {render_image_gallery(items, &parsed.imeta_map, author_pubkey.as_deref())}
                                     }
                                 }
                             },
@@ -540,13 +560,7 @@ fn InlineVideoPlayer(
     #[props(default)] imeta: Option<ImetaEntry>,
 ) -> Element {
     let video_src = format!("{}#t=0.1", url);
-    let url_hash = {
-        use std::hash::Hasher;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&url, &mut hasher);
-        format!("{:x}", hasher.finish())
-    };
-    let video_id = format!("iv-{}", url_hash);
+    let video_id = use_hook(|| format!("iv-{}", uuid::Uuid::new_v4().simple()));
     let effective_dim = imeta
         .as_ref()
         .and_then(|m| m.dim)

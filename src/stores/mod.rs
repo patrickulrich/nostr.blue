@@ -64,6 +64,7 @@ pub mod directory_store;
 pub mod dvm_store;
 pub mod edit_cache;
 pub mod entity_store;
+pub mod event_cache;
 #[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod eose_tracker;
 pub mod embedding_store;
@@ -92,6 +93,7 @@ pub mod publish_queue;
 pub mod replaceable_publish;
 #[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod subscription_manager;
+pub mod subscription_coordinator;
 #[cfg(feature = "cashu")]
 pub mod wallet_database;
 pub mod weather;

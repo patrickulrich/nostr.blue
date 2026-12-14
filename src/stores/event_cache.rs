@@ -1,0 +1,278 @@
+//! Central local-first reactive event entity cache (`EventIngestor`).
+//!
+//! Incoming relay events (from `NotificationDispatcher`) and locally confirmed
+//! publishes (from `publish_queue`) pass through one canonical ingestion funnel
+//! into bounded O(1) per-key `GlobalEntityStore` tables:
+//!
+//! - [`NOTES`]: keyed by [`EventId`], holding `Rc<NoteEntity>` with O(1)
+//!   `PartialEq` by event ID.
+//! - [`ADDRESSABLES`]: keyed by canonical `kind:pubkey:d` coordinate string for
+//!   replaceable and parameterized replaceable events, enforcing NIP-01
+//!   newest-wins (`created_at` descending, lowest `event.id` tie-break).
+//! - Side-effect fan-out into [`crate::stores::profiles::upsert_profile_from_event`]
+//!   for kind-0 metadata and [`crate::stores::social::wot_store::ingest_live_report`]
+//!   for kind-1984 follow reports.
+//!
+//! Because `NotificationDispatcher` runs on a background thread on native
+//! platforms (without a Dioxus runtime), off-runtime callers push into a
+//! bounded lock-protected queue via [`enqueue_ingested_event`], which wakes the
+//! single app-shell drainer task via [`INGEST_NOTIFY`] to apply updates on the
+//! Dioxus runtime thread.
+
+use crate::stores::entity_store::{EntityMap, EntityStoreExt, GlobalEntityStore};
+use dioxus::prelude::*;
+use nostr::event::{Event, EventId, Kind};
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::{LazyLock, Mutex};
+
+const NOTES_CAP: usize = 5_000;
+const ADDRESSABLES_CAP: usize = 2_000;
+const INGEST_QUEUE_CAP: usize = 2_048;
+
+/// Immutable cached event entity with O(1) identity equality by event ID.
+#[derive(Clone, Debug)]
+pub struct NoteEntity {
+    pub event: Rc<Event>,
+}
+
+impl NoteEntity {
+    pub fn new(event: Event) -> Self {
+        Self {
+            event: Rc::new(event),
+        }
+    }
+}
+
+impl PartialEq for NoteEntity {
+    fn eq(&self, other: &Self) -> bool {
+        self.event.id == other.event.id
+    }
+}
+
+impl Eq for NoteEntity {}
+
+/// Canonical reactive entity table keyed by [`EventId`].
+pub static NOTES: GlobalEntityStore<EventId, Rc<NoteEntity>> =
+    Global::new(|| EntityMap::new(NOTES_CAP));
+
+/// Canonical reactive table for replaceable and parameterized replaceable
+/// events, keyed by `"{kind}:{pubkey_hex}:{d_tag}"`.
+pub static ADDRESSABLES: GlobalEntityStore<String, Rc<NoteEntity>> =
+    Global::new(|| EntityMap::new(ADDRESSABLES_CAP));
+
+static INGEST_QUEUE: LazyLock<Mutex<VecDeque<Event>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(256)));
+
+/// Wakes the single Dioxus-runtime drainer task whenever off-runtime events
+/// are queued via [`enqueue_ingested_event`].
+pub static INGEST_NOTIFY: LazyLock<tokio::sync::Notify> =
+    LazyLock::new(tokio::sync::Notify::new);
+
+/// Canonical coordinate key `"{kind}:{pubkey_hex}:{d_tag}"` for replaceable
+/// and addressable (NIP-01 / NIP-33) events. Returns `None` for regular or
+/// ephemeral events.
+pub fn addressable_key(event: &Event) -> Option<String> {
+    if event.kind.is_addressable() {
+        let d_tag = event.tags.identifier().unwrap_or_default();
+        Some(format!(
+            "{}:{}:{}",
+            event.kind.as_u16(),
+            event.pubkey.to_hex(),
+            d_tag
+        ))
+    } else if event.kind.is_replaceable() {
+        Some(format!(
+            "{}:{}:",
+            event.kind.as_u16(),
+            event.pubkey.to_hex()
+        ))
+    } else {
+        None
+    }
+}
+
+/// NIP-01 replaceable ordering: strictly newer `created_at` wins; on equal
+/// `created_at`, lexicographically lowest `event.id` wins.
+pub fn is_newer_replaceable(candidate: &Event, existing: &Event) -> bool {
+    match candidate.created_at.cmp(&existing.created_at) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => candidate.id < existing.id,
+    }
+}
+
+/// Thread-safe entry point callable from background dispatcher threads as well
+/// as the Dioxus runtime. Bounded to [`INGEST_QUEUE_CAP`] (drops oldest on
+/// overflow) so memory stays flat during backfill floods.
+pub fn enqueue_ingested_event(event: Event) {
+    {
+        let mut q = INGEST_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= INGEST_QUEUE_CAP {
+            q.pop_front();
+        }
+        q.push_back(event);
+    }
+    INGEST_NOTIFY.notify_one();
+}
+
+/// Drain all queued events into the reactive entity stores. Must be called on
+/// the Dioxus runtime thread (driven by `LayoutBackgroundWatchers`).
+pub fn drain_ingested_events() -> usize {
+    let drained: Vec<Event> = {
+        let mut q = INGEST_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.drain(..).collect()
+    };
+    let count = drained.len();
+    for event in &drained {
+        ingest_event(event);
+    }
+    count
+}
+
+/// Ingest a verified event directly into [`NOTES`], [`ADDRESSABLES`], and
+/// specialized entity projections (`profiles`, `wot_store`). No-op if called
+/// outside a Dioxus runtime.
+pub fn ingest_event(event: &Event) {
+    if dioxus_core::Runtime::try_current().is_none() {
+        return;
+    }
+
+    let entity = Rc::new(NoteEntity::new(event.clone()));
+    NOTES.resolve().insert_entry(event.id, Rc::clone(&entity));
+
+    if let Some(coord_key) = addressable_key(event) {
+        let addr_store = ADDRESSABLES.resolve();
+        let should_replace = match addr_store.peek_entry(&coord_key) {
+            Some(existing) => is_newer_replaceable(event, &existing.event),
+            None => true,
+        };
+        if should_replace {
+            addr_store.insert_entry(coord_key, entity);
+        }
+    }
+
+    if event.kind == Kind::Metadata {
+        crate::stores::profiles::upsert_profile_from_event(event);
+    } else if event.kind == Kind::Reporting {
+        crate::stores::social::wot_store::ingest_live_report(event);
+    }
+}
+
+/// O(1) reactive tracked lookup of a note by [`EventId`].
+#[allow(dead_code)]
+pub fn get_note(id: &EventId) -> Option<Rc<NoteEntity>> {
+    dioxus_core::Runtime::try_current()?;
+    NOTES.resolve().get_tracked(id)
+}
+
+/// Untracked O(1) lookup of a note by [`EventId`].
+#[allow(dead_code)]
+pub fn peek_note(id: &EventId) -> Option<Rc<NoteEntity>> {
+    dioxus_core::Runtime::try_current()?;
+    NOTES.resolve().peek_entry(id)
+}
+
+/// O(1) reactive tracked lookup of a replaceable/addressable event by canonical
+/// `"{kind}:{pubkey_hex}:{d_tag}"` key.
+#[allow(dead_code)]
+pub fn get_addressable(coord_key: &str) -> Option<Rc<NoteEntity>> {
+    dioxus_core::Runtime::try_current()?;
+    ADDRESSABLES.resolve().get_tracked(coord_key)
+}
+
+/// Clear all cached event entities and pending ingestion queue (called on
+/// account logout/reset).
+pub fn clear_event_cache() {
+    INGEST_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    if dioxus_core::Runtime::try_current().is_some() {
+        NOTES.resolve().clear_entries();
+        ADDRESSABLES.resolve().clear_entries();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::event::{EventBuilder, FinalizeEvent, Tag};
+    use nostr::key::Keys;
+    use nostr::types::Timestamp;
+
+    #[test]
+    fn addressable_key_matches_replaceable_and_parameterized_kinds() {
+        let keys = Keys::generate();
+        let pk_hex = keys.public_key().to_hex();
+
+        let regular = EventBuilder::new(Kind::TextNote, "hi")
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(addressable_key(&regular), None);
+
+        let replaceable = EventBuilder::new(Kind::Metadata, "{}")
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(
+            addressable_key(&replaceable),
+            Some(format!("0:{pk_hex}:"))
+        );
+
+        let parameterized = EventBuilder::new(Kind::LongFormTextNote, "body")
+            .tags(vec![Tag::identifier("my-slug")])
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(
+            addressable_key(&parameterized),
+            Some(format!("30023:{pk_hex}:my-slug"))
+        );
+    }
+
+    #[test]
+    fn is_newer_replaceable_enforces_nip01_tiebreak() {
+        let keys = Keys::generate();
+        let older = EventBuilder::new(Kind::Metadata, r#"{"name":"old"}"#)
+            .custom_created_at(Timestamp::from(100))
+            .finalize(&keys)
+            .unwrap();
+        let newer = EventBuilder::new(Kind::Metadata, r#"{"name":"new"}"#)
+            .custom_created_at(Timestamp::from(101))
+            .finalize(&keys)
+            .unwrap();
+        assert!(is_newer_replaceable(&newer, &older));
+        assert!(!is_newer_replaceable(&older, &newer));
+
+        let same_ts_a = EventBuilder::new(Kind::Metadata, r#"{"name":"a"}"#)
+            .custom_created_at(Timestamp::from(200))
+            .finalize(&keys)
+            .unwrap();
+        let same_ts_b = EventBuilder::new(Kind::Metadata, r#"{"name":"b"}"#)
+            .custom_created_at(Timestamp::from(200))
+            .finalize(&keys)
+            .unwrap();
+        let (low, high) = if same_ts_a.id < same_ts_b.id {
+            (same_ts_a, same_ts_b)
+        } else {
+            (same_ts_b, same_ts_a)
+        };
+        assert!(is_newer_replaceable(&low, &high));
+        assert!(!is_newer_replaceable(&high, &low));
+    }
+
+    #[test]
+    fn enqueue_ingested_event_caps_queue_length() {
+        clear_event_cache();
+        let keys = Keys::generate();
+        for i in 0..(INGEST_QUEUE_CAP + 25) {
+            let ev = EventBuilder::new(Kind::TextNote, format!("msg {i}"))
+                .finalize(&keys)
+                .unwrap();
+            enqueue_ingested_event(ev);
+        }
+        let len = INGEST_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert_eq!(len, INGEST_QUEUE_CAP);
+        clear_event_cache();
+    }
+}

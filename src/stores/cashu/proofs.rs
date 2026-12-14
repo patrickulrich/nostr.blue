@@ -36,7 +36,7 @@ pub fn get_event_ids_for_proofs(proof_secrets: &[String]) -> Vec<String> {
 /// Rebuild the proof-to-event map from WALLET_TOKENS (called on initialization)
 pub fn rebuild_proof_event_map() {
     let new_map = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mut map = std::collections::HashMap::new();
@@ -55,7 +55,7 @@ pub fn rebuild_proof_event_map() {
 }
 /// Move proofs to Reserved state (before sending ecash via PreparedSend)
 pub fn move_proofs_to_reserved(proof_secrets: &[String], tx_id: u64) {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let mut data = store.data();
     let mut tokens = data.write();
     let now = now_secs();
@@ -76,7 +76,7 @@ pub fn move_proofs_to_reserved(proof_secrets: &[String], tx_id: u64) {
 }
 /// Move proofs to Spent state
 pub fn move_proofs_to_spent(proof_secrets: &[String]) {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let mut data = store.data();
     let mut tokens = data.write();
     for token in tokens.iter_mut() {
@@ -93,7 +93,7 @@ pub fn move_proofs_to_spent(proof_secrets: &[String]) {
 }
 /// Revert proofs to Unspent state (failed transaction recovery)
 pub fn revert_proofs_to_spendable(proof_secrets: &[String]) {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let mut data = store.data();
     let mut tokens = data.write();
     for token in tokens.iter_mut() {
@@ -109,7 +109,7 @@ pub fn revert_proofs_to_spendable(proof_secrets: &[String]) {
 }
 /// Get proofs by secret for a specific mint
 pub fn get_proofs_by_secrets(mint_url: &str, proof_secrets: &[String]) -> Vec<ProofData> {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -122,7 +122,7 @@ pub fn get_proofs_by_secrets(mint_url: &str, proof_secrets: &[String]) -> Vec<Pr
 }
 /// Get all spendable proofs for a mint (not pending, not spent)
 pub fn get_spendable_proofs_for_mint(mint_url: &str) -> Vec<ProofData> {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -135,7 +135,7 @@ pub fn get_spendable_proofs_for_mint(mint_url: &str) -> Vec<ProofData> {
 }
 /// Get all pending proofs for a mint
 pub fn get_pending_proofs_for_mint(mint_url: &str) -> Vec<ProofData> {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -148,7 +148,7 @@ pub fn get_pending_proofs_for_mint(mint_url: &str) -> Vec<ProofData> {
 }
 /// Get all proofs for a mint (regardless of state)
 pub fn get_all_proofs_for_mint(mint_url: &str) -> Vec<ProofData> {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens

@@ -6,11 +6,13 @@
 //! - Rollback on failure
 //! - NIP-25 compliant toggle (+ to like, - to unlike)
 //! - NIP-30 custom emoji reactions
+use crate::hooks::use_global_interaction::{
+    enqueue_interaction_fetch, get_global_interaction, peek_global_interaction,
+    update_global_user_reaction,
+};
 use crate::services::aggregation::{invalidate_interaction_counts, InteractionCounts};
-use crate::stores::nostr_client::{get_client, publish_reaction_tracked, HAS_SIGNER};
-use crate::stores::signer::SIGNER_INFO;
+use crate::stores::nostr_client::{publish_reaction_tracked, HAS_SIGNER};
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{Filter, Kind};
 
 /// Maximum reactions to fetch per event
 const MAX_REACTIONS_FETCH: usize = 500;
@@ -136,25 +138,43 @@ pub fn use_reaction(
     )
 }
 
+fn emoji_to_registry_fields(emoji: Option<&ReactionEmoji>) -> (Option<String>, Option<String>) {
+    match emoji {
+        Some(ReactionEmoji::Like) => (Some("+".to_string()), None),
+        Some(ReactionEmoji::Unlike) => (Some("-".to_string()), None),
+        Some(ReactionEmoji::Standard(s)) => (Some(s.clone()), None),
+        Some(ReactionEmoji::Custom { shortcode, url }) => {
+            (Some(format!(":{shortcode}:")), Some(url.clone()))
+        }
+        None => (None, None),
+    }
+}
+
 /// Variant of [`use_reaction`] for cards whose counts arrive asynchronously
-/// through a shared batch signal (e.g., `NoteCard`'s `counts_signal`).
-/// Setting `managed_by_batch = true` suppresses the per-card `Kind::Reaction`
-/// fallback REQ while waiting for the batch response.
+/// through a shared batch pipeline (e.g., `Home` viewport engagement +
+/// `INTERACTION_REGISTRY`). Setting `managed_by_batch = true` suppresses
+/// enqueuing a redundant micro-batch fetch while waiting for the batch
+/// pipeline to populate `INTERACTION_REGISTRY`.
 pub fn use_reaction_with_batch(
     event_id: String,
     event_author: String,
     precomputed_counts: Option<&InteractionCounts>,
     managed_by_batch: bool,
 ) -> UseReaction {
+    let seeded_global = precomputed_counts
+        .is_none()
+        .then(|| peek_global_interaction(&event_id))
+        .flatten();
+    let initial_counts = precomputed_counts.or(seeded_global.as_ref());
     let precomputed_count = precomputed_counts.map(|c| c.likes);
     let precomputed_is_liked = precomputed_counts.and_then(|c| c.user_liked);
     let precomputed_user_reaction =
         precomputed_counts.and_then(reaction_emoji_from_counts as fn(&InteractionCounts) -> Option<ReactionEmoji>);
-    let mut is_liked = use_signal(|| precomputed_is_liked.unwrap_or(false));
-    let mut like_count = use_signal(|| precomputed_count.unwrap_or(0));
+    let mut is_liked = use_signal(|| initial_counts.and_then(|c| c.user_liked).unwrap_or(false));
+    let mut like_count = use_signal(|| initial_counts.map(|c| c.likes).unwrap_or(0));
     let mut state = use_signal(|| ReactionState::Idle);
     let mut user_reaction: Signal<Option<ReactionEmoji>> =
-        use_signal(|| precomputed_user_reaction.clone());
+        use_signal(|| initial_counts.and_then(reaction_emoji_from_counts));
     use_effect(use_reactive(
         &(
             precomputed_count,
@@ -162,6 +182,9 @@ pub fn use_reaction_with_batch(
             precomputed_user_reaction.clone(),
         ),
         move |(count_opt, liked_opt, reaction_opt)| {
+            if matches!(*state.peek(), ReactionState::Pending) {
+                return;
+            }
             if let Some(count) = count_opt {
                 let current = *like_count.peek();
                 if count > current || (count > 0 && current == 0) {
@@ -169,10 +192,14 @@ pub fn use_reaction_with_batch(
                 }
             }
             if let Some(liked) = liked_opt {
-                is_liked.set(liked);
+                if *is_liked.peek() != liked {
+                    is_liked.set(liked);
+                }
             }
             if let Some(reaction) = reaction_opt {
-                user_reaction.set(Some(reaction.clone()));
+                if user_reaction.peek().as_ref() != Some(&reaction) {
+                    user_reaction.set(Some(reaction.clone()));
+                }
             }
         },
     ));
@@ -180,102 +207,37 @@ pub fn use_reaction_with_batch(
     let has_batch_data = managed_by_batch || precomputed_counts.is_some();
     let mut has_precomputed_data = use_signal(|| has_batch_data);
     use_effect(use_reactive(&has_batch_data, move |has_data| {
-        if has_data {
-            has_precomputed_data.set(true);
+        if *has_precomputed_data.peek() != has_data {
+            has_precomputed_data.set(has_data);
         }
     }));
+    // O(1) per-event reactive subscription to INTERACTION_REGISTRY.
+    // Replaces per-card Kind::Reaction (limit 500) N+1 relay REQs with
+    // coalesced GlobalInteractionProcessor batching.
     use_effect(use_reactive(&event_id_fetch, move |event_id_for_fetch| {
-        if *has_precomputed_data.peek() {
-            return;
-        }
-        spawn(async move {
-            let client = match get_client() {
-                Some(c) => c,
-                None => return,
-            };
-            let event_id_parsed = match nostr::event::EventId::from_hex(&event_id_for_fetch) {
-                Ok(id) => id,
-                Err(_) => return,
-            };
-            let filter = Filter::new()
-                .kind(Kind::Reaction)
-                .event(event_id_parsed)
-                .limit(MAX_REACTIONS_FETCH);
-            if let Ok(reactions) = crate::stores::nostr_client::fetch_with_client(
-                &client,
-                crate::stores::nostr_client::FetchTarget::Auto(vec![filter]),
-                crate::stores::nostr_client::FetchProfile::Ui,
-            )
-            .await
-            {
-                let current_user_pk: Option<nostr::key::PublicKey> = SIGNER_INFO
-                    .peek()
-                    .as_ref()
-                    .and_then(|info| nostr::key::PublicKey::from_hex(&info.public_key).ok());
-                let mut positive_count = 0usize;
-                let mut user_liked = false;
-                let mut user_unliked = false;
-                let mut user_emoji: Option<ReactionEmoji> = None;
-                let mut reactions_vec: Vec<_> = reactions.iter().collect();
-                reactions_vec.sort_by_key(|r| r.created_at);
-                for reaction in reactions_vec.iter() {
-                    let content = reaction.content.trim();
-                    let is_from_user = current_user_pk
-                        .map(|pk| reaction.pubkey == pk)
-                        .unwrap_or(false);
-                    if content == "-" {
-                        if is_from_user {
-                            user_unliked = true;
-                            user_emoji = None;
-                        }
-                    } else {
-                        positive_count += 1;
-                        if is_from_user {
-                            user_liked = true;
-                            user_unliked = false;
-                            if content == "+" {
-                                user_emoji = Some(ReactionEmoji::Like);
-                            } else if content.starts_with(':')
-                                && content.ends_with(':')
-                                && content.len() > 2
-                            {
-                                let shortcode = &content[1..content.len() - 1];
-                                let emoji_url = reaction.tags.iter().find_map(|tag| {
-                                    let tag_slice = tag.as_slice();
-                                    if tag_slice.len() >= 3
-                                        && tag_slice.first().map(|s| s.as_str()) == Some("emoji")
-                                        && tag_slice.get(1).map(|s| s.as_str()) == Some(shortcode)
-                                    {
-                                        tag_slice.get(2).map(|s| s.to_string())
-                                    } else {
-                                        None
-                                    }
-                                });
-                                if let Some(url) = emoji_url {
-                                    user_emoji = Some(ReactionEmoji::Custom {
-                                        shortcode: shortcode.to_string(),
-                                        url,
-                                    });
-                                } else {
-                                    user_emoji = Some(ReactionEmoji::Standard(content.to_string()));
-                                }
-                            } else {
-                                user_emoji = Some(ReactionEmoji::Standard(content.to_string()));
-                            }
-                        }
-                    }
-                }
-                let final_liked = user_liked && !user_unliked;
-                let current_count = *like_count.peek();
-                if positive_count > current_count {
-                    like_count.set(positive_count);
-                }
-                if !*has_precomputed_data.peek() {
-                    is_liked.set(final_liked);
-                    user_reaction.set(if final_liked { user_emoji } else { None });
+        if let Some(global_counts) = get_global_interaction(&event_id_for_fetch) {
+            if matches!(*state.peek(), ReactionState::Pending) {
+                return;
+            }
+            if *like_count.peek() != global_counts.likes {
+                like_count.set(global_counts.likes);
+            }
+            if let Some(liked) = global_counts.user_liked {
+                if *is_liked.peek() != liked {
+                    is_liked.set(liked);
                 }
             }
-        });
+            let mapped_emoji = reaction_emoji_from_counts(&global_counts);
+            if global_counts.user_liked == Some(false) {
+                if user_reaction.peek().is_some() {
+                    user_reaction.set(None);
+                }
+            } else if mapped_emoji.is_some() && *user_reaction.peek() != mapped_emoji {
+                user_reaction.set(mapped_emoji);
+            }
+        } else if !*has_precomputed_data.peek() {
+            enqueue_interaction_fetch(&event_id_for_fetch);
+        }
     }));
     let event_id_handler = event_id.clone();
     let event_author_handler = event_author.clone();
@@ -291,15 +253,29 @@ pub fn use_reaction_with_batch(
         let prev_count = *like_count.peek();
         let content = if was_liked { "-" } else { "+" };
         let prev_reaction = user_reaction.peek().clone();
-        state.set(ReactionState::Pending);
-        is_liked.set(!was_liked);
-        if was_liked {
-            like_count.set(prev_count.saturating_sub(1));
-            user_reaction.set(None);
+        let next_liked = !was_liked;
+        let next_count = if was_liked {
+            prev_count.saturating_sub(1)
         } else {
-            like_count.set(prev_count.saturating_add(1));
-            user_reaction.set(Some(ReactionEmoji::Like));
-        }
+            prev_count.saturating_add(1)
+        };
+        let next_reaction = if was_liked {
+            None
+        } else {
+            Some(ReactionEmoji::Like)
+        };
+        state.set(ReactionState::Pending);
+        is_liked.set(next_liked);
+        like_count.set(next_count);
+        user_reaction.set(next_reaction.clone());
+        let (next_r_str, next_r_url) = emoji_to_registry_fields(next_reaction.as_ref());
+        update_global_user_reaction(
+            &event_id_handler,
+            next_liked,
+            next_count,
+            next_r_str,
+            next_r_url,
+        );
         let event_id_clone = event_id_handler.clone();
         let event_author_clone = event_author_handler.clone();
         let content_str = content.to_string();
@@ -332,7 +308,16 @@ pub fn use_reaction_with_batch(
                     );
                     is_liked.set(was_liked);
                     like_count.set(prev_count);
-                    user_reaction.set(prev_reaction);
+                    user_reaction.set(prev_reaction.clone());
+                    let (prev_r_str, prev_r_url) =
+                        emoji_to_registry_fields(prev_reaction.as_ref());
+                    update_global_user_reaction(
+                        &event_id_clone,
+                        was_liked,
+                        prev_count,
+                        prev_r_str,
+                        prev_r_url,
+                    );
                     state.set(ReactionState::Error(format!(
                         "Failed to {}: {}",
                         if was_liked { "unlike" } else { "like" },
@@ -362,17 +347,24 @@ pub fn use_reaction_with_batch(
             return;
         }
         state.set(ReactionState::Pending);
-        if is_positive && !prev_liked {
-            is_liked.set(true);
-            like_count.set(prev_count.saturating_add(1));
-            user_reaction.set(Some(emoji.clone()));
+        let (next_liked, next_count, next_reaction) = if is_positive && !prev_liked {
+            (true, prev_count.saturating_add(1), Some(emoji.clone()))
         } else if is_positive && prev_liked {
-            user_reaction.set(Some(emoji.clone()));
-        } else if !is_positive && prev_liked {
-            is_liked.set(false);
-            like_count.set(prev_count.saturating_sub(1));
-            user_reaction.set(None);
-        }
+            (true, prev_count, Some(emoji.clone()))
+        } else {
+            (false, prev_count.saturating_sub(1), None)
+        };
+        is_liked.set(next_liked);
+        like_count.set(next_count);
+        user_reaction.set(next_reaction.clone());
+        let (next_r_str, next_r_url) = emoji_to_registry_fields(next_reaction.as_ref());
+        update_global_user_reaction(
+            &event_id_react,
+            next_liked,
+            next_count,
+            next_r_str,
+            next_r_url,
+        );
         let event_id_clone = event_id_react.clone();
         let event_author_clone = event_author_react.clone();
         spawn(async move {
@@ -400,7 +392,16 @@ pub fn use_reaction_with_batch(
                     log::error!("Failed to react with '{}': {}", content, e);
                     is_liked.set(prev_liked);
                     like_count.set(prev_count);
-                    user_reaction.set(prev_reaction);
+                    user_reaction.set(prev_reaction.clone());
+                    let (prev_r_str, prev_r_url) =
+                        emoji_to_registry_fields(prev_reaction.as_ref());
+                    update_global_user_reaction(
+                        &event_id_clone,
+                        prev_liked,
+                        prev_count,
+                        prev_r_str,
+                        prev_r_url,
+                    );
                     state.set(ReactionState::Error(format!("Failed to react: {}", e)));
                 }
             }

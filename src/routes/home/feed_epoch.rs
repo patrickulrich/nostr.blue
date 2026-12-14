@@ -89,9 +89,7 @@ pub(super) fn buffer_new_item(
         return;
     }
     for pubkey in shown_profiles(&feed_item) {
-        spawn(async move {
-            let _ = crate::stores::profiles::fetch_profile(pubkey).await;
-        });
+        crate::stores::profiles::queue_profile_request(pubkey);
     }
     pending_posts.write().push(feed_item);
     log::info!(

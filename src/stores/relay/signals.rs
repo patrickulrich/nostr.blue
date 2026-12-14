@@ -57,8 +57,8 @@ pub struct RelayPoolStore {
     pub data: Vec<RelayInfo>,
 }
 
-pub static RELAY_POOL: GlobalSignal<Store<RelayPoolStore>> =
-    Signal::global(|| Store::new(RelayPoolStore::default()));
+pub static RELAY_POOL: dioxus_stores::GlobalStore<RelayPoolStore> =
+    Global::new(RelayPoolStore::default);
 
 pub static RELAY_CONNECTED: GlobalSignal<bool> = Signal::global(|| false);
 

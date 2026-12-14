@@ -43,7 +43,7 @@ pub async fn remove_blocked_relays_from_pool(client: &Client) {
             let _ = client.remove_relay(url).force().await;
         }
     }
-    let store = RELAY_POOL.read();
+    let store = RELAY_POOL.resolve();
     let mut data = store.data();
     let mut relays = data.write();
     relays.retain(|r| {
@@ -96,7 +96,7 @@ pub async fn reset_pool_to_defaults(client: &Client) {
         removed_count += 1;
     }
     *USER_RELAY_METADATA.write() = None;
-    let store = RELAY_POOL.read();
+    let store = RELAY_POOL.resolve();
     let mut data = store.data();
     let mut pool = data.write();
     // The mirror applies the same exemption set so RELAY_POOL stays consistent
@@ -139,7 +139,7 @@ pub async fn add_relay(client: &Client, relay_url: &str) -> std::result::Result<
     }
     let url = RelayUrl::parse(relay_url).map_err(|e| format!("Invalid relay URL: {}", e))?;
     client.add_relay(url).await.map_err(|e| e.to_string())?;
-    let store = RELAY_POOL.read();
+    let store = RELAY_POOL.resolve();
     let mut data = store.data();
     let mut relays = data.write();
     let normalized_url = relay_url.trim_end_matches('/');

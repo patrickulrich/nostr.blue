@@ -72,7 +72,7 @@ pub async fn create_mint_quote(
     log::info!("Mint quote created: {}", quote.id);
     let quote_info = MintQuoteInfo::from_cdk(&quote, mint_url.clone());
     PENDING_MINT_QUOTES
-        .read()
+        .resolve()
         .data()
         .write()
         .push(quote_info.clone());
@@ -178,7 +178,7 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
                     log::warn!("Failed to remove mint quote after error: {}", cleanup_err);
                 }
                 PENDING_MINT_QUOTES
-                    .read()
+                    .resolve()
                     .data()
                     .write()
                     .retain(|q| q.quote_id != quote_id);
@@ -226,7 +226,7 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         format!("pending_{}", uuid::Uuid::new_v4())
     });
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens = data.write();
         tokens.push(TokenData {
@@ -262,7 +262,7 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
         log::warn!("Failed to remove mint quote from database: {}", e);
     }
     PENDING_MINT_QUOTES
-        .read()
+        .resolve()
         .data()
         .write()
         .retain(|q| q.quote_id != quote_id);
@@ -294,7 +294,7 @@ pub async fn create_melt_quote(mint_url: String, invoice: String) -> Result<Melt
     });
     let quote_info = MeltQuoteInfo::from_cdk(&quote, mint_url.clone());
     PENDING_MELT_QUOTES
-        .read()
+        .resolve()
         .data()
         .write()
         .push(quote_info.clone());
@@ -340,7 +340,7 @@ pub async fn create_bolt12_melt_quote(
     });
     let quote_info = MeltQuoteInfo::from_cdk(&quote, mint_url.clone());
     PENDING_MELT_QUOTES
-        .read()
+        .resolve()
         .data()
         .write()
         .push(quote_info.clone());
@@ -384,7 +384,7 @@ pub async fn melt_tokens(
         format!("Another operation is in progress for mint: {}", mint_url)
     })?;
     let quote_info = PENDING_MELT_QUOTES
-        .read()
+        .resolve()
         .data()
         .read()
         .iter()
@@ -551,7 +551,7 @@ pub async fn melt_tokens(
         log::warn!("Failed to remove melt quote from database: {}", e);
     }
     PENDING_MELT_QUOTES
-        .read()
+        .resolve()
         .data()
         .write()
         .retain(|q| q.quote_id != quote_id);
@@ -579,7 +579,7 @@ pub async fn melt_tokens(
 fn get_proofs_and_events_for_mint(
     mint_url: &str,
 ) -> Result<(Vec<cdk::nuts::Proof>, Vec<String>), String> {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     let mint_tokens: Vec<_> = tokens
@@ -750,7 +750,7 @@ async fn execute_melt_with_retry(
                             log::error!("Failed to remove melt quote: {}", cleanup_err);
                         }
                         PENDING_MELT_QUOTES
-                            .read()
+                            .resolve()
                             .data()
                             .write()
                             .retain(|q| q.quote_id != quote_id);

@@ -313,7 +313,7 @@ pub fn load_read_state(pubkey_hex: &str) {
     .unwrap_or_default();
     *DM_LAST_READ.write() = loaded.clone();
     let our_hex = pubkey_hex.to_ascii_lowercase();
-    let mut conversations = CONVERSATIONS.read().data();
+    let mut conversations = CONVERSATIONS.resolve().data();
     let mut store = conversations.write();
     for convo in store.values_mut() {
         let last_read = loaded.get(&convo.pubkey).copied().unwrap_or(0);
@@ -324,7 +324,7 @@ pub fn load_read_state(pubkey_hex: &str) {
 /// Mark a single DM conversation read up to `max(now, newest_message_ts)`.
 pub fn mark_conversation_read(conversation_key: &str) {
     let newest_ts = CONVERSATIONS
-        .read()
+        .resolve()
         .data()
         .peek()
         .get(conversation_key)
@@ -340,7 +340,7 @@ pub fn mark_conversation_read(conversation_key: &str) {
         }
         map.clone()
     };
-    if let Some(convo) = CONVERSATIONS.read().data().write().get_mut(conversation_key) {
+    if let Some(convo) = CONVERSATIONS.resolve().data().write().get_mut(conversation_key) {
         convo.unread_count = 0;
     }
     persist_read_state(&snapshot);
@@ -352,7 +352,7 @@ pub fn mark_all_conversations_read() {
     let snapshot = {
         let mut map = DM_LAST_READ.write();
         {
-            let mut conversations = CONVERSATIONS.read().data();
+            let mut conversations = CONVERSATIONS.resolve().data();
             let mut store = conversations.write();
             for (key, convo) in store.iter_mut() {
                 let newest = convo
@@ -437,7 +437,7 @@ pub fn mls_group_unread_count(mls_group_id_hex: &str) -> usize {
 /// and mobile shells.
 pub fn total_unread_count() -> usize {
     let dm_unread: usize = CONVERSATIONS
-        .read()
+        .resolve()
         .data()
         .read()
         .values()
@@ -513,14 +513,14 @@ pub fn canonical_conversation_key(
 
 /// True once at least one DM sync has completed in this session.
 pub fn has_synced() -> bool {
-    LAST_DM_SYNC.peek().data().peek().as_secs() > 0
+    LAST_DM_SYNC.resolve().data().peek().as_secs() > 0
 }
 
 /// Clear DM caches (called on logout/account switch)
 pub fn clear_caches() {
-    CONVERSATIONS.read().data().write().clear();
-    DECRYPTED_BY_PARTNER.read().data().write().clear();
-    *LAST_DM_SYNC.read().data().write() = Timestamp::from(0);
+    CONVERSATIONS.resolve().data().write().clear();
+    DECRYPTED_BY_PARTNER.resolve().data().write().clear();
+    *LAST_DM_SYNC.resolve().data().write() = Timestamp::from(0);
     DM_LAST_READ.write().clear();
     *ACTIVE_DM_CONVERSATION.write() = None;
     DM_DELIVERY_STATUS.write().clear();
@@ -693,8 +693,8 @@ pub struct ConversationsStore {
     pub data: HashMap<String, Conversation>,
 }
 /// Global store to track DM conversations
-pub static CONVERSATIONS: GlobalSignal<Store<ConversationsStore>> =
-    Signal::global(|| Store::new(ConversationsStore::default()));
+pub static CONVERSATIONS: dioxus_stores::GlobalStore<ConversationsStore> =
+    Global::new(ConversationsStore::default);
 
 /// Store of decrypted messages per conversation partner pubkey.
 /// Used by `ConversationView` to read its visible messages and updated
@@ -705,8 +705,8 @@ pub struct DecryptedByPartnerStore {
 }
 
 /// Global store of decrypted messages indexed by partner pubkey.
-pub static DECRYPTED_BY_PARTNER: GlobalSignal<Store<DecryptedByPartnerStore>> =
-    Signal::global(|| Store::new(DecryptedByPartnerStore::default()));
+pub static DECRYPTED_BY_PARTNER: dioxus_stores::GlobalStore<DecryptedByPartnerStore> =
+    Global::new(DecryptedByPartnerStore::default);
 
 /// Store tracking the timestamp of the last DM sync, used as the
 /// `.since()` bound for live subscriptions and the local DB queries
@@ -733,8 +733,8 @@ fn dm_fetch_since(last_sync: Timestamp) -> Timestamp {
 }
 
 /// Global store for the last DM sync timestamp.
-pub static LAST_DM_SYNC: GlobalSignal<Store<LastDmSyncStore>> =
-    Signal::global(|| Store::new(LastDmSyncStore::default()));
+pub static LAST_DM_SYNC: dioxus_stores::GlobalStore<LastDmSyncStore> =
+    Global::new(LastDmSyncStore::default);
 
 /// Look up the partner pubkey for an event. For NIP-17 gift wraps, the
 /// unwrapped rumor must already have happened by the caller.
@@ -870,7 +870,7 @@ fn upsert_message_with_meta(
         .copied()
         .unwrap_or(0);
 
-    let mut conversations = CONVERSATIONS.read().data();
+    let mut conversations = CONVERSATIONS.resolve().data();
     let mut store = conversations.write();
     let convo = store
         .entry(conversation_key.clone())
@@ -899,7 +899,7 @@ fn upsert_dm_reaction(
     content: String,
     created_at: u64,
 ) {
-    let mut conversations = CONVERSATIONS.read().data();
+    let mut conversations = CONVERSATIONS.resolve().data();
     let mut store = conversations.write();
     let convo = store
         .entry(conversation_key.clone())
@@ -1118,7 +1118,7 @@ pub async fn handle_live_dm_event(
         );
     }
 
-    let since = dm_fetch_since(*LAST_DM_SYNC.read().data().peek());
+    let since = dm_fetch_since(*LAST_DM_SYNC.resolve().data().peek());
     if let Ok(events) = fetch_self_sent_dms(&client, our_pk, since).await {
         for e in events {
             if !auth_store::session_current(session_gen) {
@@ -1131,13 +1131,13 @@ pub async fn handle_live_dm_event(
         return;
     }
 
-    *LAST_DM_SYNC.read().data().write() = Timestamp::now();
+    *LAST_DM_SYNC.resolve().data().write() = Timestamp::now();
 }
 
 /// Append a decrypted message to `DECRYPTED_BY_PARTNER[partner]`.
 /// Dedups by event id and keeps the list sorted by timestamp.
 pub fn upsert_decrypted(partner: String, msg: ConversationMessage, content: String) {
-    let mut decrypted = DECRYPTED_BY_PARTNER.read().data();
+    let mut decrypted = DECRYPTED_BY_PARTNER.resolve().data();
     let mut store = decrypted.write();
     let list = store.entry(partner).or_default();
     if list.iter().any(|(m, _)| m.id() == msg.id()) {
@@ -1224,7 +1224,7 @@ pub async fn init_dms() -> Result<(), String> {
     // so a fetch since the exact last sync misses every wrap randomized
     // before it. Incremental fetches MERGE into existing conversations so
     // threads older than 48 hours are never dropped on refresh.
-    let since = dm_fetch_since(*LAST_DM_SYNC.read().data().peek());
+    let since = dm_fetch_since(*LAST_DM_SYNC.resolve().data().peek());
     let received_nip04 = Filter::new()
         .kind(Kind::EncryptedDirectMessage)
         .pubkey(pubkey)
@@ -1290,7 +1290,7 @@ pub async fn init_dms() -> Result<(), String> {
     // Seed from existing conversations so incremental refreshes never wipe
     // older threads.
     let mut conversations: HashMap<String, Conversation> =
-        CONVERSATIONS.read().data().peek().clone();
+        CONVERSATIONS.resolve().data().peek().clone();
     let mut seen_msg_ids: HashMap<String, std::collections::HashSet<EventId>> = conversations
         .iter()
         .map(|(k, c)| (k.clone(), c.messages.iter().map(|m| m.id()).collect()))
@@ -1467,8 +1467,8 @@ pub async fn init_dms() -> Result<(), String> {
         }
     }
     log::info!("Organized into {} conversations", conversations.len());
-    *CONVERSATIONS.read().data().write() = conversations;
-    *LAST_DM_SYNC.read().data().write() = Timestamp::now();
+    *CONVERSATIONS.resolve().data().write() = conversations;
+    *LAST_DM_SYNC.resolve().data().write() = Timestamp::now();
     Ok(())
 }
 
@@ -1870,7 +1870,7 @@ pub async fn update_group_subject(
     if trimmed.is_empty() {
         return Err("Group subject cannot be empty".to_string());
     }
-    if let Some(convo) = CONVERSATIONS.read().data().write().get_mut(&conversation_key) {
+    if let Some(convo) = CONVERSATIONS.resolve().data().write().get_mut(&conversation_key) {
         convo.subject = Some(trimmed.clone());
     }
     send_dm_full(
@@ -2258,14 +2258,14 @@ pub async fn decrypt_dm(msg: &ConversationMessage) -> Result<String, NostrBlueEr
 }
 /// Get a specific conversation (filtering out any newly expired NIP-40 messages)
 pub fn get_conversation(pubkey: &str) -> Option<Conversation> {
-    let mut convo = CONVERSATIONS.read().data().read().get(pubkey).cloned()?;
+    let mut convo = CONVERSATIONS.resolve().data().read().get(pubkey).cloned()?;
     convo.messages.retain(|m| !m.is_expired());
     Some(convo)
 }
 /// Get all conversations sorted by last message time (filtering out expired NIP-40 messages)
 pub fn get_conversations_sorted() -> Vec<Conversation> {
     let mut convos: Vec<Conversation> = CONVERSATIONS
-        .read()
+        .resolve()
         .data()
         .read()
         .values()
@@ -2317,12 +2317,12 @@ mod upsert_tests {
     #[test]
     fn live_upserted_conversation_carries_the_partner_pubkey() {
         with_root_scope(|| {
-            *CONVERSATIONS.write() = Store::new(ConversationsStore::default());
+            CONVERSATIONS.resolve().data().write().clear();
 
             let partner = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a";
             upsert_message(nip04_message(), partner.to_string());
 
-            let store = CONVERSATIONS.read();
+            let store = CONVERSATIONS.resolve();
             let conversations = store.data();
             let data = conversations.read();
             let convo = data.get(partner).expect("conversation inserted");
@@ -2330,27 +2330,25 @@ mod upsert_tests {
             assert_eq!(convo.messages.len(), 1);
 
             drop(data);
-            drop(store);
-            *CONVERSATIONS.write() = Store::new(ConversationsStore::default());
+            CONVERSATIONS.resolve().data().write().clear();
         });
     }
 
     #[test]
     fn upsert_deduplicates_by_event_id() {
         with_root_scope(|| {
-            *CONVERSATIONS.write() = Store::new(ConversationsStore::default());
+            CONVERSATIONS.resolve().data().write().clear();
 
             let partner = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a".to_string();
             let msg = nip04_message();
             upsert_message(msg.clone(), partner.clone());
             upsert_message(msg, partner.clone());
 
-            let store = CONVERSATIONS.read();
+            let store = CONVERSATIONS.resolve();
             let conversations = store.data();
             assert_eq!(conversations.read().get(&partner).unwrap().messages.len(), 1);
 
-            drop(store);
-            *CONVERSATIONS.write() = Store::new(ConversationsStore::default());
+            CONVERSATIONS.resolve().data().write().clear();
         });
     }
 }

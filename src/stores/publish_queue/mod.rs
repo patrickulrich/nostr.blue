@@ -6,12 +6,12 @@ pub mod types;
 
 use dioxus::prelude::*;
 use nostr::prelude::EventId;
-use dioxus_stores::Store;
+use dioxus_stores::GlobalStore;
 use std::collections::{HashMap, HashSet};
 use types::{PublishQueueStore, PublishQueueStoreStoreExt, QueueEventStatus, QueueEventType, QueuedEvent};
 
-pub static PUBLISH_QUEUE: GlobalSignal<Store<PublishQueueStore>> =
-    Signal::global(|| Store::new(PublishQueueStore::default()));
+pub static PUBLISH_QUEUE: GlobalStore<PublishQueueStore> =
+    Global::new(PublishQueueStore::default);
 
 /// Terminal publish outcomes that must reach the user as toasts.
 ///
@@ -130,7 +130,7 @@ async fn enqueue_inner(
         Enqueued { stale_ids: Vec<String> },
     }
     let plan = {
-        let queue = PUBLISH_QUEUE.write();
+        let queue = PUBLISH_QUEUE.resolve();
         let mut events = queue.events();
         let mut guard = events.write();
         if let Some(existing) = guard.iter().find(|e| e.event_id == event_id) {
@@ -185,7 +185,7 @@ async fn enqueue_inner(
                 let _ = persistence::remove_queued_event(old_id).await;
             }
             let persisted = {
-                let binding = PUBLISH_QUEUE.read().events();
+                let binding = PUBLISH_QUEUE.resolve().events();
                 let queue_events = binding.read();
                 queue_events.iter().find(|e| e.id == id).cloned()
             };
@@ -302,7 +302,7 @@ pub async fn enqueue_and_return_id(
     let published_id = match outcome {
         EnqueueOutcome::Queued(_) => own_id,
         EnqueueOutcome::Superseded(newer_queue_id) => {
-            let binding = PUBLISH_QUEUE.read().events();
+            let binding = PUBLISH_QUEUE.resolve().events();
             let queue_events = binding.read();
             queue_events
                 .iter()
@@ -317,7 +317,7 @@ pub async fn enqueue_and_return_id(
 
 pub async fn retry(id: &str) {
     let updated = {
-        let queue = PUBLISH_QUEUE.write();
+        let queue = PUBLISH_QUEUE.resolve();
         let mut events = queue.events();
         let mut events_guard = events.write();
         if let Some(event) = events_guard.iter_mut().find(|e| e.id == id) {
@@ -337,7 +337,7 @@ pub async fn retry(id: &str) {
 
 pub async fn retry_all_failed() {
     let ids: Vec<String> = {
-        let queue = PUBLISH_QUEUE.read();
+        let queue = PUBLISH_QUEUE.resolve();
         queue
             .events()
             .read()
@@ -359,7 +359,7 @@ pub async fn retry_all_failed() {
 
 pub async fn abort(id: &str) {
     let updated = {
-        let queue = PUBLISH_QUEUE.write();
+        let queue = PUBLISH_QUEUE.resolve();
         let mut events = queue.events();
         let mut events_guard = events.write();
         if let Some(event) = events_guard.iter_mut().find(|e| e.id == id) {
@@ -377,7 +377,7 @@ pub async fn abort(id: &str) {
 
 pub async fn clear_completed() {
     let ids: Vec<String> = {
-        let queue = PUBLISH_QUEUE.read();
+        let queue = PUBLISH_QUEUE.resolve();
         queue
             .events()
             .read()
@@ -397,7 +397,7 @@ pub async fn clear_completed() {
 }
 
 pub fn get_pending_count() -> usize {
-    let queue = PUBLISH_QUEUE.read();
+    let queue = PUBLISH_QUEUE.resolve();
     queue
         .events()
         .read()
@@ -416,7 +416,7 @@ pub fn get_pending_count() -> usize {
 
 /// Events still waiting for a terminal outcome.
 pub fn pending_count() -> usize {
-    let queue = PUBLISH_QUEUE.read();
+    let queue = PUBLISH_QUEUE.resolve();
     queue
         .events()
         .read()
@@ -466,7 +466,7 @@ fn signed_by(account: Option<&str>, event: &QueuedEvent) -> bool {
 /// whatever is there, and the processor publishes every pending event
 /// without asking who signed it.
 pub fn forget_in_memory() {
-    let queue = PUBLISH_QUEUE.write();
+    let queue = PUBLISH_QUEUE.resolve();
     *queue.events().write() = Vec::new();
 }
 
@@ -483,7 +483,7 @@ pub async fn load_from_storage() {
     let account = account.as_deref();
     match persistence::get_all_queued_events().await {
         Ok(loaded) => {
-            let queue = PUBLISH_QUEUE.write();
+            let queue = PUBLISH_QUEUE.resolve();
             // Only this account's events may be in memory, whichever side they
             // arrive from. Logout empties the queue ([`forget_in_memory`]); a
             // login that did not follow a logout must not carry the previous
@@ -531,7 +531,7 @@ pub async fn load_from_storage() {
 }
 
 pub fn get_status(queue_id: &str) -> Option<QueueEventStatus> {
-    let queue = PUBLISH_QUEUE.read();
+    let queue = PUBLISH_QUEUE.resolve();
     queue
         .events()
         .read()
@@ -546,7 +546,7 @@ pub fn get_status(queue_id: &str) -> Option<QueueEventStatus> {
 fn superseding_entry(event: &nostr::event::Event) -> Option<(String, String)> {
     let is_addressable = event.kind.is_addressable();
     let d_tag = event.tags.identifier().map(|s| s.to_string());
-    let binding = PUBLISH_QUEUE.read().events();
+    let binding = PUBLISH_QUEUE.resolve().events();
     let queue_events = binding.read();
     queue_events
         .iter()
@@ -654,12 +654,12 @@ mod tests {
         let runtime = vdom.runtime();
         let _rt_guard = dioxus::core::RuntimeGuard::new(runtime.clone());
         runtime.in_scope(dioxus::core::ScopeId::ROOT, || {
-            *PUBLISH_QUEUE.write().events().write() = vec![queued("aa"), queued("bb")];
+            *PUBLISH_QUEUE.resolve().events().write() = vec![queued("aa"), queued("bb")];
             assert_eq!(pending_count(), 2);
 
             forget_in_memory();
 
-            assert!(PUBLISH_QUEUE.read().events().read().is_empty());
+            assert!(PUBLISH_QUEUE.resolve().events().read().is_empty());
         });
     }
 

@@ -140,7 +140,7 @@ pub async fn check_keyset_collision(new_mint_url: &str) -> Result<Vec<KeysetColl
         }
     }
     {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         for token in tokens.iter() {
@@ -229,7 +229,7 @@ pub fn get_mints() -> Vec<String> {
 /// Get balance for a specific mint (includes all proofs regardless of state)
 /// For spendable balance, use get_mint_spendable_balance instead
 pub fn get_mint_balance(mint_url: &str) -> u64 {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -243,7 +243,7 @@ pub fn get_mint_balance(mint_url: &str) -> u64 {
 /// CDK pattern: filter by state to exclude pending/reserved/spent proofs
 pub fn get_mint_spendable_balance(mint_url: &str) -> u64 {
     use super::types::ProofState;
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -259,7 +259,7 @@ pub fn get_mint_spendable_balance(mint_url: &str) -> u64 {
 /// Issue #1: Unit-aware balance check for nutzaps
 pub fn get_mint_unit_spendable_balance(mint_url: &str, unit: &str) -> u64 {
     use super::types::ProofState;
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -272,7 +272,7 @@ pub fn get_mint_unit_spendable_balance(mint_url: &str, unit: &str) -> u64 {
 }
 /// Get proof count for a specific mint
 pub fn get_mint_proof_count(mint_url: &str) -> usize {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -283,7 +283,7 @@ pub fn get_mint_proof_count(mint_url: &str) -> usize {
 }
 /// Get total proof count across all mints
 pub fn get_total_proof_count() -> usize {
-    let store = WALLET_TOKENS.read();
+    let store = WALLET_TOKENS.resolve();
     let data = store.data();
     let tokens = data.read();
     tokens
@@ -702,7 +702,7 @@ pub async fn remove_mint(mint_url: &str) -> Result<(usize, u64), String> {
     log::info!("Removing mint: {}", normalized_mint_url);
     let _wallet_snapshot_guard = wallet_snapshot_publish_lock().lock().await;
     let (event_ids_to_delete, total_amount, token_count) = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mint_tokens: Vec<_> = tokens
@@ -826,7 +826,7 @@ pub async fn remove_mint(mint_url: &str) -> Result<(usize, u64), String> {
                 .as_ref()
                 .is_some_and(|mint| mint_matches(mint, &normalized_mint_url))
         });
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let mut data = store.data();
         let mut tokens_write = data.write();
         tokens_write.retain(|t| !mint_matches(&t.mint, &normalized_mint_url));
@@ -863,7 +863,7 @@ pub async fn consolidate_proofs(mint_url: String) -> Result<ConsolidationResult,
         .ok_or("Localstore not initialized - cannot safely persist proofs")?
         .clone();
     let (all_proofs, event_ids_to_delete, unit_str) = {
-        let store = WALLET_TOKENS.read();
+        let store = WALLET_TOKENS.resolve();
         let data = store.data();
         let tokens = data.read();
         let mint_tokens: Vec<_> = tokens

@@ -345,7 +345,7 @@ fn MintRow(
 }
 #[component]
 pub fn TokenList() -> Element {
-    let tokens = cashu::WALLET_TOKENS.read();
+    let tokens = cashu::WALLET_TOKENS.resolve();
     let mut expanded_mints = use_signal(std::collections::HashSet::<String>::new);
     let has_tokens = !tokens.data().read().is_empty();
     let has_mints = !cashu::get_mints().is_empty();
@@ -359,7 +359,7 @@ pub fn TokenList() -> Element {
         };
     }
     let grouped_mints = use_memo(move || {
-        let tokens = cashu::WALLET_TOKENS.read();
+        let tokens = cashu::WALLET_TOKENS.resolve();
         let data = tokens.data();
         let tokens_data = data.read();
         let mut tokens_by_mint: HashMap<String, Vec<TokenData>> = HashMap::new();

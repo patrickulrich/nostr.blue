@@ -168,7 +168,7 @@ pub fn DMs() -> Element {
             spawn(async move {
                 crate::stores::social::wot_store::refresh_local_wot_from_db().await;
             });
-            let already_synced = dms::LAST_DM_SYNC.peek().data().peek().as_secs() > 0;
+            let already_synced = dms::LAST_DM_SYNC.resolve().data().peek().as_secs() > 0;
             if already_synced {
                 spawn(async move {
                     run_decrypt_if_idle(decrypting, previews).await;
@@ -195,7 +195,7 @@ pub fn DMs() -> Element {
     // Refresh sidebar previews whenever live background sync adds or updates
     // conversations while `/dms` is mounted.
     let convo_revision: usize = {
-        let store = dms::CONVERSATIONS.read();
+        let store = dms::CONVERSATIONS.resolve();
         let data = store.data();
         let map = data.read();
         map.values().map(|c| c.messages.len()).sum::<usize>() + map.len()
@@ -719,7 +719,7 @@ fn ConversationView(
                     }
                     log::info!("Decrypted {} messages", decrypted.len());
                     dms::DECRYPTED_BY_PARTNER
-                        .read()
+                        .resolve()
                         .data()
                         .write()
                         .insert(pk.clone(), decrypted);
@@ -736,7 +736,7 @@ fn ConversationView(
     let pubkey_for_memo = pubkey.clone();
     let partner_messages = use_memo(move || {
         dms::DECRYPTED_BY_PARTNER
-            .read()
+            .resolve()
             .data()
             .read()
             .get(&pubkey_for_memo)
