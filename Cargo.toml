@@ -399,6 +399,14 @@ inherits = "dev"
 opt-level = 1
 debug = false
 
+[profile.wasm-release]
+inherits = "release"
+# LLVM 23's `llvm-objcopy --strip-all` (run by `dx` before `wasm-bindgen` when
+# `strip = "symbols"` is inherited from `[profile.release]`) strips all custom
+# sections including `__wasm_bindgen_unstable`. Leave pre-bindgen stripping off
+# for WASM; `wasm-bindgen` and `wasm-opt --strip-debug` handle final stripping.
+strip = "none"
+
 [profile.server-dev]
 inherits = "dev"
 
