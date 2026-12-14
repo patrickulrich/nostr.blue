@@ -15,19 +15,33 @@ use nostr::nips::nip11::RelayInformationDocument;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-/// Compact row-level view of a relay's NIP-11 document.
+/// Compact row-level view of a relay's NIP-11 document, including key
+/// `limitation` constraints so clients can honor auth, PoW, and subscription caps.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Nip11RowInfo {
     pub name: Option<String>,
     pub icon: Option<String>,
-    /// `limitations.payment_required == true`
+    /// `limitation.payment_required == true`
     pub paid: bool,
+    /// `limitation.auth_required == true`
+    pub auth_required: bool,
+    /// `limitation.max_subscriptions`
+    pub max_subscriptions: Option<u32>,
+    /// `limitation.max_message_length`
+    pub max_message_length: Option<u32>,
+    /// `limitation.max_limit`
+    pub max_limit: Option<u32>,
+    /// `limitation.min_pow_difficulty`
+    pub min_pow_difficulty: Option<u8>,
     /// Advertised `supported_nips` list, when the relay publishes one.
     pub supported_nips: Option<Vec<u16>>,
+    /// Unix timestamp (seconds) when this document was fetched.
+    pub fetched_at: u64,
 }
 
 impl Nip11RowInfo {
     pub fn from_document(doc: &RelayInformationDocument) -> Self {
+        let lim = doc.limitation.as_ref();
         Self {
             name: doc.name.clone().filter(|n| !n.trim().is_empty()),
             icon: doc
@@ -35,23 +49,84 @@ impl Nip11RowInfo {
                 .clone()
                 .filter(|i| crate::utils::is_valid_http_url(i.as_str()))
                 .map(|i| i.to_string()),
-            paid: doc
-                .limitation
-                .as_ref()
-                .and_then(|l| l.payment_required)
-                .unwrap_or(false),
+            paid: lim.and_then(|l| l.payment_required).unwrap_or(false),
+            auth_required: lim.and_then(|l| l.auth_required).unwrap_or(false),
+            max_subscriptions: lim.and_then(|l| l.max_subscriptions).and_then(|v| u32::try_from(v).ok()),
+            max_message_length: lim
+                .and_then(|l| l.max_message_length)
+                .and_then(|v| u32::try_from(v).ok()),
+            max_limit: lim.and_then(|l| l.max_limit).and_then(|v| u32::try_from(v).ok()),
+            min_pow_difficulty: lim
+                .and_then(|l| l.min_pow_difficulty)
+                .and_then(|v| u8::try_from(v).ok()),
             supported_nips: doc.supported_nips.clone(),
+            fetched_at: now_secs_safe(),
         }
     }
 }
 
-/// Session cache: fetched documents plus failure counters.
+/// Positive NIP-11 cache TTL: 24 hours.
+const POSITIVE_TTL_SECS: u64 = 24 * 60 * 60;
+/// Negative NIP-11 cache TTL: 5 minutes.
+const NEGATIVE_TTL_SECS: u64 = 5 * 60;
+/// NIP-77 negentropy negative-cache TTL: 10 minutes.
+const NIP77_NEGATIVE_TTL_SECS: u64 = 10 * 60;
+
+fn now_secs_safe() -> u64 {
+    #[cfg(test)]
+    {
+        1_700_000_000
+    }
+    #[cfg(not(test))]
+    {
+        crate::platform::timestamp::now_secs()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct FailureRecord {
+    count: u32,
+    last_failed_at: u64,
+}
+
+/// Session cache: fetched documents plus failure counters with TTLs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Nip11Cache {
     /// Successfully fetched row info, keyed by normalized relay URL.
     docs: HashMap<String, Nip11RowInfo>,
-    /// Failed fetch attempts per normalized relay URL (negative cache).
-    failed: HashMap<String, u32>,
+    /// Failed fetch attempts per normalized relay URL (negative cache with TTL).
+    failed: HashMap<String, FailureRecord>,
+}
+
+/// Runtime-free negative cache for relays that reject NIP-77 negentropy sync.
+static NIP77_UNSUPPORTED: std::sync::LazyLock<Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Record that `relay_url` rejected NIP-77 negentropy sync.
+pub fn mark_nip77_unsupported(relay_url: &str) {
+    let key = normalize_known_relay_url(relay_url);
+    let now = now_secs_safe();
+    if let Ok(mut guard) = NIP77_UNSUPPORTED.lock() {
+        guard.insert(key, now);
+    }
+}
+
+/// Whether `relay_url` is within the NIP-77 negative-cache TTL window.
+pub fn is_nip77_unsupported(relay_url: &str) -> bool {
+    let key = normalize_known_relay_url(relay_url);
+    let now = now_secs_safe();
+    NIP77_UNSUPPORTED
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&key).copied())
+        .is_some_and(|ts| now.saturating_sub(ts) < NIP77_NEGATIVE_TTL_SECS)
+}
+
+/// Clear the NIP-77 negative cache (session reset).
+pub fn clear_nip77_cache() {
+    if let Ok(mut guard) = NIP77_UNSUPPORTED.lock() {
+        guard.clear();
+    }
 }
 
 /// Global NIP-11 row-info cache.
@@ -69,11 +144,75 @@ const MAX_CONCURRENT_FETCHES: usize = 5;
 /// claim list stays tiny.)
 static IN_FLIGHT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Parse a NIP-11 document body into [`Nip11RowInfo`].
+/// Parse a NIP-11 document body into [`Nip11RowInfo`] with tolerant JSON
+/// fallback so a single malformed field (e.g. a non-URL `icon` or stringified
+/// `supported_nips`) does not discard the rest of the relay metadata.
 fn parse_row_info(body: &str) -> Result<Nip11RowInfo, String> {
-    let doc = RelayInformationDocument::from_json(body)
-        .map_err(|e| format!("Failed to parse relay metadata: {}", e))?;
-    Ok(Nip11RowInfo::from_document(&doc))
+    if let Ok(doc) = RelayInformationDocument::from_json(body) {
+        return Ok(Nip11RowInfo::from_document(&doc));
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("Failed to parse relay metadata: {}", e))?;
+    let Some(obj) = value.as_object() else {
+        return Err("Relay metadata JSON is not an object".to_string());
+    };
+    let name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let icon = obj
+        .get("icon")
+        .and_then(|v| v.as_str())
+        .filter(|s| crate::utils::is_valid_http_url(s))
+        .map(str::to_string);
+    let supported_nips = obj.get("supported_nips").and_then(|v| v.as_array()).map(|arr| {
+        arr.iter()
+            .filter_map(|item| {
+                item.as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .or_else(|| item.as_str().and_then(|s| s.parse::<u16>().ok()))
+            })
+            .collect::<Vec<u16>>()
+    });
+    let lim = obj.get("limitation").and_then(|v| v.as_object());
+    let paid = lim
+        .and_then(|l| l.get("payment_required"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let auth_required = lim
+        .and_then(|l| l.get("auth_required"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let max_subscriptions = lim
+        .and_then(|l| l.get("max_subscriptions"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+    let max_message_length = lim
+        .and_then(|l| l.get("max_message_length"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+    let max_limit = lim
+        .and_then(|l| l.get("max_limit"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+    let min_pow_difficulty = lim
+        .and_then(|l| l.get("min_pow_difficulty"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u8::try_from(v).ok());
+    Ok(Nip11RowInfo {
+        name,
+        icon,
+        paid,
+        auth_required,
+        max_subscriptions,
+        max_message_length,
+        max_limit,
+        min_pow_difficulty,
+        supported_nips,
+        fetched_at: now_secs_safe(),
+    })
 }
 
 /// Fetch and parse the NIP-11 document for a single (normalized) URL.
@@ -92,6 +231,7 @@ fn select_pending_from(
     relay_urls: &[String],
     is_blocked: impl Fn(&str) -> bool,
 ) -> Vec<String> {
+    let now = now_secs_safe();
     let mut seen = HashSet::new();
     let mut pending = Vec::new();
     for url in relay_urls {
@@ -99,8 +239,16 @@ fn select_pending_from(
         if !seen.insert(normalized.clone()) {
             continue;
         }
-        if cache.docs.contains_key(&normalized)
-            || cache.failed.get(&normalized).is_some_and(|n| *n >= MAX_FAILURES)
+        let fresh_doc = cache.docs.get(&normalized).is_some_and(|doc| {
+            doc.fetched_at == 0 || now.saturating_sub(doc.fetched_at) < POSITIVE_TTL_SECS
+        });
+        let fresh_failure = cache.failed.get(&normalized).is_some_and(|rec| {
+            rec.count >= MAX_FAILURES
+                && (rec.last_failed_at == 0
+                    || now.saturating_sub(rec.last_failed_at) < NEGATIVE_TTL_SECS)
+        });
+        if fresh_doc
+            || fresh_failure
             || in_flight.contains(&normalized)
             || is_blocked(&normalized)
         {
@@ -161,12 +309,19 @@ fn record_outcome(url: String, outcome: Result<Nip11RowInfo, String>) {
         in_flight.retain(|claimed| claimed != &url);
     }
     let mut cache = NIP11_INFO.write();
+    let now = now_secs_safe();
     match outcome {
         Ok(info) => {
+            cache.failed.remove(&url);
             cache.docs.insert(url, info);
         }
         Err(_) => {
-            *cache.failed.entry(url).or_insert(0) += 1;
+            let entry = cache.failed.entry(url).or_default();
+            if entry.last_failed_at > 0 && now.saturating_sub(entry.last_failed_at) >= NEGATIVE_TTL_SECS {
+                entry.count = 0;
+            }
+            entry.count = entry.count.saturating_add(1);
+            entry.last_failed_at = now;
         }
     }
 }
@@ -208,7 +363,15 @@ mod tests {
                 .collect(),
             failed: failed
                 .iter()
-                .map(|(k, v)| (k.to_string(), *v))
+                .map(|(k, v)| {
+                    (
+                        k.to_string(),
+                        FailureRecord {
+                            count: *v,
+                            last_failed_at: 0,
+                        },
+                    )
+                })
                 .collect(),
         }
     }
@@ -219,22 +382,33 @@ mod tests {
             "name": "Example Relay",
             "icon": "https://example.com/icon.png",
             "supported_nips": [1, 2, 50],
-            "limitation": { "payment_required": true }
+            "limitation": {
+                "payment_required": true,
+                "auth_required": true,
+                "max_subscriptions": 20,
+                "min_pow_difficulty": 16
+            }
         }"#;
         let info = parse_row_info(body).expect("should parse");
         assert_eq!(info.name.as_deref(), Some("Example Relay"));
         assert_eq!(info.icon.as_deref(), Some("https://example.com/icon.png"));
         assert!(info.paid);
+        assert!(info.auth_required);
+        assert_eq!(info.max_subscriptions, Some(20));
+        assert_eq!(info.min_pow_difficulty, Some(16));
         assert_eq!(info.supported_nips, Some(vec![1, 2, 50]));
     }
 
     #[test]
     fn row_info_defaults_paid_false_and_filters_bad_icon() {
-        // 0.45: RelayInformationDocument.icon is a typed Url, so a malformed
-        // icon now rejects the whole document (previously the field was an
-        // Option<String> that could be filtered per-field).
-        let body = r#"{ "name": "R", "icon": "not-a-url" }"#;
-        assert!(parse_row_info(body).is_err());
+        // Tolerant fallback: a malformed icon is discarded without rejecting
+        // the rest of the relay's NIP-11 metadata.
+        let body = r#"{ "name": "R", "icon": "not-a-url", "supported_nips": [1, "77"], "limitation": { "auth_required": true } }"#;
+        let info = parse_row_info(body).expect("tolerant fallback should succeed");
+        assert_eq!(info.name.as_deref(), Some("R"));
+        assert_eq!(info.icon, None);
+        assert!(info.auth_required);
+        assert_eq!(info.supported_nips, Some(vec![1, 77]));
 
         let body = r#"{ "name": "R" }"#;
         let info = parse_row_info(body).expect("should parse");

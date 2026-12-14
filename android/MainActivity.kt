@@ -5,6 +5,9 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -27,6 +30,14 @@ import android.util.Rational
 
 import java.util.Locale
 import java.util.UUID
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import org.json.JSONArray
 import com.nostr.blue.R
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -120,14 +131,44 @@ class MainActivity : WryActivity() {
                                 "Signer operation package mismatch: launched=$launchedSignerPackage returned=$returnedPackage"
                             )
                         } else {
-                            pendingOperationResult = result.data?.getStringExtra("result")
-                            pendingOperationEvent = result.data?.getStringExtra("event")
+                            val rawResultsJson = result.data?.getStringExtra("results")
+                            var matchedResult: String? = null
+                            var matchedEvent: String? = null
+                            var matchedRejected: Boolean? = null
+                            var matchedId: String? = null
+                            if (!rawResultsJson.isNullOrBlank()) {
+                                try {
+                                    val arr = JSONArray(rawResultsJson)
+                                    for (i in 0 until arr.length()) {
+                                        val obj = arr.optJSONObject(i) ?: continue
+                                        val itemId = obj.optString("id", "").takeIf { it.isNotEmpty() }
+                                        if (launchedOperationNonce == null || itemId == launchedOperationNonce || arr.length() == 1) {
+                                            matchedId = itemId
+                                            matchedResult = obj.optString("result", "").takeIf { it.isNotEmpty() }
+                                            matchedEvent = obj.optString("event", "").takeIf { it.isNotEmpty() }
+                                            if (obj.has("rejected")) {
+                                                matchedRejected = obj.optBoolean("rejected", false)
+                                            }
+                                            break
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Failed to parse NIP-55 batched results JSON: ${e.message}")
+                                }
+                            }
+                            val echoedNonce = matchedId
+                                ?: result.data?.getStringExtra("nb_nonce")
+                                ?: result.data?.getStringExtra("id")
+                                ?: launchedOperationNonce
+                            pendingOperationResult = matchedResult ?: result.data?.getStringExtra("result")
+                            pendingOperationEvent = matchedEvent ?: result.data?.getStringExtra("event")
                             pendingOperationPackage = returnedPackage
-                            pendingOperationRejected = if (result.data?.extras?.containsKey("rejected") == true) {
+                            pendingOperationRejected = matchedRejected ?: if (result.data?.extras?.containsKey("rejected") == true) {
                                 result.data?.getBooleanExtra("rejected", false)
                             } else {
                                 null
                             }
+                            pendingOperationNonce = echoedNonce
                             intentError = null
                             Log.d(
                                 TAG,
@@ -224,10 +265,26 @@ class MainActivity : WryActivity() {
         synchronized(lock) {
             instance = this
         }
+        registerNetworkCallback()
         Log.d(TAG, "MainActivity created, instance stored")
     }
 
+    override fun onStart() {
+        super.onStart()
+        try {
+            notifyAppForegroundChanged(true)
+        } catch (_: UnsatisfiedLinkError) {}
+    }
+
+    override fun onStop() {
+        try {
+            notifyAppForegroundChanged(false)
+        } catch (_: UnsatisfiedLinkError) {}
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        unregisterNetworkCallback()
         synchronized(lock) {
             if (instance === this) {
                 instance = null
@@ -238,6 +295,59 @@ class MainActivity : WryActivity() {
         } catch (_: Exception) {}
         Log.d(TAG, "MainActivity destroyed, instance cleared")
         super.onDestroy()
+    }
+
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    private fun pushNetworkSnapshot(cm: ConnectivityManager, network: Network?) {
+        val caps = if (network != null) cm.getNetworkCapabilities(network) else null
+        val online = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val metered = caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        val handle = if (online && network != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            network.networkHandle
+        } else {
+            0L
+        }
+        try {
+            notifyNetworkStateChanged(online, handle, metered)
+        } catch (_: UnsatisfiedLinkError) {}
+    }
+
+    private fun registerNetworkCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            connectivityManager = cm
+            pushNetworkSnapshot(cm, cm.activeNetwork)
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    pushNetworkSnapshot(cm, network)
+                }
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    pushNetworkSnapshot(cm, network)
+                }
+                override fun onLost(network: Network) {
+                    pushNetworkSnapshot(cm, cm.activeNetwork)
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to register network callback: ${e.message}")
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        try {
+            val cm = connectivityManager
+            val cb = networkCallback
+            if (cm != null && cb != null) {
+                cm.unregisterNetworkCallback(cb)
+            }
+        } catch (_: Exception) {}
+        networkCallback = null
+        connectivityManager = null
     }
 
     // region PIP (Picture-in-Picture) for Nests
@@ -350,6 +460,12 @@ class MainActivity : WryActivity() {
         @JvmStatic
         external fun notifyPipMuteToggled()
 
+        @JvmStatic
+        external fun notifyNetworkStateChanged(online: Boolean, networkHandle: Long, metered: Boolean)
+
+        @JvmStatic
+        external fun notifyAppForegroundChanged(inForeground: Boolean)
+
         private const val TAG = "NIP55"
         private val lock = Any()
 
@@ -376,6 +492,12 @@ class MainActivity : WryActivity() {
 
         @Volatile
         private var pendingOperationRejected: Boolean? = null
+
+        @Volatile
+        private var pendingOperationNonce: String? = null
+
+        @Volatile
+        private var launchedOperationNonce: String? = null
 
         @Volatile
         private var intentError: String? = null
@@ -409,11 +531,12 @@ class MainActivity : WryActivity() {
         private const val REQUEST_NIP44_DECRYPT = "nip44_decrypt"
 
         // NIP-55 permissions requested up front for first-party publish flows.
-        // Anything still outside this set can be approved later through the
-        // same get_public_key intent flow when a sign_event call is rejected.
+        // Includes NIP-59 seal (13), NIP-62 vanish (62), NIP-51 lists
+        // (10001/03/04/06/07/12, 10086..10089), NIP-42 AUTH (22242),
+        // Blossom auth (24242), and NIP-98 HTTP auth (27235).
         private val NIP55_EVENT_KINDS = intArrayOf(
-            0, 1, 3, 5, 6, 7, 8, 14, 16, 17, 20,
-            30, 31, 32, 33, 52, 818,
+            0, 1, 3, 5, 6, 7, 8, 13, 14, 16, 17, 20,
+            30, 31, 32, 33, 52, 62, 818,
             1063, 1068, 1111, 1301, 1311,
             1617, 1618, 1619, 1620, 1621, 1622,
             1984, 1985, 1987,
@@ -421,7 +544,9 @@ class MainActivity : WryActivity() {
             5300, 6969, 7001,
             7374, 7375, 7376, 9321,
             9734, 9802, 9805, 9806, 9807,
-            10000, 10002, 10013, 10019, 10030, 10050, 10063, 10073, 10312,
+            10000, 10001, 10002, 10003, 10004, 10006, 10007, 10012, 10013, 10019,
+            10030, 10050, 10063, 10073, 10086, 10087, 10088, 10089, 10312,
+            22242, 24242, 27235,
             30000, 30001, 30004, 30008, 30009, 30023, 30030, 30040, 30041,
             30042, 30044, 30045, 30054, 30067, 30078,
             30311, 30312, 30313,
@@ -1027,6 +1152,8 @@ class MainActivity : WryActivity() {
                     pendingOperationEvent = null
                     pendingOperationPackage = null
                     pendingOperationRejected = null
+                    pendingOperationNonce = null
+                    launchedOperationNonce = extras["nb_nonce"] ?: extras["id"]
                     intentError = null
                     launchedSignerPackage = signerPackage
                 }
@@ -1081,6 +1208,8 @@ class MainActivity : WryActivity() {
                     pendingOperationEvent = null
                     pendingOperationPackage = null
                     pendingOperationRejected = null
+                    pendingOperationNonce = null
+                    launchedOperationNonce = extras["nb_nonce"] ?: extras["id"]
                     intentError = null
                     launchedSignerPackage = signerPackage
                 }
@@ -1125,6 +1254,21 @@ class MainActivity : WryActivity() {
         )
 
         @JvmStatic
+        fun launchSignEventIntent(
+            context: Context,
+            signerPackage: String,
+            eventJson: String,
+            currentUser: String,
+            nonce: String
+        ): String = launchSignerOperationIntent(
+            context,
+            signerPackage,
+            REQUEST_SIGN_EVENT,
+            eventJson,
+            mapOf("current_user" to currentUser, "id" to nonce, "nb_nonce" to nonce)
+        )
+
+        @JvmStatic
         fun launchNip04EncryptIntent(
             context: Context,
             signerPackage: String,
@@ -1137,6 +1281,22 @@ class MainActivity : WryActivity() {
             REQUEST_NIP04_ENCRYPT,
             plaintext,
             mapOf("pubKey" to pubkey, "current_user" to currentUser)
+        )
+
+        @JvmStatic
+        fun launchNip04EncryptIntent(
+            context: Context,
+            signerPackage: String,
+            plaintext: String,
+            pubkey: String,
+            currentUser: String,
+            nonce: String
+        ): String = launchSignerOperationIntent(
+            context,
+            signerPackage,
+            REQUEST_NIP04_ENCRYPT,
+            plaintext,
+            mapOf("pubKey" to pubkey, "current_user" to currentUser, "id" to nonce, "nb_nonce" to nonce)
         )
 
         @JvmStatic
@@ -1155,6 +1315,22 @@ class MainActivity : WryActivity() {
         )
 
         @JvmStatic
+        fun launchNip04DecryptIntent(
+            context: Context,
+            signerPackage: String,
+            ciphertext: String,
+            pubkey: String,
+            currentUser: String,
+            nonce: String
+        ): String = launchSignerOperationIntent(
+            context,
+            signerPackage,
+            REQUEST_NIP04_DECRYPT,
+            ciphertext,
+            mapOf("pubKey" to pubkey, "current_user" to currentUser, "id" to nonce, "nb_nonce" to nonce)
+        )
+
+        @JvmStatic
         fun launchNip44EncryptIntent(
             context: Context,
             signerPackage: String,
@@ -1170,6 +1346,22 @@ class MainActivity : WryActivity() {
         )
 
         @JvmStatic
+        fun launchNip44EncryptIntent(
+            context: Context,
+            signerPackage: String,
+            plaintext: String,
+            pubkey: String,
+            currentUser: String,
+            nonce: String
+        ): String = launchSignerOperationIntent(
+            context,
+            signerPackage,
+            REQUEST_NIP44_ENCRYPT,
+            plaintext,
+            mapOf("pubKey" to pubkey, "current_user" to currentUser, "id" to nonce, "nb_nonce" to nonce)
+        )
+
+        @JvmStatic
         fun launchNip44DecryptIntent(
             context: Context,
             signerPackage: String,
@@ -1182,6 +1374,22 @@ class MainActivity : WryActivity() {
             REQUEST_NIP44_DECRYPT,
             ciphertext,
             mapOf("pubKey" to pubkey, "current_user" to currentUser)
+        )
+
+        @JvmStatic
+        fun launchNip44DecryptIntent(
+            context: Context,
+            signerPackage: String,
+            ciphertext: String,
+            pubkey: String,
+            currentUser: String,
+            nonce: String
+        ): String = launchSignerOperationIntent(
+            context,
+            signerPackage,
+            REQUEST_NIP44_DECRYPT,
+            ciphertext,
+            mapOf("pubKey" to pubkey, "current_user" to currentUser, "id" to nonce, "nb_nonce" to nonce)
         )
 
         /**
@@ -1234,6 +1442,93 @@ class MainActivity : WryActivity() {
             return synchronized(lock) { pendingOperationRejected?.toString() }
         }
 
+        @JvmStatic
+        fun pollOperationNonce(@Suppress("UNUSED_PARAMETER") context: Context): String? {
+            return synchronized(lock) { pendingOperationNonce }
+        }
+
+        // region Android Keystore AES-256-GCM Secure Storage
+
+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+        private const val KEYSTORE_ALIAS = "nostr_blue_master_v1"
+        private const val SECURE_PREFS_NAME = "nostr_blue_secure_vault"
+
+        private fun getOrCreateMasterKey(): SecretKey {
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return it }
+            val keyGenerator = KeyGenerator.getInstance(
+                KeyProperties.KEY_ALGORITHM_AES,
+                KEYSTORE_PROVIDER
+            )
+            val spec = KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            keyGenerator.init(spec)
+            return keyGenerator.generateKey()
+        }
+
+        @JvmStatic
+        fun secureStorageSet(context: Context, key: String, value: String): Boolean {
+            return try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+                val iv = cipher.iv
+                val ct = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+                val packed = ByteArray(1 + iv.size + ct.size)
+                packed[0] = iv.size.toByte()
+                System.arraycopy(iv, 0, packed, 1, iv.size)
+                System.arraycopy(ct, 0, packed, 1 + iv.size, ct.size)
+                val b64 = android.util.Base64.encodeToString(packed, android.util.Base64.NO_WRAP)
+                context.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(key, b64)
+                    .apply()
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "secureStorageSet failed for $key", e)
+                false
+            }
+        }
+
+        @JvmStatic
+        fun secureStorageGet(context: Context, key: String): String? {
+            return try {
+                val b64 = context.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(key, null) ?: return null
+                val packed = android.util.Base64.decode(b64, android.util.Base64.NO_WRAP)
+                if (packed.size < 14) return null
+                val ivLen = packed[0].toInt() and 0xFF
+                if (ivLen < 12 || 1 + ivLen >= packed.size) return null
+                val iv = packed.copyOfRange(1, 1 + ivLen)
+                val ct = packed.copyOfRange(1 + ivLen, packed.size)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(128, iv))
+                String(cipher.doFinal(ct), Charsets.UTF_8)
+            } catch (e: Exception) {
+                Log.e(TAG, "secureStorageGet failed for $key", e)
+                null
+            }
+        }
+
+        @JvmStatic
+        fun secureStorageDelete(context: Context, key: String) {
+            try {
+                context.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(key)
+                    .apply()
+            } catch (e: Exception) {
+                Log.e(TAG, "secureStorageDelete failed for $key", e)
+            }
+        }
+
+        // endregion
+
         /**
          * Check if an Intent is currently in flight (user hasn't returned yet).
          *
@@ -1256,6 +1551,8 @@ class MainActivity : WryActivity() {
                 pendingOperationEvent = null
                 pendingOperationPackage = null
                 pendingOperationRejected = null
+                pendingOperationNonce = null
+                launchedOperationNonce = null
                 intentError = null
                 intentInFlight = false
                 activeSignerRequest = null

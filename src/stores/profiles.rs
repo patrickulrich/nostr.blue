@@ -125,10 +125,7 @@ impl Profile {
                 }
             }
         }
-        format!(
-            "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-            self.pubkey
-        )
+        nostrblue_protocol::identicon::identicon_data_url(&self.pubkey)
     }
 }
 /// Global signal to cache profiles (pubkey -> Profile)

@@ -5,7 +5,7 @@ use crate::stores::{auth_store, nostr_client};
 /// NIP-78: Sidebar Preferences Storage
 /// Stores user's sidebar layout preferences on Nostr relays using kind 30078 events
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{EventBuilder, Filter, FromBech32, Kind, Tag};
+use nostr_sdk::prelude::{Filter, FromBech32, Kind};
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -630,20 +630,11 @@ pub async fn save_sidebar_preferences(
         items_per_page,
         version: 2,
     };
-    let content = serde_json::to_string(&data)
-        .map_err(|e| format!("Failed to serialize sidebar data: {}", e))?;
-    let builder =
-        EventBuilder::new(Kind::from(APP_DATA_KIND), content).tag(Tag::identifier(SIDEBAR_D_TAG));
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("sidebar".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
     cache_sidebar(&data);
     *SIDEBAR_ITEMS.write() = items;
     *SIDEBAR_SLOT_COUNT.write() = items_per_page;
-    // Sidecar: also enqueue a unified blob save (Phase 2 write migration).
+    // Publish strictly via the encrypted unified NIP-78 preferences blob
+    // (no plaintext kind-30078 dual-publish).
     crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
     Ok(())
 }

@@ -92,7 +92,7 @@ pub fn RadioCard(props: RadioCardProps) -> Element {
     let thumbnail_url = station
         .thumbnail
         .clone()
-        .unwrap_or_else(|| "https://api.dicebear.com/7.x/shapes/svg?seed=radio".to_string());
+        .unwrap_or_else(|| nostrblue_protocol::identicon::shapes_data_url("radio"));
     let primary_genre = station.genres.first().cloned();
     let stream_info = station.streams.first().map(|s| {
         let format = s.format.display_name();

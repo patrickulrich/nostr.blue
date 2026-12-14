@@ -82,6 +82,7 @@ pub use offline_banner::OfflineBanner;
 pub mod feed_type_dropdown;
 pub use feed_type_dropdown::{FeedTypeDropdown, FeedTypeOption, MenuAlign};
 pub mod password_modal;
+pub mod nip46_overlay;
 pub mod global_toast_drainer;
 pub mod mostro_deeplink_handler;
 pub mod qr_scanner;

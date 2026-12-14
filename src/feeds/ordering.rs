@@ -21,6 +21,7 @@ use std::cmp::Ordering;
 use nostr::types::time::Timestamp;
 
 use crate::utils::repost::FeedItem;
+#[cfg(test)]
 use nostr::event::FinalizeEvent;
 
 /// Compare two feed items for feed ordering: newest first by sort timestamp,

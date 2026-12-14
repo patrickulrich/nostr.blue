@@ -8,7 +8,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 const SINCE_BUFFER_SECS: u64 = 120;
 
 struct EoseTrackerInner {
+    /// Global per-relay last-activity timestamp (used for zombie-socket
+    /// detection in `revive_stale_pool` and legacy `get_min_since`).
     eose_map: HashMap<String, u64>,
+    /// Per-scope (e.g. feed view or subscription id) per-relay EOSE map so one
+    /// short-lived or sparse scope cannot poison another scope's `since`.
+    scope_map: HashMap<String, HashMap<String, u64>>,
 }
 
 pub struct EoseTracker {
@@ -22,6 +27,7 @@ impl EoseTracker {
         let tracker = EoseTracker {
             inner: Arc::new(Mutex::new(EoseTrackerInner {
                 eose_map: HashMap::new(),
+                scope_map: HashMap::new(),
             })),
         };
         let _ = EOSE_TRACKER.set(tracker);
@@ -67,6 +73,24 @@ let mut notifications = client.notifications();
                                             }
                                         })
                                         .or_insert(now);
+                                    if let RelayMessage::EndOfStoredEvents(sub_id) = message.as_ref() {
+                                        let scope = sub_id.as_str().to_string();
+                                        let scope_entry = guard.scope_map.entry(scope).or_default();
+                                        scope_entry
+                                            .entry(relay_url.to_string())
+                                            .and_modify(|ts| {
+                                                if now > *ts {
+                                                    *ts = now;
+                                                }
+                                            })
+                                            .or_insert(now);
+                                        // Cap tracked sub_id scopes to prevent unbounded growth.
+                                        if guard.scope_map.len() > 256 {
+                                            if let Some(evict) = guard.scope_map.keys().next().cloned() {
+                                                guard.scope_map.remove(&evict);
+                                            }
+                                        }
+                                    }
                                 }
                                 Some(ClientNotification::Event { relay_url, .. }) => {
                                     let now = Timestamp::now().as_secs();
@@ -128,6 +152,23 @@ let mut notifications = client.notifications();
                                     }
                                 })
                                 .or_insert(now);
+                            if let RelayMessage::EndOfStoredEvents(sub_id) = message.as_ref() {
+                                let scope = sub_id.as_str().to_string();
+                                let scope_entry = guard.scope_map.entry(scope).or_default();
+                                scope_entry
+                                    .entry(relay_url.to_string())
+                                    .and_modify(|ts| {
+                                        if now > *ts {
+                                            *ts = now;
+                                        }
+                                    })
+                                    .or_insert(now);
+                                if guard.scope_map.len() > 256 {
+                                    if let Some(evict) = guard.scope_map.keys().next().cloned() {
+                                        guard.scope_map.remove(&evict);
+                                    }
+                                }
+                            }
                         }
                         Some(ClientNotification::Event { relay_url, .. }) => {
                             let now = Timestamp::now().as_secs();
@@ -177,5 +218,66 @@ let mut notifications = client.notifications();
             let map = t.inner.lock().unwrap_or_else(|e| e.into_inner());
             map.eose_map.get(relay_url).copied()
         })
+    }
+
+    /// Record an EOSE timestamp for an explicit logical scope (e.g. a feed tab
+    /// or subscription ID) and relay URL.
+    #[allow(dead_code)]
+    pub fn record_scope_eose(scope: &str, relay_url: &str, ts: u64) {
+        if let Some(t) = EOSE_TRACKER.get() {
+            let mut guard = t.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.scope_map.entry(scope.to_string()).or_default();
+            entry
+                .entry(relay_url.to_string())
+                .and_modify(|cur| {
+                    if ts > *cur {
+                        *cur = ts;
+                    }
+                })
+                .or_insert(ts);
+        }
+    }
+
+    /// Per-scope, per-relay buffered `since` timestamp (`ts - SINCE_BUFFER_SECS`).
+    #[allow(dead_code)]
+    pub fn get_scope_since(scope: &str, relay_url: &str) -> Option<u64> {
+        EOSE_TRACKER.get().and_then(|t| {
+            let guard = t.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .scope_map
+                .get(scope)
+                .and_then(|m| m.get(relay_url))
+                .map(|ts| ts.saturating_sub(SINCE_BUFFER_SECS))
+        })
+    }
+
+    /// Minimum buffered `since` across all relays that reached EOSE for `scope`.
+    #[allow(dead_code)]
+    pub fn get_scope_min_since(scope: &str) -> Option<u64> {
+        EOSE_TRACKER.get().and_then(|t| {
+            let guard = t.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .scope_map
+                .get(scope)
+                .and_then(|m| m.values().min())
+                .map(|ts| ts.saturating_sub(SINCE_BUFFER_SECS))
+        })
+    }
+
+    /// Drop tracked EOSE timestamps for a single scope.
+    #[allow(dead_code)]
+    pub fn clear_scope(scope: &str) {
+        if let Some(t) = EOSE_TRACKER.get() {
+            let mut guard = t.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.scope_map.remove(scope);
+        }
+    }
+
+    /// Clear all per-scope EOSE timestamps (session boundary).
+    pub fn clear_all_scopes() {
+        if let Some(t) = EOSE_TRACKER.get() {
+            let mut guard = t.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.scope_map.clear();
+        }
     }
 }

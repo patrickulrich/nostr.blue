@@ -38,12 +38,26 @@ fn parse_relay_urls(relay_urls: &[String]) -> Result<Vec<nostr::types::url::Rela
     Ok(urls)
 }
 
-/// Publish a NIP-62 vanish request to specific relays only.
+/// Publish a NIP-62 vanish request (`kind 62`) directly to target relays and
+/// await real per-relay `OK` / rejection feedback.
+///
+/// When `all_relays` is true, emits `VanishTarget::AllRelays` (`["relay", "ALL_RELAYS"]`)
+/// per NIP-62 so every relay receiving the event treats it as a global vanish
+/// request rather than a subset. Also records the vanish event in the local DB.
+#[allow(dead_code)]
 pub async fn publish_vanish_request_to_relays(
     relay_urls: Vec<String>,
     reason: String,
 ) -> std::result::Result<PublishResult, String> {
-    let _client = get_client().ok_or("Client not initialized")?;
+    publish_vanish_request_scoped(relay_urls, false, reason).await
+}
+
+pub async fn publish_vanish_request_scoped(
+    relay_urls: Vec<String>,
+    all_relays: bool,
+    reason: String,
+) -> std::result::Result<PublishResult, String> {
+    let client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
         return Err("No signer attached".to_string());
     }
@@ -56,7 +70,11 @@ pub async fn publish_vanish_request_to_relays(
         return Err("No unblocked relay URLs provided".to_string());
     }
 
-    let target = VanishTarget::relays(urls.clone());
+    let target = if all_relays {
+        VanishTarget::AllRelays
+    } else {
+        VanishTarget::relays(urls.clone())
+    };
     let builder = VanishRequest::new(target)
         .reason(reason.trim().to_string())
         .into_event_builder();
@@ -64,16 +82,63 @@ pub async fn publish_vanish_request_to_relays(
         .await
         .map_err(|e| format!("Failed to sign vanish request: {}", e))?;
     let event_id = event.id.to_hex();
-    let relay_strs: Vec<String> = urls.into_iter().map(|u| u.to_string()).collect();
-    let queue_id = crate::stores::publish_queue::enqueue(
-        event,
-        crate::stores::publish_queue::types::QueueEventType::Other("vanish".to_string()),
-        Some(relay_strs),
-        std::collections::HashMap::new(),
-    ).await;
-    let result = PublishResult::queued(queue_id, event_id);
-    log::info!("Vanish request queued: {}", result.event_id);
-    Ok(result)
+
+    // Record locally first so native PolicyNdbDatabase / web SQLite suppresses
+    // the vanished author's cached events immediately.
+    let _ = client.database().save_event(&event).await;
+
+    // Ensure every target relay is added and connected, then send directly so
+    // the caller sees real relay OK/rejection compliance before logging out.
+    let mut successful_relays = Vec::new();
+    let mut failed_relays: Vec<(String, String)> = Vec::new();
+    let mut futs = Vec::with_capacity(urls.len());
+    for url in urls {
+        let client_clone = client.clone();
+        let ev_clone = event.clone();
+        futs.push(async move {
+            let url_str = url.to_string();
+            let _ = client_clone.add_relay(url.clone()).await;
+            #[allow(clippy::disallowed_methods)]
+            // NIP-62 compliance check requires per-relay OK acknowledgment before wiping local state.
+            match client_clone
+                .send_event(&ev_clone)
+                .to([url.clone()])
+                .await
+            {
+                Ok(output) => {
+                    if output.success.contains_key(&url) {
+                        (url_str, Ok(()))
+                    } else if let Some(err) = output.failed.get(&url) {
+                        (url_str, Err(err.clone()))
+                    } else {
+                        (url_str, Err("Relay did not acknowledge OK".to_string()))
+                    }
+                }
+                Err(e) => (url_str, Err(e.to_string())),
+            }
+        });
+    }
+    for (url_str, res) in join_all(futs).await {
+        match res {
+            Ok(()) => successful_relays.push(url_str),
+            Err(e) => failed_relays.push((url_str, e)),
+        }
+    }
+
+    log::info!(
+        "Vanish request {} delivered: {}/{} relays acknowledged OK",
+        event_id,
+        successful_relays.len(),
+        successful_relays.len() + failed_relays.len()
+    );
+    Ok(PublishResult {
+        event_id,
+        queue_id: None,
+        queued: false,
+        successful_relays,
+        failed_relays,
+        event: Some(event),
+    })
 }
 /// Whether sending `event` would re-broadcast another user's protected
 /// event.

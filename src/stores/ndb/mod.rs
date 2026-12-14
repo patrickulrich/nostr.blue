@@ -4,6 +4,8 @@
 #[allow(clippy::type_complexity)]
 pub mod commands;
 #[cfg(feature = "native")]
+pub mod policy_db;
+#[cfg(feature = "native")]
 pub mod queries;
 #[cfg(feature = "native")]
 pub mod subscriptions;
@@ -64,36 +66,40 @@ pub fn start_ndb_event_processor() {
     };
 
     spawn_forever(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            while let Ok(event) = receiver.try_recv() {
-                match event {
-                    NdbEvent::SubscriptionUpdated { key, new_notes } => {
-                        let mut new_events = Vec::new();
-                        for note_data in new_notes {
-                            match crate::stores::ndb::queries::note_data_to_event(&note_data) {
-                                Ok(e) => {
-                                    log::debug!(
-                                        "NDB live event for subscription '{}': kind={}",
-                                        key,
-                                        note_data.kind
-                                    );
-                                    new_events.push(e);
-                                }
-                                Err(e) => {
-                                    log::warn!("Failed to convert NDB note to event: {}", e);
-                                }
+        let process_event = |event: NdbEvent, out: &mut Vec<nostr::event::Event>| {
+            match event {
+                NdbEvent::SubscriptionUpdated { key, new_notes } => {
+                    for note_data in new_notes {
+                        match crate::stores::ndb::queries::note_data_to_event(&note_data) {
+                            Ok(e) => {
+                                log::debug!(
+                                    "NDB live event for subscription '{}': kind={}",
+                                    key,
+                                    note_data.kind
+                                );
+                                out.push(e);
                             }
-                        }
-                        if !new_events.is_empty() {
-                            let mut live = NDB_LIVE_EVENTS.write();
-                            live.extend(new_events);
-                            if live.len() > 200 {
-                                let excess = live.len() - 200;
-                                live.drain(..excess);
+                            Err(e) => {
+                                log::warn!("Failed to convert NDB note to event: {}", e);
                             }
                         }
                     }
+                }
+            }
+        };
+
+        while let Some(first) = receiver.recv().await {
+            let mut new_events = Vec::new();
+            process_event(first, &mut new_events);
+            while let Ok(next) = receiver.try_recv() {
+                process_event(next, &mut new_events);
+            }
+            if !new_events.is_empty() {
+                let mut live = NDB_LIVE_EVENTS.write();
+                live.extend(new_events);
+                if live.len() > 200 {
+                    let excess = live.len() - 200;
+                    live.drain(..excess);
                 }
             }
         }

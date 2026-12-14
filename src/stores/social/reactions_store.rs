@@ -5,7 +5,7 @@ use crate::stores::{auth_store, nostr_client};
 /// NIP-78: Preferred Reactions Storage
 /// Stores user's preferred reaction emojis on Nostr relays using kind 30078 events
 use dioxus::prelude::*;
-use nostr_sdk::prelude::{EventBuilder, Filter, FromBech32, Kind, Tag};
+use nostr_sdk::prelude::{Filter, FromBech32, Kind};
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -334,29 +334,10 @@ pub async fn save_preferred_reactions(reactions: Vec<PreferredReaction>) -> Resu
         reactions: reactions.clone(),
         version: 1,
     };
-    let content = serde_json::to_string(&data)
-        .map_err(|e| format!("Failed to serialize reactions: {}", e))?;
-    let builder =
-        EventBuilder::new(Kind::from(APP_DATA_KIND), content).tag(Tag::identifier(REACTIONS_D_TAG));
-    let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
-        .await
-        .map_err(|e| {
-            let error = format!("Failed to sign reactions: {}", e);
-            *REACTIONS_STATE.write() = Nip78LoadState::Failed(error.clone());
-            error
-        })?;
-    crate::stores::publish_queue::enqueue(
-        event,
-        // A kind-30078 preferences record, not a kind-7 reaction: labelled
-        // `Reaction`, a failed save toasted "Reaction failed to publish".
-        crate::stores::publish_queue::types::QueueEventType::Other("reactions".to_string()),
-        None,
-        std::collections::HashMap::new(),
-    ).await;
-    log::info!("Reactions preferences saved");
+    log::info!("Reactions preferences saved via encrypted NIP-78 preferences");
     cache_reactions(&data);
     *PREFERRED_REACTIONS.write() = reactions;
-    // The signal first, then the unified-blob snapshot that reads it.
+    // Publish strictly via the encrypted unified NIP-78 blob (no plaintext dual-publish).
     crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
     *REACTIONS_STATE.write() = Nip78LoadState::Loaded;
     Ok(())

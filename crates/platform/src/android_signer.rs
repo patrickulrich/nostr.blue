@@ -76,7 +76,7 @@ const NONCE_MISSING: &str = "NIP-55 signer response is missing its nonce";
 /// response without a nonce is accepted — the pre-nonce behavior, so the
 /// build stays compatible. Flip it in the same change as the Kotlin side;
 /// from then on a response missing its nonce is rejected.
-const RESPONSE_NONCE_SUPPORTED: bool = false;
+const RESPONSE_NONCE_SUPPORTED: bool = true;
 
 /// Result of polling for a pending Intent result from the signer app.
 #[derive(Debug, Clone)]

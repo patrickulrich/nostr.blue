@@ -26,10 +26,7 @@ pub fn ZapGoalCard(props: ZapGoalCardProps) -> Element {
         .as_ref()
         .map(|profile| profile.get_avatar_url())
         .unwrap_or_else(|| {
-            format!(
-                "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                props.progress.goal.author_pubkey
-            )
+            nostrblue_protocol::identicon::identicon_data_url(&props.progress.goal.author_pubkey)
         });
     let content_warning = nip36::get_content_warning(&props.progress.goal.event.tags);
     let card_class = if props.progress.goal.is_project_goal {
@@ -174,10 +171,7 @@ pub fn ZapGoalCard(props: ZapGoalCardProps) -> Element {
                                         .as_ref()
                                         .map(|profile| profile.get_avatar_url())
                                         .unwrap_or_else(|| {
-                                            format!(
-                                                "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                                                contributor.pubkey
-                                            )
+                                            nostrblue_protocol::identicon::identicon_data_url(&contributor.pubkey)
                                         });
                                     rsx! {
                                         div {

@@ -39,6 +39,9 @@ pub struct ZapExpectation<'a> {
     pub target_event: Option<&'a EventId>,
     /// The profile the zap request must reference with its `p` tag.
     pub target_pubkey: Option<&'a PublicKey>,
+    /// The addressable coordinate (`kind:pubkey:d`) the zap request must
+    /// reference with an `a` tag.
+    pub target_coordinate: Option<&'a str>,
 }
 
 /// A receipt that passed every check.
@@ -145,20 +148,33 @@ pub fn verify_zap_receipt(receipt: &Event, expected: &ZapExpectation<'_>) -> Res
         _ => return Err(ZapError::DescriptionHashMismatch),
     }
 
-    let request_amount: u64 = request
-        .tags
-        .iter()
-        .find(|tag| tag.kind() == "amount")
-        .and_then(|tag| tag.content())
-        .and_then(|amount| amount.parse().ok())
-        .ok_or(ZapError::InvalidZapRequest)?;
-    match invoice.amount_milli_satoshis() {
-        Some(msats) if msats == request_amount => {}
-        _ => return Err(ZapError::AmountMismatch),
+    // Per NIP-57, the bolt11 invoice is the authoritative amount and MUST
+    // specify an amount; the zap request's `amount` tag is optional, and when
+    // present MUST match the invoice amount exactly.
+    let invoice_msats = invoice
+        .amount_milli_satoshis()
+        .ok_or(ZapError::AmountMismatch)?;
+    if let Some(amount_tag) = request.tags.iter().find(|tag| tag.kind() == "amount") {
+        let request_amount: u64 = amount_tag
+            .content()
+            .and_then(|amount| amount.parse().ok())
+            .ok_or(ZapError::InvalidZapRequest)?;
+        if invoice_msats != request_amount {
+            return Err(ZapError::AmountMismatch);
+        }
     }
 
     if let Some(target) = expected.target_event {
         if !request.tags.event_ids().any(|id| id == *target) {
+            return Err(ZapError::TargetMismatch);
+        }
+    }
+    if let Some(expected_coord) = expected.target_coordinate {
+        let has_matching_coord = request
+            .tags
+            .iter()
+            .any(|tag| tag.kind() == "a" && tag.content() == Some(expected_coord));
+        if !has_matching_coord {
             return Err(ZapError::TargetMismatch);
         }
     }
@@ -181,7 +197,7 @@ pub fn verify_zap_receipt(receipt: &Event, expected: &ZapExpectation<'_>) -> Res
 
     let anonymous = request.tags.iter().any(|tag| tag.kind() == "anon");
     Ok(VerifiedZap {
-        amount_msats: request_amount,
+        amount_msats: invoice_msats,
         sender: (!anonymous).then_some(request.pubkey),
         recipient,
     })
@@ -347,6 +363,7 @@ mod tests {
         ZapExpectation {
             target_event: Some(&fx.note),
             target_pubkey: Some(&fx.recipient),
+            target_coordinate: None,
         }
     }
 
@@ -547,6 +564,7 @@ mod tests {
                 &ZapExpectation {
                     target_event: Some(&other_note),
                     target_pubkey: Some(&fx.recipient),
+                    target_coordinate: None,
                 }
             )
             .unwrap_err(),
@@ -559,6 +577,7 @@ mod tests {
                 &ZapExpectation {
                     target_event: Some(&fx.note),
                     target_pubkey: Some(&other_profile),
+                    target_coordinate: None,
                 }
             )
             .unwrap_err(),
@@ -612,5 +631,70 @@ mod tests {
             recipient: Keys::generate().public_key(),
         };
         assert_eq!(verified.amount_sats(), 3);
+    }
+
+    #[test]
+    fn zap_request_without_amount_tag_uses_invoice_amount() {
+        clear_seeded();
+        let provider = Keys::generate();
+        let recipient = Keys::generate();
+        let zapper = Keys::generate();
+        seed_provider_key(&recipient.public_key(), Some(provider.public_key()));
+
+        let request = EventBuilder::new(Kind::ZapRequest, "")
+            .tags(vec![
+                Tag::parse(["p", &recipient.public_key().to_hex()]).unwrap(),
+                Tag::parse(["relays", "wss://relay.example"]).unwrap(),
+            ])
+            .finalize(&zapper)
+            .unwrap();
+        let request_json = request.as_json();
+        let bolt11 = invoice(42_000, &request_json, Currency::Bitcoin);
+        let rec = receipt(&provider, &request, Some(bolt11), Some(request_json));
+
+        let verified = verify_zap_receipt(&rec, &ZapExpectation::default()).unwrap();
+        assert_eq!(verified.amount_msats, 42_000);
+        assert_eq!(verified.amount_sats(), 42);
+        clear_seeded();
+    }
+
+    #[test]
+    fn target_coordinate_is_verified_when_expected() {
+        use nostr::nips::nip01::Coordinate;
+
+        clear_seeded();
+        let provider = Keys::generate();
+        let recipient = Keys::generate();
+        let zapper = Keys::generate();
+        seed_provider_key(&recipient.public_key(), Some(provider.public_key()));
+
+        let coord = Coordinate::new(Kind::LongFormTextNote, recipient.public_key())
+            .identifier("my-article");
+        let coord_str = coord.to_string();
+        let request = zap_request_for_coordinate(&zapper, &recipient.public_key(), &coord, 10_000);
+        let request_json = request.as_json();
+        let bolt11 = invoice(10_000, &request_json, Currency::Bitcoin);
+        let rec = receipt(&provider, &request, Some(bolt11), Some(request_json));
+
+        let ok = verify_zap_receipt(
+            &rec,
+            &ZapExpectation {
+                target_event: None,
+                target_pubkey: Some(&recipient.public_key()),
+                target_coordinate: Some(&coord_str),
+            },
+        );
+        assert!(ok.is_ok());
+
+        let mismatch = verify_zap_receipt(
+            &rec,
+            &ZapExpectation {
+                target_event: None,
+                target_pubkey: Some(&recipient.public_key()),
+                target_coordinate: Some("30023:0000:other"),
+            },
+        );
+        assert_eq!(mismatch.unwrap_err(), ZapError::TargetMismatch);
+        clear_seeded();
     }
 }

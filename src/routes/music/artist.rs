@@ -261,10 +261,7 @@ fn NostrArtistSection(pubkey: String) -> Element {
         .as_ref()
         .and_then(|p| p.picture.clone())
         .unwrap_or_else(|| {
-            format!(
-                "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                pubkey
-            )
+            nostrblue_protocol::identicon::identicon_data_url(&pubkey)
         });
     let artist_bio = profile.read().as_ref().and_then(|p| p.about.clone());
     let music_tracks: Arc<Vec<MusicTrack>> =

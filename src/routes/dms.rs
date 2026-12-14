@@ -520,10 +520,7 @@ fn ConversationListItem(
         .as_ref()
         .map(|p| p.get_avatar_url())
         .unwrap_or_else(|| {
-            format!(
-                "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                conversation.pubkey,
-            )
+            nostrblue_protocol::identicon::identicon_data_url(&conversation.pubkey)
         });
     let time_ago = conversation
         .messages
@@ -766,10 +763,7 @@ fn ConversationView(pubkey: String) -> Element {
         .as_ref()
         .map(|p| p.get_avatar_url())
         .unwrap_or_else(|| {
-            format!(
-                "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                pubkey_for_display,
-            )
+            nostrblue_protocol::identicon::identicon_data_url(&pubkey_for_display)
         });
     let nip05 = profile.read().as_ref().and_then(|p| p.nip05.clone());
     let container_id = messages_container_id.read().clone();
@@ -948,10 +942,7 @@ fn MessageBubble(
             profiles::get_cached_profile(&my_pubkey)
                 .map(|p| p.get_avatar_url())
                 .unwrap_or_else(|| {
-                    format!(
-                        "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                        my_pubkey,
-                    )
+                    nostrblue_protocol::identicon::identicon_data_url(&my_pubkey)
                 })
         } else {
             String::new()
@@ -962,10 +953,7 @@ fn MessageBubble(
             .as_ref()
             .map(|p| p.get_avatar_url())
             .unwrap_or_else(|| {
-                format!(
-                    "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                    sender_pk_for_avatar,
-                )
+                nostrblue_protocol::identicon::identicon_data_url(&sender_pk_for_avatar)
             })
     };
     let time_ago = time::format_relative_time(timestamp);

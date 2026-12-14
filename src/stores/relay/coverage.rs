@@ -196,6 +196,120 @@ impl RelayCoverageMap {
             .map(|(url, _)| url.to_string())
             .collect()
     }
+
+    /// Two-pass greedy set-cover outbox planner.
+    ///
+    /// Computes an explicit `Vec<(RelayUrl, Vec<PublicKey>)>` covering each
+    /// author on up to `relays_per_author` relays while capping total relays at
+    /// `max_relays`. Unlike `nostr-sdk`'s `GossipRelayResolver` (which
+    /// overwrites `BTreeSet<PublicKey>` when merging colliding relay URLs from
+    /// hints/most_received), this accumulates every covered author per selected
+    /// relay without dropping any pubkey.
+    pub fn compute_outbox_plan(
+        &self,
+        authors: &[PublicKey],
+        relays_per_author: usize,
+        max_relays: usize,
+    ) -> Vec<(RelayUrl, Vec<PublicKey>)> {
+        use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+        if authors.is_empty() || relays_per_author == 0 || max_relays == 0 {
+            return Vec::new();
+        }
+
+        // Deduplicate authors deterministically.
+        let unique_authors: Vec<PublicKey> = {
+            let set: BTreeSet<PublicKey> = authors.iter().copied().collect();
+            set.into_iter().collect()
+        };
+
+        // Pass 1: invert author -> candidate write relays into relay -> authors set.
+        let mut relay_to_authors: BTreeMap<RelayUrl, BTreeSet<PublicKey>> = BTreeMap::new();
+        for pk in &unique_authors {
+            let hex = pk.to_hex();
+            let mut candidates: Vec<&str> = Vec::new();
+            if let Some(entry) = self.user_relays.get(&hex) {
+                let slice = if !entry.write.is_empty() {
+                    &entry.write
+                } else {
+                    &entry.read
+                };
+                for url in slice {
+                    candidates.push(url.as_str());
+                }
+            }
+            if candidates.is_empty() {
+                if let Some(prov) = self.provenance.get(&hex) {
+                    for url in prov {
+                        candidates.push(url.as_str());
+                    }
+                }
+                if let Some(hints) = self.hints.get(&hex) {
+                    for url in hints {
+                        candidates.push(url.as_str());
+                    }
+                }
+            }
+            for raw_url in candidates {
+                if !is_connectable_relay_url(raw_url) {
+                    continue;
+                }
+                if let Ok(parsed) = RelayUrl::parse(raw_url) {
+                    relay_to_authors.entry(parsed).or_default().insert(*pk);
+                }
+            }
+        }
+
+        if relay_to_authors.is_empty() {
+            return Vec::new();
+        }
+
+        // Pass 2: greedy set cover picking the relay that covers the most
+        // currently under-covered authors (ties break by RelayUrl ascending).
+        let mut coverage_count: HashMap<PublicKey, usize> =
+            unique_authors.iter().map(|pk| (*pk, 0usize)).collect();
+        let mut remaining = relay_to_authors;
+        let mut plan: Vec<(RelayUrl, Vec<PublicKey>)> = Vec::new();
+
+        while plan.len() < max_relays && !remaining.is_empty() {
+            let best = remaining
+                .iter()
+                .map(|(url, pks)| {
+                    let gain = pks
+                        .iter()
+                        .filter(|pk| {
+                            coverage_count
+                                .get(pk)
+                                .copied()
+                                .unwrap_or(0)
+                                < relays_per_author
+                        })
+                        .count();
+                    (url, gain)
+                })
+                .filter(|(_, gain)| *gain > 0)
+                .max_by(|(url_a, gain_a), (url_b, gain_b)| {
+                    gain_a.cmp(gain_b).then_with(|| url_b.cmp(url_a))
+                })
+                .map(|(url, _)| url.clone());
+
+            let Some(chosen_url) = best else {
+                break;
+            };
+            let Some(covered_authors) = remaining.remove(&chosen_url) else {
+                break;
+            };
+            let assigned: Vec<PublicKey> = covered_authors.into_iter().collect();
+            for pk in &assigned {
+                if let Some(c) = coverage_count.get_mut(pk) {
+                    *c += 1;
+                }
+            }
+            plan.push((chosen_url, assigned));
+        }
+
+        plan
+    }
 }
 
 /// Which relay purpose to filter for when resolving a user's relays.
@@ -363,8 +477,15 @@ pub fn is_connectable_relay_url(url: &str) -> bool {
     if crate::stores::relay::e2e_override::is_active_e2e_relay_url(url) {
         return true;
     }
+    let proxy_enabled = crate::stores::nostr_client::is_native_proxy_configured();
     match nostr::types::url::RelayUrl::parse(url) {
-        Ok(parsed) => !parsed.is_onion() && parsed.scheme().is_secure(),
+        Ok(parsed) => {
+            if parsed.is_onion() {
+                proxy_enabled
+            } else {
+                parsed.scheme().is_secure()
+            }
+        }
         Err(_) => false,
     }
 }
@@ -448,6 +569,18 @@ pub fn top_relays_by_author_coverage(authors: &[PublicKey], limit: usize) -> Vec
     RELAY_COVERAGE
         .peek()
         .top_relays_by_author_coverage(authors, limit)
+}
+
+/// Compute a two-pass greedy set-cover outbox plan from the live
+/// [`RELAY_COVERAGE`] map. See [`RelayCoverageMap::compute_outbox_plan`].
+pub fn compute_outbox_plan(
+    authors: &[PublicKey],
+    relays_per_author: usize,
+    max_relays: usize,
+) -> Vec<(RelayUrl, Vec<PublicKey>)> {
+    RELAY_COVERAGE
+        .peek()
+        .compute_outbox_plan(authors, relays_per_author, max_relays)
 }
 
 /// Clear the coverage map (the logout registry,
@@ -620,10 +753,10 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
             let Ok(parsed) = nostr::types::url::Url::parse(&url) else {
                 continue;
             };
-            // v2 boot-stall plan: `.onion` hosts can't dial without a SOCKS
-            // proxy (nowhere configured) — skip before taking the
-            // EPHEMERAL_IN_USE claim.
-            if parsed.host_str().is_some_and(|host| host.ends_with(".onion")) {
+            // `.onion` hosts require a native SOCKS5/Tor proxy.
+            if parsed.host_str().is_some_and(|host| host.ends_with(".onion"))
+                && !crate::stores::nostr_client::is_native_proxy_configured()
+            {
                 continue;
             }
             // Status-agnostic membership: a pool member that is currently
@@ -1234,5 +1367,43 @@ mod bound_tests {
             assert!(known_coverage_urls().is_empty());
             assert_eq!(get_known_user_relays(&hex_key(MAX_TRACKED_PUBKEYS)), None);
         });
+    }
+
+    #[test]
+    fn compute_outbox_plan_greedy_set_cover_preserves_all_authors_on_shared_relays() {
+        let a1 = Keys::generate().public_key();
+        let a2 = Keys::generate().public_key();
+        let a3 = Keys::generate().public_key();
+
+        let mut map = RelayCoverageMap::default();
+        // Shared relay covers all 3 authors; each author also has a unique relay.
+        for (pk, unique) in [
+            (a1, "wss://u1.example.com"),
+            (a2, "wss://u2.example.com"),
+            (a3, "wss://u3.example.com"),
+        ] {
+            map.user_relays.insert(
+                pk.to_hex(),
+                UserRelayEntry {
+                    read: vec![],
+                    write: vec!["wss://shared.example.com".to_string(), unique.to_string()],
+                },
+            );
+        }
+
+        // With relays_per_author = 1, greedy set cover picks ONLY the single
+        // shared relay and assigns all 3 authors to it without overwriting any.
+        let plan_1 = map.compute_outbox_plan(&[a1, a2, a3], 1, 10);
+        assert_eq!(plan_1.len(), 1);
+        assert_eq!(plan_1[0].0.as_str(), "wss://shared.example.com");
+        assert_eq!(plan_1[0].1.len(), 3);
+        assert!(plan_1[0].1.contains(&a1));
+        assert!(plan_1[0].1.contains(&a2));
+        assert!(plan_1[0].1.contains(&a3));
+
+        // With relays_per_author = 2, picks shared relay first + the 3 uniques.
+        let plan_2 = map.compute_outbox_plan(&[a1, a2, a3], 2, 10);
+        assert_eq!(plan_2.len(), 4);
+        assert_eq!(plan_2[0].0.as_str(), "wss://shared.example.com");
     }
 }

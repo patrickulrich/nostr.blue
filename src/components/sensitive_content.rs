@@ -43,30 +43,10 @@ pub fn SensitiveContent(props: SensitiveContentProps) -> Element {
 
     rsx! {
         div { class: "relative overflow-hidden rounded-lg",
-            div {
-                filter: if !is_revealed { "blur(20px)" } else { "none" },
-                class: "transition-[filter] duration-300",
-                {props.children}
-            }
-            if !is_revealed {
-                div {
-                    class: "absolute inset-0 bg-black/40 flex flex-col items-center justify-center gap-2 cursor-pointer z-10",
-                    onclick: move |evt| {
-                        evt.stop_propagation();
-                        set_revealed(true);
-                    },
-                    EyeOffIcon { class: "w-6 h-6 text-white".to_string() }
-                    p { class: "text-white text-sm font-medium",
-                        if let Some(ref reason) = props.reason {
-                            "{reason}"
-                        } else {
-                            "Sensitive Content"
-                        }
-                    }
-                    span { class: "text-white/70 text-xs", "Click to reveal" }
-                }
-            }
             if is_revealed {
+                div { class: "transition-opacity duration-200",
+                    {props.children}
+                }
                 button {
                     class: "absolute bottom-1 right-1 text-xs text-muted-foreground hover:text-foreground px-2 py-0.5 bg-background/80 rounded z-10",
                     onclick: move |evt| {
@@ -75,6 +55,36 @@ pub fn SensitiveContent(props: SensitiveContentProps) -> Element {
                     },
                     EyeIcon { class: "w-3 h-3 inline".to_string() }
                     " Hide"
+                }
+            } else {
+                // Defer mounting children until revealed so blurred images/videos
+                // never fire third-party network requests before user consent.
+                div {
+                    class: "min-h-[120px] w-full bg-muted/80 backdrop-blur-md border border-border rounded-lg p-6 flex flex-col items-center justify-center gap-2 cursor-pointer hover:bg-muted transition",
+                    role: "button",
+                    tabindex: "0",
+                    onclick: move |evt| {
+                        evt.stop_propagation();
+                        set_revealed(true);
+                    },
+                    onkeydown: move |evt: KeyboardEvent| {
+                        if matches!(evt.key(), Key::Enter)
+                            || matches!(evt.key(), Key::Character(ref ch) if ch == " ")
+                        {
+                            evt.prevent_default();
+                            evt.stop_propagation();
+                            set_revealed(true);
+                        }
+                    },
+                    EyeOffIcon { class: "w-6 h-6 text-muted-foreground".to_string() }
+                    p { class: "text-foreground text-sm font-medium text-center",
+                        if let Some(ref reason) = props.reason {
+                            "{reason}"
+                        } else {
+                            "Sensitive Content"
+                        }
+                    }
+                    span { class: "text-muted-foreground text-xs", "Click to reveal" }
                 }
             }
         }

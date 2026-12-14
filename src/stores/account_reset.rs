@@ -108,6 +108,11 @@ fn reset_account_signals() {
     // undelivered change was reconciled — and resolved its base — under the
     // next account that logged in.
     crate::stores::replaceable_publish::clear_account_state();
+    // Session-scoped relay hints and dynamically approved AUTH relays.
+    relay::hint_index::clear_for_session();
+    relay::nip11_info::clear_nip77_cache();
+    crate::stores::eose_tracker::EoseTracker::clear_all_scopes();
+    crate::services::admission_policy::clear_dynamic_auth_relays();
     // NIP-51 lists: bookmarks (10003), pinned notes (10001), pinned
     // communities (10004) — the optimistic signal, the sync status and the
     // failed deltas.

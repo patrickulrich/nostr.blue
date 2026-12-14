@@ -64,6 +64,20 @@ fn maybe_bump_contacts_version(pubkey: &str, contacts: &[EnrichedContact]) -> bo
     }
     changed
 }
+
+/// Synchronous check against the most recently loaded follow set for the
+/// current account (zero network, zero async). Used by privacy gates such as
+/// `LinkPreviewPolicy::FollowsOnly` and local WoT scoring.
+pub fn is_following_cached(pubkey: &str) -> bool {
+    let target = nostr::key::PublicKey::parse(pubkey)
+        .map(|pk| pk.to_hex())
+        .unwrap_or_else(|_| pubkey.to_string());
+    let last = LAST_BROADCAST_SET
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    last.as_ref()
+        .is_some_and(|(owner, set)| owner == &target || set.contains(&target))
+}
 /// Enriched contact with optional relay hint and petname (NIP-02)
 /// Follows nostr-sdk Contact pattern and CDK derive conventions
 #[derive(Debug, Clone, PartialEq, Eq)]

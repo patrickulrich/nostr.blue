@@ -32,6 +32,11 @@ const MAX_SERIALIZED_BYTES: usize = 1024 * 1024;
 static AUTH_APPROVED_RELAYS: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
+/// Relays dynamically approved for NIP-42 AUTH during the current session
+/// (e.g. joined NIP-29 group host relays or user-approved private relays).
+static DYNAMIC_AUTH_APPROVED: LazyLock<RwLock<HashSet<String>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
 /// Mirror of the user's NIP-51 blocked relay list, consulted on connection.
 static BLOCKED_RELAYS_MIRROR: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
@@ -54,7 +59,32 @@ fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
 
 /// Whether `relay_url` may receive an AUTH answer.
 pub fn auth_approved(relay_url: &RelayUrl) -> bool {
-    read(&AUTH_APPROVED_RELAYS).contains(&relay_key(relay_url.as_str()))
+    let key = relay_key(relay_url.as_str());
+    if read(&BLOCKED_RELAYS_MIRROR).contains(&key) {
+        return false;
+    }
+    read(&AUTH_APPROVED_RELAYS).contains(&key) || read(&DYNAMIC_AUTH_APPROVED).contains(&key)
+}
+
+/// Dynamically approve a relay URL for NIP-42 AUTH for the current session
+/// (for example, a joined NIP-29 group relay). Blocked relays are never
+/// authenticated to regardless.
+pub fn approve_auth_relay(url: &str) {
+    let key = relay_key(url);
+    if !key.is_empty() {
+        DYNAMIC_AUTH_APPROVED
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key);
+    }
+}
+
+/// Clear all dynamically approved AUTH relays (logout/session reset).
+pub fn clear_dynamic_auth_relays() {
+    DYNAMIC_AUTH_APPROVED
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
 }
 
 /// Whether `relay_url` is on the user's blocked list.
@@ -90,6 +120,39 @@ pub fn refresh_relay_mirrors() {
         }
         approved.extend(
             crate::stores::relay::nip65::INDEXER_RELAYS
+                .read()
+                .iter()
+                .map(|url| relay_key(url)),
+        );
+        // Kind 10013 private outbox relays (drafts, private storage),
+        // Kind 10089 trusted relays, Kind 10012 favorite relays,
+        // Kind 10007 search relays, and local user-configured relays.
+        approved.extend(
+            crate::stores::relay::nip65::OUTBOX_RELAYS
+                .read()
+                .iter()
+                .map(|url| relay_key(url)),
+        );
+        approved.extend(
+            crate::stores::relay::nip65::TRUSTED_RELAYS
+                .read()
+                .iter()
+                .map(|url| relay_key(url)),
+        );
+        approved.extend(
+            crate::stores::relay::nip65::FAVORITE_RELAYS
+                .read()
+                .iter()
+                .map(|url| relay_key(url)),
+        );
+        approved.extend(
+            crate::stores::relay::nip65::SEARCH_RELAYS
+                .read()
+                .iter()
+                .map(|url| relay_key(url)),
+        );
+        approved.extend(
+            crate::stores::relay::nip65::LOCAL_RELAYS
                 .read()
                 .iter()
                 .map(|url| relay_key(url)),
@@ -226,6 +289,7 @@ impl AdmitPolicy for NostrBlueAdmissionPolicy {
 #[cfg(test)]
 pub(crate) fn seed_relays_for_tests(approved: &[&str], blocked: &[&str]) {
     *AUTH_APPROVED_RELAYS.write().unwrap() = approved.iter().map(|url| relay_key(url)).collect();
+    DYNAMIC_AUTH_APPROVED.write().unwrap().clear();
     *BLOCKED_RELAYS_MIRROR.write().unwrap() = blocked.iter().map(|url| relay_key(url)).collect();
 }
 

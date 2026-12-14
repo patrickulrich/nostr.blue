@@ -3,7 +3,9 @@
 //! Functions for muting posts, blocking users, and reporting content (NIP-51, NIP-56).
 use super::fetching::{fetch_events_aggregated, get_client};
 use super::signals::HAS_SIGNER;
-use crate::stores::replaceable_publish::{ListMutation, publish_verified_replaceable};
+use crate::stores::replaceable_publish::{
+    ListMutation, publish_verified_private_list_mutation,
+};
 use dioxus::prelude::ReadableExt;
 use nostr_sdk::prelude::*;
 use std::collections::HashSet;
@@ -58,15 +60,9 @@ async fn fetch_mute_list(fresh: bool) -> std::result::Result<Option<nostr::event
         }
     }
 }
-/// Get all muted event IDs
+/// Get all muted event IDs (both public and NIP-44/NIP-04 private entries)
 pub async fn get_muted_posts() -> std::result::Result<Vec<String>, String> {
-    match fetch_mute_list(false).await? {
-        Some(event) => {
-            let muted_posts: Vec<String> = event.tags.event_ids().map(|id| id.to_hex()).collect();
-            Ok(muted_posts)
-        }
-        None => Ok(Vec::new()),
-    }
+    Ok(get_mute_list_data().await?.muted_posts.into_iter().collect())
 }
 /// Get muted posts, blocked users and muted words in a single fetch.
 ///
@@ -96,7 +92,18 @@ fn absorb_tag(data: &mut MuteListData, tag: &nostr::event::Tag) {
         }
         "word" => {
             if let Some(word) = tag.content() {
-                data.muted_words.insert(word.to_string());
+                let trimmed = word.trim();
+                if !trimmed.is_empty() {
+                    data.muted_words.insert(trimmed.to_string());
+                }
+            }
+        }
+        "t" => {
+            if let Some(hashtag) = tag.content() {
+                let normalized = hashtag.trim().trim_start_matches('#');
+                if !normalized.is_empty() {
+                    data.muted_words.insert(normalized.to_string());
+                }
             }
         }
         _ => {}
@@ -158,12 +165,12 @@ pub async fn is_post_muted(event_id: String) -> std::result::Result<bool, String
 /// The user's mute list kind (NIP-51).
 const MUTE_LIST_KIND: nostr::event::Kind = nostr::event::Kind::MuteList;
 
-/// Apply one change to the user's mute list through the verified-publish
-/// helper: the change is applied to the newest version of the list, every
-/// tag it does not name and the `content` are kept verbatim, and nothing is
-/// published when the current version cannot be established.
+/// Apply one change to the user's mute list through the private-by-default
+/// verified-publish helper: additions are NIP-44 encrypted into `content`,
+/// removals strip matching entries from both public `tags` and private
+/// `content`, and unknown public/private tags are kept verbatim.
 async fn mutate_mute_list(mutation: ListMutation) -> std::result::Result<(), String> {
-    publish_verified_replaceable(
+    publish_verified_private_list_mutation(
         MUTE_LIST_KIND,
         None,
         mutation,
@@ -193,10 +200,14 @@ fn tag_names_pubkey(tag: &nostr::event::Tag, target: &nostr::key::PublicKey) -> 
 }
 
 fn tag_names_word(tag: &nostr::event::Tag, word: &str) -> bool {
-    tag.kind() == "word" && tag.content().is_some_and(|w| w.eq_ignore_ascii_case(word))
+    let target = word.trim().trim_start_matches('#');
+    (tag.kind() == "word" || tag.kind() == "t")
+        && tag
+            .content()
+            .is_some_and(|w| w.trim().trim_start_matches('#').eq_ignore_ascii_case(target))
 }
 
-/// Mute a post (add to mute list kind 10000)
+/// Mute a post (add to mute list kind 10000 as a private NIP-44 entry)
 /// NIP-51: https://github.com/nostr-protocol/nips/blob/master/51.md
 pub async fn mute_post(event_id: String) -> std::result::Result<(), String> {
     if !*HAS_SIGNER.read() {
@@ -205,9 +216,13 @@ pub async fn mute_post(event_id: String) -> std::result::Result<(), String> {
     log::info!("Muting post: {}", event_id);
     let target_event_id =
         nostr::event::EventId::parse(&event_id).map_err(|e| format!("Invalid event ID: {}", e))?;
-    mutate_mute_list(ListMutation::add(nostr::event::Tag::event(target_event_id))).await
+    mutate_mute_list(ListMutation::add_tag_unless(
+        nostr::event::Tag::event(target_event_id),
+        move |tag| tag_names_event(tag, &target_event_id),
+    ))
+    .await
 }
-/// Unmute a post (remove from mute list)
+/// Unmute a post (remove from both public and private entries of mute list)
 pub async fn unmute_post(event_id: String) -> std::result::Result<(), String> {
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
@@ -219,16 +234,9 @@ pub async fn unmute_post(event_id: String) -> std::result::Result<(), String> {
     mutate_mute_list(ListMutation::remove_where(move |tag| tag_names_event(tag, &target_event_id)))
         .await
 }
-/// Get all blocked user pubkeys
+/// Get all blocked user pubkeys (both public and NIP-44/NIP-04 private entries)
 pub async fn get_blocked_users() -> std::result::Result<Vec<String>, String> {
-    match fetch_mute_list(false).await? {
-        Some(event) => {
-            let blocked_users: Vec<String> =
-                event.tags.public_keys().map(|pk| pk.to_hex()).collect();
-            Ok(blocked_users)
-        }
-        None => Ok(Vec::new()),
-    }
+    Ok(get_mute_list_data().await?.blocked_users.into_iter().collect())
 }
 /// Check if a user is blocked using cached data (synchronous, O(1))
 pub fn is_user_blocked_cached(
@@ -244,7 +252,7 @@ pub async fn is_user_blocked(pubkey: String) -> std::result::Result<bool, String
     let blocked_users = get_blocked_users().await?;
     Ok(blocked_users.contains(&normalized_pubkey))
 }
-/// Block a user (adds to mute list and publishes)
+/// Block a user (adds to mute list kind 10000 as a private NIP-44 entry)
 pub async fn block_user(pubkey: String) -> std::result::Result<(), String> {
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
@@ -253,9 +261,13 @@ pub async fn block_user(pubkey: String) -> std::result::Result<(), String> {
     log::info!("Blocking user: {}", normalized_pubkey);
     let target_pubkey = nostr::key::PublicKey::from_hex(&normalized_pubkey)
         .map_err(|e| format!("Invalid pubkey: {}", e))?;
-    mutate_mute_list(ListMutation::add(nostr::event::Tag::public_key(target_pubkey))).await
+    mutate_mute_list(ListMutation::add_tag_unless(
+        nostr::event::Tag::public_key(target_pubkey),
+        move |tag| tag_names_pubkey(tag, &target_pubkey),
+    ))
+    .await
 }
-/// Unblock a user (remove from mute list)
+/// Unblock a user (remove from both public and private entries of mute list)
 pub async fn unblock_user(pubkey: String) -> std::result::Result<(), String> {
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
@@ -272,7 +284,7 @@ pub async fn get_muted_words() -> std::result::Result<Vec<String>, String> {
 }
 
 
-/// Mute a word or phrase (NIP-51 `word` tag)
+/// Mute a word or phrase (NIP-51 `word` tag, stored privately via NIP-44)
 pub async fn mute_word(word: String) -> std::result::Result<(), String> {
     if !*HAS_SIGNER.read() {
         return Err("No signer attached. Cannot publish events.".to_string());
@@ -282,7 +294,12 @@ pub async fn mute_word(word: String) -> std::result::Result<(), String> {
         return Err("Word cannot be empty".to_string());
     }
     log::info!("Muting word: {}", word);
-    mutate_mute_list(ListMutation::add(nostr::event::Tag::custom("word", vec![word]))).await
+    let check_word = word.clone();
+    mutate_mute_list(ListMutation::add_tag_unless(
+        nostr::event::Tag::custom("word", vec![word]),
+        move |tag| tag_names_word(tag, &check_word),
+    ))
+    .await
 }
 
 /// Unmute a word or phrase

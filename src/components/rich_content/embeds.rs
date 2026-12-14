@@ -1370,10 +1370,7 @@ pub(super) fn PodcastFeedRenderer(guid: String) -> Element {
                 .get_image()
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| {
-                    format!(
-                        "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-                        urlencoding::encode(&podcast.title),
-                    )
+                    nostrblue_protocol::identicon::shapes_data_url(&podcast.title)
                 });
             let podcast_id = podcast.id;
             rsx! {
@@ -1467,10 +1464,7 @@ pub(super) fn PodcastEpisodeRenderer(guid: String) -> Element {
                 .get_image()
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| {
-                    format!(
-                        "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-                        urlencoding::encode(&episode.title),
-                    )
+                    nostrblue_protocol::identicon::shapes_data_url(&episode.title)
                 });
             let episode_clone = episode.clone();
             let podcast_clone = podcast.clone();

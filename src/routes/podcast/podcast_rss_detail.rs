@@ -207,10 +207,7 @@ fn RssPodcastDetailContent(props: RssPodcastDetailContentProps) -> Element {
         use_infinite_scroll_with_generation(load_more, has_more, loading_more, list_generation);
 
     let image_url = feed.get_image().map(|s| s.to_string()).unwrap_or_else(|| {
-        format!(
-            "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-            feed.title
-        )
+        nostrblue_protocol::identicon::shapes_data_url(&feed.title)
     });
     let has_v4v = feed.has_v4v();
     let podcast_guid = feed.podcast_guid.clone();

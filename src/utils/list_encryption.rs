@@ -50,7 +50,7 @@ fn tag_names_pubkey(tag: &Tag, pubkey: &PublicKey) -> bool {
 }
 /// Decrypt private tags from a list event's content
 ///
-/// Private tags are stored as a NIP-44 encrypted JSON array in the event content.
+/// Private tags are stored as a NIP-44 (or legacy NIP-04) encrypted JSON array in the event content.
 /// The array format mirrors the event `tags` array: `[["p", "pubkey1"], ["p", "pubkey2", "relay", "petname"], ["e", "..."], ...]`
 ///
 /// The tags are returned exactly as stored — every element of every item.
@@ -61,10 +61,27 @@ pub async fn decrypt_private_tags(event: &Event) -> Result<Vec<Tag>, String> {
     let signer = crate::stores::signer::get_signer()
         .ok_or("Client not initialized")?
         .as_nostr_signer();
-    let decrypted = signer
-        .nip44_decrypt(&event.pubkey, &event.content)
-        .await
-        .map_err(|e| format!("Failed to decrypt: {}", e))?;
+    // Legacy NIP-51 private lists encrypted with NIP-04 carry `?iv=`;
+    // modern lists use NIP-44. Try the matching format first and fall back
+    // to the other so older clients' private mutes/lists remain readable.
+    let is_legacy_nip04 = event.content.contains("?iv=");
+    let decrypted = if is_legacy_nip04 {
+        match signer.nip04_decrypt(&event.pubkey, &event.content).await {
+            Ok(plain) => plain,
+            Err(e04) => signer
+                .nip44_decrypt(&event.pubkey, &event.content)
+                .await
+                .map_err(|e44| format!("Failed to decrypt (NIP-04: {e04}; NIP-44: {e44})"))?,
+        }
+    } else {
+        match signer.nip44_decrypt(&event.pubkey, &event.content).await {
+            Ok(plain) => plain,
+            Err(e44) => signer
+                .nip04_decrypt(&event.pubkey, &event.content)
+                .await
+                .map_err(|e04| format!("Failed to decrypt (NIP-44: {e44}; NIP-04: {e04})"))?,
+        }
+    };
     if decrypted.is_empty() || decrypted == "[]" {
         return Ok(Vec::new());
     }

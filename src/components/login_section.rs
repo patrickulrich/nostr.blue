@@ -599,6 +599,8 @@ pub fn LoginSection() -> Element {
             }
         });
     };
+    let mut qr_connect_uri = use_signal(|| None::<String>);
+    let mut qr_connect_waiting = use_signal(|| false);
     let login_with_bunker = move |_| {
         let uri = bunker_uri_input.read().clone();
         connecting_bunker.set(true);
@@ -613,6 +615,29 @@ pub fn LoginSection() -> Element {
             }
             connecting_bunker.set(false);
         });
+    };
+    let start_qr_pairing = move |_| {
+        error.set(None);
+        match auth_store::start_nostr_connect_qr_pairing(None) {
+            Ok((uri, nostr_connect)) => {
+                qr_connect_uri.set(Some(uri));
+                qr_connect_waiting.set(true);
+                spawn(async move {
+                    match auth_store::complete_nostr_connect_pairing(nostr_connect).await {
+                        Ok(_) => {
+                            qr_connect_uri.set(None);
+                            error.set(None);
+                        }
+                        Err(e) => {
+                            error.set(Some(e));
+                            qr_connect_uri.set(None);
+                        }
+                    }
+                    qr_connect_waiting.set(false);
+                });
+            }
+            Err(e) => error.set(Some(e)),
+        }
     };
     let generate_new = move |_| {
         let keys = auth_store::generate_keys();
@@ -794,6 +819,46 @@ pub fn LoginSection() -> Element {
                             if *connecting_bunker.read() {
                                 p { class: "text-xs text-primary text-center",
                                     "Waiting for approval on your signing device (up to 2 minutes)..."
+                                }
+                            }
+                            div { class: "pt-2 border-t border-border/60",
+                                if let Some(uri) = qr_connect_uri.read().clone() {
+                                    div { class: "flex flex-col items-center gap-2 p-3 bg-card rounded-lg border border-border",
+                                        crate::components::QrCodeSvg {
+                                            value: uri.clone(),
+                                            label: Some("Nostr Connect pairing QR code".to_string()),
+                                            class: Some("w-44 h-44 rounded".to_string()),
+                                        }
+                                        p { class: "text-xs text-muted-foreground text-center",
+                                            "Scan with your NIP-46 signer app or copy the URI below:"
+                                        }
+                                        div { class: "w-full flex items-center gap-2",
+                                            input {
+                                                class: "flex-1 px-2 py-1 text-xs font-mono bg-muted rounded border border-border text-foreground",
+                                                r#type: "text",
+                                                readonly: true,
+                                                value: "{uri}",
+                                            }
+                                            crate::components::CopyButton { value: uri.clone() }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            class: "text-xs text-muted-foreground hover:text-foreground",
+                                            onclick: move |_| {
+                                                qr_connect_uri.set(None);
+                                                qr_connect_waiting.set(false);
+                                            },
+                                            "Cancel QR pairing"
+                                        }
+                                    }
+                                } else {
+                                    button {
+                                        r#type: "button",
+                                        class: "w-full px-3 py-2 text-xs font-medium rounded-lg border border-border hover:bg-accent text-foreground transition",
+                                        disabled: *connecting_bunker.read() || *qr_connect_waiting.read(),
+                                        onclick: start_qr_pairing,
+                                        "Or Pair via QR Code (nostrconnect://)"
+                                    }
                                 }
                             }
                         }

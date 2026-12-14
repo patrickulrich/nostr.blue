@@ -122,7 +122,7 @@ pub fn PodcastShowCard(props: PodcastShowCardProps) -> Element {
     let image_url = show
         .image
         .clone()
-        .unwrap_or_else(|| format!("https://api.dicebear.com/7.x/shapes/svg?seed={}", show.id));
+        .unwrap_or_else(|| nostrblue_protocol::identicon::shapes_data_url(&show.id.to_string()));
     let has_v4v = show.value.is_some();
     rsx! {
         Link {

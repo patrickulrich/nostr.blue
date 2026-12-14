@@ -91,7 +91,7 @@ pub use articles::{
 };
 pub use contacts::{
     fetch_contacts, fetch_followed_pubkeys, follow_user, follow_users_batch, is_following,
-    unfollow_user, warm_contacts_cache,
+    is_following_cached, unfollow_user, warm_contacts_cache,
     FollowedAuthors,
 };
 pub use custom_nips::{
@@ -140,7 +140,7 @@ pub use profile::{publish_metadata, publish_metadata_tracked};
 pub use reactions::{publish_reaction, publish_reaction_tracked};
 pub use relay_publishing::{
     broadcast_presigned_event,
-    publish_vanish_request_to_relays, send_presigned_event_to_relays,
+    publish_vanish_request_scoped, send_presigned_event_to_relays,
 };
 pub use reposts::{delete_repost, publish_repost, publish_repost_tracked};
 pub use signals::{
@@ -690,7 +690,9 @@ async fn open_shared_database() -> Result<Arc<dyn NostrDatabase>, String> {
             .map_err(|_| "NDB already initialized".to_string())?;
         crate::stores::ndb::worker::set_wake_receiver(wake_rx);
 
-        Ok(Arc::new(database))
+        let policy_path = crate::platform::storage::data_dir().join("nostr-blue-ndb-policy.sqlite3");
+        let policy_db = crate::stores::ndb::policy_db::PolicyNdbDatabase::open(database, &policy_path);
+        Ok(Arc::new(policy_db))
     }
     #[cfg(all(not(target_arch = "wasm32"), not(feature = "native")))]
     {
@@ -787,6 +789,76 @@ fn relay_options_default() -> nostr_sdk::relay::RelayOptions {
         .reconnect(true)
 }
 
+/// Runtime-free mirror of `AppSettings.proxy_url` so `base_client_builder` and
+/// `coverage::is_connectable_relay_url` can read the active SOCKS5/Tor proxy
+/// without requiring a Dioxus runtime.
+static PROXY_URL_MIRROR: LazyLock<std::sync::RwLock<Option<String>>> =
+    LazyLock::new(|| std::sync::RwLock::new(None));
+
+/// Parse a user-supplied SOCKS5/Tor proxy string into `(SocketAddr, onion_only)`.
+///
+/// Accepts `socks5h://127.0.0.1:9050`, `socks5://127.0.0.1:9050`,
+/// `onion://127.0.0.1:9050` (Tor `.onion`-only), or bare `127.0.0.1:9050`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn parse_proxy_config(raw: &str) -> Option<(std::net::SocketAddr, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (onion_only, rest) = if let Some(s) = trimmed.strip_prefix("onion://") {
+        (true, s)
+    } else if let Some(s) = trimmed.strip_prefix("socks5h://") {
+        (false, s)
+    } else if let Some(s) = trimmed.strip_prefix("socks5://") {
+        (false, s)
+    } else {
+        (false, trimmed)
+    };
+    let host_port = rest.trim_end_matches('/');
+    host_port
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|addr| (addr, onion_only))
+}
+
+/// Update the runtime-free proxy URL mirror (called on boot and settings update).
+pub fn set_proxy_mirror(proxy_url: Option<String>) {
+    let cleaned = proxy_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    *PROXY_URL_MIRROR
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = cleaned;
+}
+
+/// Whether a valid native SOCKS5/Tor proxy is currently configured.
+pub fn is_native_proxy_configured() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        PROXY_URL_MIRROR
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            .and_then(parse_proxy_config)
+            .is_some()
+    }
+}
+
+/// Rebuild the active Nostr client so a changed native SOCKS5/Tor proxy takes
+/// effect immediately while preserving any attached signer.
+pub async fn apply_proxy_change() -> std::result::Result<(), String> {
+    if get_client().is_none() {
+        return Ok(());
+    }
+    let authenticator = get_signer().map(|s| crate::stores::signer::BlueAuthenticator(s.as_nostr_signer()));
+    rebuild_client(authenticator).await?;
+    Ok(())
+}
+
 /// Base ClientBuilder carrying the shared configuration. Used at boot AND
 /// on login/logout rebuilds.
 fn base_client_builder(
@@ -799,20 +871,25 @@ fn base_client_builder(
         hint_relays_per_user: 2,
         ..Default::default()
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let native_proxy_cfg = PROXY_URL_MIRROR
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        .and_then(parse_proxy_config);
+    #[cfg(not(target_arch = "wasm32"))]
+    let allow_onion = native_proxy_cfg.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let allow_onion = false;
+
     let mut builder = nostr_sdk::client::ClientBuilder::new()
         .database(shared.database.clone())
         .gossip(shared.gossip.clone())
         .gossip_config(
             GossipConfig::default()
                 .limits(gossip_limits)
-                // v2 boot-stall plan: `onion` defaults to `true` upstream and
-                // the gossip breakdown add+connects every resolved relay —
-                // with no SOCKS proxy configured anywhere in this app those
-                // dials can only fail (observed in the 98630372 smoke).
-                // Non-TLS ws:// is already excluded by the default
-                // `without_tls: false`.
                 .allowed(GossipAllowedRelays {
-                    onion: false,
+                    onion: allow_onion,
                     without_tls: crate::stores::relay::e2e_override::active_e2e_relay().is_some(),
                     ..Default::default()
                 }),
@@ -828,6 +905,20 @@ fn base_client_builder(
         })
         .monitor(shared.monitor.clone())
         .admit_policy(NostrBlueAdmissionPolicy);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((addr, onion_only)) = native_proxy_cfg {
+        let proxy = if onion_only {
+            nostr_sdk::proxy::Proxy::onion(addr)
+        } else {
+            nostr_sdk::proxy::Proxy::all(addr)
+        };
+        log::info!(
+            "Configuring native relay SOCKS5 proxy: {} (onion_only={})",
+            addr,
+            onion_only
+        );
+        builder = builder.proxy(proxy);
+    }
     // Cap the pool at 100 relays on WASM. The browser WebSocket limit
     // is ~200/tab; 100 leaves headroom for other consumers (HLS audio,
     // nests, service worker). SleepWhenIdle(30s) closes idle relay

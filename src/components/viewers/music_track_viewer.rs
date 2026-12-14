@@ -118,7 +118,7 @@ fn TrackDetailContent(props: TrackDetailContentProps) -> Element {
         .album_art_url
         .clone()
         .or(track.artist_art_url.clone())
-        .unwrap_or_else(|| format!("https://api.dicebear.com/7.x/shapes/svg?seed={}", track.id));
+        .unwrap_or_else(|| nostrblue_protocol::identicon::shapes_data_url(&track.id.to_string()));
 
     let duration_str = track
         .duration

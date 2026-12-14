@@ -362,10 +362,7 @@ struct BrowsePodcastRowProps {
 #[component]
 fn BrowsePodcastRow(props: BrowsePodcastRowProps) -> Element {
     let image = props.image.clone().unwrap_or_else(|| {
-        format!(
-            "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-            props.title
-        )
+        nostrblue_protocol::identicon::shapes_data_url(&props.title)
     });
     rsx! {
         Link {
@@ -964,10 +961,7 @@ fn SubscribedPodcastRow(props: SubscribedPodcastRowProps) -> Element {
                 .map(String::from)
                 .or_else(|| props.subscription.image.clone())
                 .unwrap_or_else(|| {
-                    format!(
-                        "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-                        feed.title,
-                    )
+                    nostrblue_protocol::identicon::shapes_data_url(&feed.title)
                 }),
             feed.author.clone(),
         ),
@@ -981,7 +975,7 @@ fn SubscribedPodcastRow(props: SubscribedPodcastRowProps) -> Element {
                 .clone()
                 .or_else(|| props.subscription.image.clone())
                 .unwrap_or_else(|| {
-                    format!("https://api.dicebear.com/7.x/shapes/svg?seed={}", title)
+                    nostrblue_protocol::identicon::shapes_data_url(title)
                 }),
             author.clone(),
         ),
@@ -996,10 +990,7 @@ fn SubscribedPodcastRow(props: SubscribedPodcastRowProps) -> Element {
                 }
             });
             let fallback_image = props.subscription.image.clone().unwrap_or_else(|| {
-                format!(
-                    "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-                    fallback_title,
-                )
+                nostrblue_protocol::identicon::shapes_data_url(&fallback_title)
             });
             (fallback_title, fallback_image, None)
         }
@@ -1273,10 +1264,7 @@ struct SearchResultRowProps {
 #[component]
 fn SearchResultRow(props: SearchResultRowProps) -> Element {
     let image = props.image.clone().unwrap_or_else(|| {
-        format!(
-            "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-            props.title
-        )
+        nostrblue_protocol::identicon::shapes_data_url(&props.title)
     });
     rsx! {
         Link {

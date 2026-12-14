@@ -68,13 +68,29 @@ fn get_nip45_cache() -> &'static Mutex<HashMap<Nip45CacheKey, Nip45SupportStatus
 /// * `Some(count)` - COUNT succeeded on at least one relay
 /// * `None` - COUNT not supported or failed on all relays
 async fn try_count_from_relays(event_id: &EventId, kind: Kind, timeout: Duration) -> Option<usize> {
+    use futures::future::join_all;
+    use nostr_sdk::relay::{RelayCapabilities, RelayStatus};
+
     let client = get_client()?;
     let filter = Filter::new().kind(kind).event(*event_id);
-    let relays = client.relays().await;
-    for (url, relay) in relays.iter() {
+    let relays = client
+        .relays()
+        .with_capabilities(RelayCapabilities::READ)
+        .await;
+    let count_timeout = Duration::from_millis(timeout.as_millis().min(2000) as u64);
+
+    let mut candidates = Vec::new();
+    for (url, relay) in relays.into_iter() {
+        if relay.status() != RelayStatus::Connected {
+            continue;
+        }
         let url_str = url.to_string();
+        // Skip relays whose NIP-11 document explicitly omits NIP-45.
+        if crate::stores::relay::nip11_info::advertises_nip(&url_str, 45) == Some(false) {
+            continue;
+        }
         let cache_key = Nip45CacheKey {
-            relay_url: url_str.clone(),
+            relay_url: url_str,
             kind: kind.as_u16(),
         };
         let should_try = {
@@ -88,35 +104,48 @@ async fn try_count_from_relays(event_id: &EventId, kind: Kind, timeout: Duration
                 None => true,
             }
         };
-        if !should_try {
-            continue;
+        if should_try {
+            candidates.push((url, relay, cache_key));
+            if candidates.len() >= 5 {
+                break;
+            }
         }
-        let count_timeout = Duration::from_millis(timeout.as_millis().min(2000) as u64);
-        match relay.count_events(filter.clone(), count_timeout).await {
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Fan out COUNT concurrently across candidate relays and take the maximum
+    // reported total rather than returning the first (possibly partial) relay.
+    let results = join_all(candidates.into_iter().map(|(url, relay, cache_key)| {
+        let filter = filter.clone();
+        async move {
+            let res = relay.count_events(filter, count_timeout).await;
+            (url, cache_key, res)
+        }
+    }))
+    .await;
+
+    let mut max_count: Option<usize> = None;
+    let mut cache = get_nip45_cache().lock().unwrap_or_else(|poisoned| {
+        log::warn!("NIP-45 cache mutex was poisoned, recovering");
+        poisoned.into_inner()
+    });
+    for (url, cache_key, res) in results {
+        match res {
             Ok(count) => {
-                {
-                    let mut cache = get_nip45_cache().lock().unwrap_or_else(|poisoned| {
-                        log::warn!("NIP-45 cache mutex was poisoned, recovering");
-                        poisoned.into_inner()
-                    });
-                    cache.insert(cache_key.clone(), Nip45SupportStatus::new(true));
-                }
+                cache.insert(cache_key, Nip45SupportStatus::new(true));
                 log::debug!("COUNT from {}: {} events", url, count);
-                return Some(count);
+                max_count = Some(max_count.map_or(count, |cur| cur.max(count)));
             }
             Err(e) => {
-                {
-                    let mut cache = get_nip45_cache().lock().unwrap_or_else(|poisoned| {
-                        log::warn!("NIP-45 cache mutex was poisoned, recovering");
-                        poisoned.into_inner()
-                    });
-                    cache.insert(cache_key.clone(), Nip45SupportStatus::new(false));
-                }
+                cache.insert(cache_key, Nip45SupportStatus::new(false));
                 log::debug!("COUNT failed on {}: {}", url, e);
             }
         }
     }
-    None
+    max_count
 }
 
 /// Get interaction counts using COUNT when available, with fallback to full fetch

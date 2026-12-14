@@ -40,6 +40,8 @@ pub struct PendingFetch {
     pub pubkeys: Vec<[u8; 32]>,
     /// `e` tags whose note is absent from nostrdb.
     pub note_ids: Vec<[u8; 32]>,
+    /// Relay hints observed for missing `note_ids` (from `e`/`q` tags + HintIndex).
+    pub note_hints: HashMap<[u8; 32], Vec<String>>,
 }
 
 /// The state behind an [`UnknownIds`] handle.
@@ -229,13 +231,27 @@ impl UnknownIds {
             return None;
         }
         let mut pending = PendingFetch::default();
-        for id in core.ids.keys() {
+        for (id, hints) in core.ids.drain() {
             match id {
-                UnknownId::Pubkey(pubkey) => pending.pubkeys.push(*pubkey),
-                UnknownId::NoteId(note_id) => pending.note_ids.push(*note_id),
+                UnknownId::Pubkey(pubkey) => pending.pubkeys.push(pubkey),
+                UnknownId::NoteId(note_id) => {
+                    pending.note_ids.push(note_id);
+                    let mut merged: Vec<String> = hints
+                        .into_iter()
+                        .filter(|h| !h.trim().is_empty())
+                        .collect();
+                    for indexed in crate::stores::relay::hint_index::hints_for_event_bytes(&note_id)
+                    {
+                        if !merged.contains(&indexed) {
+                            merged.push(indexed);
+                        }
+                    }
+                    if !merged.is_empty() {
+                        pending.note_hints.insert(note_id, merged);
+                    }
+                }
             }
         }
-        core.ids.clear();
         core.first_updated = None;
         core.last_updated = None;
         Some(pending)
@@ -259,26 +275,95 @@ impl UnknownIds {
             crate::stores::profiles::queue_profile_request(hex::encode(pubkey));
         }
 
-        // Note ids: one-shot facade fetch (quorum EOSE, REQs closed on
-        // completion).
+        // Note ids: use observed relay hints first (targeted ephemeral fetch),
+        // then fall back to the pool facade for any remaining unhinted ids.
         if !pending.note_ids.is_empty() {
-            let ids: Vec<nostr::event::EventId> = pending
+            let mut fetched_ids: HashSet<[u8; 32]> = HashSet::new();
+            if !pending.note_hints.is_empty() {
+                if let Some(client) = crate::stores::nostr_client::get_client() {
+                    let mut by_relay: HashMap<String, Vec<nostr::event::EventId>> = HashMap::new();
+                    for (note_bytes, hints) in &pending.note_hints {
+                        let ev_id = nostr::event::EventId::from_byte_array(*note_bytes);
+                        for hint in hints.iter().take(2) {
+                            let upgraded =
+                                crate::utils::relay::upgrade_to_secure_relay_url(hint);
+                            if crate::stores::relay::coverage::is_connectable_relay_url(&upgraded) {
+                                by_relay.entry(upgraded).or_default().push(ev_id);
+                            }
+                        }
+                    }
+                    let relay_urls: Vec<String> = by_relay.keys().take(6).cloned().collect();
+                    if !relay_urls.is_empty() {
+                        let ephemeral = crate::stores::relay::coverage::connect_ephemeral_relays(
+                            &client,
+                            &relay_urls,
+                        )
+                        .await;
+                        let connected_norm: HashSet<String> = ephemeral
+                            .connected
+                            .iter()
+                            .map(|u| crate::utils::relay::normalize_known_relay_url(u))
+                            .collect();
+                        let mut targets: Vec<(
+                            nostr::types::url::RelayUrl,
+                            Vec<nostr::filter::Filter>,
+                        )> = Vec::new();
+                        for url_str in &relay_urls {
+                            let norm = crate::utils::relay::normalize_known_relay_url(url_str);
+                            if !connected_norm.contains(&norm) {
+                                continue;
+                            }
+                            if let (Ok(parsed), Some(ids)) =
+                                (nostr::types::url::RelayUrl::parse(url_str), by_relay.get(url_str))
+                            {
+                                targets.push((
+                                    parsed,
+                                    vec![nostr::filter::Filter::new().ids(ids.clone())],
+                                ));
+                            }
+                        }
+                        if !targets.is_empty() {
+                            if let Ok(events) = crate::stores::nostr_client::fetch_with_client(
+                                &client,
+                                crate::stores::nostr_client::FetchTarget::Targeted(targets),
+                                crate::stores::nostr_client::FetchProfile::Fast,
+                            )
+                            .await
+                            {
+                                for ev in events {
+                                    fetched_ids.insert(ev.id.to_bytes());
+                                }
+                            }
+                        }
+                        crate::stores::relay::coverage::cleanup_ephemeral_relays(
+                            &client,
+                            &ephemeral.newly_added,
+                        )
+                        .await;
+                    }
+                }
+            }
+
+            let remaining: Vec<nostr::event::EventId> = pending
                 .note_ids
                 .iter()
                 .copied()
+                .filter(|b| !fetched_ids.contains(b))
                 .map(nostr::event::EventId::from_byte_array)
                 .collect();
-            let filter = nostr::filter::Filter::new().ids(ids);
-            if let Err(e) = crate::stores::nostr_client::fetch(
-                filter,
-                crate::stores::nostr_client::FetchProfile::Fast,
-            )
-            .await
-            {
-                log::debug!(
-                    "unknown-ids: backfill fetch for missing notes failed: {}",
-                    e
-                );
+            if !remaining.is_empty() {
+                let filter = nostr::filter::Filter::new().ids(remaining);
+                if let Err(e) = crate::stores::nostr_client::fetch(
+                    filter,
+                    crate::stores::nostr_client::FetchProfile::Fast,
+                )
+                .await
+                {
+                    log::debug!(
+                        "unknown-ids: backfill fetch for missing notes failed: {}",
+                        e
+                    );
+                }
             }
         }
     }

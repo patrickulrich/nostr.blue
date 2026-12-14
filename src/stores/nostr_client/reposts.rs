@@ -84,7 +84,9 @@ pub async fn publish_repost(
         .await
         .map(|result| result.event_id)
 }
-/// Delete a repost event (Kind 6) using NIP-9 Event Deletion
+/// Delete a repost event (Kind 6 or Kind 16) using NIP-09 Event Deletion.
+/// Looks up the repost's actual kind in the local DB when available so kind-16
+/// generic reposts emit `["k", "16"]` instead of hardcoded `"6"`.
 pub async fn delete_repost(repost_event_id: String) -> std::result::Result<(), String> {
     let client = get_client().ok_or("Client not initialized")?;
     if !*HAS_SIGNER.read() {
@@ -93,11 +95,19 @@ pub async fn delete_repost(repost_event_id: String) -> std::result::Result<(), S
     log::info!("Deleting repost: {}", repost_event_id);
     let event_id =
         nostr::event::EventId::parse(&repost_event_id).map_err(|e| format!("Invalid event ID: {}", e))?;
+    let actual_kind = client
+        .database()
+        .event_by_id(&event_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|ev| ev.kind)
+        .unwrap_or(nostr::event::Kind::Repost);
     use nostr::nips::nip09::EventDeletionRequest;
     let request = EventDeletionRequest::new().id(event_id);
     let builder = request.into_event_builder().tag(nostr::event::Tag::custom(
         "k",
-        vec![nostr::event::Kind::Repost.as_u16().to_string()],
+        vec![actual_kind.as_u16().to_string()],
     ));
     let signed_event = crate::stores::publish_queue::signing::sign_event_builder(builder)
         .await

@@ -147,9 +147,10 @@ fn mark_auth_in_flight_at(relay_url: &RelayUrl, now_ms: u64) {
 
 /// R9: the authentication concluded (the relay `OK`'d the AUTH event).
 /// Called by the notification dispatcher on `RelayMessage::Ok` with
-/// `status: true` from that relay.
-pub fn clear_auth_in_flight(relay_url: &RelayUrl) {
-    in_flight_map().remove(relay_url);
+/// `status: true` from that relay. Returns `true` if an AUTH handshake was
+/// actually in flight for `relay_url`.
+pub fn clear_auth_in_flight(relay_url: &RelayUrl) -> bool {
+    in_flight_map().remove(relay_url).is_some()
 }
 
 /// R9: is an authentication for `relay_url` in flight (mark not expired)?
@@ -179,7 +180,64 @@ pub fn clear_refusals() {
 /// (login), `false` when it detached (logout / read-only).
 pub fn reset_for_session(has_signer: bool) {
     clear_refusals();
+    clear_rate_limits();
     set_auth_available(has_signer);
+}
+
+/// Default cooldown (ms) when a relay answers `rate-limited:`.
+pub const DEFAULT_RATE_LIMIT_COOLDOWN_MS: u64 = 15_000;
+
+/// Per-relay rate-limit cooldown gate (`relay_url -> unblock_at_ms`).
+/// Runtime-free so both the notification dispatcher and the publish queue can
+/// update and consult it without touching Dioxus signals.
+static RATE_LIMIT_UNTIL: LazyLock<Mutex<HashMap<RelayUrl, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn rate_limit_map() -> std::sync::MutexGuard<'static, HashMap<RelayUrl, u64>> {
+    RATE_LIMIT_UNTIL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Record a rate-limit cooldown for `relay_url`.
+pub fn record_rate_limit(relay_url: &RelayUrl, cooldown_ms: u64) {
+    let now_ms = clock_now_ms();
+    let until = now_ms.saturating_add(cooldown_ms.max(1_000));
+    let mut map = rate_limit_map();
+    map.retain(|_, exp| *exp > now_ms);
+    map.entry(relay_url.clone())
+        .and_modify(|exp| {
+            if until > *exp {
+                *exp = until;
+            }
+        })
+        .or_insert(until);
+}
+
+/// Remaining cooldown in milliseconds (0 if not rate-limited).
+pub fn rate_limit_remaining_ms(relay_url: &RelayUrl) -> u64 {
+    let now_ms = clock_now_ms();
+    rate_limit_map()
+        .get(relay_url)
+        .map(|exp| exp.saturating_sub(now_ms))
+        .unwrap_or(0)
+}
+
+/// Whether `relay_url` is currently inside a rate-limit cooldown window.
+pub fn is_rate_limited(relay_url: &RelayUrl) -> bool {
+    rate_limit_remaining_ms(relay_url) > 0
+}
+
+/// Clear a single relay's refusal entry (e.g. immediately after NIP-42 AUTH
+/// succeeds on that relay so pending/re-issued subscriptions aren't skipped).
+pub fn clear_relay_refusal(relay_url: &RelayUrl) {
+    REFUSALS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(relay_url);
+}
+
+/// Clear all per-relay rate-limit cooldowns.
+pub fn clear_rate_limits() {
+    rate_limit_map().clear();
 }
 
 /// How many transient-refusal hits within the TTL before the relay is
@@ -595,6 +653,30 @@ mod tests {
         mark_auth_in_flight_at(&b, 499_995);
         mark_refused_at(&b, "auth-required: x", 500_000);
         assert!(!is_recently_refused(&b));
+        TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn rate_limit_gate_tracks_cooldown_and_clears_on_session_reset() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        clear_rate_limits();
+        TEST_CLOCK.store(500_000, std::sync::atomic::Ordering::Relaxed);
+        let relay = url("wss://rate-limited.example.com");
+        assert!(!is_rate_limited(&relay));
+        assert_eq!(rate_limit_remaining_ms(&relay), 0);
+
+        record_rate_limit(&relay, 10_000);
+        assert!(is_rate_limited(&relay));
+        assert_eq!(rate_limit_remaining_ms(&relay), 10_000);
+
+        TEST_CLOCK.store(510_000, std::sync::atomic::Ordering::Relaxed);
+        assert!(!is_rate_limited(&relay));
+
+        record_rate_limit(&relay, 10_000);
+        assert!(is_rate_limited(&relay));
+        reset_for_session(false);
+        assert!(!is_rate_limited(&relay));
         TEST_CLOCK.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 

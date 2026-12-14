@@ -237,10 +237,7 @@ fn ReactionNotification(
         .as_ref()
         .map(|p| p.get_avatar_url())
         .unwrap_or_else(|| {
-            format!(
-                "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                reactor_pubkey_for_avatar,
-            )
+            nostrblue_protocol::identicon::identicon_data_url(&reactor_pubkey_for_avatar)
         });
     let post_route = reacted_post
         .read()
@@ -406,10 +403,7 @@ fn RepostNotification(
         .as_ref()
         .map(|p| p.get_avatar_url())
         .unwrap_or_else(|| {
-            format!(
-                "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                reposter_pubkey_for_avatar,
-            )
+            nostrblue_protocol::identicon::identicon_data_url(&reposter_pubkey_for_avatar)
         });
     let post_route = reposted_post
         .read()
@@ -666,10 +660,7 @@ fn ZapNotification(
         .as_ref()
         .map(|p| p.get_avatar_url())
         .unwrap_or_else(|| {
-            format!(
-                "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                zapper_pubkey_for_avatar,
-            )
+            nostrblue_protocol::identicon::identicon_data_url(&zapper_pubkey_for_avatar)
         });
     let post_route = zapped_post
         .read()
@@ -885,10 +876,7 @@ fn QuoteNotification(
         .as_ref()
         .map(|p| p.get_avatar_url())
         .unwrap_or_else(|| {
-            format!(
-                "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                quoter_pubkey_for_avatar,
-            )
+            nostrblue_protocol::identicon::identicon_data_url(&quoter_pubkey_for_avatar)
         });
     let post_route = quoted_post
         .read()

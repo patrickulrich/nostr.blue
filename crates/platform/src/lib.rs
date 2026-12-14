@@ -23,12 +23,16 @@ pub mod http;
 pub mod lightning;
 pub mod media_session;
 pub mod payto;
+pub mod secure_storage;
 pub mod spawn;
 pub mod storage;
 pub mod timer;
 pub mod timestamp;
 
 pub use lightning::{open_lightning_invoice, pay_webln, webln_available};
+
+#[cfg(feature = "mobile_platform")]
+pub mod android_connectivity;
 
 #[cfg(feature = "mobile_platform")]
 pub mod android_jni;

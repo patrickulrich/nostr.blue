@@ -11,8 +11,99 @@ static PROCESSOR_RUNNING: std::sync::atomic::AtomicBool =
 static PROCESSING_LOCK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+static QUEUE_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Wake the event-driven publish queue processor immediately (called on
+/// enqueue, retry reset, or when network connectivity returns).
+pub fn notify_queue() {
+    QUEUE_NOTIFY.notify_one();
+}
+
 const PROCESSING_TIMEOUT_SECS: u64 = 60;
 const SEND_TIMEOUT_SECS: u64 = 20;
+const IDLE_WATCHDOG_MS: u32 = 30_000;
+const MAX_BACKOFF_SECS: u64 = 120;
+
+/// Exponential retry backoff in seconds (`2^retry * 2s`, capped at 120s).
+fn retry_backoff_secs(retry_count: u32) -> u64 {
+    if retry_count == 0 {
+        return 0;
+    }
+    let shift = retry_count.saturating_sub(1).min(6);
+    (2u64 << shift).min(MAX_BACKOFF_SECS)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PublishFailureKind {
+    /// Relay already stores this event (`duplicate:`). Treat as delivered.
+    Duplicate,
+    /// Permanent rejection (`invalid:`, `blocked:`, `pow:`, `restricted:`).
+    Permanent,
+    /// Rate-limited (`rate-limited:`). Stamp cooldown + backoff.
+    RateLimited,
+    /// Transient failure (`auth-required:`, `error:`, timeout, disconnect).
+    Transient,
+}
+
+fn classify_publish_error(error: &str) -> PublishFailureKind {
+    use nostr::message::relay::MachineReadablePrefix;
+    let trimmed = error.trim();
+    match MachineReadablePrefix::parse(trimmed) {
+        Some(MachineReadablePrefix::Duplicate) => PublishFailureKind::Duplicate,
+        Some(
+            MachineReadablePrefix::Invalid
+            | MachineReadablePrefix::Blocked
+            | MachineReadablePrefix::Pow
+            | MachineReadablePrefix::Restricted,
+        ) => PublishFailureKind::Permanent,
+        Some(MachineReadablePrefix::RateLimited) => PublishFailureKind::RateLimited,
+        _ => {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("duplicate:") {
+                PublishFailureKind::Duplicate
+            } else if lower.contains("rate-limited:") {
+                PublishFailureKind::RateLimited
+            } else if lower.contains("invalid:")
+                || lower.contains("blocked:")
+                || lower.contains("pow:")
+                || lower.contains("restricted:")
+            {
+                PublishFailureKind::Permanent
+            } else {
+                PublishFailureKind::Transient
+            }
+        }
+    }
+}
+
+/// Milliseconds until the earliest pending item becomes eligible for dispatch,
+/// or `IDLE_WATCHDOG_MS` if no items are pending.
+fn next_wakeup_delay_ms() -> u32 {
+    let now = crate::platform::timestamp::now_secs();
+    let queue = PUBLISH_QUEUE.read();
+    let events_sig = queue.events();
+    let events = events_sig.read();
+    let mut min_wait_secs: Option<u64> = None;
+    for e in events.iter() {
+        if !matches!(e.status, QueueEventStatus::Pending) {
+            continue;
+        }
+        let wait = match e.last_retry_at {
+            Some(last) if e.retry_count > 0 => {
+                let due = last.saturating_add(retry_backoff_secs(e.retry_count));
+                due.saturating_sub(now)
+            }
+            _ => 0,
+        };
+        min_wait_secs = Some(min_wait_secs.map_or(wait, |cur| cur.min(wait)));
+    }
+    match min_wait_secs {
+        Some(0) => 250,
+        Some(secs) => (secs.saturating_mul(1000)).min(u64::from(IDLE_WATCHDOG_MS)) as u32,
+        None => IDLE_WATCHDOG_MS,
+    }
+}
 /// Upper bound on the background gossip-propagation pass (inbox/outbox
 /// relays plus the SDK's ack waits). The pass is idempotent, so abandoning
 /// it after this bound loses nothing the retry path cannot redo.
@@ -217,10 +308,11 @@ pub fn start_publish_queue_processor() {
         log::debug!("Publish queue processor already running");
         return;
     }
-    // One loop on every platform: a pass, then the interval, on a task that
-    // outlives whatever scope started it. (The web build used to wait the
-    // interval before its first pass, and ran on a scope-bound task.)
+    // Event-driven loop on every platform: runs a pass immediately, then sleeps
+    // until either `notify_queue()` wakes it (on enqueue / connectivity change)
+    // or the earliest retry backoff / idle watchdog expires.
     dioxus_core::spawn_forever(async {
+        use futures::FutureExt;
         loop {
             if !PROCESSOR_RUNNING.load(Ordering::SeqCst) {
                 log::info!("Publish queue processor stopped");
@@ -229,10 +321,17 @@ pub fn start_publish_queue_processor() {
             if let Err(e) = process_once_guarded().await {
                 log::error!("Publish queue processor error: {}", e);
             }
-            crate::platform::timer::sleep_ms(2_000).await;
+            let delay_ms = next_wakeup_delay_ms();
+            let notified = QUEUE_NOTIFY.notified().fuse();
+            let timer = crate::platform::timer::sleep_ms(delay_ms).fuse();
+            futures::pin_mut!(notified, timer);
+            futures::select! {
+                _ = notified => {}
+                _ = timer => {}
+            }
         }
     });
-    log::info!("Started publish queue processor");
+    log::info!("Started event-driven publish queue processor");
 }
 
 pub async fn process_once_guarded() -> Result<(), String> {
@@ -264,13 +363,33 @@ pub async fn process_once_guarded() -> Result<(), String> {
 pub async fn process_once() -> Result<(), String> {
     recover_stuck_publishing().await;
 
+    // Skip network dispatch while offline so retries aren't burned while
+    // disconnected; `online_status` calls `notify_queue()` upon reconnect.
+    if !*crate::stores::ui::online_status::ONLINE_STATUS.peek() {
+        return Ok(());
+    }
+
+    let now_secs = crate::platform::timestamp::now_secs();
     let pending: Vec<QueuedEvent> = {
         let queue = PUBLISH_QUEUE.read();
         queue
             .events()
             .read()
             .iter()
-            .filter(|e| matches!(e.status, QueueEventStatus::Pending))
+            .filter(|e| {
+                if !matches!(e.status, QueueEventStatus::Pending) {
+                    return false;
+                }
+                if e.retry_count > 0 {
+                    if let Some(last) = e.last_retry_at {
+                        let due = last.saturating_add(retry_backoff_secs(e.retry_count));
+                        if now_secs < due {
+                            return false;
+                        }
+                    }
+                }
+                true
+            })
             .take(MAX_EVENTS_PER_CYCLE)
             .cloned()
             .collect()
@@ -358,7 +477,22 @@ pub async fn process_once() -> Result<(), String> {
                 // relay was attempted at all (0/0), which must never be
                 // recorded as a successful publish.
                 if success_count == 0 {
+                    let mut all_duplicate = !output.failed.is_empty();
+                    let mut any_transient = false;
                     for (relay, err) in &output.failed {
+                        let kind = classify_publish_error(err);
+                        if kind != PublishFailureKind::Duplicate {
+                            all_duplicate = false;
+                        }
+                        if kind == PublishFailureKind::RateLimited {
+                            crate::stores::relay::refusal::record_rate_limit(
+                                relay,
+                                crate::stores::relay::refusal::DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+                            );
+                            any_transient = true;
+                        } else if kind == PublishFailureKind::Transient {
+                            any_transient = true;
+                        }
                         log::warn!(
                             "Event {} rejected by {}: {}",
                             event.event_id,
@@ -366,13 +500,27 @@ pub async fn process_once() -> Result<(), String> {
                             err
                         );
                     }
+                    if all_duplicate {
+                        log::info!(
+                            "Event {} already stored on relays (duplicate OK)",
+                            event.event_id
+                        );
+                        set_status(&event.id, QueueEventStatus::Success).await;
+                        schedule_auto_remove(&event.id, 30);
+                        continue;
+                    }
                     let first_err = output
                         .failed
                         .values()
                         .next()
                         .cloned()
                         .unwrap_or_else(|| "No relay accepted the event".to_string());
-                    handle_failure(&event, &first_err).await;
+                    let failure_kind = if !any_transient && !output.failed.is_empty() {
+                        classify_publish_error(&first_err)
+                    } else {
+                        PublishFailureKind::Transient
+                    };
+                    handle_failure(&event, &first_err, failure_kind).await;
                 } else {
                     if fail_count > 0 {
                         log::warn!(
@@ -416,7 +564,8 @@ pub async fn process_once() -> Result<(), String> {
             }
             Err(msg) => {
                 log::error!("Event {} send_event failed: {}", event.event_id, msg);
-                handle_failure(&event, &msg).await;
+                let kind = classify_publish_error(&msg);
+                handle_failure(&event, &msg, kind).await;
             }
         }
     }
@@ -484,14 +633,36 @@ async fn propagate_via_gossip(event_obj: &nostr::event::Event, queue_id: &str) {
         event_obj.id.to_hex()
     );
 
-    // Bounded: an unresponsive relay must not pin this task forever. The
-    // pass re-sends to the WRITE relays as well (the SDK's gossip routing
-    // includes them); that duplicate is idempotent.
+    // Combine explicit outbox/hint targets (`plan_publish_relays`) with SDK
+    // gossip propagation so tagged recipients and parent-event hint relays are
+    // reached reliably.
+    let planned_urls = crate::stores::relay::hints::plan_publish_relays(&client, event_obj).await;
+    let ephemeral = if !planned_urls.is_empty() {
+        Some(crate::stores::relay::coverage::connect_ephemeral_relays(&client, &planned_urls).await)
+    } else {
+        None
+    };
     let propagated = crate::platform::future::with_timeout_ms(
-        async { client.send_event(event_obj).await },
+        async {
+            if let Some(ref eph) = ephemeral {
+                let targets: Vec<nostr::types::url::RelayUrl> = eph
+                    .connected
+                    .iter()
+                    .filter_map(|u| nostr::types::url::RelayUrl::parse(u).ok())
+                    .filter(|u| !crate::stores::relay::refusal::is_rate_limited(u))
+                    .collect();
+                if !targets.is_empty() {
+                    return client.send_event(event_obj).to(targets).await;
+                }
+            }
+            client.send_event(event_obj).await
+        },
         (GOSSIP_PROPAGATION_TIMEOUT_SECS * 1000) as u32,
     )
     .await;
+    if let Some(eph) = ephemeral {
+        crate::stores::relay::coverage::cleanup_ephemeral_relays(&client, &eph.newly_added).await;
+    }
     let output = match propagated {
         Ok(Ok(output)) => output,
         Ok(Err(e)) => {
@@ -605,7 +776,33 @@ pub fn resume_gossip_propagation() {
     });
 }
 
-async fn handle_failure(event: &QueuedEvent, error: &str) {
+async fn handle_failure(event: &QueuedEvent, error: &str, kind: PublishFailureKind) {
+    if kind == PublishFailureKind::Duplicate {
+        set_status(&event.id, QueueEventStatus::Success).await;
+        schedule_auto_remove(&event.id, 30);
+        return;
+    }
+    if kind == PublishFailureKind::Permanent {
+        log::error!(
+            "Event {} permanently rejected by relay(s): {}",
+            event.event_id,
+            error
+        );
+        set_status(
+            &event.id,
+            QueueEventStatus::Failed {
+                error: error.to_string(),
+            },
+        )
+        .await;
+        if is_user_facing(&event.event_type) {
+            super::push_notice(super::PublishNotice::Failed {
+                label: event_type_label(&event.event_type),
+                error: error.to_string(),
+            });
+        }
+        return;
+    }
     let new_retry = event.retry_count + 1;
     if new_retry >= event.max_retries {
         log::error!(
@@ -630,10 +827,11 @@ async fn handle_failure(event: &QueuedEvent, error: &str) {
         }
     } else {
         log::warn!(
-            "Event {} publish failed (retry {}/{}): {}",
+            "Event {} publish failed (retry {}/{}, backoff {}s): {}",
             event.event_id,
             new_retry,
             event.max_retries,
+            retry_backoff_secs(new_retry),
             error
         );
         let queue = PUBLISH_QUEUE.write();
@@ -642,7 +840,7 @@ async fn handle_failure(event: &QueuedEvent, error: &str) {
         if let Some(queued) = events_guard.iter_mut().find(|e| e.id == event.id) {
             queued.retry_count = new_retry;
             queued.status = QueueEventStatus::Pending;
-            queued.last_retry_at = Some(chrono::Utc::now().timestamp() as u64);
+            queued.last_retry_at = Some(crate::platform::timestamp::now_secs());
             let updated = queued.clone();
             drop(events_guard);
             drop(queue);
@@ -740,4 +938,56 @@ pub async fn deque(id: &str) {
 pub fn stop_processor() {
     use std::sync::atomic::Ordering;
     PROCESSOR_RUNNING.store(false, Ordering::SeqCst);
+    notify_queue();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_nip01_machine_readable_prefixes() {
+        assert_eq!(
+            classify_publish_error("duplicate: already have this event"),
+            PublishFailureKind::Duplicate
+        );
+        assert_eq!(
+            classify_publish_error("invalid: bad signature"),
+            PublishFailureKind::Permanent
+        );
+        assert_eq!(
+            classify_publish_error("blocked: pubkey banned"),
+            PublishFailureKind::Permanent
+        );
+        assert_eq!(
+            classify_publish_error("pow: difficulty 10 is less than 20"),
+            PublishFailureKind::Permanent
+        );
+        assert_eq!(
+            classify_publish_error("restricted: members only"),
+            PublishFailureKind::Permanent
+        );
+        assert_eq!(
+            classify_publish_error("rate-limited: slow down"),
+            PublishFailureKind::RateLimited
+        );
+        assert_eq!(
+            classify_publish_error("auth-required: please auth"),
+            PublishFailureKind::Transient
+        );
+        assert_eq!(
+            classify_publish_error("Send timed out after 20s"),
+            PublishFailureKind::Transient
+        );
+    }
+
+    #[test]
+    fn exponential_backoff_grows_and_caps() {
+        assert_eq!(retry_backoff_secs(0), 0);
+        assert_eq!(retry_backoff_secs(1), 2);
+        assert_eq!(retry_backoff_secs(2), 4);
+        assert_eq!(retry_backoff_secs(3), 8);
+        assert_eq!(retry_backoff_secs(4), 16);
+        assert_eq!(retry_backoff_secs(10), MAX_BACKOFF_SECS);
+    }
 }

@@ -192,22 +192,32 @@ impl NotificationDispatcher {
                             let recv = async {
                                 match notifications.next().await {
                                     Some(ClientNotification::Event {
+                                        relay_url,
                                         subscription_id,
                                         event,
                                         ..
-                                    }) => ControlFlow::Event(subscription_id, event),
+                                    }) => {
+                                        crate::stores::relay::hint_index::ingest_event(
+                                            &event,
+                                            Some(&relay_url),
+                                        );
+                                        ControlFlow::Event(subscription_id, event)
+                                    }
                                     Some(ClientNotification::Message { relay_url, message }) => {
-                                        // F1: refusal skip-list. A relay
-                                        // answering CLOSED with an
-                                        // error/auth/block refusal (e.g.
-                                        // ditto.pub "error: too many
-                                        // subscriptions") is stamped so
-                                        // fetch paths skip it for the TTL
-                                        // instead of re-issuing REQs that
-                                        // are guaranteed to be refused.
+                                        // F1: refusal skip-list & per-relay rate gate.
                                         if let RelayMessage::Closed { message, .. } =
                                             message.as_ref()
                                         {
+                                            if message
+                                                .trim()
+                                                .to_ascii_lowercase()
+                                                .starts_with("rate-limited:")
+                                            {
+                                                crate::stores::relay::refusal::record_rate_limit(
+                                                    &relay_url,
+                                                    crate::stores::relay::refusal::DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+                                                );
+                                            }
                                             if crate::stores::relay::refusal::is_refusal_message(
                                                 message,
                                             ) {
@@ -226,7 +236,24 @@ impl NotificationDispatcher {
                                                 crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
                                             }
                                             RelayMessage::Ok { status: true, .. } => {
-                                                crate::stores::relay::refusal::clear_auth_in_flight(&relay_url);
+                                                if crate::stores::relay::refusal::clear_auth_in_flight(&relay_url) {
+                                                    crate::stores::relay::refusal::clear_relay_refusal(&relay_url);
+                                                    log::debug!("NIP-42 AUTH completed on {relay_url}; cleared refusal stamp");
+                                                }
+                                            }
+                                            RelayMessage::Ok {
+                                                status: false,
+                                                message,
+                                                ..
+                                            } if message
+                                                .trim()
+                                                .to_ascii_lowercase()
+                                                .starts_with("rate-limited:") =>
+                                            {
+                                                crate::stores::relay::refusal::record_rate_limit(
+                                                    &relay_url,
+                                                    crate::stores::relay::refusal::DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+                                                );
                                             }
                                             _ => {}
                                         }
@@ -240,6 +267,10 @@ impl NotificationDispatcher {
                                         if let RelayMessage::Event { subscription_id, event } =
                                             message.as_ref()
                                         {
+                                            crate::stores::relay::hint_index::ingest_event(
+                                                event,
+                                                Some(&relay_url),
+                                            );
                                             ControlFlow::Event(
                                                 (**subscription_id).clone(),
                                                 Box::new((**event).clone()),
@@ -352,10 +383,15 @@ impl NotificationDispatcher {
                 loop {
                     match notifications.next().await {
                         Some(ClientNotification::Event {
+                            relay_url,
                             subscription_id,
                             event,
                             ..
                         }) => {
+                            crate::stores::relay::hint_index::ingest_event(
+                                &event,
+                                Some(&relay_url),
+                            );
                             if !recent.insert((subscription_id.clone(), event.id)) {
                                 continue;
                             }
@@ -374,8 +410,18 @@ impl NotificationDispatcher {
                         // Route them through the same fan-out (deduped) or
                         // subscribers miss them.
                         Some(ClientNotification::Message { relay_url, message }) => {
-                            // F1: refusal skip-list (see the arm above).
+                            // F1: refusal skip-list & per-relay rate gate.
                             if let RelayMessage::Closed { message, .. } = message.as_ref() {
+                                if message
+                                    .trim()
+                                    .to_ascii_lowercase()
+                                    .starts_with("rate-limited:")
+                                {
+                                    crate::stores::relay::refusal::record_rate_limit(
+                                        &relay_url,
+                                        crate::stores::relay::refusal::DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+                                    );
+                                }
                                 if crate::stores::relay::refusal::is_refusal_message(message) {
                                     crate::stores::relay::refusal::mark_refused(
                                         &relay_url,
@@ -389,13 +435,34 @@ impl NotificationDispatcher {
                                     crate::stores::relay::refusal::mark_auth_in_flight(&relay_url);
                                 }
                                 RelayMessage::Ok { status: true, .. } => {
-                                    crate::stores::relay::refusal::clear_auth_in_flight(&relay_url);
+                                    if crate::stores::relay::refusal::clear_auth_in_flight(&relay_url) {
+                                        crate::stores::relay::refusal::clear_relay_refusal(&relay_url);
+                                        log::debug!("NIP-42 AUTH completed on {relay_url}; cleared refusal stamp");
+                                    }
+                                }
+                                RelayMessage::Ok {
+                                    status: false,
+                                    message,
+                                    ..
+                                } if message
+                                    .trim()
+                                    .to_ascii_lowercase()
+                                    .starts_with("rate-limited:") =>
+                                {
+                                    crate::stores::relay::refusal::record_rate_limit(
+                                        &relay_url,
+                                        crate::stores::relay::refusal::DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+                                    );
                                 }
                                 _ => {}
                             }
                             if let RelayMessage::Event { subscription_id, event } =
                                 message.as_ref()
                             {
+                                crate::stores::relay::hint_index::ingest_event(
+                                    event,
+                                    Some(&relay_url),
+                                );
                                 let key = ((**subscription_id).clone(), event.id);
                                 if !recent.insert(key) {
                                     continue;

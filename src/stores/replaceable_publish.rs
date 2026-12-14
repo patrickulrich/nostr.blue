@@ -630,6 +630,178 @@ pub async fn publish_verified_replaceable(
     })
 }
 
+/// Apply a private-first NIP-51 list mutation to `(public_tags, private_tags)`.
+///
+/// - Additions (`add` / `add_unless`) are inserted into `private_tags` ONLY when
+///   not already present in either `public_tags` or `private_tags`.
+/// - Removals (`remove`) strip matching entries from BOTH `public_tags` and
+///   `private_tags`, so unmuting/unblocking a legacy public entry or a private
+///   entry always succeeds.
+/// - Unknown public and private tags are preserved verbatim.
+pub(crate) fn apply_private_list_mutation(
+    original_public: &[Tag],
+    original_private: &[Tag],
+    mutation: &ListMutation,
+    d_tag: Option<&str>,
+    has_base: bool,
+) -> (Vec<Tag>, Vec<Tag>, bool) {
+    let mut public_tags: Vec<Tag> = original_public
+        .iter()
+        .filter(|tag| !mutation.remove.iter().any(|predicate| predicate(tag)))
+        .cloned()
+        .collect();
+    let mut private_tags: Vec<Tag> = original_private
+        .iter()
+        .filter(|tag| !mutation.remove.iter().any(|predicate| predicate(tag)))
+        .cloned()
+        .collect();
+    for tag in &mutation.add {
+        if !public_tags.contains(tag) && !private_tags.contains(tag) {
+            private_tags.push(tag.clone());
+        }
+    }
+    for (tag, unless) in &mutation.add_unless {
+        let already = public_tags.iter().any(unless)
+            || private_tags.iter().any(unless)
+            || public_tags.contains(tag)
+            || private_tags.contains(tag);
+        if !already {
+            private_tags.push(tag.clone());
+        }
+    }
+    if !has_base {
+        if let Some(d) = d_tag {
+            public_tags.insert(0, Tag::identifier(d));
+        }
+    }
+    let changed = public_tags != original_public || private_tags != original_private;
+    (public_tags, private_tags, changed)
+}
+
+/// Publish a private-by-default mutation to a NIP-51 replaceable list (e.g.
+/// kind 10000 mute list), with the same verified-base guarantees as
+/// [`publish_verified_replaceable`].
+///
+/// Additions are NIP-44 encrypted in `content`; removals clear matching tags
+/// from BOTH public `tags` and private encrypted `content`. If the existing
+/// list has non-empty `content` that cannot be decrypted, this aborts with an
+/// error rather than overwriting private entries.
+pub async fn publish_verified_private_list_mutation(
+    kind: Kind,
+    d_tag: Option<String>,
+    mutation: ListMutation,
+    event_type: QueueEventType,
+) -> Result<Published, VerifiedPublishError> {
+    if !*nostr_client::HAS_SIGNER.read() {
+        return Err(VerifiedPublishError::NotSignedIn);
+    }
+    let client = nostr_client::get_client().ok_or(VerifiedPublishError::NotSignedIn)?;
+    let pubkey_hex = crate::stores::auth_store::get_pubkey()
+        .and_then(|pubkey| crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok())
+        .ok_or(VerifiedPublishError::NotSignedIn)?;
+    let pubkey = PublicKey::parse(&pubkey_hex).map_err(|_| VerifiedPublishError::NotSignedIn)?;
+
+    let key = event_key(&pubkey, kind, d_tag.as_deref());
+    let serialization_lock = lock_for(&key);
+    let _serialization = serialization_lock.lock().await;
+
+    let mut filter = Filter::new().author(pubkey).kind(kind).limit(1);
+    if let Some(d) = &d_tag {
+        filter = filter.identifier(d.as_str());
+    }
+    let mut database = client
+        .database()
+        .query(filter.clone())
+        .await
+        .ok()
+        .and_then(|events| events.into_iter().max_by_key(|event| event.created_at));
+    if let Some(published) = last_published(&key) {
+        if database.as_ref().map(|db| published.created_at > db.created_at).unwrap_or(true) {
+            database = Some(published);
+        }
+    }
+    let connected_read_relays = connected_read_relays(&client).await;
+    let relay = match nostr_client::fetch_with_client(
+        &client,
+        FetchTarget::Auto(vec![filter]),
+        FetchProfile::Fast,
+    )
+    .await
+    {
+        Ok(events) if events.is_empty() && connected_read_relays == 0 => {
+            Err("No relay connected to verify the current list".to_string())
+        }
+        Ok(events) => Ok(events.into_iter().max_by_key(|event| event.created_at)),
+        Err(e) => Err(e.to_string()),
+    };
+    let base = decide_base(relay, database)?;
+    let rebased = matches!(base, Base::Unverified(_));
+    let base_event: Option<Event> = match &base {
+        Base::Verified(event) | Base::Unverified(event) => Some((**event).clone()),
+        Base::VerifiedEmpty => None,
+    };
+
+    let original_public: Vec<Tag> = base_event
+        .as_ref()
+        .map(|event| event.tags.clone().to_vec())
+        .unwrap_or_default();
+    let original_private: Vec<Tag> = match &base_event {
+        Some(event) if !event.content.trim().is_empty() => {
+            crate::utils::list_encryption::decrypt_private_tags(event)
+                .await
+                .map_err(|e| {
+                    VerifiedPublishError::InvalidBase(format!(
+                        "Cannot modify list: failed to decrypt existing private entries ({e})"
+                    ))
+                })?
+        }
+        _ => Vec::new(),
+    };
+
+    let (public_tags, private_tags, changed) = apply_private_list_mutation(
+        &original_public,
+        &original_private,
+        &mutation,
+        d_tag.as_deref(),
+        base_event.is_some(),
+    );
+    if !changed {
+        if let Some(event) = &base_event {
+            log::info!(
+                "Private replaceable event {} already in the requested state",
+                event.id
+            );
+            return Ok(Published {
+                event_id: event.id,
+                changed: false,
+                rebased,
+                tags: public_tags,
+            });
+        }
+    }
+
+    let encrypted_content = crate::utils::list_encryption::encrypt_private_tags(&private_tags)
+        .await
+        .map_err(VerifiedPublishError::Sign)?;
+    let builder = EventBuilder::new(kind, encrypted_content).tags(public_tags.clone());
+    let event = publish_queue::signing::sign_event_builder(builder)
+        .await
+        .map_err(VerifiedPublishError::Sign)?;
+    remember_published(&key, &event);
+    let event_id = publish_queue::enqueue_and_return_id(event, event_type, None, HashMap::new()).await;
+    log::info!(
+        "Published private list {} {} (rebased: {rebased})",
+        kind.as_u16(),
+        event_id
+    );
+    Ok(Published {
+        event_id,
+        changed: true,
+        rebased,
+        tags: public_tags,
+    })
+}
+
 // ─── Optimistic lists ───────────────────────────────────────────────────
 //
 // Some of the account's lists are kept in a signal and mirrored to one

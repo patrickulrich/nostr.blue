@@ -125,10 +125,7 @@ fn TrendingNoteItem(note: TrendingNote) -> Element {
         p.as_ref()
             .and_then(|prof| prof.picture.clone())
             .unwrap_or_else(|| {
-                format!(
-                    "https://api.dicebear.com/7.x/identicon/svg?seed={}",
-                    author_pubkey,
-                )
+                nostrblue_protocol::identicon::identicon_data_url(&author_pubkey)
             })
     };
     let content_warning: Option<Option<String>> = note.event.tags.iter().find(|t| t.first().map(|s| s.as_str()) == Some("content-warning")).map(|t| t.get(1).cloned());

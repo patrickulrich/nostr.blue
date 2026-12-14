@@ -1191,8 +1191,26 @@ pub fn NoteViewer(
             }
         };
         let reply_vec = replies.read().clone();
+        // Collect NIP-09 author-verified deletion targets (kind 5) from the
+        // thread stream and exclude both deletion events themselves and any
+        // reply deleted by its own author.
+        let mut deleted_by_author: HashSet<(EventId, PublicKey)> = HashSet::new();
+        for ev in &reply_vec {
+            if ev.kind == Kind::EventDeletion {
+                for target_id in ev.tags.event_ids() {
+                    deleted_by_author.insert((target_id, ev.pubkey));
+                }
+            }
+        }
+        let non_deleted: Vec<NostrEvent> = reply_vec
+            .into_iter()
+            .filter(|ev| {
+                ev.kind != Kind::EventDeletion
+                    && !deleted_by_author.contains(&(ev.id, ev.pubkey))
+            })
+            .collect();
         let edit_kind = Kind::Custom(crate::stores::nostr_client::edits::KIND_NOTE_EDIT);
-        let filtered = filter_replies_to_descendants(reply_vec, event_id, &[edit_kind]);
+        let filtered = filter_replies_to_descendants(non_deleted, event_id, &[edit_kind]);
         build_thread_tree(filtered, &event_id)
     });
 

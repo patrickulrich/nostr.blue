@@ -193,6 +193,7 @@ async fn enqueue_inner(
                 let _ = persistence::add_queued_event(&entry).await;
             }
             log::debug!("Enqueued event {} (queue id: {})", event_id, id);
+            processor::notify_queue();
             EnqueueOutcome::Queued(id)
         }
     }

@@ -183,20 +183,21 @@ pub fn ensure_generated() {
     }
 }
 
-/// Load keys from localStorage. Returns `Ok(None)` if no mnemonic is stored
-/// (new user, before ToS acceptance).
+/// Load keys from secure storage (auto-migrating any legacy plaintext copy).
+/// Returns `Ok(None)` if no mnemonic is stored (new user, before ToS acceptance).
 fn load() -> Result<Option<MostroKeys>, String> {
-    let mnemonic = match storage::get_string(KEY_MNEMONIC) {
+    let mnemonic = match crate::platform::secure_storage::get_or_migrate(KEY_MNEMONIC) {
         Some(m) if !m.is_empty() => m,
         _ => return Ok(None),
     };
     Ok(Some(materialize(&mnemonic)?))
 }
 
-/// Generate a fresh mnemonic, persist it, and return the keys.
+/// Generate a fresh mnemonic, persist it in secure storage, and return the keys.
 fn generate() -> Result<MostroKeys, String> {
     let m = nip06::generate_mnemonic()?;
-    storage::set_string(KEY_MNEMONIC, &m).map_err(|e| format!("failed to persist mnemonic: {e}"))?;
+    crate::platform::secure_storage::set_secret(KEY_MNEMONIC, &m)
+        .map_err(|e| format!("failed to persist mnemonic: {e}"))?;
     materialize(&m)
 }
 
@@ -270,7 +271,7 @@ pub fn import_mnemonic(words: &str) -> Result<(), String> {
     let identity_keys = nip06::derive_at(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
     drop(identity_keys);
 
-    storage::set_string(KEY_MNEMONIC, trimmed)
+    crate::platform::secure_storage::set_secret(KEY_MNEMONIC, trimmed)
         .map_err(|e| format!("failed to persist mnemonic: {e}"))?;
     storage::set(KEY_TRADE_INDEX, &1u32)
         .map_err(|e| format!("failed to reset trade index: {e}"))?;
@@ -286,6 +287,7 @@ pub fn import_mnemonic(words: &str) -> Result<(), String> {
 
 /// Wipe all Mostro state from disk and in-memory. Use for "Reset Mostro".
 pub fn reset() {
+    let _ = crate::platform::secure_storage::delete_secret(KEY_MNEMONIC);
     let _ = storage::delete(KEY_MNEMONIC);
     let _ = storage::delete(KEY_TRADE_INDEX);
     let _ = storage::delete(KEY_PRIVACY_MODE);
@@ -294,10 +296,10 @@ pub fn reset() {
     bump_version();
 }
 
-/// Read the persisted mnemonic from storage (without touching the keys
+/// Read the persisted mnemonic from secure storage (without touching the keys
 /// signal). Used to diff against a remote backup before restoring.
 pub fn stored_mnemonic() -> Option<String> {
-    storage::get_string(KEY_MNEMONIC).filter(|m| !m.is_empty())
+    crate::platform::secure_storage::get_or_migrate(KEY_MNEMONIC).filter(|m| !m.is_empty())
 }
 
 /// Restore a mnemonic from backup (cross-device / cleared-storage recovery).
@@ -314,7 +316,7 @@ pub fn restore_mnemonic(words: &str) -> Result<(), String> {
     }
     // Validate by deriving (also guards against garbage in the blob).
     let _ = nip06::derive_at(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
-    storage::set_string(KEY_MNEMONIC, trimmed)
+    crate::platform::secure_storage::set_secret(KEY_MNEMONIC, trimmed)
         .map_err(|e| format!("failed to persist restored mnemonic: {e}"))?;
     let keys = materialize(trimmed)?;
     *MOSTRO_KEYS.write() = MostroKeyState::Ready(keys);

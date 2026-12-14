@@ -1138,6 +1138,91 @@ pub(crate) async fn fetch_events_aggregated_outbox_with_client(
     .await;
     ensure_relays_ready(client).await;
     let filter_authors = filter.authors.clone();
+
+    // Two-pass greedy set-cover outbox bypass for multi-author filters:
+    // works around the upstream GossipRelayResolver HashMap::extend overwrite
+    // bug when hint/most_received relays collide with NIP-65 write relays.
+    if let Some(ref authors) = filter_authors {
+        if authors.len() > 1 {
+            let author_vec: Vec<PublicKey> = authors.iter().copied().collect();
+            let plan = crate::stores::relay::coverage::compute_outbox_plan(&author_vec, 2, 12);
+            if !plan.is_empty() {
+                let mut covered_authors: std::collections::HashSet<PublicKey> =
+                    std::collections::HashSet::new();
+                let mut plan_urls: Vec<String> = Vec::with_capacity(plan.len());
+                for (url, pks) in &plan {
+                    plan_urls.push(url.to_string());
+                    covered_authors.extend(pks.iter().copied());
+                }
+                let ephemeral =
+                    crate::stores::relay::coverage::connect_ephemeral_relays(client, &plan_urls)
+                        .await;
+                let connected_norm: std::collections::HashSet<String> = ephemeral
+                    .connected
+                    .iter()
+                    .map(|u| crate::utils::relay::normalize_known_relay_url(u))
+                    .collect();
+                let mut targets: Vec<(nostr::types::url::RelayUrl, Vec<Filter>)> = Vec::new();
+                for (url, pks) in plan {
+                    let norm = crate::utils::relay::normalize_known_relay_url(url.as_str());
+                    if connected_norm.contains(&norm) && !pks.is_empty() {
+                        let mut relay_filter = filter.clone();
+                        relay_filter.authors = Some(pks.into_iter().collect());
+                        targets.push((url, vec![relay_filter]));
+                    }
+                }
+                let uncovered: Vec<PublicKey> = author_vec
+                    .iter()
+                    .copied()
+                    .filter(|pk| !covered_authors.contains(pk))
+                    .collect();
+                if !targets.is_empty() {
+                    let targeted_res = client.fetch_events(targets).timeout(timeout).await;
+                    crate::stores::relay::coverage::cleanup_ephemeral_relays(
+                        client,
+                        &ephemeral.newly_added,
+                    )
+                    .await;
+                    let mut merged: std::collections::HashMap<EventId, nostr::event::Event> =
+                        std::collections::HashMap::new();
+                    if let Ok(events) = targeted_res {
+                        for e in events {
+                            if authors.contains(&e.pubkey) {
+                                merged.insert(e.id, e);
+                            }
+                        }
+                    }
+                    if !uncovered.is_empty() {
+                        let mut fallback_filter = filter.clone();
+                        fallback_filter.authors = Some(uncovered.into_iter().collect());
+                        if let Ok(extra) = Box::pin(fetch_events_from_connected_relays_with_client(
+                            client,
+                            fallback_filter,
+                            timeout.min(Duration::from_secs(5)),
+                        ))
+                        .await
+                        {
+                            for e in extra {
+                                if authors.contains(&e.pubkey) {
+                                    merged.insert(e.id, e);
+                                }
+                            }
+                        }
+                    }
+                    if !merged.is_empty() {
+                        return Ok(merged.into_values().collect());
+                    }
+                } else {
+                    crate::stores::relay::coverage::cleanup_ephemeral_relays(
+                        client,
+                        &ephemeral.newly_added,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
     let events = client
         .fetch_events(filter)
         .timeout(timeout)
@@ -1559,7 +1644,8 @@ pub async fn fetch_page_per_relay(
 ) -> Vec<RelayPageResult> {
     use nostr_sdk::relay::RelayStatus as PoolRelayStatus;
 
-    let pool = client.relays().await;
+    // Use `.all()` so GOSSIP-only relays (not just READ) can also be paged directly.
+    let pool = client.relays().all().await;
     let timeout_ms = u32::try_from(per_relay_timeout.as_millis()).unwrap_or(u32::MAX);
     let futures = targets
         .into_iter()
@@ -1839,10 +1925,16 @@ pub async fn fetch_event_targeted(
         }
     }
 
-    // Phase 4: Relay hints from nevent
-    if !parsed.relay_hints.is_empty() {
+    // Phase 4: Relay hints from nevent + HintIndex (`seen_on` and `e`/`q` hints)
+    let mut combined_hints = parsed.relay_hints.clone();
+    for indexed_hint in relay::hint_index::hints_for_event(&event_id) {
+        if !combined_hints.contains(&indexed_hint) {
+            combined_hints.push(indexed_hint);
+        }
+    }
+    if !combined_hints.is_empty() {
         let ephemeral =
-            relay::coverage::connect_ephemeral_relays(&client, &parsed.relay_hints).await;
+            relay::coverage::connect_ephemeral_relays(&client, &combined_hints).await;
         if !ephemeral.connected.is_empty() {
             let result = relay::connection::fetch_events_from_relays(
                 &client,

@@ -8,12 +8,25 @@ use crate::stores::{auth_store, blossom_store, nostr_client, theme_store};
 /// Stores user settings on Nostr relays using kind 30078 events
 use dioxus::prelude::*;
 use dioxus::signals::ReadableExt;
-use nostr_sdk::prelude::{EventBuilder, Filter, FromBech32, Kind, Tag};
+use nostr_sdk::prelude::{Filter, FromBech32, Kind};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 /// localStorage key for settings cache
 const SETTINGS_LOCAL_STORAGE_KEY: &str = "nostr_blue_settings";
-/// App settings stored on Nostr via NIP-78
+/// Privacy policy for external Open Graph link previews.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkPreviewPolicy {
+    /// Never auto-fetch previews; always require an explicit click.
+    Never,
+    /// Auto-fetch previews only for followed authors; click-to-load for strangers.
+    #[default]
+    FollowsOnly,
+    /// Always auto-fetch link previews.
+    Always,
+}
+
+/// App settings stored on Nostr via encrypted NIP-78 user preferences.
 /// Note: Relay configuration is now stored via NIP-65 (kind 10002) and NIP-17 (kind 10050)
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AppSettings {
@@ -36,6 +49,12 @@ pub struct AppSettings {
     pub cashu_wallet_auto_load: bool,
     #[serde(default)]
     pub show_sensitive_content: bool,
+    /// External link preview fetching policy (privacy control against IP leaks).
+    #[serde(default)]
+    pub link_preview_policy: LinkPreviewPolicy,
+    /// Optional SOCKS5 / Tor proxy URL for native builds (e.g. `socks5h://127.0.0.1:9050`).
+    #[serde(default)]
+    pub proxy_url: Option<String>,
     /// Send a view receipt to each story's author when watching their
     /// stories. Off by default: publishing viewing activity is an explicit
     /// choice.
@@ -80,6 +99,8 @@ impl Default for AppSettings {
             negentropy_sync_interval_minutes: default_negentropy_sync_interval_minutes(),
             cashu_wallet_auto_load: false,
             show_sensitive_content: false,
+            link_preview_policy: LinkPreviewPolicy::FollowsOnly,
+            proxy_url: None,
             story_view_receipts: false,
             workout_units: String::new(),
             locale: None,
@@ -152,6 +173,8 @@ pub fn init_settings_from_cache() {
     match load_cached_settings() {
         Some(cached) => {
             log::info!("Initialized settings from localStorage cache");
+            let _ = crate::platform::http::set_http_proxy(cached.proxy_url.as_deref());
+            crate::stores::nostr_client::set_proxy_mirror(cached.proxy_url.clone());
             *SETTINGS.write() = cached;
             *SETTINGS_STATE.write() = Nip78LoadState::LoadedDefaults;
         }
@@ -272,9 +295,10 @@ pub async fn load_settings() -> Result<(), String> {
     drain_publish_client_tag_queue().await;
     Ok(())
 }
-/// Save settings to Nostr relays (NIP-78)
+/// Save settings via the encrypted unified NIP-78 user preferences blob
+/// (no plaintext kind-30078 dual-publish).
 pub async fn save_settings(settings: &AppSettings) -> Result<(), String> {
-    log::info!("Saving settings to Nostr (NIP-78)...");
+    log::info!("Saving settings via encrypted NIP-78 preferences...");
     if !auth_store::is_authenticated() {
         log::info!("Not authenticated, skipping Nostr sync");
         return Ok(());
@@ -286,21 +310,9 @@ pub async fn save_settings(settings: &AppSettings) -> Result<(), String> {
         .clone();
     let mut settings_to_save = settings.clone();
     settings_to_save.blossom_servers = blossom_store::BLOSSOM_SERVERS.read().data().read().clone();
-    let content = serde_json::to_string(&settings_to_save)
-        .map_err(|e| format!("Failed to serialize settings: {}", e))?;
-    let builder =
-        EventBuilder::new(Kind::from(APP_DATA_KIND), content).tag(Tag::identifier(SETTINGS_D_TAG));
-    crate::stores::publish_queue::enqueue_builder(
-        builder,
-        crate::stores::publish_queue::types::QueueEventType::Other("settings".to_string()),
-    )
-    .await
-    .map_err(|e| format!("Failed to sign: {}", e))?;
     cache_settings(&settings_to_save);
-    // Write the signal FIRST, then enqueue the unified-blob sidecar
-    // (Phase 2 write migration): `UserPrefsBlob::snapshot` reads `SETTINGS`, so
-    // enqueueing before the write let the debounced snapshot pick up the
-    // previous settings.
+    // Write the signal FIRST, then enqueue the encrypted unified-blob sidecar
+    // so `UserPrefsBlob::snapshot` reads the updated `SETTINGS`.
     SETTINGS.write().clone_from(&settings_to_save);
     crate::stores::user_prefs::sidecar::enqueue_main_from_signals().await;
     Ok(())
@@ -476,6 +488,39 @@ pub async fn update_story_view_receipts(enabled: bool) {
         settings.story_view_receipts = enabled;
     })
     .await;
+}
+
+/// Update link-preview auto-fetch privacy policy (Never / FollowsOnly / Always).
+pub async fn update_link_preview_policy(policy: LinkPreviewPolicy) {
+    update_and_publish("the link-preview privacy policy", |settings| {
+        settings.link_preview_policy = policy;
+    })
+    .await;
+}
+
+/// Update the native SOCKS5/Tor proxy URL, applying it to both HTTP requests
+/// and the Nostr relay pool. Pass `None` or an empty string to disable.
+pub async fn update_proxy_url(proxy_url: Option<String>) -> Result<(), String> {
+    let cleaned = proxy_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(ref spec) = cleaned {
+        if crate::stores::nostr_client::parse_proxy_config(spec).is_none() {
+            return Err(
+                "Invalid proxy address. Use host:port, socks5h://127.0.0.1:9050, or onion://127.0.0.1:9050."
+                    .to_string(),
+            );
+        }
+    }
+    crate::platform::http::set_http_proxy(cleaned.as_deref())?;
+    crate::stores::nostr_client::set_proxy_mirror(cleaned.clone());
+    update_and_publish("the proxy setting", |settings| {
+        settings.proxy_url = cleaned.clone();
+    })
+    .await;
+    crate::stores::nostr_client::apply_proxy_change().await?;
+    Ok(())
 }
 
 #[cfg(test)]

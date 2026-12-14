@@ -28,6 +28,7 @@
 //! feed orchestration layer when merging interaction events.
 
 use nostr_sdk::prelude::{Event, EventId, Kind, PublicKey, Timestamp};
+#[cfg(test)]
 use nostr::event::FinalizeEvent;
 
 // ─── Interaction info structs ───────────────────────────────────────────────

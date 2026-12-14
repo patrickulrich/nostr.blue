@@ -118,6 +118,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
     let event_id_pin_board = event_id.clone();
     let event_broadcast = event.clone();
     let event_edit = event.clone();
+    let event_kind_delete = event.kind.as_u16();
     let event_id_delete = event_id.clone();
     let is_own_note = auth_store::get_pubkey()
         .and_then(|pubkey| PublicKey::parse(&pubkey).ok())
@@ -619,7 +620,7 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                         let request = EventDeletionRequest::new().id(event_id_parsed);
                         let builder = request.into_event_builder().tag(Tag::custom(
                             "k",
-                            vec![Kind::TextNote.as_u16().to_string()],
+                            vec![event_kind_delete.to_string()],
                         ));
                         match crate::stores::publish_queue::signing::sign_event_builder(builder)
                             .await

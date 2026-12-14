@@ -178,10 +178,7 @@ fn EpisodeDetailContent(props: EpisodeDetailContentProps) -> Element {
         .clone()
         .or(episode.podcast_image.clone())
         .unwrap_or_else(|| {
-            format!(
-                "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-                episode.id
-            )
+            nostrblue_protocol::identicon::shapes_data_url(&episode.id.to_string())
         });
     let duration_str = episode
         .duration

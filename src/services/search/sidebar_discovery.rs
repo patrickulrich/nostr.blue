@@ -529,7 +529,7 @@ pub fn profile_avatar(pubkey: &str) -> String {
         .peek()
         .peek(pubkey)
         .map(|profile| profile.get_avatar_url())
-        .unwrap_or_else(|| format!("https://api.dicebear.com/7.x/identicon/svg?seed={pubkey}"))
+        .unwrap_or_else(|| nostrblue_protocol::identicon::identicon_data_url(pubkey))
 }
 
 #[cfg(feature = "web")]

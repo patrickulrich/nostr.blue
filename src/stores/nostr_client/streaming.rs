@@ -35,30 +35,88 @@ where
     F: FnMut(RelayUrl, nostr::event::Event),
 {
     use crate::stores::subscription_manager::SubTarget;
-    use futures::StreamExt;
-    let stream = match target {
-        SubTarget::Auto(filter) => client.stream_events(filter),
-        SubTarget::Targeted(targets) => client.stream_events(targets),
-        SubTarget::AutoMulti(_) => {
-            return Err("stream_events_from: one filter per call; merge them first".to_string())
-        }
-    }
-    .timeout(timeout)
-    .await
-    .map_err(|e| format!("Failed to create event stream: {}", e))?;
-    let mut stream = stream;
-    let mut count = 0;
-    // 0.45 stream items are `(RelayUrl, Result<Event, Error>)` tuples.
-    while let Some((url, result)) = stream.next().await {
-        match result {
-            Ok(event) => {
-                on_event(url, event);
-                count += 1;
+    use futures::stream::{FuturesUnordered, StreamExt};
+    match target {
+        SubTarget::Targeted(targets) if targets.len() > 1 => {
+            // Fan out per-relay streams concurrently via `FuturesUnordered` so
+            // one slow or disconnected relay cannot stall or abort the rest.
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(RelayUrl, nostr::event::Event)>();
+            let mut tasks = FuturesUnordered::new();
+            for (url, filters) in targets {
+                let client = client.clone();
+                let tx = tx.clone();
+                tasks.push(async move {
+                    match client.stream_events(vec![(url.clone(), filters)]).timeout(timeout).await {
+                        Ok(mut stream) => {
+                            while let Some((relay_url, result)) = stream.next().await {
+                                match result {
+                                    Ok(event) => {
+                                        if tx.send((relay_url, event)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => log::warn!("Stream item from {relay_url} failed: {e}"),
+                                }
+                            }
+                        }
+                        Err(e) => log::debug!("Targeted stream to {url} skipped: {e}"),
+                    }
+                });
             }
-            Err(e) => log::warn!("Stream item from {url} failed: {e}"),
+            drop(tx);
+            let mut count = 0;
+            let mut seen = std::collections::HashSet::new();
+            let mut tasks_done = false;
+            loop {
+                tokio::select! {
+                    maybe_item = rx.recv() => {
+                        match maybe_item {
+                            Some((url, event)) => {
+                                if seen.insert(event.id) {
+                                    on_event(url, event);
+                                    count += 1;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    next_done = tasks.next(), if !tasks_done => {
+                        if next_done.is_none() {
+                            tasks_done = true;
+                        }
+                    }
+                }
+            }
+            Ok(count)
+        }
+        other => {
+            let stream = match other {
+                SubTarget::Auto(filter) => client.stream_events(filter),
+                SubTarget::Targeted(targets) => client.stream_events(targets),
+                SubTarget::AutoMulti(_) => {
+                    return Err(
+                        "stream_events_from: one filter per call; merge them first".to_string(),
+                    )
+                }
+            }
+            .timeout(timeout)
+            .await
+            .map_err(|e| format!("Failed to create event stream: {}", e))?;
+            let mut stream = stream;
+            let mut count = 0;
+            // 0.45 stream items are `(RelayUrl, Result<Event, Error>)` tuples.
+            while let Some((url, result)) = stream.next().await {
+                match result {
+                    Ok(event) => {
+                        on_event(url, event);
+                        count += 1;
+                    }
+                    Err(e) => log::warn!("Stream item from {url} failed: {e}"),
+                }
+            }
+            Ok(count)
         }
     }
-    Ok(count)
 }
 
 /// Stream events with gossip routing, calling a callback for each batch

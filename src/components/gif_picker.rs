@@ -14,6 +14,7 @@ fn register_gif_imeta(gif: &crate::stores::gif_store::GifMetadata) {
         url: gif.url.clone(),
         mime_type: Some("image/gif".to_string()),
         sha256: None,
+        original_sha256: None,
         size: gif.size.map(|s| s as u64),
         dim: gif.dimensions.map(|(w, h)| (w as u32, h as u32)),
         blurhash: gif.blurhash.clone(),

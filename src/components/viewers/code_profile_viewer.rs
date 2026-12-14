@@ -308,7 +308,7 @@ pub fn CodeProfileViewer(pubkey: String) -> Element {
         .map(|p| p.get_avatar_url())
         .unwrap_or_else(|| {
             let seed = parsed_pubkey.map(|pk| pk.to_hex()).unwrap_or_default();
-            format!("https://api.dicebear.com/7.x/identicon/svg?seed={}", seed)
+            nostrblue_protocol::identicon::identicon_data_url(&seed)
         });
     let about = profile.as_ref().and_then(|p| p.about.clone());
     let nip05 = profile.as_ref().and_then(|p| p.nip05.clone());

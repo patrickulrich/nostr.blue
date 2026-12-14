@@ -235,11 +235,49 @@ pub fn default_private_relays() -> Vec<String> {
         .map(|s| s.to_string())
         .collect()
 }
-/// Save a draft as Kind 31234 (encrypted, to private relays)
-pub async fn save_draft(draft: &ArticleDraft) -> Result<String, String> {
-    if !draft.has_content() {
-        return Err("Draft has no content to save".to_string());
+/// Fold replaceable NIP-37 kind-31234 events by `(author, d-tag)` keeping the
+/// newest version (tie-breaking on lowest `event.id` per NIP-01), and only
+/// AFTER folding drop empty-content tombstones.
+///
+/// Skipping empty-content events before folding would resurrect deleted drafts
+/// whenever a slower relay still serves an older non-empty version alongside
+/// a newer tombstone.
+fn fold_latest_drafts(events: Vec<nostr::event::Event>) -> Vec<(String, nostr::event::Event)> {
+    use std::collections::HashMap;
+    let mut latest: HashMap<(nostr::key::PublicKey, String), nostr::event::Event> = HashMap::new();
+    for event in events {
+        let d_tag = event
+            .tags
+            .iter()
+            .find(|t| t.kind() == "d")
+            .and_then(|t| t.content().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let key = (event.pubkey, d_tag);
+        let replace = match latest.get(&key) {
+            None => true,
+            Some(existing) => match event.created_at.cmp(&existing.created_at) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => event.id < existing.id,
+                std::cmp::Ordering::Less => false,
+            },
+        };
+        if replace {
+            latest.insert(key, event);
+        }
     }
+    latest
+        .into_iter()
+        .filter(|(_, event)| !event.content.is_empty())
+        .map(|((_, d_tag), event)| (d_tag, event))
+        .collect()
+}
+
+/// Save a generic NIP-37 draft wrap (Kind 31234) for any target event kind.
+pub async fn save_generic_draft(
+    target_kind: u16,
+    identifier: &str,
+    unsigned_event_json: &str,
+) -> Result<String, String> {
     let signer = crate::stores::signer::get_signer()
         .ok_or("No signer available")?
         .as_nostr_signer();
@@ -248,33 +286,42 @@ pub async fn save_draft(draft: &ArticleDraft) -> Result<String, String> {
     if private_relays.is_empty() {
         return Err("No private relays configured".to_string());
     }
-    let unsigned_json = draft.to_unsigned_event_json(&pubkey.to_hex())?;
     let encrypted = signer
-        .nip44_encrypt(&pubkey, &unsigned_json)
+        .nip44_encrypt(&pubkey, unsigned_event_json)
         .await
         .map_err(|e| format!("Failed to encrypt draft: {}", e))?;
     let expiration =
         Timestamp::now() + Duration::from_secs(DEFAULT_DRAFT_EXPIRATION_DAYS * 24 * 60 * 60);
     let tags = vec![
-        Tag::identifier(&draft.identifier),
-        Tag::custom("k",
-            vec![KIND_LONG_FORM.to_string()],
-        ),
+        Tag::identifier(identifier),
+        Tag::custom("k", vec![target_kind.to_string()]),
         Tag::expiration(expiration),
     ];
     let builder = EventBuilder::new(Kind::from(KIND_DRAFT), encrypted).tags(tags);
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
         .await
         .map_err(|e| format!("Failed to sign draft event: {}", e))?;
+    let event_id = event.id.to_hex();
     let relay_strs: Vec<String> = private_relays.iter().map(|u| u.to_string()).collect();
     crate::stores::publish_queue::enqueue(
         event,
         crate::stores::publish_queue::types::QueueEventType::Other("draft".to_string()),
         Some(relay_strs),
         std::collections::HashMap::new(),
-    ).await;
-    log::info!("Draft saved and queued");
-    Ok(String::new())
+    )
+    .await;
+    log::info!("Draft (kind {}) saved and queued: {}", target_kind, event_id);
+    Ok(event_id)
+}
+
+/// Save an article draft as Kind 31234 (encrypted, to private relays)
+pub async fn save_draft(draft: &ArticleDraft) -> Result<String, String> {
+    if !draft.has_content() {
+        return Err("Draft has no content to save".to_string());
+    }
+    let pubkey = nostr_client::get_cached_pubkey()?;
+    let unsigned_json = draft.to_unsigned_event_json(&pubkey.to_hex())?;
+    save_generic_draft(KIND_LONG_FORM, &draft.identifier, &unsigned_json).await
 }
 /// Load all drafts for the current user
 pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
@@ -286,9 +333,13 @@ pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
     let private_relays = get_private_relays()
         .await
         .unwrap_or_else(|_| default_private_relays());
+    let mut target_urls = Vec::new();
     for relay_url in &private_relays {
-        if let Err(e) = client.add_relay(relay_url.as_str()).await {
-            log::debug!("Could not add private relay {}: {}", relay_url, e);
+        if let Ok(parsed) = nostr::types::RelayUrl::parse(relay_url) {
+            if let Err(e) = client.add_relay(parsed.clone()).await {
+                log::debug!("Could not add private relay {}: {}", relay_url, e);
+            }
+            target_urls.push(parsed);
         }
     }
     let filter = Filter::new()
@@ -298,24 +349,25 @@ pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
             SingleLetterTag::from_char('k').unwrap(),
             KIND_LONG_FORM.to_string(),
         );
+    let target = if target_urls.is_empty() {
+        nostr_client::FetchTarget::Auto(vec![filter])
+    } else {
+        nostr_client::FetchTarget::Targeted(
+            target_urls
+                .into_iter()
+                .map(|url| (url, vec![filter.clone()]))
+                .collect(),
+        )
+    };
     let events = nostr_client::fetch_with_client(
         &client,
-        nostr_client::FetchTarget::Auto(vec![filter]),
+        target,
         nostr_client::FetchProfile::Std,
     )
     .await
     .map_err(|e| format!("Failed to fetch drafts: {}", e))?;
     let mut drafts = Vec::new();
-    for event in events {
-        if event.content.is_empty() {
-            continue;
-        }
-        let identifier = event
-            .tags
-            .iter()
-            .find(|t| t.kind() == "d")
-            .and_then(|t| t.content().map(|s| s.to_string()))
-            .unwrap_or_default();
+    for (identifier, event) in fold_latest_drafts(events) {
         match signer.nip44_decrypt(&event.pubkey, &event.content).await {
             Ok(decrypted) => match ArticleDraft::from_unsigned_event_json(&decrypted) {
                 Ok(mut draft) => {
@@ -341,16 +393,17 @@ pub async fn load_drafts() -> Result<Vec<LoadedDraft>, String> {
     log::info!("Loaded {} drafts", drafts.len());
     Ok(drafts)
 }
-/// Delete a draft by publishing with empty content
+/// Delete a draft by publishing a newer empty-content tombstone with NIP-40 expiration
 pub async fn delete_draft(identifier: &str) -> Result<(), String> {
     let private_relays = get_private_relays()
         .await
         .unwrap_or_else(|_| default_private_relays());
+    let expiration =
+        Timestamp::now() + Duration::from_secs(DEFAULT_DRAFT_EXPIRATION_DAYS * 24 * 60 * 60);
     let tags = vec![
         Tag::identifier(identifier),
-        Tag::custom("k",
-            vec![KIND_LONG_FORM.to_string()],
-        ),
+        Tag::custom("k", vec![KIND_LONG_FORM.to_string()]),
+        Tag::expiration(expiration),
     ];
     let builder = EventBuilder::new(Kind::from(KIND_DRAFT), "").tags(tags);
     let event = crate::stores::publish_queue::signing::sign_event_builder(builder)
@@ -416,5 +469,33 @@ mod tests {
         draft.title = "Changed".to_string();
         let hash2 = calculate_draft_hash(&draft);
         assert_ne!(hash1, hash2);
+    }
+
+    #[test]
+    fn test_fold_latest_drafts_suppresses_resurrected_deleted_draft() {
+        use nostr::event::FinalizeEvent;
+        use nostr::key::Keys;
+
+        let keys = Keys::generate();
+        let older_live = EventBuilder::new(Kind::from(KIND_DRAFT), "ciphertext-v1")
+            .tags(vec![Tag::identifier("slug-1")])
+            .custom_created_at(Timestamp::from(100))
+            .finalize(&keys)
+            .unwrap();
+        let newer_tombstone = EventBuilder::new(Kind::from(KIND_DRAFT), "")
+            .tags(vec![Tag::identifier("slug-1")])
+            .custom_created_at(Timestamp::from(200))
+            .finalize(&keys)
+            .unwrap();
+        let surviving = EventBuilder::new(Kind::from(KIND_DRAFT), "ciphertext-other")
+            .tags(vec![Tag::identifier("slug-2")])
+            .custom_created_at(Timestamp::from(150))
+            .finalize(&keys)
+            .unwrap();
+
+        let folded = fold_latest_drafts(vec![older_live, newer_tombstone, surviving.clone()]);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].0, "slug-2");
+        assert_eq!(folded[0].1.id, surviving.id);
     }
 }

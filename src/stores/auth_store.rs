@@ -315,12 +315,13 @@ pub async fn restore_session_async() {
                 }
             }
             "remote_signer" => {
-                if let (Ok(bunker_uri), Ok(app_keys_str)) = (
+                if let (Ok(bunker_uri), Some(app_keys_str)) = (
                     crate::platform::storage::get::<String>(STORAGE_KEY_BUNKER_URI),
-                    crate::platform::storage::get::<String>(STORAGE_KEY_APP_KEYS),
+                    crate::platform::secure_storage::get_or_migrate(STORAGE_KEY_APP_KEYS),
                 ) {
                     match restore_nostr_connect(&bunker_uri, &app_keys_str).await {
                         Ok((nostr_connect, public_key)) => {
+                            set_bunker_reconnect_error(None);
                             let signer_type = SignerType::NostrConnect(Arc::new(nostr_connect));
                             match set_signer_with_pubkey(signer_type.clone(), public_key).await {
                                 Ok(_) => match nostr_client::set_signer(signer_type).await {
@@ -330,18 +331,36 @@ pub async fn restore_session_async() {
                                     }
                                     Err(e) => {
                                         log::error!("Failed to set remote signer on client: {}", e);
-                                        clear_auth();
+                                        set_bunker_reconnect_error(Some(format!(
+                                            "Could not attach remote signer: {e}"
+                                        )));
                                     }
                                 },
                                 Err(e) => {
                                     log::error!("Failed to restore remote signer: {}", e);
-                                    clear_auth();
+                                    set_bunker_reconnect_error(Some(format!(
+                                        "Remote signer setup failed: {e}"
+                                    )));
                                 }
                             }
                         }
                         Err(e) => {
-                            log::error!("Failed to reconnect to remote signer: {}", e);
-                            clear_auth();
+                            // Non-destructive recovery: keep saved bunker credentials intact
+                            // and surface a Reconnect banner instead of wiping auth state.
+                            log::warn!(
+                                "Failed to reconnect to remote signer (keeping credentials for retry): {}",
+                                e
+                            );
+                            if let Ok(cached_pk) =
+                                crate::platform::storage::get::<String>(STORAGE_KEY_NPUB)
+                            {
+                                write_auth_state(AuthState {
+                                    pubkey: Some(cached_pk),
+                                    is_authenticated: false,
+                                    login_method: Some(LoginMethod::RemoteSigner),
+                                });
+                            }
+                            set_bunker_reconnect_error(Some(e));
                         }
                     }
                 } else {
@@ -350,6 +369,7 @@ pub async fn restore_session_async() {
                     );
                     clear_auth();
                     let _ = crate::platform::storage::delete(STORAGE_KEY_BUNKER_URI);
+                    let _ = crate::platform::secure_storage::delete_secret(STORAGE_KEY_APP_KEYS);
                     let _ = crate::platform::storage::delete(STORAGE_KEY_APP_KEYS);
                     let _ = crate::platform::storage::delete(STORAGE_KEY_METHOD);
                     let _ = crate::platform::storage::delete(STORAGE_KEY_NPUB);
@@ -785,6 +805,9 @@ pub async fn login_with_npub(npub: &str) -> Result<(), String> {
     ] {
         let _ = crate::platform::storage::delete(storage_key);
     }
+    let _ = crate::platform::secure_storage::delete_secret(STORAGE_KEY_APP_KEYS);
+    set_bunker_reconnect_error(None);
+    clear_nip46_auth_url();
     crate::stores::nwc_store::disconnect_nwc(false);
     crate::stores::mostro::client::unregister_monitors().await;
     clear_auth();
@@ -895,16 +918,97 @@ pub fn is_browser_extension_available() -> bool {
         false
     }
 }
-/// Get or create app keys for NIP-46 connection
-/// These keys are used by the app to authenticate to the remote signer
-fn get_or_create_app_keys() -> Result<Keys, String> {
-    if let Ok(stored_keys) = crate::platform::storage::get::<String>(STORAGE_KEY_APP_KEYS) {
-        if let Ok(keys) = Keys::parse(&stored_keys) {
-            return Ok(keys);
+/// Thread-safe watch channels for NIP-46 `auth_url` challenges and non-destructive
+/// bunker reconnect prompts (safe to emit from tokio worker threads).
+static NIP46_AUTH_URL_WATCH: std::sync::OnceLock<tokio::sync::watch::Sender<Option<String>>> =
+    std::sync::OnceLock::new();
+static BUNKER_RECONNECT_WATCH: std::sync::OnceLock<tokio::sync::watch::Sender<Option<String>>> =
+    std::sync::OnceLock::new();
+
+fn nip46_auth_url_tx() -> &'static tokio::sync::watch::Sender<Option<String>> {
+    NIP46_AUTH_URL_WATCH.get_or_init(|| tokio::sync::watch::channel(None).0)
+}
+
+fn bunker_reconnect_tx() -> &'static tokio::sync::watch::Sender<Option<String>> {
+    BUNKER_RECONNECT_WATCH.get_or_init(|| tokio::sync::watch::channel(None).0)
+}
+
+pub fn subscribe_nip46_auth_url() -> tokio::sync::watch::Receiver<Option<String>> {
+    nip46_auth_url_tx().subscribe()
+}
+
+pub fn clear_nip46_auth_url() {
+    let _ = nip46_auth_url_tx().send(None);
+}
+
+pub fn subscribe_bunker_reconnect_error() -> tokio::sync::watch::Receiver<Option<String>> {
+    bunker_reconnect_tx().subscribe()
+}
+
+pub fn set_bunker_reconnect_error(err: Option<String>) {
+    let _ = bunker_reconnect_tx().send(err);
+}
+
+/// NIP-46 `auth_url` challenge handler: validates strict `https://`/`http://`
+/// scheme and surfaces the URL to the UI overlay so the user can authorize.
+#[derive(Debug, Clone)]
+struct BlueAuthUrlHandler;
+
+impl nostr_connect::prelude::AuthUrlHandler for BlueAuthUrlHandler {
+    fn on_auth_url(
+        &self,
+        auth_url: nostr::types::Url,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(), nostr_connect::error::Error>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let url_str = auth_url.as_str();
+            if crate::utils::validation::is_valid_http_url(url_str) {
+                log::info!("NIP-46 remote signer requested auth_url confirmation");
+                let _ = nip46_auth_url_tx().send(Some(url_str.to_string()));
+                Ok(())
+            } else {
+                log::warn!("Rejected unsafe NIP-46 auth_url scheme");
+                Err(nostr_connect::error::Error::other(
+                    "Rejected non-HTTP(S) NIP-46 auth_url",
+                ))
+            }
+        })
+    }
+}
+
+/// Retry reconnecting to the saved NIP-46 bunker without discarding credentials.
+pub async fn retry_bunker_reconnect() -> Result<(), String> {
+    let bunker_uri = crate::platform::storage::get::<String>(STORAGE_KEY_BUNKER_URI)
+        .map_err(|_| "No saved bunker URI found".to_string())?;
+    let app_keys_str = crate::platform::secure_storage::get_or_migrate(STORAGE_KEY_APP_KEYS)
+        .ok_or_else(|| "No saved bunker app keys found".to_string())?;
+    set_bunker_reconnect_error(None);
+    match restore_nostr_connect(&bunker_uri, &app_keys_str).await {
+        Ok((nostr_connect, public_key)) => {
+            let signer_type = SignerType::NostrConnect(Arc::new(nostr_connect));
+            set_signer_with_pubkey(signer_type.clone(), public_key).await?;
+            nostr_client::set_signer(signer_type).await?;
+            write_auth_state(AuthState {
+                pubkey: Some(public_key.to_hex()),
+                is_authenticated: true,
+                login_method: Some(LoginMethod::RemoteSigner),
+            });
+            run_post_login_init();
+            log::info!("Successfully reconnected to remote signer");
+            Ok(())
+        }
+        Err(e) => {
+            set_bunker_reconnect_error(Some(e.clone()));
+            Err(e)
         }
     }
-    Ok(Keys::generate())
 }
+
 /// Restore NostrConnect instance from stored credentials
 async fn restore_nostr_connect(
     bunker_uri: &str,
@@ -915,8 +1019,9 @@ async fn restore_nostr_connect(
     let app_keys =
         Keys::parse(app_keys_str).map_err(|e| format!("Invalid stored app keys: {}", e))?;
     let timeout = Duration::from_secs(120);
-    let nostr_connect = NostrConnect::new(uri, app_keys, timeout, None)
+    let mut nostr_connect = NostrConnect::new(uri, app_keys, timeout, None)
         .map_err(|e| format!("Failed to reconnect: {}", e))?;
+    nostr_connect.auth_url_handler(BlueAuthUrlHandler);
     use nostr::key::AsyncGetPublicKey;
     let public_key = nostr_connect
         .get_public_key_async()
@@ -1453,33 +1558,76 @@ async fn warmup_profiles_from_network(pubkey_str: &str) {
     // unmounts). It runs at 5s/15s/30s/120s after startup.
     crate::stores::profiles::start_profile_sweep();
 }
-/// Login with NIP-46 remote signer (nostr-connect)
-pub async fn login_with_nostr_connect(bunker_uri: &str) -> Result<(), String> {
-    log::info!("Logging in with remote signer (NIP-46)...");
-    let uri =
-        nostr::nips::nip46::NostrConnectUri::parse(bunker_uri).map_err(|e| format!("Invalid bunker URI: {}", e))?;
-    let app_keys = get_or_create_app_keys()?;
-    let timeout = Duration::from_secs(120);
-    let nostr_connect = NostrConnect::new(uri, app_keys.clone(), timeout, None)
-        .map_err(|e| format!("Failed to create connection: {}", e))?;
+/// Default NIP-46 relay for client-initiated `nostrconnect://` QR pairing.
+pub const DEFAULT_NIP46_RELAY: &str = "wss://relay.nsec.app";
+
+/// Begin a client-initiated NIP-46 (`nostrconnect://`) pairing session.
+///
+/// Generates fresh ephemeral transport keys and a random secret, returning the
+/// shareable `nostrconnect://` URI (for QR code display) and the live
+/// `NostrConnect` handle to pass to [`complete_nostr_connect_pairing`].
+pub fn start_nostr_connect_qr_pairing(
+    relay_url: Option<&str>,
+) -> Result<(String, NostrConnect), String> {
+    let app_keys = Keys::generate();
+    let relay = nostr::types::url::RelayUrl::parse(relay_url.unwrap_or(DEFAULT_NIP46_RELAY))
+        .map_err(|e| format!("Invalid NIP-46 relay URL: {e}"))?;
+    let mut secret_bytes = [0u8; 16];
+    getrandom::getrandom(&mut secret_bytes)
+        .map_err(|e| format!("Failed to generate NIP-46 secret: {e}"))?;
+    let secret = hex::encode(secret_bytes);
+    let app_url = nostr::types::Url::parse("https://nostr.blue").ok();
+    let uri = nostr::nips::nip46::NostrConnectUri::Client {
+        public_key: app_keys.public_key(),
+        relays: vec![relay],
+        metadata: nostr::nips::nip46::NostrConnectMetadata {
+            name: "nostr.blue".to_string(),
+            url: app_url,
+            description: None,
+            icons: None,
+        },
+        secret,
+    };
+    let uri_string = uri.to_string();
+    let mut nostr_connect = NostrConnect::new(uri, app_keys, Duration::from_secs(180), None)
+        .map_err(|e| format!("Failed to initialize NIP-46 client pairing: {e}"))?;
+    nostr_connect.auth_url_handler(BlueAuthUrlHandler);
+    Ok((uri_string, nostr_connect))
+}
+
+/// Finalize any NIP-46 pairing (`bunker://` or `nostrconnect://`), persisting
+/// only the secret-stripped bunker URI and storing the fresh transport key in
+/// platform secure storage.
+pub async fn complete_nostr_connect_pairing(nostr_connect: NostrConnect) -> Result<(), String> {
     use nostr::key::AsyncGetPublicKey;
     let public_key = nostr_connect
         .get_public_key_async()
         .await
-        .map_err(|e| format!("Failed to get public key: {}", e))?;
+        .map_err(|e| format!("Failed to get public key from remote signer: {e}"))?;
     let pubkey_str = public_key.to_hex();
-    crate::platform::storage::set(STORAGE_KEY_BUNKER_URI, bunker_uri)
-        .map_err(|e| format!("Failed to store bunker URI: {}", e))?;
-    let app_keys_bech32 = app_keys
+    // Always persist the secret-stripped bunker URI so one-time pairing
+    // secrets are never written to disk or replayed on reconnect.
+    let clean_bunker_uri = nostr_connect
+        .bunker_uri()
+        .await
+        .map(|u| u.to_string())
+        .map_err(|e| format!("Failed to construct clean bunker URI: {e}"))?;
+    crate::platform::storage::set(STORAGE_KEY_BUNKER_URI, &clean_bunker_uri)
+        .map_err(|e| format!("Failed to store bunker URI: {e}"))?;
+    let app_keys_bech32 = nostr_connect
+        .local_keys()
         .secret_key()
         .to_bech32()
-        .map_err(|e| format!("Failed to convert app keys: {}", e))?;
-    crate::platform::storage::set(STORAGE_KEY_APP_KEYS, &app_keys_bech32)
-        .map_err(|e| format!("Failed to store app keys: {}", e))?;
+        .map_err(|e| format!("Failed to convert app keys: {e}"))?;
+    crate::platform::secure_storage::set_secret(STORAGE_KEY_APP_KEYS, &app_keys_bech32)
+        .map_err(|e| format!("Failed to store app keys in secure storage: {e}"))?;
+    let _ = crate::platform::storage::delete(STORAGE_KEY_APP_KEYS);
     crate::platform::storage::set(STORAGE_KEY_METHOD, "remote_signer")
-        .map_err(|e| format!("Failed to store login method: {}", e))?;
+        .map_err(|e| format!("Failed to store login method: {e}"))?;
     crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_str)
-        .map_err(|e| format!("Failed to store public key: {}", e))?;
+        .map_err(|e| format!("Failed to store public key: {e}"))?;
+    set_bunker_reconnect_error(None);
+    clear_nip46_auth_url();
     let signer_type = SignerType::NostrConnect(Arc::new(nostr_connect));
     set_signer_with_pubkey(signer_type.clone(), public_key).await?;
     nostr_client::set_signer(signer_type).await?;
@@ -1494,6 +1642,20 @@ pub async fn login_with_nostr_connect(bunker_uri: &str) -> Result<(), String> {
     );
     run_post_login_init();
     Ok(())
+}
+
+/// Login with NIP-46 remote signer (`bunker://` URI)
+pub async fn login_with_nostr_connect(bunker_uri: &str) -> Result<(), String> {
+    log::info!("Logging in with remote signer (NIP-46)...");
+    let uri = nostr::nips::nip46::NostrConnectUri::parse(bunker_uri)
+        .map_err(|e| format!("Invalid bunker URI: {}", e))?;
+    // Fresh transport keypair per pairing (never reuse across accounts/pairings).
+    let app_keys = Keys::generate();
+    let timeout = Duration::from_secs(120);
+    let mut nostr_connect = NostrConnect::new(uri, app_keys, timeout, None)
+        .map_err(|e| format!("Failed to create connection: {}", e))?;
+    nostr_connect.auth_url_handler(BlueAuthUrlHandler);
+    complete_nostr_connect_pairing(nostr_connect).await
 }
 /// Generate new keypair
 pub fn generate_keys() -> Keys {
@@ -1575,6 +1737,9 @@ pub async fn logout() -> Result<(), String> {
         crate::platform::storage::delete(storage_key)
             .map_err(|e| format!("Failed to delete {} during logout: {}", label, e))?;
     }
+    let _ = crate::platform::secure_storage::delete_secret(STORAGE_KEY_APP_KEYS);
+    set_bunker_reconnect_error(None);
+    clear_nip46_auth_url();
     crate::stores::nwc_store::disconnect_nwc(false);
     // The background trade/dispute monitor subscriptions must not outlive
     // their owner (S8), and they must be gone before the account-state

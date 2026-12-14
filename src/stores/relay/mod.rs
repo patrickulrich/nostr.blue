@@ -34,6 +34,7 @@ pub mod coverage;
 pub mod display;
 pub mod e2e_override;
 pub mod health;
+pub mod hint_index;
 pub mod hints;
 pub mod nip11_info;
 pub mod nip51_lists;
@@ -54,7 +55,7 @@ pub use connection::{
     wait_for_user_read_relays_quorum, wait_for_user_relays, USER_READ_RELAY_QUORUM_FRACTION,
 };
 pub use coverage::{
-    clear_coverage, cleanup_ephemeral_relays, connect_ephemeral_relays,
+    clear_coverage, cleanup_ephemeral_relays, compute_outbox_plan, connect_ephemeral_relays,
     get_relays_for_pubkey, prefetch_relay_lists_for_follows, record_provenance,
     record_relay_hint, record_relay_list_from_event, record_relay_list_from_event_by_map,
     record_user_relays, resolve_user_relays, start_provenance_recorder, RelayCoverageMap,
@@ -65,7 +66,7 @@ pub use health::{
     poll_relay_health, quarantine_dead_relays,
     start_health_poll, sync_ui_signals, RelayHealthEntry, RelayHealthState, RELAY_HEALTH,
 };
-pub use hints::{get_write_relay_hints, make_naddr_with_hints};
+pub use hints::{get_write_relay_hints, make_naddr_with_hints, plan_publish_relays};
 pub use nip65::{
     add_indexer_relays_to_client, apply_local_relays_to_client, default_dm_relays,
     default_favorite_relays, default_indexer_relays, default_relays, default_search_relays,

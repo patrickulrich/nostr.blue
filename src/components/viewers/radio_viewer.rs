@@ -282,7 +282,7 @@ pub fn RadioViewer(naddr: String) -> Element {
                                 src: s.thumbnail
                                     .clone()
                                     .unwrap_or_else(|| {
-                                        "https://api.dicebear.com/7.x/shapes/svg?seed=radio".to_string()
+                                        nostrblue_protocol::identicon::shapes_data_url("radio")
                                     }),
                                 alt: "{s.name}",
                                 class: "w-full h-full object-cover rounded-xl shadow-lg",

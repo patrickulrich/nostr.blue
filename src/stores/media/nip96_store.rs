@@ -120,6 +120,8 @@ pub async fn upload_to_nip96(
         mime_type
     );
     *NIP96_UPLOAD_PROGRESS.write() = Some(0.0);
+    // Scrub EXIF/XMP/MP4-udta/ID3 metadata prior to hashing and uploading.
+    let file_data = nostrblue_protocol::media_strip::strip_media_metadata(&file_data, &mime_type);
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(&file_data);

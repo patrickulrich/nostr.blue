@@ -1,3 +1,4 @@
+use crate::stores::ui::settings_store::{self, LinkPreviewPolicy};
 use crate::utils::url_metadata;
 use dioxus::prelude::*;
 
@@ -6,23 +7,39 @@ pub struct LinkPreviewProps {
     pub url: String,
     #[props(default)]
     pub class: Option<String>,
+    /// Optional author pubkey (hex). Used when `LinkPreviewPolicy::FollowsOnly`
+    /// is active so links from strangers require an explicit click to load.
+    #[props(default)]
+    pub author_pubkey: Option<String>,
 }
 
 #[component]
 pub fn LinkPreview(props: LinkPreviewProps) -> Element {
     let mut metadata = use_signal(|| None::<url_metadata::UrlMetadata>);
     let mut fetching = use_signal(|| false);
+    let mut manually_allowed = use_signal(|| false);
+
+    let policy = settings_store::SETTINGS.read().link_preview_policy;
+    let auto_allowed = match policy {
+        LinkPreviewPolicy::Always => true,
+        LinkPreviewPolicy::Never => false,
+        LinkPreviewPolicy::FollowsOnly => props
+            .author_pubkey
+            .as_deref()
+            .is_some_and(crate::stores::nostr_client::is_following_cached),
+    };
+    let should_fetch = auto_allowed || *manually_allowed.read();
 
     let url_key = props.url.clone();
 
-    use_effect(use_reactive!(|(url_key,)| {
+    use_effect(use_reactive!(|(url_key, should_fetch)| {
         if let Some(cached) = url_metadata::get_cached_url_metadata(&url_key) {
             if cached.title.is_some() || cached.description.is_some() || cached.image.is_some() {
                 metadata.set(Some(cached));
                 return;
             }
         }
-        if *fetching.read() {
+        if !should_fetch || *fetching.peek() {
             return;
         }
         fetching.set(true);
@@ -40,7 +57,32 @@ pub fn LinkPreview(props: LinkPreviewProps) -> Element {
     let meta_val = metadata.read();
     let meta = match &*meta_val {
         Some(m) => m,
-        None => return rsx! {},
+        None => {
+            if !should_fetch && policy != LinkPreviewPolicy::Never {
+                let extra_class = props.class.clone().unwrap_or_default();
+                let preview_domain = props
+                    .url
+                    .strip_prefix("https://")
+                    .or_else(|| props.url.strip_prefix("http://"))
+                    .unwrap_or(&props.url)
+                    .split('/')
+                    .next()
+                    .unwrap_or(&props.url)
+                    .to_string();
+                return rsx! {
+                    button {
+                        r#type: "button",
+                        class: "mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-md border border-border bg-muted/40 hover:bg-muted text-muted-foreground hover:text-foreground transition {extra_class}",
+                        onclick: move |e: MouseEvent| {
+                            e.stop_propagation();
+                            manually_allowed.set(true);
+                        },
+                        "Load link preview ({preview_domain})"
+                    }
+                };
+            }
+            return rsx! {};
+        }
     };
 
     let domain = meta

@@ -22,7 +22,14 @@ enum VanishModalStep {
 
 #[derive(Clone)]
 struct VanishPublishSummary {
-    queued: bool,
+    accepted_relays: Vec<String>,
+    failed_relays: Vec<(String, String)>,
+}
+
+impl VanishPublishSummary {
+    fn any_accepted(&self) -> bool {
+        !self.accepted_relays.is_empty()
+    }
 }
 
 
@@ -310,22 +317,59 @@ fn VanishAccountModal(on_close: EventHandler<()>) -> Element {
                     VanishModalStep::Result => rsx! {
                         if let Some(summary) = publish_summary.read().as_ref() {
                             div { class: "space-y-4",
-                                div { class: if summary.queued {
+                                div { class: if summary.any_accepted() {
                                     "rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-900/20 p-4"
                                 } else {
                                     "rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 p-4"
                                 },
                                     p { class: "text-sm font-medium text-gray-900 dark:text-white",
-                                        if summary.queued {
-                                            "Vanish request queued."
+                                        if summary.any_accepted() {
+                                            {format!(
+                                                "Vanish request acknowledged by {} of {} relay(s).",
+                                                summary.accepted_relays.len(),
+                                                summary.accepted_relays.len() + summary.failed_relays.len()
+                                            )}
                                         } else {
                                             "No relay accepted the vanish request."
                                         }
                                     }
                                 }
-                                if summary.queued {
+                                if !summary.accepted_relays.is_empty() {
+                                    div { class: "space-y-1.5",
+                                        p { class: "text-xs font-medium text-emerald-700 dark:text-emerald-300",
+                                            "Accepted"
+                                        }
+                                        div { class: "max-h-36 overflow-y-auto space-y-1 pr-1",
+                                            for relay_url in summary.accepted_relays.iter() {
+                                                div {
+                                                    key: "ok-{relay_url}",
+                                                    class: "rounded-lg border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/50 dark:bg-emerald-950/20 px-3 py-1.5 font-mono text-xs text-gray-900 dark:text-white break-all",
+                                                    "OK  {relay_url}"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !summary.failed_relays.is_empty() {
+                                    div { class: "space-y-1.5",
+                                        p { class: "text-xs font-medium text-red-700 dark:text-red-300",
+                                            "Not acknowledged"
+                                        }
+                                        div { class: "max-h-36 overflow-y-auto space-y-1 pr-1",
+                                            for (relay_url, err) in summary.failed_relays.iter() {
+                                                div {
+                                                    key: "err-{relay_url}",
+                                                    class: "rounded-lg border border-red-200 dark:border-red-800/60 bg-red-50/50 dark:bg-red-950/20 px-3 py-1.5 text-xs space-y-0.5",
+                                                    p { class: "font-mono text-gray-900 dark:text-white break-all", "{relay_url}" }
+                                                    p { class: "text-red-700 dark:text-red-300 break-words", "{err}" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if summary.any_accepted() {
                                     p { class: "text-sm text-gray-600 dark:text-gray-400",
-                                        "The remote request has been sent. Continue to clear local auth state and log out of this device."
+                                        "The remote request has been acknowledged and recorded locally. Continue to clear local auth state and log out of this device."
                                     }
                                 } else {
                                     p { class: "text-sm text-gray-600 dark:text-gray-400",
@@ -379,9 +423,11 @@ fn VanishAccountModal(on_close: EventHandler<()>) -> Element {
                             class: "px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 transition disabled:opacity-50 disabled:cursor-not-allowed",
                             disabled: !can_publish,
                             onclick: move |_| {
-                                let relay_urls = match *scope.read() {
-                                    VanishRelayScope::AllRelays => publish_all_relay_candidates.clone(),
-                                    VanishRelayScope::SelectedRelays => selected_relays.read().clone(),
+                                let is_all_relays = *scope.read() == VanishRelayScope::AllRelays;
+                                let relay_urls = if is_all_relays {
+                                    publish_all_relay_candidates.clone()
+                                } else {
+                                    selected_relays.read().clone()
                                 };
                                 let reason_value = reason.read().trim().to_string();
                                 publish_error.set(None);
@@ -389,10 +435,17 @@ fn VanishAccountModal(on_close: EventHandler<()>) -> Element {
                                 publish_summary.set(None);
                                 is_publishing.set(true);
                                 spawn(async move {
-                                    match nostr_client::publish_vanish_request_to_relays(relay_urls, reason_value).await {
+                                    match nostr_client::publish_vanish_request_scoped(
+                                        relay_urls,
+                                        is_all_relays,
+                                        reason_value,
+                                    )
+                                    .await
+                                    {
                                         Ok(result) => {
                                             publish_summary.set(Some(VanishPublishSummary {
-                                                queued: result.is_success(),
+                                                accepted_relays: result.successful_relays,
+                                                failed_relays: result.failed_relays,
                                             }));
                                             step.set(VanishModalStep::Result);
                                         }
@@ -412,7 +465,7 @@ fn VanishAccountModal(on_close: EventHandler<()>) -> Element {
                         }
                     },
                     VanishModalStep::Result => rsx! {
-                        if publish_summary.read().as_ref().is_some_and(|summary| summary.queued) {
+                        if publish_summary.read().as_ref().is_some_and(|summary| summary.any_accepted()) {
                             button {
                                 class: "px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 transition disabled:opacity-50 disabled:cursor-not-allowed",
                                 disabled: *is_logging_out.read(),

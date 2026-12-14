@@ -772,7 +772,7 @@ fn DeveloperCard(rank: usize, developer: TopDeveloper) -> Element {
             .and_then(|p| p.resolved_name())
             .unwrap_or_else(|| truncate_pubkey(&pubkey));
         let avatar = profile.and_then(|p| p.picture.clone()).unwrap_or_else(|| {
-            format!("https://api.dicebear.com/7.x/identicon/svg?seed={}", pubkey)
+            nostrblue_protocol::identicon::identicon_data_url(&pubkey)
         });
         (name, avatar)
     };

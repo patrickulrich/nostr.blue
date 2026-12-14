@@ -16,12 +16,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const FOLLOWING_SYNC_WINDOW_SECS: u64 = 86_400;
-const SYNC_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const SYNC_IDLE_WATCHDOG: Duration = Duration::from_secs(60);
 const SYNC_INITIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const USER_RELAY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+static SYNC_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
 pub fn use_sync_service() {
+    // Event-driven wake: whenever any readiness, auth, connection, or settings
+    // signal changes, poke SYNC_NOTIFY instead of waking every 1 second.
+    use_effect(move || {
+        let _ = *nostr_client::CLIENT_INITIALIZED.read();
+        let _ = auth_store::AUTH_STATE.read().is_authenticated;
+        let _ = *relay::RELAY_CONNECTED.read();
+        let _ = *nostr_client::HAS_SIGNER.read();
+        let _ = *relay::USER_RELAYS_APPLIED.read();
+        let _ = settings_store::SETTINGS.read().enable_negentropy_sync;
+        let _ = settings_store::SETTINGS.read().negentropy_sync_interval_minutes;
+        SYNC_NOTIFY.notify_one();
+    });
+
     use_future(move || async move {
+        use futures::FutureExt;
         let mut last_connected = false;
         let mut startup_attempted_for_pubkey: Option<String> = None;
         let mut next_due_at: Option<u64> = None;
@@ -48,6 +65,9 @@ pub fn use_sync_service() {
                 next_due_at = None;
                 set_waiting_state("Disabled in settings", None);
                 None
+            } else if crate::stores::ui::online_status::is_background_paused() {
+                set_waiting_state("Paused in background", next_due_at);
+                None
             } else if !*nostr_client::HAS_SIGNER.peek() || !*relay::USER_RELAYS_APPLIED.peek() {
                 // Signer + relay readiness gate (canonical pattern, ref
                 // routes/dms.rs): `is_authenticated` reads localStorage (not a
@@ -71,9 +91,6 @@ pub fn use_sync_service() {
             } else if next_due_at.map(|due| now >= due).unwrap_or(true) {
                 Some("interval")
             } else {
-                // Between syncs the 1 s poll lands here on every tick. A
-                // signal write notifies every subscriber even when nothing
-                // changed, so edit a snapshot and write only on change.
                 let mut next = sync_store::SYNC_SERVICE_STATE.peek().clone();
                 if apply_between_syncs_tick(&mut next, next_due_at) {
                     *sync_store::SYNC_SERVICE_STATE.write() = next;
@@ -95,7 +112,20 @@ pub fn use_sync_service() {
             }
 
             last_connected = connected;
-            timer::sleep(SYNC_POLL_INTERVAL).await;
+            let wait_duration = match next_due_at {
+                Some(due) => {
+                    let remaining = due.saturating_sub(timestamp::now_secs()).max(1);
+                    Duration::from_secs(remaining).min(SYNC_IDLE_WATCHDOG)
+                }
+                None => SYNC_IDLE_WATCHDOG,
+            };
+            let notified = SYNC_NOTIFY.notified().fuse();
+            let sleep_fut = timer::sleep(wait_duration).fuse();
+            futures::pin_mut!(notified, sleep_fut);
+            futures::select! {
+                _ = notified => {}
+                _ = sleep_fut => {}
+            }
         }
     });
 }
@@ -307,6 +337,20 @@ async fn run_sync_target(
         .await
         .map_err(|e| format!("{} sync failed: {}", label, e))?;
 
+    // Negative-cache relays that explicitly rejected NIP-77 negentropy so
+    // subsequent targets/cycles skip them until the TTL expires.
+    for (failed_url, err_msg) in &output.failed {
+        let lower = err_msg.to_ascii_lowercase();
+        if lower.contains("negentropy")
+            || lower.contains("unsupported")
+            || lower.contains("not supported")
+            || lower.contains("neg-err")
+            || lower.contains("unknown message")
+        {
+            crate::stores::relay::nip11_info::mark_nip77_unsupported(failed_url.as_str());
+        }
+    }
+
     let summary = output.value;
     let finished_at = timestamp::now_secs();
     let send_failure_count = summary
@@ -340,8 +384,11 @@ async fn resolve_sync_relays(client: &Arc<Client>) -> Result<Vec<RelayUrl>, Stri
     // including them sends negentropy traffic to relays that can't answer.
     let connected_urls: Vec<RelayUrl> = relays
         .iter()
-        .filter(|(_, relay)| {
-            relay.status() == PoolRelayStatus::Connected && relay.capabilities().has_read()
+        .filter(|(url, relay)| {
+            relay.status() == PoolRelayStatus::Connected
+                && relay.capabilities().has_read()
+                && !crate::stores::relay::nip11_info::is_nip77_unsupported(url.as_str())
+                && crate::stores::relay::nip11_info::advertises_nip(url.as_str(), 77) != Some(false)
         })
         .filter_map(|(url, _)| RelayUrl::parse(url.as_str()).ok())
         .collect();

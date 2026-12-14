@@ -108,11 +108,36 @@ pub async fn publish_article_tracked(
             vec![cover_image.to_string()],
         ));
     }
-    let timestamp = nostr::types::time::Timestamp::now().as_secs().to_string();
-    tags.push(Tag::custom(
-        "published_at",
-        vec![timestamp],
-    ));
+    // NIP-23: preserve original `published_at` when updating an existing article
+    // with the same `(author, d-tag)` coordinate so edits do not rewrite the
+    // publication date.
+    let existing_published_at = if let Ok(author) = super::polls::get_cached_pubkey() {
+        let filter = Filter::new()
+            .author(author)
+            .kind(Kind::LongFormTextNote)
+            .identifier(identifier)
+            .limit(1);
+        client
+            .database()
+            .query(filter)
+            .await
+            .ok()
+            .and_then(|events| events.into_iter().max_by_key(|e| e.created_at))
+            .and_then(|event| {
+                event
+                    .tags
+                    .iter()
+                    .find(|t| t.kind() == "published_at")
+                    .and_then(|t| t.content())
+                    .filter(|s| s.parse::<u64>().is_ok())
+                    .map(|s| s.to_string())
+            })
+    } else {
+        None
+    };
+    let timestamp = existing_published_at
+        .unwrap_or_else(|| nostr::types::time::Timestamp::now().as_secs().to_string());
+    tags.push(Tag::custom("published_at", vec![timestamp]));
     use std::collections::HashSet;
     let mut seen = HashSet::new();
     let sanitized: Vec<String> = hashtags

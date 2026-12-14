@@ -1,5 +1,5 @@
 use crate::stores::emoji_store::{
-    CustomEmoji, CustomEmojisStoreStoreExt, EmojiSetsStoreStoreExt, CUSTOM_EMOJIS, EMOJI_SETS,
+    CustomEmojisStoreStoreExt, EmojiSetsStoreStoreExt, CUSTOM_EMOJIS, EMOJI_SETS,
 };
 use dioxus::prelude::*;
 use nostr_sdk::prelude::*;
@@ -39,7 +39,7 @@ pub fn is_valid_shortcode(shortcode: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-pub fn collect_installed_custom_emojis() -> Vec<CustomEmoji> {
+pub fn installed_custom_emoji_with_set() -> HashMap<String, (String, Option<Coordinate>)> {
     let custom_store = CUSTOM_EMOJIS.read();
     let custom_data = custom_store.data();
     let custom_list = custom_data.read();
@@ -48,35 +48,34 @@ pub fn collect_installed_custom_emojis() -> Vec<CustomEmoji> {
     let sets_data = sets_store.data();
     let sets_list = sets_data.read();
 
-    let mut seen = HashSet::new();
-    let mut emojis = Vec::new();
-
+    let mut map = HashMap::new();
     for emoji in custom_list.iter() {
-        if seen.insert(emoji.shortcode.clone()) {
-            emojis.push(emoji.clone());
-        }
+        map.entry(emoji.shortcode.clone())
+            .or_insert_with(|| (emoji.image_url.clone(), None));
     }
-
     for set in sets_list.iter() {
+        let coord = PublicKey::parse(&set.author)
+            .ok()
+            .map(|pk| Coordinate::new(Kind::EmojiSet, pk).identifier(&set.identifier));
         for emoji in &set.emojis {
-            if seen.insert(emoji.shortcode.clone()) {
-                emojis.push(emoji.clone());
+            // If an emoji came from an installed emoji set, prefer preserving
+            // its NIP-30 4th-element `emoji_set` coordinate (`30030:<pk>:<d>`).
+            match map.get_mut(&emoji.shortcode) {
+                Some(entry) if entry.1.is_none() && coord.is_some() => {
+                    entry.1 = coord.clone();
+                }
+                None => {
+                    map.insert(emoji.shortcode.clone(), (emoji.image_url.clone(), coord.clone()));
+                }
+                _ => {}
             }
         }
     }
-
-    emojis
-}
-
-pub fn installed_custom_emoji_map() -> HashMap<String, String> {
-    collect_installed_custom_emojis()
-        .into_iter()
-        .map(|emoji| (emoji.shortcode, emoji.image_url))
-        .collect()
+    map
 }
 
 pub fn build_custom_emoji_tags(content: &str) -> Vec<Tag> {
-    let emoji_map = installed_custom_emoji_map();
+    let emoji_map = installed_custom_emoji_with_set();
     let mut seen = HashSet::new();
     let mut tags = Vec::new();
 
@@ -90,7 +89,7 @@ pub fn build_custom_emoji_tags(content: &str) -> Vec<Tag> {
             continue;
         }
 
-        let Some(url_str) = emoji_map.get(shortcode) else {
+        let Some((url_str, emoji_set)) = emoji_map.get(shortcode) else {
             continue;
         };
 
@@ -106,7 +105,7 @@ pub fn build_custom_emoji_tags(content: &str) -> Vec<Tag> {
         tags.push(Tag::from(Nip30Tag::Emoji {
             shortcode: shortcode.to_string(),
             image_url: url,
-            emoji_set: None,
+            emoji_set: emoji_set.clone(),
         }));
     }
 

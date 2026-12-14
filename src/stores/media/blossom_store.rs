@@ -301,6 +301,10 @@ pub struct UploadedMediaMeta {
     pub mime_type: String,
     /// Pixel (width, height) when the bytes are a decodable image format.
     pub dim: Option<(u32, u32)>,
+    /// BlurHash placeholder computed locally from the uploaded image.
+    pub blurhash: Option<String>,
+    /// SHA-256 of the original pre-transform file (`ox` tag per NIP-94/96).
+    pub original_sha256: Option<String>,
     /// Server-provided BUD-08 `nip94` descriptor fields, if any.
     pub nip94: Vec<Vec<String>>,
     /// Pipeline leg that produced the descriptor (bit-exactness signal).
@@ -316,6 +320,26 @@ fn sniff_dimensions(data: &[u8]) -> Option<(u32, u32)> {
         .ok()?
         .into_dimensions()
         .ok()
+}
+
+/// Compute a compact 4×3 BlurHash from a decodable image by downsampling to ≤32×32.
+fn compute_blurhash(data: &[u8]) -> Option<String> {
+    let img = image::load_from_memory(data).ok()?;
+    let thumb = img.thumbnail(32, 32).to_rgba8();
+    let (w, h) = thumb.dimensions();
+    nostrblue_protocol::media_placeholder::encode_blurhash(thumb.as_raw(), w, h, 4, 3)
+}
+
+/// Check if a JPEG/PNG has a non-identity EXIF orientation tag so lossless
+/// stripping won't rotate a portrait photo sideways.
+fn has_non_identity_orientation(data: &[u8]) -> bool {
+    use image::ImageDecoder;
+    image::ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_decoder().ok())
+        .and_then(|mut dec| dec.orientation().ok())
+        .is_some_and(|o| o != image::metadata::Orientation::NoTransforms)
 }
 
 /// Canonical file extension for the MIME types nostr.blue uploads, used when
@@ -405,24 +429,34 @@ pub async fn upload_image_with_meta(
     if nostr_client::get_signer().is_none() {
         return Err("Not authenticated. Please sign in to upload media.".to_string());
     }
-    // Only compress formats we can actually decode/re-encode (png/jpeg). Any other
-    // image format (webp/avif/gif/heic) or any non-image is uploaded untouched so
-    // the bytes always match the declared MIME type.
-    let final_data = if quality < 100 && is_image_compressible(&content_type) {
-        log::info!("Compressing image to {}% quality", quality);
+    // Compute `ox` (original file SHA-256) before stripping/compression.
+    let original_sha256 = Some(hex::encode(Sha256::digest(&data)));
+    // Only compress formats we can actually decode/re-encode (png/jpeg).
+    // Even at quality == 100, always scrub EXIF/XMP/IPTC/COM metadata — and if
+    // the image has a non-identity EXIF orientation, bake the rotation into
+    // pixels before stripping EXIF so portrait mobile photos stay upright.
+    let final_data = if is_image_compressible(&content_type)
+        && (quality < 100 || has_non_identity_orientation(&data))
+    {
+        let effective_quality = if quality >= 100 { 95 } else { quality };
+        log::info!(
+            "Orienting & encoding image at {}% quality (stripping EXIF)",
+            effective_quality
+        );
         set_progress_if_gen_matches(gen, Some(25.0));
-        compress_image(data, content_type.clone(), quality).await?
+        compress_image(data, content_type.clone(), effective_quality).await?
     } else {
         log::info!(
-            "Skipping compression for {} at quality {}",
+            "Losslessly stripping metadata for {} at quality {}",
             content_type,
             quality
         );
         set_progress_if_gen_matches(gen, Some(25.0));
-        data
+        nostrblue_protocol::media_strip::strip_media_metadata(&data, &content_type)
     };
-    // Dimensions describe the bytes as uploaded (post-compression).
+    // Dimensions & BlurHash describe the bytes as uploaded (post-orientation/compression).
     let dim = sniff_dimensions(&final_data);
+    let blurhash = compute_blurhash(&final_data);
     log::info!("Final image size: {} bytes", final_data.len());
     set_progress_if_gen_matches(gen, Some(50.0));
     let mut result = upload_blob_with_auth(
@@ -442,25 +476,31 @@ pub async fn upload_image_with_meta(
         if meta.path != UploadPath::Media {
             meta.dim = dim;
         }
+        meta.blurhash = blurhash;
+        meta.original_sha256 = original_sha256;
         progress_guard.disarm();
     }
     result
 }
-/// Compress an image to the specified quality level
-///
-/// # Arguments
-/// * `data` - Original image bytes
-/// * `content_type` - Original MIME type
-/// * `quality` - Target quality (0-100)
-///
-/// # Returns
-/// Compressed image bytes
+/// Orient (EXIF) and compress an image to the specified quality level,
+/// automatically stripping all EXIF/GPS/XMP metadata on re-encode.
 async fn compress_image(
     data: Vec<u8>,
     content_type: String,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
-    let img = image::load_from_memory(&data).map_err(|e| format!("Failed to load image: {}", e))?;
+    use image::ImageDecoder;
+    let orientation = image::ImageReader::new(Cursor::new(&data))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_decoder().ok())
+        .and_then(|mut dec| dec.orientation().ok())
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img =
+        image::load_from_memory(&data).map_err(|e| format!("Failed to load image: {}", e))?;
+    if orientation != image::metadata::Orientation::NoTransforms {
+        img.apply_orientation(orientation);
+    }
     let format = if content_type.contains("png") {
         ImageFormat::Png
     } else {
@@ -540,6 +580,8 @@ async fn upload_blob_with_auth(
         size: descriptor.size,
         mime_type: descriptor.mime_type,
         dim: None,
+        blurhash: None,
+        original_sha256: None,
         nip94: descriptor
             .nip94
             .unwrap_or_default()
@@ -945,9 +987,16 @@ pub async fn upload_file_with_meta(
         content_type
     );
     set_progress_if_gen_matches(gen, Some(0.0));
-    let dim = sniff_dimensions(&data);
+    let original_sha256 = Some(hex::encode(Sha256::digest(&data)));
+    let cleaned = nostrblue_protocol::media_strip::strip_media_metadata(&data, &content_type);
+    let dim = sniff_dimensions(&cleaned);
+    let blurhash = if content_type.starts_with("image/") {
+        compute_blurhash(&cleaned)
+    } else {
+        None
+    };
     let mut result = upload_blob_with_auth(
-        data,
+        cleaned,
         content_type,
         "Upload file via nostr.blue".to_string(),
         25.0,
@@ -961,6 +1010,8 @@ pub async fn upload_file_with_meta(
         if meta.path != UploadPath::Media {
             meta.dim = dim;
         }
+        meta.blurhash = blurhash;
+        meta.original_sha256 = original_sha256;
         progress_guard.disarm();
     }
     result

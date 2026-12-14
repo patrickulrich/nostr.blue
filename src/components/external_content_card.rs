@@ -946,10 +946,7 @@ fn PodcastEpisodeGuidCard(props: PodcastEpisodeGuidCardProps) -> Element {
         .filter(|url| is_valid_http_url(url))
         .cloned()
         .unwrap_or_else(|| {
-            format!(
-                "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-                episode.id
-            )
+            nostrblue_protocol::identicon::shapes_data_url(&episode.id.to_string())
         });
     let duration_str = episode
         .duration
@@ -1151,10 +1148,7 @@ fn PodcastGuidCard(props: PodcastGuidCardProps) -> Element {
         .filter(|url| is_valid_http_url(url))
         .map(String::from)
         .unwrap_or_else(|| {
-            format!(
-                "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-                podcast.id
-            )
+            nostrblue_protocol::identicon::shapes_data_url(&podcast.id.to_string())
         });
     let author = podcast.author.clone().or(podcast.owner_name.clone());
     let episode_count = podcast.episode_count;

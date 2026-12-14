@@ -20,84 +20,48 @@ pub static NWC_STATUS: GlobalSignal<ConnectionStatus> =
     Signal::global(|| ConnectionStatus::Disconnected);
 /// Cached wallet balance in millisatoshis
 pub static NWC_BALANCE: GlobalSignal<Option<u64>> = Signal::global(|| None);
-/// Save NWC URI to secure storage (file with restricted permissions on native, web storage on web)
-///
-/// On unix the file is created owner-only (`0o600`) from its first byte via
-/// [`crate::platform::storage::write_private_file`]. The previous write-then-chmod
-/// left the URI — which embeds the wallet's spending secret — world-readable
-/// for the window between the two calls. A pre-existing file (possibly with
-/// looser permissions from an older build) is recreated rather than
-/// truncated. Any failure removes the file so no partially-written or
-/// wrongly-permissioned secret is left behind.
-#[cfg(feature = "native")]
+/// Save NWC URI to platform secure storage (OS keyring on desktop, Android
+/// Keystore AES-256-GCM on mobile, browser storage on web) and remove any
+/// legacy plaintext file/storage copies.
 pub(crate) fn save_nwc_uri_secure(uri: &str) -> std::result::Result<(), String> {
-    use std::fs;
-    let dir = crate::platform::storage::data_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create storage directory: {}", e))?;
-    let path = dir.join("nwc_uri.secure");
-    if let Err(e) = crate::platform::storage::write_private_file(&path, uri.as_bytes()) {
-        let _ = fs::remove_file(&path);
-        return Err(format!("Failed to write secure file: {e}"));
-    }
-    #[cfg(windows)]
+    crate::platform::secure_storage::set_secret(STORAGE_KEY_NWC_URI, uri)?;
+    #[cfg(feature = "native")]
     {
-        use std::process::Command;
-
-        let username = std::env::var("USERNAME").map_err(|e| {
-            format!(
-                "Failed to determine current Windows user for {:?}: {}",
-                path, e
-            )
-        })?;
-        let grant_arg = format!("{username}:F");
-        let status = Command::new("icacls")
-            .arg(&path)
-            .arg("/inheritance:r")
-            .arg("/grant:r")
-            .arg(&grant_arg)
-            .status()
-            .map_err(|e| {
-                let _ = fs::remove_file(&path);
-                format!("Failed to set permissions on {:?}: {}", path, e)
-            })?;
-        if !status.success() {
-            let _ = fs::remove_file(&path);
-            return Err(format!(
-                "Failed to set permissions on {:?}: icacls exited with {}",
-                path, status
-            ));
-        }
+        let legacy_path = crate::platform::storage::data_dir().join("nwc_uri.secure");
+        let _ = std::fs::remove_file(legacy_path);
     }
     Ok(())
 }
-#[cfg(feature = "native")]
+
 fn load_nwc_uri_secure() -> Option<String> {
-    use std::fs;
-    let dir = crate::platform::storage::data_dir();
-    let path = dir.join("nwc_uri.secure");
-    fs::read_to_string(&path).ok()
+    if let Some(val) = crate::platform::secure_storage::get_or_migrate(STORAGE_KEY_NWC_URI) {
+        return Some(val);
+    }
+    #[cfg(feature = "native")]
+    {
+        let legacy_path = crate::platform::storage::data_dir().join("nwc_uri.secure");
+        if let Ok(legacy) = std::fs::read_to_string(&legacy_path) {
+            let trimmed = legacy.trim().to_string();
+            if !trimmed.is_empty() {
+                if crate::platform::secure_storage::set_secret(STORAGE_KEY_NWC_URI, &trimmed)
+                    .is_ok()
+                {
+                    let _ = std::fs::remove_file(&legacy_path);
+                }
+                return Some(trimmed);
+            }
+        }
+    }
+    None
 }
-#[cfg(feature = "native")]
+
 fn delete_nwc_uri_secure() {
-    use std::fs;
-    let dir = crate::platform::storage::data_dir();
-    let path = dir.join("nwc_uri.secure");
-    let _ = fs::remove_file(path);
-}
-/// Save NWC URI to storage (web - "secure" is naming convention, maps to same localStorage key)
-#[cfg(feature = "web")]
-pub(crate) fn save_nwc_uri_secure(uri: &str) -> std::result::Result<(), String> {
-    crate::platform::storage::set_string(STORAGE_KEY_NWC_URI, uri)
-}
-/// Load NWC URI from storage (web - "secure" is naming convention, maps to same localStorage key)
-#[cfg(feature = "web")]
-fn load_nwc_uri_secure() -> Option<String> {
-    crate::platform::storage::get_string(STORAGE_KEY_NWC_URI)
-}
-/// Delete NWC URI from storage (web - "secure" is naming convention, maps to same localStorage key)
-#[cfg(feature = "web")]
-fn delete_nwc_uri_secure() {
-    let _ = crate::platform::storage::delete(STORAGE_KEY_NWC_URI);
+    let _ = crate::platform::secure_storage::delete_secret(STORAGE_KEY_NWC_URI);
+    #[cfg(feature = "native")]
+    {
+        let legacy_path = crate::platform::storage::data_dir().join("nwc_uri.secure");
+        let _ = std::fs::remove_file(legacy_path);
+    }
 }
 /// Load NWC URI from persistent storage (legacy - for backward compatibility)
 fn load_nwc_uri() -> Option<String> {

@@ -27,6 +27,8 @@ pub struct ImetaAttachment {
     pub mime_type: Option<String>,
     /// SHA-256 of the media bytes (`x` field).
     pub sha256: Option<String>,
+    /// SHA-256 of the original pre-transform file (`ox` field).
+    pub original_sha256: Option<String>,
     /// Size in bytes.
     pub size: Option<u64>,
     /// Pixel (width, height) (`dim` field, `"WxH"`).
@@ -44,9 +46,10 @@ impl From<crate::stores::media::blossom_store::UploadedMediaMeta> for ImetaAttac
             url: meta.url,
             mime_type: Some(meta.mime_type),
             sha256: Some(meta.sha256),
+            original_sha256: meta.original_sha256,
             size: Some(meta.size),
             dim: meta.dim,
-            blurhash: None,
+            blurhash: meta.blurhash,
             alt: None,
             nip94: meta
                 .nip94
@@ -119,6 +122,7 @@ fn build_imeta_tag(attachment: &ImetaAttachment) -> Option<Vec<String>> {
     };
     push("m", attachment.mime_type.clone());
     push("x", attachment.sha256.clone());
+    push("ox", attachment.original_sha256.clone());
     push(
         "size",
         attachment.size.map(|s| s.to_string()),
@@ -207,6 +211,7 @@ mod tests {
             url: url.to_string(),
             mime_type: Some("image/png".to_string()),
             sha256: Some("ab".repeat(32)),
+            original_sha256: None,
             size: Some(1234),
             dim: Some((800, 600)),
             blurhash: None,

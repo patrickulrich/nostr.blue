@@ -183,10 +183,7 @@ fn PodcastDetailContent(props: PodcastDetailContentProps) -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let mut show_share_modal = use_signal(|| false);
     let image_url = metadata.image.clone().unwrap_or_else(|| {
-        format!(
-            "https://api.dicebear.com/7.x/shapes/svg?seed={}",
-            metadata.title
-        )
+        nostrblue_protocol::identicon::shapes_data_url(&metadata.title)
     });
     let has_v4v = metadata.value.is_some();
     // Subscription coordinate: NIP-F4 (10154:pubkey) or legacy (30078:pubkey:d-tag).

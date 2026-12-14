@@ -223,18 +223,28 @@ fn parse_html_metadata(html: &str, url: String) -> UrlMetadata {
     {
         metadata.description = Some(clean_text(&desc));
     }
-    if let Some(og_image) = meta_tags
+    let raw_image = meta_tags
         .iter()
         .find(|tag| tag.property.as_deref() == Some("og:image"))
         .and_then(|tag| tag.content.clone())
-    {
-        metadata.image = Some(og_image.trim().to_string());
-    } else if let Some(twitter_image) = meta_tags
-        .iter()
-        .find(|tag| tag.name.as_deref() == Some("twitter:image"))
-        .and_then(|tag| tag.content.clone())
-    {
-        metadata.image = Some(twitter_image.trim().to_string());
+        .or_else(|| {
+            meta_tags
+                .iter()
+                .find(|tag| tag.name.as_deref() == Some("twitter:image"))
+                .and_then(|tag| tag.content.clone())
+        });
+    if let Some(raw_img) = raw_image {
+        let trimmed = raw_img.trim();
+        let resolved = url::Url::parse(&metadata.url)
+            .ok()
+            .and_then(|base| base.join(trimmed).ok())
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| trimmed.to_string());
+        if crate::utils::validation::is_public_media_url(&resolved) {
+            metadata.image = Some(resolved);
+        } else {
+            log::debug!("Dropped unsafe/non-public og:image URL");
+        }
     }
     if let Some(site_name) = meta_tags
         .iter()

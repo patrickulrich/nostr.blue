@@ -24,6 +24,7 @@ pub fn verified_zap(event: &Event, target: Option<&EventId>) -> Option<VerifiedZ
     let expected = ZapExpectation {
         target_event: target,
         target_pubkey: None,
+        target_coordinate: None,
     };
     match nip57_verify::verify_zap_receipt(event, &expected) {
         Ok(zap) => Some(zap),
@@ -79,6 +80,7 @@ pub fn verified_zap_to(
     let expected = ZapExpectation {
         target_event: Some(event_id),
         target_pubkey: Some(recipient),
+        target_coordinate: None,
     };
     let result = nip57_verify::verify_zap_receipt(receipt, &expected);
     if matches!(result, Err(ZapError::UnboundSigner)) {

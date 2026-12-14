@@ -131,14 +131,23 @@ pub async fn publish_picture_tracked(
             return Err("Image URLs cannot be empty".to_string());
         }
         nostr::types::url::Url::parse(url).map_err(|e| format!("Invalid image URL '{}': {}", url, e))?;
-        let mut imeta_fields = vec![format!("url {}", url)];
-        if let Some(mime_type) = detect_mime_type(url) {
-            imeta_fields.push(format!("m {}", mime_type));
+        let mut imeta_fields = crate::stores::media::imeta::peek_imeta_fields_for(url)
+            .unwrap_or_else(|| vec![format!("url {}", url)]);
+        let has_field = |fields: &[String], key: &str| {
+            let prefix = format!("{key} ");
+            fields.iter().any(|f| f.starts_with(&prefix))
+        };
+        if !has_field(&imeta_fields, "m") {
+            if let Some(mime_type) = detect_mime_type(url) {
+                imeta_fields.push(format!("m {}", mime_type));
+            }
         }
         // BUD-08: content-address the attachment so receivers can verify
         // bytes and resolve via BUD-10 mirrors.
-        if let Some(hash) = nostr_blossom::bud03::extract_sha256(url) {
-            imeta_fields.push(format!("x {}", hash));
+        if !has_field(&imeta_fields, "x") {
+            if let Some(hash) = nostr_blossom::bud03::extract_sha256(url) {
+                imeta_fields.push(format!("x {}", hash));
+            }
         }
         tags.push(Tag::custom("imeta", imeta_fields));
     }
@@ -407,7 +416,12 @@ pub async fn publish_video_tracked(
         Tag::custom("title", vec![title.clone()]),
     ];
 
-    let mut imeta_fields = vec![format!("url {}", video_url)];
+    let mut imeta_fields = crate::stores::media::imeta::peek_imeta_fields_for(video_url)
+        .unwrap_or_else(|| vec![format!("url {}", video_url)]);
+    let has_field = |fields: &[String], key: &str| {
+        let prefix = format!("{key} ");
+        fields.iter().any(|f| f.starts_with(&prefix))
+    };
     let video_mime: Option<&str> = {
         let url_lower = video_url.to_lowercase();
         let path = url_lower
@@ -429,10 +443,17 @@ pub async fn publish_video_tracked(
             _ => None,
         }
     };
-    if let Some(mime) = video_mime {
-        imeta_fields.push(format!("m {}", mime));
+    if !has_field(&imeta_fields, "m") {
+        if let Some(mime) = video_mime {
+            imeta_fields.push(format!("m {}", mime));
+        }
     }
-    if !thumbnail_url.is_empty() {
+    if !has_field(&imeta_fields, "x") {
+        if let Some(hash) = nostr_blossom::bud03::extract_sha256(video_url) {
+            imeta_fields.push(format!("x {}", hash));
+        }
+    }
+    if !thumbnail_url.is_empty() && !has_field(&imeta_fields, "image") {
         imeta_fields.push(format!("image {}", thumbnail_url));
     }
     tags.push(Tag::custom("imeta", imeta_fields));

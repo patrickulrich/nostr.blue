@@ -76,6 +76,14 @@ pub fn Settings() -> Element {
     let auth = auth_store::AUTH_STATE.read();
     let reactions_guard = reactions_store::PREFERRED_REACTIONS.read();
     let mut blossom_save_status = use_signal(|| None::<String>);
+    let mut proxy_input = use_signal(|| {
+        settings_store::SETTINGS
+            .peek()
+            .proxy_url
+            .clone()
+            .unwrap_or_default()
+    });
+    let mut proxy_status = use_signal(|| None::<String>);
     let add_blossom_server = move |_| {
         let server_url = new_server_input.read().clone();
         if server_url.is_empty() {
@@ -459,6 +467,101 @@ pub fn Settings() -> Element {
                 if *crate::stores::stories_store::receipts::DROPPED_BATCHES.read() > 0 {
                     p { class: "mt-3 text-xs text-gray-500 dark:text-gray-400",
                         "Some view receipts could not be sent and were dropped. Nothing is retried automatically."
+                    }
+                }
+            }
+            div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6 space-y-5",
+                div { class: "flex items-center justify-between",
+                    h3 { class: "text-xl font-semibold text-gray-900 dark:text-white",
+                        "🔒 Privacy & Network"
+                    }
+                    span { class: "text-xs text-gray-500 dark:text-gray-400", "IP Protection" }
+                }
+                div {
+                    p { class: "text-sm font-medium text-gray-900 dark:text-white mb-1",
+                        "Link Preview Auto-Loading"
+                    }
+                    p { class: "text-sm text-gray-600 dark:text-gray-400 mb-3",
+                        "Fetching OpenGraph previews contacts external websites directly. Restrict automatic fetches to accounts you follow or load previews only when clicked."
+                    }
+                    div { class: "flex flex-wrap gap-2",
+                        for (policy, label) in [
+                            (settings_store::LinkPreviewPolicy::Never, "Never (Click to load)"),
+                            (settings_store::LinkPreviewPolicy::FollowsOnly, "Follows Only"),
+                            (settings_store::LinkPreviewPolicy::Always, "Always"),
+                        ] {
+                            {
+                                let selected = settings_store::SETTINGS.read().link_preview_policy == policy;
+                                rsx! {
+                                    button {
+                                        key: "{label}",
+                                        class: if selected {
+                                            "px-4 py-2 rounded-lg border-2 border-primary bg-primary/10 text-primary font-medium text-sm transition"
+                                        } else {
+                                            "px-4 py-2 rounded-lg border border-border hover:border-primary/50 text-sm transition"
+                                        },
+                                        onclick: move |_| {
+                                            spawn(async move {
+                                                settings_store::update_link_preview_policy(policy).await;
+                                            });
+                                        },
+                                        "{label}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if cfg!(not(target_arch = "wasm32")) {
+                    div { class: "pt-4 border-t border-gray-200 dark:border-gray-700 space-y-2",
+                        p { class: "text-sm font-medium text-gray-900 dark:text-white",
+                            "SOCKS5 / Tor Proxy"
+                        }
+                        p { class: "text-xs text-gray-600 dark:text-gray-400",
+                            "Route relays and HTTP requests through a SOCKS5 proxy (e.g. socks5h://127.0.0.1:9050 for all traffic or onion://127.0.0.1:9050 for .onion relays only)."
+                        }
+                        div { class: "flex flex-wrap gap-2",
+                            input {
+                                class: "flex-1 min-w-56 px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white font-mono text-sm",
+                                r#type: "text",
+                                placeholder: "socks5h://127.0.0.1:9050",
+                                value: "{proxy_input}",
+                                oninput: move |evt| proxy_input.set(evt.value()),
+                            }
+                            button {
+                                class: "px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-medium transition",
+                                onclick: move |_| {
+                                    let val = proxy_input.read().trim().to_string();
+                                    spawn(async move {
+                                        proxy_status.set(Some("Applying proxy...".to_string()));
+                                        let arg = if val.is_empty() { None } else { Some(val) };
+                                        match settings_store::update_proxy_url(arg).await {
+                                            Ok(()) => proxy_status.set(Some("✓ Proxy updated and reconnected".to_string())),
+                                            Err(e) => proxy_status.set(Some(format!("❌ {e}"))),
+                                        }
+                                    });
+                                },
+                                "Save & Reconnect"
+                            }
+                            if settings_store::SETTINGS.read().proxy_url.is_some() {
+                                button {
+                                    class: "px-3 py-2 border border-border rounded-lg text-sm hover:bg-accent transition",
+                                    onclick: move |_| {
+                                        proxy_input.set(String::new());
+                                        spawn(async move {
+                                            match settings_store::update_proxy_url(None).await {
+                                                Ok(()) => proxy_status.set(Some("✓ Proxy cleared".to_string())),
+                                                Err(e) => proxy_status.set(Some(format!("❌ {e}"))),
+                                            }
+                                        });
+                                    },
+                                    "Clear"
+                                }
+                            }
+                        }
+                        if let Some(status) = proxy_status.read().as_ref() {
+                            p { class: "text-xs text-gray-600 dark:text-gray-400", "{status}" }
+                        }
                     }
                 }
             }

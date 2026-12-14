@@ -300,6 +300,10 @@ pub async fn fetch_user_groups() -> std::result::Result<Vec<Group>, String> {
         *GROUP_INITIALIZED.write() = true;
         result?
     };
+    // Joined NIP-29 group host relays often require NIP-42 AUTH.
+    for (relay_url, _) in &group_list {
+        crate::services::admission_policy::approve_auth_relay(relay_url);
+    }
     let mut groups: Vec<Group> = futures::stream::iter(group_list.iter())
         .map(|(relay_url, group_id)| fetch_group_full(relay_url, group_id))
         .buffer_unordered(4)
