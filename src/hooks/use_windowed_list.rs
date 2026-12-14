@@ -314,6 +314,10 @@ pub fn use_windowed_list_anchored(
     #[cfg(feature = "web")]
     {
         let heights_for_effect = Rc::clone(&measured_heights);
+        let raf_id: Rc<Cell<Option<i32>>> = use_hook(|| Rc::new(Cell::new(None)));
+        let mounted: Rc<Cell<bool>> = use_hook(|| Rc::new(Cell::new(true)));
+        let raf_for_effect = Rc::clone(&raf_id);
+        let mounted_for_effect = Rc::clone(&mounted);
         use_effect(move || {
             let Some(window) = web_sys::window() else {
                 return;
@@ -323,6 +327,8 @@ pub fn use_windowed_list_anchored(
             let win_clone = window.clone();
             let raf_pending = Rc::new(Cell::new(false));
             let heights_for_cb = Rc::clone(&heights_for_effect);
+            let raf_handle = Rc::clone(&raf_for_effect);
+            let mounted_cb = Rc::clone(&mounted_for_effect);
             let listener = gloo_events::EventListener::new(&window, "scroll", move |_| {
                 if raf_pending.replace(true) {
                     return;
@@ -330,19 +336,43 @@ pub fn use_windowed_list_anchored(
                 let raf_flag = Rc::clone(&raf_pending);
                 let win_raf = win_clone.clone();
                 let heights_raf = Rc::clone(&heights_for_cb);
+                let raf_slot = Rc::clone(&raf_handle);
+                let mounted_raf = Rc::clone(&mounted_cb);
                 let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
                     raf_flag.set(false);
+                    raf_slot.set(None);
+                    if !mounted_raf.get() {
+                        return;
+                    }
                     let (next_y, next_vh, next_avg) =
                         read_metrics_web(&win_raf, fallback_h, &heights_raf);
-                    let (cur_y, _, cur_avg) = *scroll_state.peek();
+                    let Ok(cur) = scroll_state.try_peek() else {
+                        return;
+                    };
+                    let (cur_y, _, cur_avg) = *cur;
+                    drop(cur);
                     let step = cur_avg.max(60.0) * 0.5;
                     if (next_y - cur_y).abs() >= step || (next_y <= 1.0 && cur_y > 1.0) {
-                        scroll_state.set((next_y, next_vh, next_avg));
+                        if let Ok(mut w) = scroll_state.try_write() {
+                            *w = (next_y, next_vh, next_avg);
+                        }
                     }
                 });
-                let _ = win_clone.request_animation_frame(wasm_bindgen::JsCast::unchecked_ref(&cb));
+                if let Ok(id) =
+                    win_clone.request_animation_frame(wasm_bindgen::JsCast::unchecked_ref(&cb))
+                {
+                    raf_handle.set(Some(id));
+                }
             });
             scroll_listener.set(Some(listener));
+        });
+        use_drop(move || {
+            mounted.set(false);
+            if let Some(id) = raf_id.take() {
+                if let Some(window) = web_sys::window() {
+                    let _ = window.cancel_animation_frame(id);
+                }
+            }
         });
     }
 

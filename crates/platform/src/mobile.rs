@@ -9,9 +9,9 @@
 use base64::Engine;
 
 use crate::android_jni::{
-    app_context, call_static_string_method, call_static_string_method_with_string_arg,
-    call_static_void_method, jni_err, main_activity_class, read_optional_java_string,
-    require_java_string, with_attached_env, LOCAL_FRAME_CAPACITY, MAIN_ACTIVITY_CLASS,
+    call_static_string_method, call_static_string_method_with_string_arg, call_static_void_method,
+    jni_err, main_activity_class, read_optional_java_string, require_java_string,
+    with_attached_env,
 };
 
 /// Still reached through this module by the code that predates the bridge.
@@ -216,18 +216,12 @@ async fn pick_from_android(
     pick_method: &str,
     poll_method: &str,
 ) -> Result<(Vec<u8>, String), String> {
-    let vm = get_jvm().ok_or("Failed to get JavaVM")?;
-    let mut env = vm
-        .attach_current_thread()
-        .map_err(|e| format!("JNI attach failed: {}", e))?;
-    let context = app_context();
-    // The class reference lives in the attach scope's frame and is reused by
-    // every poll below; each poll opens its own frame for what it creates.
-    let class = find_app_class(&mut env, &context, MAIN_ACTIVITY_CLASS)
-        .ok_or("Failed to find MainActivity class")?;
-
-    // Launch the picker
-    let result = call_static_string_method(&mut env, &class, pick_method)?;
+    // Launch the picker in a scoped JNI frame so no JNIEnv or local
+    // references are ever held across an `.await` point.
+    let result = with_attached_env(|env, context| {
+        let class = main_activity_class(env, context)?;
+        call_static_string_method(env, &class, pick_method)
+    })?;
 
     if result.starts_with("error:") {
         return Err(result);
@@ -237,23 +231,16 @@ async fn pick_from_android(
         return Err(format!("Unexpected pick result: {}", result));
     }
 
-    // Poll for result with timeout
+    // Poll for result with timeout; attach per poll so each iteration gets a
+    // clean local-reference frame and drops JNI state before sleeping.
     let max_attempts = 300; // 30 seconds at 100ms intervals
     for _ in 0..max_attempts {
         crate::timer::sleep_ms(100).await;
 
-        // One local-reference frame per poll: this loop runs on a single
-        // attached thread and every JNI call leaves references behind;
-        // without a frame a slow pick overflows the thread's local
-        // reference table, which aborts the process.
-        let polled: Result<Result<String, String>, jni::errors::Error> = env
-            .with_local_frame(LOCAL_FRAME_CAPACITY, |env| {
-                Ok(call_static_string_method(env, &class, poll_method))
-            });
-        let poll_result = match polled {
-            Ok(inner) => inner?,
-            Err(e) => return Err(jni_err(&env, e)),
-        };
+        let poll_result = with_attached_env(|env, context| {
+            let class = main_activity_class(env, context)?;
+            call_static_string_method(env, &class, poll_method)
+        })?;
 
         match interpret_pick_poll(&poll_result)? {
             PickPoll::Waiting => continue,

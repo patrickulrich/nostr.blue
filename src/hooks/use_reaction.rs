@@ -279,7 +279,7 @@ pub fn use_reaction_with_batch(
         let event_id_clone = event_id_handler.clone();
         let event_author_clone = event_author_handler.clone();
         let content_str = content.to_string();
-        spawn(async move {
+        crate::platform::spawn::spawn_forever_catch_unwind("reaction_toggle_like", async move {
             match publish_reaction_tracked(
                 event_id_clone.clone(),
                 event_author_clone,
@@ -295,10 +295,14 @@ pub fn use_reaction_with_batch(
                         event_id_clone,
                         result.event_id,
                     );
-                    state.set(ReactionState::Success);
                     invalidate_interaction_counts(&event_id_clone);
+                    if let Ok(mut s) = state.try_write() {
+                        *s = ReactionState::Success;
+                    }
                     crate::platform::timer::sleep_ms(500).await;
-                    state.set(ReactionState::Idle);
+                    if let Ok(mut s) = state.try_write() {
+                        *s = ReactionState::Idle;
+                    }
                 }
                 Err(e) => {
                     log::error!(
@@ -306,9 +310,6 @@ pub fn use_reaction_with_batch(
                         if was_liked { "unlike" } else { "like" },
                         e
                     );
-                    is_liked.set(was_liked);
-                    like_count.set(prev_count);
-                    user_reaction.set(prev_reaction.clone());
                     let (prev_r_str, prev_r_url) =
                         emoji_to_registry_fields(prev_reaction.as_ref());
                     update_global_user_reaction(
@@ -318,11 +319,22 @@ pub fn use_reaction_with_batch(
                         prev_r_str,
                         prev_r_url,
                     );
-                    state.set(ReactionState::Error(format!(
-                        "Failed to {}: {}",
-                        if was_liked { "unlike" } else { "like" },
-                        e,
-                    )));
+                    if let Ok(mut s) = is_liked.try_write() {
+                        *s = was_liked;
+                    }
+                    if let Ok(mut s) = like_count.try_write() {
+                        *s = prev_count;
+                    }
+                    if let Ok(mut s) = user_reaction.try_write() {
+                        *s = prev_reaction.clone();
+                    }
+                    if let Ok(mut s) = state.try_write() {
+                        *s = ReactionState::Error(format!(
+                            "Failed to {}: {}",
+                            if was_liked { "unlike" } else { "like" },
+                            e,
+                        ));
+                    }
                 }
             }
         });
@@ -367,7 +379,7 @@ pub fn use_reaction_with_batch(
         );
         let event_id_clone = event_id_react.clone();
         let event_author_clone = event_author_react.clone();
-        spawn(async move {
+        crate::platform::spawn::spawn_forever_catch_unwind("reaction_react_with", async move {
             match publish_reaction_tracked(
                 event_id_clone.clone(),
                 event_author_clone,
@@ -376,23 +388,24 @@ pub fn use_reaction_with_batch(
             )
             .await
             {
-                    Ok(result) => {
-                        log::info!(
-                            "Reacted to event {} with '{}', reaction ID: {}",
-                            event_id_clone,
-                            content,
-                            result.event_id,
-                        );
-                        state.set(ReactionState::Success);
-                        invalidate_interaction_counts(&event_id_clone);
-                        crate::platform::timer::sleep_ms(500).await;
-                        state.set(ReactionState::Idle);
+                Ok(result) => {
+                    log::info!(
+                        "Reacted to event {} with '{}', reaction ID: {}",
+                        event_id_clone,
+                        content,
+                        result.event_id,
+                    );
+                    invalidate_interaction_counts(&event_id_clone);
+                    if let Ok(mut s) = state.try_write() {
+                        *s = ReactionState::Success;
                     }
+                    crate::platform::timer::sleep_ms(500).await;
+                    if let Ok(mut s) = state.try_write() {
+                        *s = ReactionState::Idle;
+                    }
+                }
                 Err(e) => {
                     log::error!("Failed to react with '{}': {}", content, e);
-                    is_liked.set(prev_liked);
-                    like_count.set(prev_count);
-                    user_reaction.set(prev_reaction.clone());
                     let (prev_r_str, prev_r_url) =
                         emoji_to_registry_fields(prev_reaction.as_ref());
                     update_global_user_reaction(
@@ -402,7 +415,18 @@ pub fn use_reaction_with_batch(
                         prev_r_str,
                         prev_r_url,
                     );
-                    state.set(ReactionState::Error(format!("Failed to react: {}", e)));
+                    if let Ok(mut s) = is_liked.try_write() {
+                        *s = prev_liked;
+                    }
+                    if let Ok(mut s) = like_count.try_write() {
+                        *s = prev_count;
+                    }
+                    if let Ok(mut s) = user_reaction.try_write() {
+                        *s = prev_reaction.clone();
+                    }
+                    if let Ok(mut s) = state.try_write() {
+                        *s = ReactionState::Error(format!("Failed to react: {}", e));
+                    }
                 }
             }
         });

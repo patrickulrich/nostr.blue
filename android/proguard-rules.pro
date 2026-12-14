@@ -9,6 +9,8 @@
 -keep class dev.dioxus.main.WavlakeClient { *; }
 -keep class dev.dioxus.main.NativeAudioBridge { *; }
 -keep class dev.dioxus.main.MediaPlaybackService { *; }
+-keep class dev.dioxus.main.NotificationRelayService { *; }
+-keep class dev.dioxus.main.HealthConnectBridge { *; }
 # Media3 (ExoPlayer) - rules bundled in AARs but explicit for safety
 -keep class androidx.media3.** { *; }
 -dontwarn androidx.media3.**

@@ -2043,8 +2043,8 @@ pub async fn process_pending_mint_quotes() -> Result<(usize, usize, u64), String
     for id in &expired_ids {
         remove_expired_mint_quote(id);
     }
-    let (paid, total_minted) = if let Some(multi_wallet) =
-        cashu_cdk_bridge::MULTI_WALLET.read().as_ref()
+    let multi_wallet_opt = cashu_cdk_bridge::MULTI_WALLET.peek().clone();
+    let (paid, total_minted) = if let Some(multi_wallet) = multi_wallet_opt.as_ref()
     {
         let (minted, batch_mint_succeeded) = match multi_wallet.check_all_mint_quotes(None).await {
             Ok(amount) => {

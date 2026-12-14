@@ -205,10 +205,13 @@ pub fn map_action_to_notification(
 
 /// Truncate an order ID to a readable short form.
 fn trade_short_id(order_id: &str) -> String {
-    if order_id.len() <= 12 {
+    let char_count = order_id.chars().count();
+    if char_count <= 12 {
         order_id.to_string()
     } else {
-        format!("{}…{}", &order_id[..8], &order_id[order_id.len() - 4..])
+        let prefix: String = order_id.chars().take(8).collect();
+        let suffix: String = order_id.chars().skip(char_count - 4).collect();
+        format!("{prefix}…{suffix}")
     }
 }
 

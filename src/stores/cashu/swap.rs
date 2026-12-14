@@ -451,7 +451,7 @@ pub async fn execute_swap_with_nip60(
     }
     let publish_outcome = match publish_outcome {
         SwapPublishOutcome::Published { event_id } if !valid_created.is_empty() => {
-            if let Some(client) = nostr_client::NOSTR_CLIENT.read().as_ref().cloned() {
+            if let Some(client) = nostr_client::get_client() {
                 match record_deletion_follow_up(
                     publish_deletion_events(&client, &valid_destroyed).await,
                     &pending_event_id,

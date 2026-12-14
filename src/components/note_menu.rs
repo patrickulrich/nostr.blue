@@ -179,34 +179,42 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                             let toast_api = toast;
                             is_updating_pin.set(true);
                             is_open.set(false);
-                            spawn(async move {
-                                let result = if currently_pinned {
-                                    pinned_notes::unpin_event(eid.clone()).await
-                                } else {
-                                    pinned_notes::pin_event(eid.clone()).await
-                                };
-                                match result {
-                                    Ok(_) => {
-                                        is_pinned.set(!currently_pinned);
-                                        log::info!(
-                                            "{} note: {}", if currently_pinned { "Unpinned" } else { "Pinned"
-                                            }, eid
-                                        );
-                                    }
-                                    Err(e) => {
-                                        let action = if currently_pinned { "unpin" } else { "pin" };
-                                        log::error!("Failed to {} note: {}", action, e);
-                                        toast_api
-                                            .error(
-                                                format!("Failed to {} note", action),
-                                                ToastOptions::new()
-                                                    .duration(Duration::from_secs(3))
-                                                    .permanent(false),
+                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                "note_menu_toggle_pin",
+                                async move {
+                                    let result = if currently_pinned {
+                                        pinned_notes::unpin_event(eid.clone()).await
+                                    } else {
+                                        pinned_notes::pin_event(eid.clone()).await
+                                    };
+                                    match result {
+                                        Ok(_) => {
+                                            if let Ok(mut s) = is_pinned.try_write() {
+                                                *s = !currently_pinned;
+                                            }
+                                            log::info!(
+                                                "{} note: {}",
+                                                if currently_pinned { "Unpinned" } else { "Pinned" },
+                                                eid
                                             );
+                                        }
+                                        Err(e) => {
+                                            let action = if currently_pinned { "unpin" } else { "pin" };
+                                            log::error!("Failed to {} note: {}", action, e);
+                                            toast_api
+                                                .error(
+                                                    format!("Failed to {} note", action),
+                                                    ToastOptions::new()
+                                                        .duration(Duration::from_secs(3))
+                                                        .permanent(false),
+                                                );
+                                        }
                                     }
-                                }
-                                is_updating_pin.set(false);
-                            });
+                                    if let Ok(mut s) = is_updating_pin.try_write() {
+                                        *s = false;
+                                    }
+                                },
+                            );
                         },
                         span { class: "text-sm",
                             {
@@ -397,37 +405,42 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                                 let event = (*event_broadcast).clone();
                                 is_broadcasting.set(true);
                                 is_open.set(false);
-                                spawn(async move {
-                                    match nostr_client::broadcast_presigned_event(event, relay_urls).await {
-                                        Ok(result) => {
-                                            if result.is_success() {
-                                                toast_api.success(
-                                                    "Broadcast queued".to_string(),
-                                                    ToastOptions::new()
-                                                        .duration(Duration::from_secs(3))
-                                                        .permanent(false),
-                                                );
-                                            } else {
+                                crate::platform::spawn::spawn_forever_catch_unwind(
+                                    "note_menu_broadcast",
+                                    async move {
+                                        match nostr_client::broadcast_presigned_event(event, relay_urls).await {
+                                            Ok(result) => {
+                                                if result.is_success() {
+                                                    toast_api.success(
+                                                        "Broadcast queued".to_string(),
+                                                        ToastOptions::new()
+                                                            .duration(Duration::from_secs(3))
+                                                            .permanent(false),
+                                                    );
+                                                } else {
+                                                    toast_api.error(
+                                                        "Broadcast failed".to_string(),
+                                                        ToastOptions::new()
+                                                            .duration(Duration::from_secs(3))
+                                                            .permanent(false),
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => {
                                                 toast_api.error(
                                                     "Broadcast failed".to_string(),
                                                     ToastOptions::new()
+                                                        .description(e)
                                                         .duration(Duration::from_secs(3))
                                                         .permanent(false),
                                                 );
                                             }
                                         }
-                                        Err(e) => {
-                                            toast_api.error(
-                                                "Broadcast failed".to_string(),
-                                                ToastOptions::new()
-                                                    .description(e)
-                                                    .duration(Duration::from_secs(3))
-                                                    .permanent(false),
-                                            );
+                                        if let Ok(mut s) = is_broadcasting.try_write() {
+                                            *s = false;
                                         }
-                                    }
-                                    is_broadcasting.set(false);
-                                });
+                                    },
+                                );
                             },
                             span { class: "text-sm",
                                 if *is_broadcasting.read() {
@@ -483,12 +496,15 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                             log::info!("Mute post: {}", event_id_mute);
                             is_open.set(false);
                             let event_id = event_id_mute.clone();
-                            spawn(async move {
-                                match nostr_client::mute_post(event_id).await {
-                                    Ok(_) => log::info!("Post muted successfully"),
-                                    Err(e) => log::error!("Failed to mute post: {}", e),
-                                }
-                            });
+                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                "note_menu_mute_post",
+                                async move {
+                                    match nostr_client::mute_post(event_id).await {
+                                        Ok(_) => log::info!("Post muted successfully"),
+                                        Err(e) => log::error!("Failed to mute post: {}", e),
+                                    }
+                                },
+                            );
                         },
                         span { class: "text-sm", "Mute post" }
                     }
@@ -499,12 +515,15 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                             log::info!("Block user: {}", author_pubkey_block);
                             is_open.set(false);
                             let pubkey = author_pubkey_block.clone();
-                            spawn(async move {
-                                match nostr_client::block_user(pubkey).await {
-                                    Ok(_) => log::info!("User blocked successfully"),
-                                    Err(e) => log::error!("Failed to block user: {}", e),
-                                }
-                            });
+                            crate::platform::spawn::spawn_forever_catch_unwind(
+                                "note_menu_block_user",
+                                async move {
+                                    match nostr_client::block_user(pubkey).await {
+                                        Ok(_) => log::info!("User blocked successfully"),
+                                        Err(e) => log::error!("Failed to block user: {}", e),
+                                    }
+                                },
+                            );
                         },
                         span { class: "text-sm", "Block user" }
                     }
@@ -600,67 +619,74 @@ pub fn NoteMenu(props: NoteMenuProps) -> Element {
                     is_deleting.set(true);
                     let event_id = event_id_delete.clone();
                     let toast_api = toast;
-                    spawn(async move {
-                        use nostr::nips::nip09::EventDeletionRequest;
-                        use nostr::prelude::Tag;
-                        let event_id_parsed = match crate::utils::nips::nip19::parse_event_id(&event_id)
-                            .map(|parsed| parsed.event_id)
-                        {
-                            Some(id) => id,
-                            None => {
-                                toast_api.error(
-                                    "Error".to_string(),
-                                    ToastOptions::new()
-                                        .description("Invalid event ID".to_string())
-                                        .duration(Duration::from_secs(3))
-                                        .permanent(false),
-                                );
-                                is_deleting.set(false);
-                                return;
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "note_menu_delete_note",
+                        async move {
+                            use nostr::nips::nip09::EventDeletionRequest;
+                            use nostr::prelude::Tag;
+                            let event_id_parsed = match crate::utils::nips::nip19::parse_event_id(&event_id)
+                                .map(|parsed| parsed.event_id)
+                            {
+                                Some(id) => id,
+                                None => {
+                                    toast_api.error(
+                                        "Error".to_string(),
+                                        ToastOptions::new()
+                                            .description("Invalid event ID".to_string())
+                                            .duration(Duration::from_secs(3))
+                                            .permanent(false),
+                                    );
+                                    if let Ok(mut s) = is_deleting.try_write() {
+                                        *s = false;
+                                    }
+                                    return;
+                                }
+                            };
+                            let request = EventDeletionRequest::new().id(event_id_parsed);
+                            let builder = request.into_event_builder().tag(Tag::custom(
+                                "k",
+                                vec![event_kind_delete.to_string()],
+                            ));
+                            match crate::stores::publish_queue::signing::sign_event_builder(builder)
+                                .await
+                            {
+                                Ok(signed_event) => {
+                                    let write_relays: Vec<String> =
+                                        crate::stores::relay::get_write_relays();
+                                    crate::stores::publish_queue::enqueue(
+                                        signed_event,
+                                        crate::stores::publish_queue::types::QueueEventType::Other(
+                                            "delete".to_string(),
+                                        ),
+                                        Some(write_relays),
+                                        std::collections::HashMap::new(),
+                                    )
+                                    .await;
+                                    toast_api.success(
+                                        "Deletion requested".to_string(),
+                                        ToastOptions::new()
+                                            .description(
+                                                "A deletion request has been sent to your relays",
+                                            )
+                                            .duration(Duration::from_secs(3))
+                                            .permanent(false),
+                                    );
+                                }
+                                Err(e) => {
+                                    toast_api.error(
+                                        "Error".to_string(),
+                                        ToastOptions::new()
+                                            .description(format!("Failed to sign deletion: {e}"))
+                                            .duration(Duration::from_secs(3))
+                                            .permanent(false),
+                                    );
+                                }
                             }
-                        };
-                        let request = EventDeletionRequest::new().id(event_id_parsed);
-                        let builder = request.into_event_builder().tag(Tag::custom(
-                            "k",
-                            vec![event_kind_delete.to_string()],
-                        ));
-                        match crate::stores::publish_queue::signing::sign_event_builder(builder)
-                            .await
-                        {
-                            Ok(signed_event) => {
-                                let write_relays: Vec<String> =
-                                    crate::stores::relay::get_write_relays();
-                                crate::stores::publish_queue::enqueue(
-                                    signed_event,
-                                    crate::stores::publish_queue::types::QueueEventType::Other(
-                                        "delete".to_string(),
-                                    ),
-                                    Some(write_relays),
-                                    std::collections::HashMap::new(),
-                                )
-                                .await;
-                                toast_api.success(
-                                    "Deletion requested".to_string(),
-                                    ToastOptions::new()
-                                        .description(
-                                            "A deletion request has been sent to your relays",
-                                        )
-                                        .duration(Duration::from_secs(3))
-                                        .permanent(false),
-                                );
+                            if let Ok(mut s) = is_deleting.try_write() {
+                                *s = false;
                             }
-                            Err(e) => {
-                                toast_api.error(
-                                    "Error".to_string(),
-                                    ToastOptions::new()
-                                        .description(format!("Failed to sign deletion: {e}"))
-                                        .duration(Duration::from_secs(3))
-                                        .permanent(false),
-                                );
-                            }
-                        }
-                        is_deleting.set(false);
-                    });
+                        },
+                    );
                 },
                 on_cancel: move |_| {
                     show_delete_confirm.set(false);

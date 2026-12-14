@@ -460,7 +460,8 @@ pub async fn run_legacy_wallet_conversion(
 
         // 3b. If NIP-61 nutzap receiving (kind 10019) is enabled, republish with new P2PK pubkey.
         if *NUTZAP_ENABLED.peek() {
-            if let Some(existing_info) = MY_NUTZAP_INFO.peek().clone() {
+            let existing_info = MY_NUTZAP_INFO.peek().clone();
+            if let Some(existing_info) = existing_info {
                 let nz_mints: Vec<NutzapMint> = existing_info.mints;
                 let nz_relays: Vec<String> = existing_info.relays;
                 if let Err(e) = publish_nutzap_info(nz_mints, nz_relays).await {

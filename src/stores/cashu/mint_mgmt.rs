@@ -811,7 +811,8 @@ pub async fn remove_mint(mint_url: &str) -> Result<(usize, u64), String> {
         })
         .map(|event| event.id.clone())
         .collect();
-    if let Some(localstore) = SHARED_LOCALSTORE.read().as_ref().cloned() {
+    let localstore = SHARED_LOCALSTORE.peek().clone();
+    if let Some(localstore) = localstore {
         for event_id in &pending_event_ids_to_remove {
             localstore
                 .remove_pending_event(event_id)

@@ -61,6 +61,12 @@ pub(super) fn spawn_home_realtime_session(
             for relay_url in &diff.targets {
                 let _ = client.connect_relay(relay_url.clone()).await;
             }
+            if rt_stale.is_stale(rt_token) {
+                for url in &newly_added {
+                    let _ = client.remove_relay(url.as_str()).force().await;
+                }
+                return;
+            }
             let parsed_urls = diff.targets;
             let filter = Filter::new().kinds(feed_kinds()).since(since_timestamp);
             let sub_targets: Vec<_> = parsed_urls
@@ -96,6 +102,17 @@ pub(super) fn spawn_home_realtime_session(
             .await
             {
                 Ok(sub) => {
+                    if rt_stale.is_stale(rt_token) {
+                        log::debug!(
+                            "Relay feed subscription became stale before registration; closing {:?}",
+                            sub.sub_id()
+                        );
+                        sub.shutdown().await;
+                        for url in &newly_added {
+                            let _ = client.remove_relay(url.as_str()).force().await;
+                        }
+                        return;
+                    }
                     log::info!(
                         "Relay feed real-time subscription: {:?}",
                         sub.sub_id()
@@ -159,6 +176,14 @@ pub(super) fn spawn_home_realtime_session(
             .await
             {
                 Ok(sub) => {
+                    if rt_stale.is_stale(rt_token) {
+                        log::debug!(
+                            "Global feed subscription became stale before registration; closing {:?}",
+                            sub.sub_id()
+                        );
+                        sub.shutdown().await;
+                        return;
+                    }
                     log::info!(
                         "Global feed real-time subscription: {:?}",
                         sub.sub_id()

@@ -345,10 +345,10 @@ async fn check_and_recover_proofs(
                 // tab in some setups and get attached to bug reports — a
                 // full proof secret is a spendable credential for whoever
                 // holds it (recovery.rs already truncates the same way).
-                let secret_str = proof.secret.to_string();
+                let secret_prefix: String = proof.secret.to_string().chars().take(8).collect();
                 log::warn!(
                     "Proof {}… is reserved at mint",
-                    &secret_str[..secret_str.len().min(8)]
+                    secret_prefix
                 );
             }
         }

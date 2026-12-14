@@ -256,7 +256,8 @@ pub fn ChannelChat(channel_id: String) -> Element {
                 }
             };
 
-            let relay = match relay_url_for_send.peek().clone() {
+            let existing_relay = relay_url_for_send.peek().clone();
+            let relay = match existing_relay {
                 Some(r) => r,
                 None => get_channel_relay_url(&relay_hints).await,
             };

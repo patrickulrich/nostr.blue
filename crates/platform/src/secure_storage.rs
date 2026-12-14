@@ -386,58 +386,46 @@ mod backend {
 
 #[cfg(feature = "mobile_platform")]
 mod backend {
-    use jni::objects::{JObject, JValue};
+    use jni::objects::JValue;
 
-    use crate::android_jni::{clear_pending_exception, find_app_class};
-
-    const MAIN_ACTIVITY_CLASS: &str = "dev.dioxus.main.MainActivity";
-
-    fn with_jni<R>(f: impl for<'a> FnOnce(&mut jni::JNIEnv<'a>, &JObject<'a>) -> Option<R>) -> Option<R> {
-        let ctx = ndk_context::android_context();
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
-        let mut env = vm.attach_current_thread().ok()?;
-        let context = unsafe { JObject::from_raw(ctx.context().cast()) };
-        f(&mut env, &context)
-    }
+    use crate::android_jni::{
+        jni_err, main_activity_class, read_optional_java_string, with_attached_env,
+    };
 
     pub fn lookup_secret(key: &str) -> super::SecretLookup {
-        let raw = with_jni(|env, context| {
-            let cls = find_app_class(env, context, MAIN_ACTIVITY_CLASS)?;
-            let j_key = env.new_string(key).ok()?;
-            let res = env.call_static_method(
-                cls,
-                "secureStorageLookup",
-                "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
-                &[JValue::Object(context), JValue::Object(&j_key)],
-            );
-            let obj = match res {
-                Ok(v) => v.l().ok()?,
-                Err(_) => {
-                    clear_pending_exception(env);
-                    return Some("error:JNI exception in secureStorageLookup".to_string());
-                }
-            };
-            if obj.is_null() {
-                return Some("error:null return from secureStorageLookup".to_string());
-            }
-            let jstr = jni::objects::JString::from(obj);
-            env.get_string(&jstr).ok().map(Into::into)
+        let raw = with_attached_env(|env, context| {
+            let cls = main_activity_class(env, context)?;
+            let j_key = env.new_string(key).map_err(|e| jni_err(env, e))?;
+            let obj = env
+                .call_static_method(
+                    cls,
+                    "secureStorageLookup",
+                    "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(context), JValue::Object(&j_key)],
+                )
+                .map_err(|e| jni_err(env, e))?
+                .l()
+                .map_err(|e| jni_err(env, e))?;
+            read_optional_java_string(env, &obj)?
+                .ok_or_else(|| "null return from secureStorageLookup".to_string())
         });
-        match raw.as_deref() {
-            Some("not_found") => super::SecretLookup::NotFound,
-            Some(s) if s.starts_with("ok:") => super::SecretLookup::Found(s[3..].to_string()),
-            Some(s) if s.starts_with("error:") => super::SecretLookup::Error(s[6..].to_string()),
-            Some(other) => super::SecretLookup::Error(format!("unexpected lookup response: {other}")),
-            None => super::SecretLookup::Error("Android JNI unavailable".to_string()),
+        match raw {
+            Ok(ref s) if s == "not_found" => super::SecretLookup::NotFound,
+            Ok(ref s) if s.starts_with("ok:") => super::SecretLookup::Found(s[3..].to_string()),
+            Ok(ref s) if s.starts_with("error:") => super::SecretLookup::Error(s[6..].to_string()),
+            Ok(other) => {
+                super::SecretLookup::Error(format!("unexpected lookup response: {other}"))
+            }
+            Err(err) => super::SecretLookup::Error(err),
         }
     }
 
     pub fn set_secret(key: &str, value: &str) -> Result<(), String> {
-        let ok = with_jni(|env, context| {
-            let cls = find_app_class(env, context, MAIN_ACTIVITY_CLASS)?;
-            let j_key = env.new_string(key).ok()?;
-            let j_val = env.new_string(value).ok()?;
-            let res = env.call_static_method(
+        let ok = with_attached_env(|env, context| {
+            let cls = main_activity_class(env, context)?;
+            let j_key = env.new_string(key).map_err(|e| jni_err(env, e))?;
+            let j_val = env.new_string(value).map_err(|e| jni_err(env, e))?;
+            env.call_static_method(
                 cls,
                 "secureStorageSet",
                 "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
@@ -446,16 +434,11 @@ mod backend {
                     JValue::Object(&j_key),
                     JValue::Object(&j_val),
                 ],
-            );
-            match res {
-                Ok(v) => v.z().ok(),
-                Err(_) => {
-                    clear_pending_exception(env);
-                    Some(false)
-                }
-            }
-        })
-        .unwrap_or(false);
+            )
+            .map_err(|e| jni_err(env, e))?
+            .z()
+            .map_err(|e| jni_err(env, e))
+        })?;
         if ok {
             Ok(())
         } else {
@@ -464,21 +447,18 @@ mod backend {
     }
 
     pub fn delete_secret(key: &str) -> Result<(), String> {
-        let _ = with_jni(|env, context| {
-            let cls = find_app_class(env, context, MAIN_ACTIVITY_CLASS)?;
-            let j_key = env.new_string(key).ok()?;
-            let res = env.call_static_method(
+        with_attached_env(|env, context| {
+            let cls = main_activity_class(env, context)?;
+            let j_key = env.new_string(key).map_err(|e| jni_err(env, e))?;
+            env.call_static_method(
                 cls,
                 "secureStorageDelete",
                 "(Landroid/content/Context;Ljava/lang/String;)V",
                 &[JValue::Object(context), JValue::Object(&j_key)],
-            );
-            if res.is_err() {
-                clear_pending_exception(env);
-            }
-            Some(())
-        });
-        Ok(())
+            )
+            .map_err(|e| jni_err(env, e))?;
+            Ok(())
+        })
     }
 }
 

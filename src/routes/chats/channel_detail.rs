@@ -77,7 +77,8 @@ pub fn ChatDetail(channel_id: String) -> Element {
                 }
 
                 // Fetch latest metadata (kind 41)
-                if let Some(ref ch) = *channel_info.peek() {
+                let channel_pubkey = channel_info.peek().as_ref().map(|ch| ch.pubkey.clone());
+                if let Some(ch_pubkey) = channel_pubkey {
                     match fetch_events_aggregated(
                         channel_metadata_filter(event_id),
                         Duration::from_secs(5),
@@ -89,7 +90,7 @@ pub fn ChatDetail(channel_id: String) -> Element {
                                 return;
                             }
                             if let Some(event) = events.first() {
-                                if let Some(meta) = parse_channel_metadata(event, &ch.pubkey) {
+                                if let Some(meta) = parse_channel_metadata(event, &ch_pubkey) {
                                     cache_channel_metadata(meta);
                                 }
                             }

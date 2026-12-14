@@ -490,7 +490,10 @@ pub fn Home(list: String) -> Element {
         pagination_loading.set(false);
 
         let had_realtime = live.is_live();
-        spawn(live.take(Keep::EPOCH).close(reload_reason));
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "home_live_close",
+            live.take(Keep::EPOCH).close(reload_reason),
+        );
         pending_posts.set(Vec::new());
         crate::hooks::use_viewport_engagement::clear_engaged();
         if had_realtime || wake_changed {
@@ -571,7 +574,10 @@ pub fn Home(list: String) -> Element {
     // Cleanup subscriptions on feed type change
     use_effect(move || {
         let _ = feed_type.read();
-        spawn(live.take(Keep::NOTHING).close("feed type change"));
+        crate::platform::spawn::spawn_forever_catch_unwind(
+            "home_live_close",
+            live.take(Keep::NOTHING).close("feed type change"),
+        );
         realtime_started.set(false);
     });
 
@@ -600,8 +606,8 @@ pub fn Home(list: String) -> Element {
             log::debug!("Waiting for user relays before starting realtime subscription");
             return;
         }
+        let contacts_version = *nostr_client::CONTACTS_VERSION.read();
         if *realtime_started.peek() {
-            let contacts_version = *nostr_client::CONTACTS_VERSION.read();
             if *realtime_contacts_version.peek() == Some(contacts_version) {
                 return;
             }
@@ -610,7 +616,10 @@ pub fn Home(list: String) -> Element {
                 contacts_version
             );
             let _ = realtime_stale.bump();
-            spawn(live.take(Keep::REKEY).close("a new follow set"));
+            crate::platform::spawn::spawn_forever_catch_unwind(
+                "home_live_close",
+                live.take(Keep::REKEY).close("a new follow set"),
+            );
             realtime_started.set(false);
         }
         let since_timestamp = match &*feed_state.peek() {
@@ -621,7 +630,7 @@ pub fn Home(list: String) -> Element {
             _ => realtime_since_floor(),
         };
         realtime_started.set(true);
-        realtime_contacts_version.set(Some(*nostr_client::CONTACTS_VERSION.peek()));
+        realtime_contacts_version.set(Some(contacts_version));
         let rt_token = realtime_stale.bump();
         spawn_home_realtime_session(
             current_feed_type,

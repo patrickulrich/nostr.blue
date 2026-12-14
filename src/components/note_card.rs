@@ -613,22 +613,34 @@ pub fn NoteCard(
                     active_modal.set(NoteModal::None);
                     if let Some(repost_id) = user_repost_id.read().clone() {
                         is_reposting.set(true);
-                        spawn(async move {
-                            match delete_repost(repost_id).await {
-                                Ok(()) => {
-                                    log::info!("Repost deleted successfully");
-                                    is_reposted.set(false);
-                                    let current_count = *repost_count.peek();
-                                    repost_count.set(current_count.saturating_sub(1));
-                                    user_repost_id.set(None);
-                                    is_reposting.set(false);
+                        crate::platform::spawn::spawn_forever_catch_unwind(
+                            "note_delete_repost",
+                            async move {
+                                match delete_repost(repost_id).await {
+                                    Ok(()) => {
+                                        log::info!("Repost deleted successfully");
+                                        if let Ok(mut s) = is_reposted.try_write() {
+                                            *s = false;
+                                        }
+                                        if let Ok(mut s) = repost_count.try_write() {
+                                            *s = s.saturating_sub(1);
+                                        }
+                                        if let Ok(mut s) = user_repost_id.try_write() {
+                                            *s = None;
+                                        }
+                                        if let Ok(mut s) = is_reposting.try_write() {
+                                            *s = false;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::error!("Failed to delete repost: {}", e);
+                                        if let Ok(mut s) = is_reposting.try_write() {
+                                            *s = false;
+                                        }
+                                    }
                                 }
-                                Err(e) => {
-                                    log::error!("Failed to delete repost: {}", e);
-                                    is_reposting.set(false);
-                                }
-                            }
-                        });
+                            },
+                        );
                     } else {
                         log::warn!("Undo repost triggered but no repost ID available");
                     }
@@ -921,22 +933,34 @@ fn NoteActionBar(
                                 } else {
                                     let event_id_clone = event_id_repost.clone();
                                     is_reposting.set(true);
-                                    spawn(async move {
-                                        match publish_repost(event_id_clone, None).await {
-                                            Ok(repost_id) => {
-                                                log::info!("Reposted event, repost ID: {}", repost_id);
-                                                is_reposted.set(true);
-                                                user_repost_id.set(Some(repost_id));
-                                                let current_count = *repost_count.peek();
-                                                repost_count.set(current_count + 1);
-                                                is_reposting.set(false);
+                                    crate::platform::spawn::spawn_forever_catch_unwind(
+                                        "note_publish_repost",
+                                        async move {
+                                            match publish_repost(event_id_clone, None).await {
+                                                Ok(repost_id) => {
+                                                    log::info!("Reposted event, repost ID: {}", repost_id);
+                                                    if let Ok(mut s) = is_reposted.try_write() {
+                                                        *s = true;
+                                                    }
+                                                    if let Ok(mut s) = user_repost_id.try_write() {
+                                                        *s = Some(repost_id);
+                                                    }
+                                                    if let Ok(mut s) = repost_count.try_write() {
+                                                        *s = s.saturating_add(1);
+                                                    }
+                                                    if let Ok(mut s) = is_reposting.try_write() {
+                                                        *s = false;
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    log::error!("Failed to repost event: {}", e);
+                                                    if let Ok(mut s) = is_reposting.try_write() {
+                                                        *s = false;
+                                                    }
+                                                }
                                             }
-                                            Err(e) => {
-                                                log::error!("Failed to repost event: {}", e);
-                                                is_reposting.set(false);
-                                            }
-                                        }
-                                    });
+                                        },
+                                    );
                                 }
                             },
                             Repeat2Icon {
@@ -1011,22 +1035,27 @@ fn NoteActionBar(
                     let event_id_clone = event_id_bookmark.clone();
                     let currently_bookmarked = bookmarks::is_bookmarked(&event_id_clone);
                     is_bookmarking.set(true);
-                    spawn(async move {
-                        let result = if currently_bookmarked {
-                            bookmarks::unbookmark_event(event_id_clone).await
-                        } else {
-                            bookmarks::bookmark_event(event_id_clone).await
-                        };
-                        match result {
-                            Ok(_) => {
-                                log::info!("Bookmark toggled successfully");
+                    crate::platform::spawn::spawn_forever_catch_unwind(
+                        "note_toggle_bookmark",
+                        async move {
+                            let result = if currently_bookmarked {
+                                bookmarks::unbookmark_event(event_id_clone).await
+                            } else {
+                                bookmarks::bookmark_event(event_id_clone).await
+                            };
+                            match result {
+                                Ok(_) => {
+                                    log::info!("Bookmark toggled successfully");
+                                }
+                                Err(e) => {
+                                    log::error!("Failed to toggle bookmark: {}", e);
+                                }
                             }
-                            Err(e) => {
-                                log::error!("Failed to toggle bookmark: {}", e);
+                            if let Ok(mut s) = is_bookmarking.try_write() {
+                                *s = false;
                             }
-                        }
-                        is_bookmarking.set(false);
-                    });
+                        },
+                    );
                 },
                 BookmarkIcon {
                     class: "h-4 w-4".to_string(),

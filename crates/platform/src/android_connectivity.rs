@@ -142,6 +142,9 @@ pub extern "system" fn Java_dev_dioxus_main_MainActivity_notifyNotificationRoute
     _class: jni::objects::JClass,
     route: JString,
 ) {
+    if route.is_null() {
+        return;
+    }
     if let Ok(raw) = env.get_string(&route) {
         let s: String = raw.into();
         if let Some(clean) = sanitize_internal_route(&s) {

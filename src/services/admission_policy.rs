@@ -14,12 +14,125 @@ use nostr_sdk::error::Error as SdkError;
 use nostr_sdk::policy::{AdmitPolicy, AdmitStatus};
 use nostr_sdk::prelude::*;
 
-/// Maximum accepted `content` length, in bytes.
+/// Default maximum accepted `content` length, in bytes.
 const MAX_CONTENT_BYTES: usize = 100_000;
-/// Maximum accepted number of tags.
-const MAX_TAGS: usize = 1_000;
-/// Maximum accepted size of the whole event (content plus tags), in bytes.
+/// Maximum accepted `content` length for long-form, patch, encrypted-state, and
+/// MLS event kinds (articles, wikis, NIPs, git patches, NIP-78 prefs blobs,
+/// NIP-37 drafts, NIP-60 token events, NIP-59 envelopes, Marmot MLS events).
+const LARGE_CONTENT_BYTES: usize = 512_000;
+/// Default maximum accepted number of tags (aligned with nostr-sdk default).
+const MAX_TAGS: usize = 2_000;
+/// Maximum tags for NIP-51 lists/sets, follow packs, NIP-29 member lists,
+/// NIP-34 repo states, and NKBIP publication/directory indexes.
+const LARGE_LIST_MAX_TAGS: usize = 5_000;
+/// Maximum tags for kind-3 ContactList (matches nostr-sdk's built-in 10,000 cap).
+const CONTACT_LIST_MAX_TAGS: usize = 10_000;
+/// Default maximum accepted size of the whole event (content plus tags), in bytes.
 const MAX_SERIALIZED_BYTES: usize = 1024 * 1024;
+/// Maximum accepted size for large-list and long-form/encrypted kinds, in bytes.
+const LARGE_SERIALIZED_BYTES: usize = 2 * 1024 * 1024;
+
+fn is_large_list_kind(kind: Kind) -> bool {
+    let k = kind.as_u16();
+    matches!(
+        k,
+        10_000..=10_100
+            | 30_000..=30_015
+            | 30_040
+            | 30_042..=30_045
+            | 30_618
+            | 39_001
+            | 39_002
+            | 39_089
+    )
+}
+
+fn is_large_content_kind(kind: Kind) -> bool {
+    let k = kind.as_u16();
+    matches!(
+        k,
+        13
+            | 443
+            | 445
+            | 1_059
+            | 1_617
+            | 1_618
+            | 1_987
+            | 7_375
+            | 17_375
+            | 30_023
+            | 30_024
+            | 30_041
+            | 30_078
+            | 30_443
+            | 30_817
+            | 30_818
+            | 31_234
+    ) || is_large_list_kind(kind)
+}
+
+/// Per-kind maximum tag count shared between [`relay_limits`] and [`NostrBlueAdmissionPolicy`].
+pub fn max_tags_for_kind(kind: Kind) -> usize {
+    if kind == Kind::ContactList {
+        CONTACT_LIST_MAX_TAGS
+    } else if is_large_list_kind(kind) {
+        LARGE_LIST_MAX_TAGS
+    } else {
+        MAX_TAGS
+    }
+}
+
+/// Per-kind maximum content length in bytes.
+pub fn max_content_bytes_for_kind(kind: Kind) -> usize {
+    if is_large_content_kind(kind) {
+        LARGE_CONTENT_BYTES
+    } else {
+        MAX_CONTENT_BYTES
+    }
+}
+
+/// Per-kind maximum total event size in bytes.
+pub fn max_serialized_bytes_for_kind(kind: Kind) -> usize {
+    if kind == Kind::ContactList || is_large_content_kind(kind) {
+        LARGE_SERIALIZED_BYTES
+    } else {
+        MAX_SERIALIZED_BYTES
+    }
+}
+
+/// Build SDK-level [`RelayLimits`] enforced *before* signature verification so
+/// oversized spam is dropped cheaply while legitimate large contact lists,
+/// NIP-51 lists, long-form articles, patches, and encrypted blobs pass.
+pub fn relay_limits() -> nostr_sdk::relay::RelayLimits {
+    let mut events = nostr_sdk::relay::RelayEventLimits {
+        max_size: Some(MAX_SERIALIZED_BYTES as u32),
+        max_num_tags: Some(MAX_TAGS as u16),
+        ..Default::default()
+    };
+    events = events
+        .set_max_num_tags_per_kind(Kind::ContactList, Some(CONTACT_LIST_MAX_TAGS as u16))
+        .set_max_size_per_kind(Kind::ContactList, Some(LARGE_SERIALIZED_BYTES as u32));
+    for k in [
+        13u16, 443, 445, 1_059, 1_617, 1_618, 1_987, 7_375, 17_375, 30_023, 30_024, 30_040,
+        30_041, 30_078, 30_443, 30_618, 30_817, 30_818, 31_234, 39_001, 39_002, 39_089,
+    ] {
+        let kind = Kind::from(k);
+        events = events.set_max_size_per_kind(kind, Some(LARGE_SERIALIZED_BYTES as u32));
+        if is_large_list_kind(kind) {
+            events = events.set_max_num_tags_per_kind(kind, Some(LARGE_LIST_MAX_TAGS as u16));
+        }
+    }
+    for k in (10_000u16..=10_100).chain(30_000u16..=30_015).chain(30_042u16..=30_045) {
+        let kind = Kind::from(k);
+        events = events
+            .set_max_size_per_kind(kind, Some(LARGE_SERIALIZED_BYTES as u32))
+            .set_max_num_tags_per_kind(kind, Some(LARGE_LIST_MAX_TAGS as u16));
+    }
+    nostr_sdk::relay::RelayLimits {
+        messages: nostr_sdk::relay::RelayMessageLimits::default(),
+        events,
+    }
+}
 
 /// The relays the client may authenticate to (NIP-42 AUTH).
 ///
@@ -224,31 +337,40 @@ impl AdmitPolicy for NostrBlueAdmissionPolicy {
         event: &'a Event,
     ) -> Pin<Box<dyn Future<Output = Result<AdmitStatus, SdkError>> + Send + 'a>> {
         Box::pin(async move {
-            if event.content.len() > MAX_CONTENT_BYTES {
+            let max_content = max_content_bytes_for_kind(event.kind);
+            if event.content.len() > max_content {
                 log::warn!(
-                    "Rejected oversized event {} from {} ({} bytes of content)",
+                    "Rejected oversized event {} (kind {}) from {} ({} > {} bytes of content)",
                     event.id,
+                    event.kind.as_u16(),
                     relay_url,
-                    event.content.len()
+                    event.content.len(),
+                    max_content,
                 );
                 return Ok(AdmitStatus::rejected("Event content too large"));
             }
-            if event.tags.len() > MAX_TAGS {
+            let max_tags = max_tags_for_kind(event.kind);
+            if event.tags.len() > max_tags {
                 log::warn!(
-                    "Rejected event {} from {} ({} tags)",
+                    "Rejected event {} (kind {}) from {} ({} > {} tags)",
                     event.id,
+                    event.kind.as_u16(),
                     relay_url,
-                    event.tags.len()
+                    event.tags.len(),
+                    max_tags,
                 );
                 return Ok(AdmitStatus::rejected("Event has too many tags"));
             }
+            let max_serialized = max_serialized_bytes_for_kind(event.kind);
             let size = approximate_size(event);
-            if size > MAX_SERIALIZED_BYTES {
+            if size > max_serialized {
                 log::warn!(
-                    "Rejected oversized event {} from {} (~{} bytes)",
+                    "Rejected oversized event {} (kind {}) from {} (~{} > {} bytes)",
                     event.id,
+                    event.kind.as_u16(),
                     relay_url,
-                    size
+                    size,
+                    max_serialized,
                 );
                 return Ok(AdmitStatus::rejected("Event too large"));
             }
@@ -365,7 +487,7 @@ mod tests {
             AdmitStatus::Success
         );
 
-        // Each tag item is ~10 bytes; a thousand tags stay far under the cap,
+        // Each tag item is ~10 bytes; two thousand tags stay under the tag cap,
         // but content of MAX_CONTENT_BYTES with 1_000 large tags exceeds 1 MiB.
         let heavy = {
             use nostr::event::FinalizeEvent;
@@ -382,6 +504,57 @@ mod tests {
         assert_ne!(
             futures::executor::block_on(policy.admit_event(&relay, &sub, &heavy)).unwrap(),
             AdmitStatus::Success
+        );
+    }
+
+    #[test]
+    fn large_contact_lists_and_long_form_kinds_are_admitted() {
+        use nostr::event::FinalizeEvent;
+        let policy = policy();
+        let relay = url("wss://relay.example");
+        let sub = SubscriptionId::new("test");
+        let keys = nostr::key::Keys::generate();
+
+        // A user following 2,500 accounts must not have their kind-3 list dropped.
+        let follow_tags: Vec<nostr::event::Tag> = (0..2_500)
+            .map(|i| {
+                let hex = format!("{i:064x}");
+                nostr::event::Tag::parse(["p", &hex]).unwrap()
+            })
+            .collect();
+        let contact_list = nostr::event::EventBuilder::new(Kind::ContactList, "")
+            .tags(follow_tags)
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(
+            futures::executor::block_on(policy.admit_event(&relay, &sub, &contact_list)).unwrap(),
+            AdmitStatus::Success
+        );
+
+        // Long-form articles and NIP-78 preference blobs > 100 KiB are admitted.
+        let big_article = nostr::event::EventBuilder::new(Kind::LongFormTextNote, "a".repeat(200_000))
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(
+            futures::executor::block_on(policy.admit_event(&relay, &sub, &big_article)).unwrap(),
+            AdmitStatus::Success
+        );
+
+        let big_prefs = nostr::event::EventBuilder::new(Kind::from(30_078), "p".repeat(200_000))
+            .finalize(&keys)
+            .unwrap();
+        assert_eq!(
+            futures::executor::block_on(policy.admit_event(&relay, &sub, &big_prefs)).unwrap(),
+            AdmitStatus::Success
+        );
+
+        // SDK RelayLimits stays aligned with the admission policy.
+        let limits = relay_limits();
+        assert_eq!(limits.events.get_max_num_tags(&Kind::ContactList), Some(10_000));
+        assert_eq!(limits.events.get_max_num_tags(&Kind::TextNote), Some(2_000));
+        assert_eq!(
+            limits.events.get_max_size(&Kind::LongFormTextNote),
+            Some(LARGE_SERIALIZED_BYTES as u32)
         );
     }
 

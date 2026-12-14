@@ -51,6 +51,9 @@ pub fn drain_optimistic_feed_items_matching<F>(pred: F) -> Vec<FeedItem>
 where
     F: Fn(&FeedItem) -> bool,
 {
+    if !OPTIMISTIC_FEED_INSERTS.peek().iter().any(&pred) {
+        return Vec::new();
+    }
     let mut queue = OPTIMISTIC_FEED_INSERTS.write();
     let (matched, remaining): (Vec<FeedItem>, Vec<FeedItem>) =
         queue.drain(..).partition(|item| pred(item));

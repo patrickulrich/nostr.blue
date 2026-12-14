@@ -598,7 +598,8 @@ async fn apply_metadata_relays_to_pool(client: &Client, metadata: &RelayListMeta
 /// client (e.g. after a native SOCKS5/Tor proxy change) and restart the live
 /// relay-list subscription on the new client.
 pub async fn reapply_cached_relays_to_client(client: Arc<Client>) {
-    if let Some(metadata) = USER_RELAY_METADATA.peek().clone() {
+    let cached_metadata = USER_RELAY_METADATA.peek().clone();
+    if let Some(metadata) = cached_metadata {
         apply_metadata_relays_to_pool(&client, &metadata).await;
     }
     apply_local_relays_to_client(client.clone()).await;
@@ -1927,10 +1928,13 @@ pub async fn stop_relay_list_subscription() {
     if let Some(sub) = sub {
         log::info!("Stopping relay list subscription: {:?}", sub.id());
         sub.shutdown().await;
-    } else if let Some(id) = RELAY_LIST_SUBSCRIPTION_ID.peek().clone() {
-        if let Some(client) = crate::stores::nostr_client::get_client() {
-            log::info!("Stopping relay list subscription: {:?}", id);
-            crate::stores::subscription_manager::unsubscribe(&client, &id).await;
+    } else {
+        let existing_id = RELAY_LIST_SUBSCRIPTION_ID.peek().clone();
+        if let Some(id) = existing_id {
+            if let Some(client) = crate::stores::nostr_client::get_client() {
+                log::info!("Stopping relay list subscription: {:?}", id);
+                crate::stores::subscription_manager::unsubscribe(&client, &id).await;
+            }
         }
     }
     *RELAY_LIST_SUBSCRIPTION_ID.write() = None;

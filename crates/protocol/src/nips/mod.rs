@@ -1,4 +1,3 @@
-#[cfg(feature = "chess")]
 pub mod chess;
 pub mod nip06;
 pub mod nip101e;

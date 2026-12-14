@@ -374,7 +374,7 @@ pub fn Notifications() -> Element {
         active_task.set(Some(task));
     };
     let load_more = move || {
-        if *loading.read() || !*has_more.read() {
+        if *loading.peek() || *refreshing.peek() || !*has_more.peek() {
             return;
         }
         // Bump generation to invalidate any concurrent loads

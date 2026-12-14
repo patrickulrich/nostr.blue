@@ -20,6 +20,8 @@ import androidx.core.content.ContextCompat
 import java.io.File
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
 import android.app.PendingIntent
@@ -142,7 +144,7 @@ class MainActivity : WryActivity() {
                                     for (i in 0 until arr.length()) {
                                         val obj = arr.optJSONObject(i) ?: continue
                                         val itemId = obj.optString("id", "").takeIf { it.isNotEmpty() }
-                                        if (launchedOperationNonce == null || itemId == launchedOperationNonce || arr.length() == 1) {
+                                        if (launchedOperationNonce == null || itemId == launchedOperationNonce) {
                                             matchedId = itemId
                                             matchedResult = obj.optString("result", "").takeIf { it.isNotEmpty() }
                                             matchedEvent = obj.optString("event", "").takeIf { it.isNotEmpty() }
@@ -156,20 +158,38 @@ class MainActivity : WryActivity() {
                                     Log.w(TAG, "Failed to parse NIP-55 batched results JSON: ${e.message}")
                                 }
                             }
+                            val unmatchedBatch = !rawResultsJson.isNullOrBlank()
+                                && launchedOperationNonce != null
+                                && matchedId == null
                             val echoedNonce = matchedId
-                                ?: result.data?.getStringExtra("nb_nonce")
-                                ?: result.data?.getStringExtra("id")
-                                ?: launchedOperationNonce
-                            pendingOperationResult = matchedResult ?: result.data?.getStringExtra("result")
-                            pendingOperationEvent = matchedEvent ?: result.data?.getStringExtra("event")
+                                ?: result.data?.getStringExtra("nb_nonce")?.takeIf { it.isNotEmpty() }
+                                ?: result.data?.getStringExtra("id")?.takeIf { it.isNotEmpty() }
+                            pendingOperationResult = if (unmatchedBatch) {
+                                null
+                            } else {
+                                matchedResult ?: result.data?.getStringExtra("result")
+                            }
+                            pendingOperationEvent = if (unmatchedBatch) {
+                                null
+                            } else {
+                                matchedEvent ?: result.data?.getStringExtra("event")
+                            }
                             pendingOperationPackage = returnedPackage
-                            pendingOperationRejected = matchedRejected ?: if (result.data?.extras?.containsKey("rejected") == true) {
-                                result.data?.getBooleanExtra("rejected", false)
+                            pendingOperationRejected = if (unmatchedBatch) {
+                                null
+                            } else {
+                                matchedRejected ?: if (result.data?.extras?.containsKey("rejected") == true) {
+                                    result.data?.getBooleanExtra("rejected", false)
+                                } else {
+                                    null
+                                }
+                            }
+                            pendingOperationNonce = if (unmatchedBatch) null else echoedNonce
+                            intentError = if (unmatchedBatch) {
+                                "NIP-55 batched response did not contain matching request id"
                             } else {
                                 null
                             }
-                            pendingOperationNonce = echoedNonce
-                            intentError = null
                             Log.d(
                                 TAG,
                                 "Signer operation completed: request=$requestType package=${pendingOperationPackage} hasEvent=${pendingOperationEvent != null} hasResult=${pendingOperationResult != null} rejected=$pendingOperationRejected"
@@ -1188,7 +1208,7 @@ class MainActivity : WryActivity() {
                     pendingOperationPackage = null
                     pendingOperationRejected = null
                     pendingOperationNonce = null
-                    launchedOperationNonce = extras["nb_nonce"] ?: extras["id"]
+                    launchedOperationNonce = null
                     intentError = null
                     launchedSignerPackage = signerPackage
                 }
@@ -1244,7 +1264,7 @@ class MainActivity : WryActivity() {
                     pendingOperationPackage = null
                     pendingOperationRejected = null
                     pendingOperationNonce = null
-                    launchedOperationNonce = extras["nb_nonce"] ?: extras["id"]
+                    launchedOperationNonce = null
                     intentError = null
                     launchedSignerPackage = signerPackage
                 }
@@ -1508,23 +1528,29 @@ class MainActivity : WryActivity() {
             keyGenerator.generateKey()
         }
 
+        private const val KEYSTORE_AAD_FLAG = 0x80
+
         @JvmStatic
         fun secureStorageSet(context: Context, key: String, value: String): Boolean {
             return try {
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+                cipher.updateAAD(key.toByteArray(Charsets.UTF_8))
                 val iv = cipher.iv
+                if (iv.size > 0x7F) {
+                    Log.e(TAG, "secureStorageSet unexpected IV length ${iv.size} for $key")
+                    return false
+                }
                 val ct = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
                 val packed = ByteArray(1 + iv.size + ct.size)
-                packed[0] = iv.size.toByte()
+                packed[0] = (KEYSTORE_AAD_FLAG or iv.size).toByte()
                 System.arraycopy(iv, 0, packed, 1, iv.size)
                 System.arraycopy(ct, 0, packed, 1 + iv.size, ct.size)
                 val b64 = android.util.Base64.encodeToString(packed, android.util.Base64.NO_WRAP)
                 context.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
                     .putString(key, b64)
-                    .apply()
-                true
+                    .commit()
             } catch (e: Exception) {
                 Log.e(TAG, "secureStorageSet failed for $key", e)
                 false
@@ -1538,13 +1564,23 @@ class MainActivity : WryActivity() {
                     .getString(key, null) ?: return "not_found"
                 val packed = android.util.Base64.decode(b64, android.util.Base64.NO_WRAP)
                 if (packed.size < 14) return "error:corrupt packed payload"
-                val ivLen = packed[0].toInt() and 0xFF
+                val header = packed[0].toInt() and 0xFF
+                val hasAad = (header and KEYSTORE_AAD_FLAG) != 0
+                val ivLen = header and 0x7F
                 if (ivLen < 12 || 1 + ivLen >= packed.size) return "error:invalid iv length"
                 val iv = packed.copyOfRange(1, 1 + ivLen)
                 val ct = packed.copyOfRange(1 + ivLen, packed.size)
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(128, iv))
-                "ok:" + String(cipher.doFinal(ct), Charsets.UTF_8)
+                if (hasAad) {
+                    cipher.updateAAD(key.toByteArray(Charsets.UTF_8))
+                }
+                val plaintext = String(cipher.doFinal(ct), Charsets.UTF_8)
+                if (!hasAad) {
+                    // Transparently migrate legacy v1 entries to AAD-bound format.
+                    secureStorageSet(context, key, plaintext)
+                }
+                "ok:$plaintext"
             } catch (e: Exception) {
                 Log.e(TAG, "secureStorageLookup failed for $key", e)
                 "error:" + (e.message ?: e.javaClass.simpleName)
@@ -1563,7 +1599,7 @@ class MainActivity : WryActivity() {
                 context.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
                     .remove(key)
-                    .apply()
+                    .commit()
             } catch (e: Exception) {
                 Log.e(TAG, "secureStorageDelete failed for $key", e)
             }
@@ -1968,30 +2004,46 @@ class MainActivity : WryActivity() {
         private const val BACKUP_PREFIX = "nostrblue_backup_"
         private const val BACKUP_SUFFIX = ".bin"
 
+        private const val GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+        private const val NEST_CHANNEL_ID = "nostr_blue_nests"
+        private const val NEST_NOTIFICATION_ID = 4102
+
+        private val driveHttpClient: okhttp3.OkHttpClient by lazy {
+            okhttp3.OkHttpClient.Builder()
+                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+                .writeTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+        }
+
+        private fun jsonError(msg: String?): String =
+            org.json.JSONObject().put("error", msg ?: "Unknown error").toString()
+
+        private fun isSafeDriveFileId(fileId: String): Boolean =
+            fileId.isNotEmpty() && fileId.length <= 256 && fileId.all { c ->
+                c.isLetterOrDigit() || c == '-' || c == '_'
+            }
+
         @JvmStatic
         fun signInWithGoogle(context: Context): String {
             return try {
-                // This is a synchronous stub that returns pending status.
-                // The actual sign-in flow is initiated via signInWithGoogleAsync below.
-                // For JNI compatibility we return a JSON error indicating async is needed.
                 kotlinx.coroutines.runBlocking {
                     signInWithGoogleInternal(context)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "signInWithGoogle failed", e)
-                """{"error":"${e.message?.replace("\"", "\\\"")}"}"""
+                jsonError(e.message)
             }
         }
 
         private suspend fun signInWithGoogleInternal(context: Context): String {
             return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 try {
-                    // Step 1: Get sub via CredentialManager
+                    // Step 1: Get Google ID token via CredentialManager
                     val credentialManager = androidx.credentials.CredentialManager.create(context)
 
-                    // We need an Activity for CredentialManager — use the static instance
                     val activity = instance
-                        ?: return@withContext """{"error":"No active MainActivity"}"""
+                        ?: return@withContext jsonError("No active MainActivity")
 
                     val googleIdOption = com.google.android.libraries.identity.googleid.GetGoogleIdOption.Builder()
                         .setServerClientId(GOOGLE_WEB_CLIENT_ID)
@@ -2016,19 +2068,36 @@ class MainActivity : WryActivity() {
                     if (credential !is androidx.credentials.CustomCredential ||
                         credential.type != com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
                     ) {
-                        return@withContext """{"error":"Unexpected credential type"}"""
+                        return@withContext jsonError("Unexpected credential type")
                     }
 
                     val parsed = com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
                         .createFrom(credential.data)
                     val idToken = parsed.idToken
-                    val payloadB64 = idToken.split(".")[1]
-                    val decoded = android.util.Base64.decode(
-                        payloadB64,
-                        android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
-                    )
-                    val jwtJson = org.json.JSONObject(String(decoded, Charsets.UTF_8))
-                    val sub = jwtJson.getString("sub")
+
+                    // Verify ID token signature, audience, and subject via Google's tokeninfo endpoint.
+                    val encodedToken = java.net.URLEncoder.encode(idToken, "UTF-8")
+                    val verifyReq = okhttp3.Request.Builder()
+                        .url("$GOOGLE_TOKENINFO_URL?id_token=$encodedToken")
+                        .get()
+                        .build()
+                    val sub = driveHttpClient.newCall(verifyReq).execute().use { verifyResp ->
+                        if (!verifyResp.isSuccessful) {
+                            return@withContext jsonError("Google ID token verification failed: ${verifyResp.code}")
+                        }
+                        val infoBody = verifyResp.body?.string()
+                            ?: return@withContext jsonError("Empty tokeninfo response")
+                        val infoJson = org.json.JSONObject(infoBody)
+                        val aud = infoJson.optString("aud", "")
+                        if (aud != GOOGLE_WEB_CLIENT_ID) {
+                            return@withContext jsonError("Google ID token audience mismatch")
+                        }
+                        val verifiedSub = infoJson.optString("sub", "")
+                        if (verifiedSub.isBlank()) {
+                            return@withContext jsonError("Google ID token missing subject")
+                        }
+                        verifiedSub
+                    }
 
                     // Step 2: Get Drive access token via AuthorizationClient
                     val authClient = com.google.android.gms.auth.api.identity.Identity
@@ -2039,12 +2108,15 @@ class MainActivity : WryActivity() {
 
                     val authResult = com.google.android.gms.tasks.Tasks.await(authClient.authorize(authRequest))
                     val accessToken = authResult.accessToken
-                        ?: return@withContext """{"error":"No access token returned"}"""
+                        ?: return@withContext jsonError("No access token returned")
 
-                    """{"sub":"$sub","accessToken":"$accessToken"}"""
+                    org.json.JSONObject()
+                        .put("sub", sub)
+                        .put("accessToken", accessToken)
+                        .toString()
                 } catch (e: Exception) {
                     Log.e(TAG, "signInWithGoogleInternal failed", e)
-                    """{"error":"${e.message?.replace("\"", "\\\"")?.replace("\n", " ")}"}"""
+                    jsonError(e.message)
                 }
             }
         }
@@ -2054,31 +2126,31 @@ class MainActivity : WryActivity() {
             return try {
                 val query = java.net.URLEncoder.encode("name contains '$BACKUP_PREFIX'", "UTF-8")
                 val url = "$DRIVE_FILES_URL?spaces=appDataFolder&q=$query&fields=files(id,name,modifiedTime)&pageSize=100"
-                val client = okhttp3.OkHttpClient()
                 val request = okhttp3.Request.Builder()
                     .url(url)
                     .header("Authorization", "Bearer $accessToken")
                     .get()
                     .build()
-                val response = client.newCall(request).execute()
-                if (!response.isSuccessful) {
-                    return """{"error":"Drive list failed: ${response.code}"}"""
+                driveHttpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        return jsonError("Drive list failed: ${response.code}")
+                    }
+                    val body = response.body?.string() ?: return "[]"
+                    val json = org.json.JSONObject(body)
+                    val files = json.optJSONArray("files") ?: org.json.JSONArray()
+                    val result = org.json.JSONArray()
+                    for (i in 0 until files.length()) {
+                        val file = files.getJSONObject(i)
+                        val entry = org.json.JSONObject()
+                        entry.put("fileId", file.getString("id"))
+                        entry.put("name", file.getString("name"))
+                        result.put(entry)
+                    }
+                    result.toString()
                 }
-                val body = response.body?.string() ?: return """[]"""
-                val json = org.json.JSONObject(body)
-                val files = json.optJSONArray("files") ?: org.json.JSONArray()
-                val result = org.json.JSONArray()
-                for (i in 0 until files.length()) {
-                    val file = files.getJSONObject(i)
-                    val entry = org.json.JSONObject()
-                    entry.put("fileId", file.getString("id"))
-                    entry.put("name", file.getString("name"))
-                    result.put(entry)
-                }
-                result.toString()
             } catch (e: Exception) {
                 Log.e(TAG, "listDriveBackups failed", e)
-                """{"error":"${e.message?.replace("\"", "\\\"")}"}"""
+                jsonError(e.message)
             }
         }
 
@@ -2104,23 +2176,26 @@ class MainActivity : WryActivity() {
                     Log.w(TAG, "Failed to list existing backups for cleanup", e)
                 }
 
-                val metadata = """{"name":"$filename","parents":["appDataFolder"]}"""
+                val metadata = org.json.JSONObject()
+                    .put("name", filename)
+                    .put("parents", JSONArray().put("appDataFolder"))
+                    .toString()
                 val multipartBody = okhttp3.MultipartBody.Builder()
                     .setType("multipart/related".toMediaType())
                     .addPart(metadata.toRequestBody("application/json; charset=UTF-8".toMediaType()))
                     .addPart(payload.toRequestBody("application/octet-stream".toMediaType()))
                     .build()
 
-                val client = okhttp3.OkHttpClient()
                 val request = okhttp3.Request.Builder()
                     .url("$DRIVE_UPLOAD_URL?uploadType=multipart")
                     .header("Authorization", "Bearer $accessToken")
                     .post(multipartBody)
                     .build()
-                val response = client.newCall(request).execute()
-                if (!response.isSuccessful) {
-                    val errorBody = response.body?.string() ?: ""
-                    return """{"error":"Upload failed: ${response.code} $errorBody"}"""
+                driveHttpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val errorBody = response.body?.string() ?: ""
+                        return jsonError("Upload failed: ${response.code} $errorBody")
+                    }
                 }
 
                 for (oldId in oldFileIds) {
@@ -2131,52 +2206,111 @@ class MainActivity : WryActivity() {
                     }
                 }
 
-                """{"success":true}"""
+                org.json.JSONObject().put("success", true).toString()
             } catch (e: Exception) {
                 Log.e(TAG, "uploadDriveBackup failed", e)
-                """{"error":"${e.message?.replace("\"", "\\\"")}"}"""
+                jsonError(e.message)
             }
         }
 
         @JvmStatic
         fun downloadDriveBackup(context: Context, accessToken: String, fileId: String): String {
             return try {
-                val client = okhttp3.OkHttpClient()
+                if (!isSafeDriveFileId(fileId)) {
+                    return jsonError("Invalid Drive fileId")
+                }
+                val encodedId = java.net.URLEncoder.encode(fileId, "UTF-8")
                 val request = okhttp3.Request.Builder()
-                    .url("$DRIVE_FILES_URL/$fileId?alt=media")
+                    .url("$DRIVE_FILES_URL/$encodedId?alt=media")
                     .header("Authorization", "Bearer $accessToken")
                     .get()
                     .build()
-                val response = client.newCall(request).execute()
-                if (!response.isSuccessful) {
-                    return """{"error":"Download failed: ${response.code}"}"""
+                driveHttpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        return jsonError("Download failed: ${response.code}")
+                    }
+                    val payload = response.body?.string() ?: ""
+                    org.json.JSONObject().put("payload", payload).toString()
                 }
-                val payload = response.body?.string() ?: ""
-                """{"payload":${org.json.JSONObject.quote(payload)}}"""
             } catch (e: Exception) {
                 Log.e(TAG, "downloadDriveBackup failed", e)
-                """{"error":"${e.message?.replace("\"", "\\\"")}"}"""
+                jsonError(e.message)
             }
         }
 
         @JvmStatic
         fun deleteDriveBackup(context: Context, accessToken: String, fileId: String): String {
             return try {
-                val client = okhttp3.OkHttpClient()
+                if (!isSafeDriveFileId(fileId)) {
+                    return jsonError("Invalid Drive fileId")
+                }
+                val encodedId = java.net.URLEncoder.encode(fileId, "UTF-8")
                 val request = okhttp3.Request.Builder()
-                    .url("$DRIVE_FILES_URL/$fileId")
+                    .url("$DRIVE_FILES_URL/$encodedId")
                     .header("Authorization", "Bearer $accessToken")
                     .delete()
                     .build()
-                val response = client.newCall(request).execute()
-                response.close()
-                if (!response.isSuccessful) {
-                    return """{"error":"Delete failed: ${response.code}"}"""
+                driveHttpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        return jsonError("Delete failed: ${response.code}")
+                    }
+                    org.json.JSONObject().put("success", true).toString()
                 }
-                """{"success":true}"""
             } catch (e: Exception) {
                 Log.e(TAG, "deleteDriveBackup failed", e)
-                """{"error":"${e.message?.replace("\"", "\\\"")}"}"""
+                jsonError(e.message)
+            }
+        }
+
+        @JvmStatic
+        fun startNestNotification(context: Context, title: String): String {
+            return try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    ?: return "error:NotificationManager unavailable"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    nm.getNotificationChannel(NEST_CHANNEL_ID) == null
+                ) {
+                    val channel = NotificationChannel(
+                        NEST_CHANNEL_ID,
+                        "Live Audio Nests",
+                        NotificationManager.IMPORTANCE_LOW
+                    )
+                    nm.createNotificationChannel(channel)
+                }
+                val launchIntent = Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    putExtra("nostr_blue_route", "/nests")
+                }
+                val pi = PendingIntent.getActivity(
+                    context,
+                    NEST_NOTIFICATION_ID,
+                    launchIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val notif = androidx.core.app.NotificationCompat.Builder(context, NEST_CHANNEL_ID)
+                    .setContentTitle(title.ifBlank { "Live Nest Audio" })
+                    .setContentText("Connected to audio room")
+                    .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                    .setOngoing(true)
+                    .setContentIntent(pi)
+                    .build()
+                nm.notify(NEST_NOTIFICATION_ID, notif)
+                "ok"
+            } catch (e: Exception) {
+                Log.w(TAG, "startNestNotification failed", e)
+                "error:${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+
+        @JvmStatic
+        fun stopNestNotification(context: Context): String {
+            return try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(NEST_NOTIFICATION_ID)
+                "ok"
+            } catch (e: Exception) {
+                Log.w(TAG, "stopNestNotification failed", e)
+                "error:${e.message ?: e.javaClass.simpleName}"
             }
         }
 

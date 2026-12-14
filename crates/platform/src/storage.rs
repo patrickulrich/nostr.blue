@@ -88,7 +88,7 @@ pub fn data_dir() -> std::path::PathBuf {
             #[cfg(all(target_os = "android", feature = "mobile_platform"))]
             {
                 get_android_files_dir()
-                    .unwrap_or_else(|| std::path::PathBuf::from("/data/data/dev.dioxus.main/files"))
+                    .unwrap_or_else(|| std::path::PathBuf::from("/data/data/com.nostr.blue/files"))
             }
             #[cfg(not(target_os = "android"))]
             {

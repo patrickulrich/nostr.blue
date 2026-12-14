@@ -48,14 +48,14 @@ impl EoseTracker {
                     // ends; re-read `get_client()` and continue with the new
                     // client instead of exiting.
                     loop {
+                        let generation = crate::stores::nostr_client::client_generation();
                         let Some(client) =
                             crate::stores::nostr_client::get_client()
                         else {
                             crate::platform::timer::sleep_ms(1000).await;
                             continue;
                         };
-                        let generation = crate::stores::nostr_client::client_generation();
-let mut notifications = client.notifications();
+                        let mut notifications = client.notifications();
                         loop {
                             match notifications.next().await {
                                 Some(ClientNotification::Message {
@@ -123,12 +123,12 @@ let mut notifications = client.notifications();
             // the old client shuts down its notification stream ends; re-read
             // `get_client()` and continue with the new client.
             loop {
+                let generation = crate::stores::nostr_client::client_generation();
                 let Some(client) = crate::stores::nostr_client::get_client() else {
                     crate::platform::timer::sleep_ms(1000).await;
                     continue;
                 };
-                let generation = crate::stores::nostr_client::client_generation();
-let mut notifications = client.notifications();
+                let mut notifications = client.notifications();
                 loop {
                     match notifications.next().await {
                         Some(ClientNotification::Message {

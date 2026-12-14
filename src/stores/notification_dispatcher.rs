@@ -169,13 +169,17 @@ impl NotificationDispatcher {
                     // ends; re-read `get_client()` and continue with the new
                     // client instead of exiting.
                     loop {
+                        // Read generation BEFORE client so a concurrent rebuild
+                        // (which bumps CLIENT_GENERATION before swapping
+                        // NOSTR_CLIENT) cannot tag an old client with the new
+                        // generation.
+                        let generation = crate::stores::nostr_client::client_generation();
                         let Some(client) =
                             crate::stores::nostr_client::get_client()
                         else {
                             crate::platform::timer::sleep_ms(1000).await;
                             continue;
                         };
-                        let generation = crate::stores::nostr_client::client_generation();
                         let mut notifications = client.notifications();
                         // Backfill floods (reconnects, negentropy syncs) deliver
                         // hundreds of events per second. Per-event work here
@@ -326,7 +330,7 @@ impl NotificationDispatcher {
                                         ControlFlow::Continue => {}
                                     }
                                 }
-                                _ = crate::stores::nostr_client::wait_for_client_rebuild(generation) => {
+                                _ = crate::stores::nostr_client::wait_for_client_rebuild_signal(generation) => {
                                     flush_batch(&mut batch);
                                     log::info!("notification_dispatcher: client rebuilt (gen > {generation}), switching immediately");
                                     break;
@@ -383,18 +387,20 @@ impl NotificationDispatcher {
             // the old client shuts down its notification stream ends; re-read
             // `get_client()` and continue with the new client.
             loop {
+                // Read generation BEFORE client (see native loop).
+                let generation = crate::stores::nostr_client::client_generation();
                 let Some(client) = crate::stores::nostr_client::get_client() else {
                     crate::platform::timer::sleep_ms(1000).await;
                     continue;
                 };
-                let generation = crate::stores::nostr_client::client_generation();
                 let mut notifications = client.notifications();
                 let mut recent = RecentEvents::new();
                 loop {
                     use futures::FutureExt;
                     let next_notif = notifications.next().fuse();
                     let rebuilt =
-                        crate::stores::nostr_client::wait_for_client_rebuild(generation).fuse();
+                        crate::stores::nostr_client::wait_for_client_rebuild_signal(generation)
+                            .fuse();
                     futures::pin_mut!(next_notif, rebuilt);
                     let notif = futures::select! {
                         item = next_notif => item,

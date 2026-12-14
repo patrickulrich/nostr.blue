@@ -86,18 +86,20 @@ pub async fn validate_proofs_batched(
                 State::Spent => {
                     result.spent_count += 1;
                     result.spent_sats += u64::from(proof.amount);
+                    let secret_prefix: String = proof.secret.to_string().chars().take(8).collect();
                     log::debug!(
                         "Proof {} is spent ({} sats)",
-                        &proof.secret.to_string()[..8],
+                        secret_prefix,
                         u64::from(proof.amount)
                     );
                 }
                 State::Pending => {
                     result.pending_count += 1;
                     valid_proofs.push(proof.clone());
+                    let secret_prefix: String = proof.secret.to_string().chars().take(8).collect();
                     log::debug!(
                         "Proof {} is pending at mint",
-                        &proof.secret.to_string()[..8]
+                        secret_prefix
                     );
                 }
                 State::Unspent => {

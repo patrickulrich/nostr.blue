@@ -181,9 +181,12 @@ pub fn set_checked_at(timestamp: i64) {
     }
     log::debug!("Set notifications checked_at: {}", timestamp);
     clear_unread_count();
-    spawn(async move {
-        publish_checked_at_if_enabled(timestamp).await;
-    });
+    crate::platform::spawn::spawn_forever_catch_unwind(
+        "notifications_publish_checked_at",
+        async move {
+            publish_checked_at_if_enabled(timestamp).await;
+        },
+    );
 }
 /// Publish checked_at to NIP-78 if sync is enabled and throttle allows
 async fn publish_checked_at_if_enabled(timestamp: i64) {
@@ -466,7 +469,8 @@ pub async fn start_realtime_subscription() {
                     return;
                 }
                 log::info!("Notification badge observing (phase 6 staged)");
-                if let Some(prev) = OBSERVE_BADGE_GUARD.write().replace(guard) {
+                let prev = OBSERVE_BADGE_GUARD.write().replace(guard);
+                if let Some(prev) = prev {
                     prev.shutdown().await;
                 }
                 let client_for_etag = client.clone();

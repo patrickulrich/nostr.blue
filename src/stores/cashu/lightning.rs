@@ -205,7 +205,7 @@ pub async fn mint_tokens_from_quote(mint_url: String, quote_id: String) -> Resul
     // Delivery and retries belong to the publish queue; the event id it
     // returns is the one that reaches relays, so history and token records
     // link to the real event instead of a placeholder.
-    let published_event_id = match nostr_client::NOSTR_CLIENT.read().as_ref().cloned() {
+    let published_event_id = match nostr_client::get_client() {
         Some(client) => match send_signed_builder(&client, &signed_event).await {
             Ok(event_id) => {
                 log::info!("Queued minted token event: {}", event_id);

@@ -520,11 +520,13 @@ async fn stream_interaction_counts_since_inner(
                     record(&referenced_id, delta);
                 }
                 // Merge, never overwrite: a lower snapshot must never regress painted counts.
-                let mut map = interaction_counts.write();
-                match map.get_mut(&referenced_id) {
-                    Some(existing) => existing.merge_max(&updated_counts),
-                    None => {
-                        map.insert(referenced_id.clone(), updated_counts);
+                {
+                    let mut map = interaction_counts.write();
+                    match map.get_mut(&referenced_id) {
+                        Some(existing) => existing.merge_max(&updated_counts),
+                        None => {
+                            map.insert(referenced_id.clone(), updated_counts);
+                        }
                     }
                 }
                 log::debug!(

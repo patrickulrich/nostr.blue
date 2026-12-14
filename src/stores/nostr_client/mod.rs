@@ -181,26 +181,36 @@ pub fn client_generation() -> u64 {
     CLIENT_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Wait strictly until [`client_generation`] advances past `seen` (no watchdog
+/// timeout). Safe to race inside active stream `select!` loops: quiet relay
+/// periods never falsely tear down live subscriptions, and no timer is
+/// allocated per select iteration.
+pub async fn wait_for_client_rebuild_signal(seen: u64) {
+    loop {
+        let notified = CLIENT_REBUILT.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if client_generation() != seen {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// Wait until the client has been rebuilt since `seen`, or the watchdog
-/// fires. Returns immediately when a rebuild already happened.
+/// fires. Returns immediately when a rebuild already happened. Use only
+/// *after* an old client's notification stream has already ended.
 pub async fn wait_for_client_rebuild(seen: u64) {
     use futures::FutureExt;
-    // Register interest BEFORE checking, so a rebuild that lands between
-    // the check and the wait still wakes this future.
-    let notified = CLIENT_REBUILT.notified();
-    tokio::pin!(notified);
-    if notified.as_mut().enable() {
-        // A notification was already pending.
-        return;
-    }
     if client_generation() != seen {
         return;
     }
-    let watchdog = crate::platform::timer::sleep_ms(CLIENT_REBUILD_WATCHDOG_MS as u32);
-    let mut notified = notified.as_mut().fuse();
+    let rebuild = wait_for_client_rebuild_signal(seen).fuse();
+    let watchdog = crate::platform::timer::sleep_ms(CLIENT_REBUILD_WATCHDOG_MS as u32).fuse();
+    futures::pin_mut!(rebuild, watchdog);
     futures::select! {
-        _ = notified => {}
-        _ = watchdog.fuse() => {
+        _ = rebuild => {}
+        _ = watchdog => {
             log::debug!("client rebuild wait hit the watchdog; re-attaching anyway");
         }
     }
@@ -894,6 +904,7 @@ fn base_client_builder(
             timeout: Duration::from_secs(30),
         })
         .monitor(shared.monitor.clone())
+        .relay_limits(crate::services::admission_policy::relay_limits())
         .admit_policy(NostrBlueAdmissionPolicy);
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((addr, onion_only)) = native_proxy_cfg {
