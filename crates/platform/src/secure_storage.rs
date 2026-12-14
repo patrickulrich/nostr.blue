@@ -54,6 +54,151 @@ pub fn get_or_migrate(key: &str) -> Option<String> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// Encrypted large-blob storage (for MLS keystores & decrypted message logs)
+// ---------------------------------------------------------------------------
+//
+// Keeps only a tiny 32-byte master key inside `secure_storage` (OS keyring /
+// Android Keystore / dedicated key slot), while storing arbitrarily large
+// ChaCha20-Poly1305-encrypted payloads in:
+// - **Web**: IndexedDB (`nostrblue_mls_vault` / `blobs`) — avoids localStorage's
+//   ~5 MiB quota and plaintext exposure.
+// - **Desktop / Android**: owner-only `0o600` files under
+//   `storage::data_dir()/mls_vault/` — avoids OS keyring entry size caps and
+//   per-message JNI/keyring rewrites.
+
+const BLOB_MASTER_KEY_SLOT: &str = "nb_mls_blob_master_key_v1";
+
+fn get_existing_blob_master_key() -> Option<[u8; 32]> {
+    let existing_hex = get_secret(BLOB_MASTER_KEY_SLOT)?;
+    let bytes = hex::decode(existing_hex.trim()).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    Some(key)
+}
+
+fn get_or_create_blob_master_key() -> Result<[u8; 32], String> {
+    if let Some(key) = get_existing_blob_master_key() {
+        return Ok(key);
+    }
+    let mut key = [0u8; 32];
+    getrandom::getrandom(&mut key).map_err(|e| format!("generate blob master key: {e}"))?;
+    set_secret(BLOB_MASTER_KEY_SLOT, &hex::encode(key))?;
+    Ok(key)
+}
+
+/// Read an encrypted large blob by `key`, transparently migrating any legacy
+/// copy previously saved directly in `secure_storage` (`localStorage` / keyring).
+pub async fn get_blob(key: &str) -> Option<String> {
+    if let Some(raw_enc) = blob_backend::read_raw(key).await {
+        if let Some(master_key) = get_existing_blob_master_key() {
+            match nostrblue_protocol::marmot::open_local_blob(&master_key, key, &raw_enc) {
+                Ok(plain) => return Some(plain),
+                Err(e) => {
+                    log::warn!("Failed to decrypt local vault blob `{key}`: {e}");
+                }
+            }
+        }
+    }
+    // One-time transparent migration from legacy `get_secret(key)`.
+    if let Some(legacy) = get_secret(key) {
+        if !legacy.is_empty() {
+            if set_blob(key, &legacy).await.is_ok() {
+                let _ = delete_secret(key);
+            }
+            return Some(legacy);
+        }
+    }
+    None
+}
+
+/// Encrypt and persist a large blob under `key`.
+pub async fn set_blob(key: &str, plaintext: &str) -> Result<(), String> {
+    let master_key = get_or_create_blob_master_key()?;
+    let sealed = nostrblue_protocol::marmot::seal_local_blob(&master_key, key, plaintext)?;
+    blob_backend::write_raw(key, &sealed).await
+}
+
+/// Delete an encrypted large blob under `key` (and any legacy copy).
+pub async fn delete_blob(key: &str) -> Result<(), String> {
+    let _ = delete_secret(key);
+    blob_backend::delete_raw(key).await
+}
+
+#[cfg(feature = "web")]
+mod blob_backend {
+    use crate::indexeddb::IdbKvDb;
+
+    const DB_NAME: &str = "nostrblue_mls_vault";
+    const DB_VERSION: u32 = 1;
+    const STORE_NAME: &str = "blobs";
+
+    async fn open_db() -> Result<IdbKvDb, String> {
+        IdbKvDb::open(DB_NAME, DB_VERSION, &[STORE_NAME], &[]).await
+    }
+
+    pub async fn read_raw(key: &str) -> Option<String> {
+        let db = open_db().await.ok()?;
+        db.get(STORE_NAME, key).await.ok().flatten()
+    }
+
+    pub async fn write_raw(key: &str, value: &str) -> Result<(), String> {
+        let db = open_db().await?;
+        db.put(STORE_NAME, key, value).await
+    }
+
+    pub async fn delete_raw(key: &str) -> Result<(), String> {
+        let db = open_db().await?;
+        db.delete(STORE_NAME, key).await
+    }
+}
+
+#[cfg(not(feature = "web"))]
+mod blob_backend {
+    use std::path::PathBuf;
+
+    fn blob_path(key: &str) -> PathBuf {
+        // Safe deterministic filename without leaking key characters or path separators.
+        let safe_name: String = key
+            .bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => b as char,
+                _ => '_',
+            })
+            .collect();
+        crate::storage::data_dir()
+            .join("mls_vault")
+            .join(format!("{safe_name}.enc"))
+    }
+
+    pub async fn read_raw(key: &str) -> Option<String> {
+        let path = blob_path(key);
+        std::fs::read_to_string(path).ok()
+    }
+
+    pub async fn write_raw(key: &str, value: &str) -> Result<(), String> {
+        let path = blob_path(key);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create mls_vault directory: {e}"))?;
+        }
+        crate::storage::write_private_file(&path, value.as_bytes())
+            .map_err(|e| format!("Failed to write encrypted vault blob: {e}"))
+    }
+
+    pub async fn delete_raw(key: &str) -> Result<(), String> {
+        let path = blob_path(key);
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Failed to delete encrypted vault blob: {e}")),
+        }
+    }
+}
+
 #[cfg(feature = "desktop")]
 mod backend {
     use std::collections::BTreeMap;

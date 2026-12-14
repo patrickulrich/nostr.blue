@@ -1176,18 +1176,23 @@ fn LayoutBackgroundWatchers() -> Element {
                 if let Some(pk) = crate::stores::auth_store::get_pubkey() {
                     crate::stores::dms::load_read_state(&pk);
                 }
+                if let Err(e) = crate::stores::social::marmot_store::ensure_initialized_async().await {
+                    log::debug!("Background MLS vault init skipped/failed: {e}");
+                }
                 let Some(client) = crate::stores::nostr_client::get_client() else {
                     return;
                 };
                 let urls = crate::stores::relay::specialty::ensure_dm_relays_connected(&client).await;
-                if urls.is_empty() {
-                    return;
-                }
-                bg_dm_relays.set(urls);
-                if !crate::stores::dms::has_synced() {
-                    if let Err(e) = crate::stores::dms::init_dms().await {
-                        log::debug!("Background initial DM sync skipped/failed: {e}");
+                if !urls.is_empty() {
+                    bg_dm_relays.set(urls);
+                    if !crate::stores::dms::has_synced() {
+                        if let Err(e) = crate::stores::dms::init_dms().await {
+                            log::debug!("Background initial DM sync skipped/failed: {e}");
+                        }
                     }
+                }
+                if !crate::stores::social::marmot_store::MARMOT_GROUPS.peek().is_empty() {
+                    let _ = crate::stores::social::marmot_store::sync_welcomes_and_messages().await;
                 }
             });
         },
@@ -1257,6 +1262,41 @@ fn LayoutBackgroundWatchers() -> Element {
                 };
                 crate::stores::dms::handle_live_dm_event(event, our_pk.to_hex(), client).await;
             });
+        },
+    );
+
+    // Always-on live Marmot MLS `kind 445` subscription across all joined groups'
+    // `0x8004` relays, using a mount-pinned `since` cursor so incoming messages
+    // never tear down or churn the subscription.
+    let mls_live_since = use_hook(|| {
+        nostr::types::time::Timestamp::now() - std::time::Duration::from_secs(24 * 60 * 60)
+    });
+    let (bg_mls_h_tags, bg_mls_relays) = if dm_our_pk.is_some() {
+        crate::stores::social::marmot_store::active_subscription_targets()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let bg_mls_filter = if dm_our_pk.is_some() && !bg_mls_h_tags.is_empty() {
+        Some(
+            nostr::filter::Filter::new()
+                .kind(nostr::event::Kind::Custom(
+                    nostrblue_protocol::marmot::KIND_GROUP_MESSAGE,
+                ))
+                .custom_tags(
+                    nostr::filter::SingleLetterTag::from_char('h').expect("h is ASCII"),
+                    bg_mls_h_tags,
+                )
+                .since(mls_live_since),
+        )
+    } else {
+        None
+    };
+    crate::hooks::use_relay_subscription_to(
+        bg_mls_filter,
+        None,
+        bg_mls_relays,
+        move |event: &nostr::event::Event| {
+            crate::stores::social::marmot_store::process_live_group_event(event.clone());
         },
     );
 

@@ -106,18 +106,26 @@ pub fn DMs() -> Element {
         }
     });
 
-    // Keep the global active conversation tracker in sync so the always-on
-    // background DM watcher marks active-thread arrivals read immediately.
+    // Keep global active conversation & active MLS group trackers in sync so
+    // always-on background watchers mark active-thread arrivals read immediately.
     use_effect(move || {
-        let active = if *active_tab.read() == "mls" {
+        let is_mls = *active_tab.read() == "mls";
+        let active_dm = if is_mls {
             None
         } else {
             selected_conversation.read().clone()
         };
-        *dms::ACTIVE_DM_CONVERSATION.write() = active;
+        let active_mls = if is_mls {
+            selected_mls_group.read().clone()
+        } else {
+            None
+        };
+        *dms::ACTIVE_DM_CONVERSATION.write() = active_dm;
+        *crate::stores::social::marmot_store::ACTIVE_MLS_GROUP.write() = active_mls;
     });
     use_drop(|| {
         *dms::ACTIVE_DM_CONVERSATION.write() = None;
+        *crate::stores::social::marmot_store::ACTIVE_MLS_GROUP.write() = None;
     });
 
     // Initial load gate: if the background watcher has not yet populated DMs,

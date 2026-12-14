@@ -18,7 +18,11 @@ pub fn MarmotGroupsSidebar(
     let mut status_msg = use_signal(|| None::<String>);
 
     use_effect(move || {
-        let _ = marmot_store::ensure_initialized();
+        if auth_store::AUTH_STATE.read().is_authenticated {
+            spawn(async move {
+                let _ = marmot_store::ensure_initialized_async().await;
+            });
+        }
     });
 
     let groups = marmot_store::MARMOT_GROUPS.read().clone();

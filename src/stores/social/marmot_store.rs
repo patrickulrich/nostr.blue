@@ -8,17 +8,18 @@
 //! buffers out-of-order future-epoch kind `445` events, and encrypts/decrypts
 //! group events.
 
-use crate::platform::{secure_storage, timestamp};
+use crate::platform::{os_notify, secure_storage, spawn as platform_spawn, timestamp};
 use crate::stores::publish_queue::types::QueueEventType;
 use crate::stores::{auth_store, dms, nostr_client, publish_queue, relay, signer};
 use dioxus::prelude::*;
 use nostr::prelude::{Event, Filter, Kind, PublicKey, SingleLetterTag, UnsignedEvent};
 use nostrblue_protocol::marmot::{
     validate_kind_445_tags, DecryptedMarmotMessage, MarmotEngine, MarmotGroupSummary,
-    MarmotProcessedEvent, KIND_GROUP_MESSAGE, KIND_KEY_PACKAGE, KIND_LEGACY_KEY_PACKAGE,
-    KIND_WELCOME_RUMOR,
+    MarmotProcessedEvent, KIND_GROUP_MESSAGE, KIND_INNER_CHAT_RUMOR, KIND_KEY_PACKAGE,
+    KIND_LEGACY_KEY_PACKAGE, KIND_WELCOME_RUMOR,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -52,14 +53,25 @@ pub static MARMOT_PENDING_WELCOMES: GlobalSignal<Vec<PendingMarmotWelcome>> =
 /// Active published KeyPackageRef hex for the current session (if published).
 pub static MARMOT_KEY_PACKAGE_REF: GlobalSignal<Option<String>> = Signal::global(|| None);
 
+/// Currently active MLS group ID when `/dms` has an MLS thread open, so live
+/// arrivals mark the room read immediately instead of firing OS notifications.
+pub static ACTIVE_MLS_GROUP: GlobalSignal<Option<String>> = Signal::global(|| None);
+
 static ENGINE: OnceLock<Mutex<Option<MarmotEngine>>> = OnceLock::new();
+static LOADED_PUBKEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static SEEN_EVENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// Future-epoch / out-of-order kind-445 events buffered per `nostr_group_id_hex`
 /// until an intervening Commit advances the local epoch.
 static PENDING_FUTURE_EVENTS: OnceLock<Mutex<HashMap<String, Vec<Event>>>> = OnceLock::new();
+static STATE_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+static MESSAGES_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn engine_lock() -> &'static Mutex<Option<MarmotEngine>> {
     ENGINE.get_or_init(|| Mutex::new(None))
+}
+
+fn loaded_pubkey_lock() -> &'static Mutex<Option<String>> {
+    LOADED_PUBKEY.get_or_init(|| Mutex::new(None))
 }
 
 fn seen_events_lock() -> &'static Mutex<HashSet<String>> {
@@ -72,6 +84,10 @@ fn pending_future_lock() -> &'static Mutex<HashMap<String, Vec<Event>>> {
 
 fn state_storage_key(pubkey_hex: &str) -> String {
     format!("marmot_mls_state_{}", pubkey_hex.to_ascii_lowercase())
+}
+
+fn messages_storage_key(pubkey_hex: &str) -> String {
+    format!("marmot_mls_messages_{}", pubkey_hex.to_ascii_lowercase())
 }
 
 fn kp_ref_storage_key(pubkey_hex: &str) -> String {
@@ -87,11 +103,67 @@ fn active_pubkey_hex() -> Result<String, String> {
         .map(|pk| pk.to_ascii_lowercase())
 }
 
-fn persist_engine_locked(engine: &MarmotEngine) -> Result<(), String> {
+fn export_engine_snapshot_locked(engine: &MarmotEngine) -> Result<(String, String), String> {
     let snapshot = engine.export_snapshot()?;
     let key = state_storage_key(engine.identity_pubkey_hex());
-    secure_storage::set_secret(&key, &snapshot)
-        .map_err(|e| format!("Failed to persist MLS state: {e}"))
+    Ok((key, snapshot))
+}
+
+async fn persist_engine_snapshot_now(key: String, snapshot: String) -> Result<(), String> {
+    let gen = STATE_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    if STATE_SAVE_GEN.load(Ordering::SeqCst) != gen {
+        return Ok(());
+    }
+    secure_storage::set_blob(&key, &snapshot)
+        .await
+        .map_err(|e| format!("Failed to persist encrypted MLS state: {e}"))
+}
+
+fn spawn_persist_engine_snapshot(key: String, snapshot: String) {
+    let gen = STATE_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    platform_spawn::spawn_detached(async move {
+        if STATE_SAVE_GEN.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if let Err(e) = secure_storage::set_blob(&key, &snapshot).await {
+            log::warn!("Background MLS state persist failed: {e}");
+        }
+    });
+}
+
+fn capture_messages_snapshot() -> Option<(String, String)> {
+    let pubkey_hex = active_pubkey_hex().ok()?;
+    let map = MARMOT_MESSAGES.peek().clone();
+    let json = serde_json::to_string(&map).ok()?;
+    Some((messages_storage_key(&pubkey_hex), json))
+}
+
+async fn persist_messages_now() {
+    let Some((key, json)) = capture_messages_snapshot() else {
+        return;
+    };
+    let gen = MESSAGES_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    if MESSAGES_SAVE_GEN.load(Ordering::SeqCst) != gen {
+        return;
+    }
+    if let Err(e) = secure_storage::set_blob(&key, &json).await {
+        log::warn!("Failed to persist encrypted MLS message log: {e}");
+    }
+}
+
+fn spawn_persist_messages() {
+    let Some((key, json)) = capture_messages_snapshot() else {
+        return;
+    };
+    let gen = MESSAGES_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    platform_spawn::spawn_detached(async move {
+        if MESSAGES_SAVE_GEN.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        if let Err(e) = secure_storage::set_blob(&key, &json).await {
+            log::warn!("Background MLS message log persist failed: {e}");
+        }
+    });
 }
 
 fn refresh_group_signal_locked(engine: &MarmotEngine) {
@@ -110,10 +182,52 @@ fn fallback_group_relays() -> Vec<String> {
     urls
 }
 
+/// Active live subscription targets across all joined MLS groups:
+/// `(sorted_deduped_h_tags, sorted_deduped_relay_urls)`.
+///
+/// Reads `MARMOT_GROUPS` reactively so callers in Dioxus components
+/// automatically update subscriptions when groups are created, joined,
+/// left, or change `0x8004` relay sets.
+pub fn active_subscription_targets() -> (Vec<String>, Vec<String>) {
+    let groups = MARMOT_GROUPS.read();
+    if groups.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut h_tags = BTreeSet::new();
+    let mut relays = BTreeSet::new();
+    let mut need_fallback = false;
+    for g in groups.iter() {
+        if !g.nostr_group_id_hex.is_empty() {
+            h_tags.insert(g.nostr_group_id_hex.clone());
+        }
+        if g.relays.is_empty() {
+            need_fallback = true;
+        } else {
+            for r in &g.relays {
+                if !r.is_empty() {
+                    relays.insert(r.clone());
+                }
+            }
+        }
+    }
+    if need_fallback || relays.is_empty() {
+        for r in fallback_group_relays() {
+            relays.insert(r);
+        }
+    }
+    (h_tags.into_iter().collect(), relays.into_iter().collect())
+}
+
 /// Reset all in-memory Marmot MLS state on logout or account switch.
 pub fn reset() {
+    // Invalidate any in-flight background vault writes from the prior account.
+    STATE_SAVE_GEN.fetch_add(1, Ordering::SeqCst);
+    MESSAGES_SAVE_GEN.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut guard) = engine_lock().lock() {
         *guard = None;
+    }
+    if let Ok(mut loaded) = loaded_pubkey_lock().lock() {
+        *loaded = None;
     }
     if let Ok(mut seen) = seen_events_lock().lock() {
         seen.clear();
@@ -125,43 +239,122 @@ pub fn reset() {
     *MARMOT_MESSAGES.write() = HashMap::new();
     *MARMOT_PENDING_WELCOMES.write() = Vec::new();
     *MARMOT_KEY_PACKAGE_REF.write() = None;
+    *ACTIVE_MLS_GROUP.write() = None;
 }
 
-/// Ensure the signed-in account's [`MarmotEngine`] is loaded from encrypted
-/// storage (or freshly initialized) and sync reactive group signals.
-pub fn ensure_initialized() -> Result<(), String> {
+/// Async initialization: loads the signed-in account's [`MarmotEngine`] AND
+/// encrypted decrypted-message history from the large-blob vault (IndexedDB on
+/// web, `0o600` encrypted files on desktop/Android), migrating any legacy
+/// `secure_storage` entry transparently.
+pub async fn ensure_initialized_async() -> Result<(), String> {
     let pubkey_hex = active_pubkey_hex()?;
-    let mut guard = engine_lock()
-        .lock()
-        .map_err(|_| "MLS engine lock poisoned".to_string())?;
-
-    let needs_load = match guard.as_ref() {
-        Some(existing) => !existing.identity_pubkey_hex().eq_ignore_ascii_case(&pubkey_hex),
-        None => true,
+    let already_loaded = {
+        let engine_matches = engine_lock()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|e| e.identity_pubkey_hex().eq_ignore_ascii_case(&pubkey_hex)))
+            .unwrap_or(false);
+        let pubkey_matches = loaded_pubkey_lock()
+            .lock()
+            .ok()
+            .and_then(|l| l.as_ref().map(|p| p.eq_ignore_ascii_case(&pubkey_hex)))
+            .unwrap_or(false);
+        engine_matches && pubkey_matches
     };
+    if already_loaded {
+        return Ok(());
+    }
 
-    if needs_load {
-        let storage_key = state_storage_key(&pubkey_hex);
-        let engine = match secure_storage::get_secret(&storage_key) {
-            Some(saved) if !saved.is_empty() => match MarmotEngine::import_snapshot(&saved) {
-                Ok(restored) => restored,
+    let state_key = state_storage_key(&pubkey_hex);
+    let msgs_key = messages_storage_key(&pubkey_hex);
+    let saved_state = secure_storage::get_blob(&state_key).await;
+    let saved_messages_json = secure_storage::get_blob(&msgs_key).await;
+
+    // Abort if the signed-in account changed while awaiting storage I/O.
+    if active_pubkey_hex().ok().as_deref() != Some(pubkey_hex.as_str()) {
+        return Ok(());
+    }
+
+    let restored_messages: HashMap<String, Vec<DecryptedMarmotMessage>> = saved_messages_json
+        .as_deref()
+        .and_then(|json| match serde_json::from_str(json) {
+            Ok(map) => Some(map),
+            Err(e) => {
+                log::warn!("Failed to parse persisted MLS message history: {e}");
+                None
+            }
+        })
+        .unwrap_or_default();
+
+    let fresh_snapshot_to_persist: Option<(String, String)> = {
+        let mut guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let mut loaded = loaded_pubkey_lock()
+            .lock()
+            .map_err(|_| "MLS loaded-pubkey lock poisoned".to_string())?;
+
+        // Re-check after awaiting in case a concurrent caller already completed init.
+        let concurrent_done = guard
+            .as_ref()
+            .is_some_and(|e| e.identity_pubkey_hex().eq_ignore_ascii_case(&pubkey_hex))
+            && loaded
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&pubkey_hex));
+        if concurrent_done {
+            return Ok(());
+        }
+
+        let (engine, should_persist) = match saved_state.as_deref() {
+            Some(saved) if !saved.is_empty() => match MarmotEngine::import_snapshot(saved) {
+                Ok(restored) => (restored, false),
                 Err(e) => {
                     log::warn!("Failed to restore MLS state, initializing fresh engine: {e}");
-                    let fresh = MarmotEngine::new(&pubkey_hex)?;
-                    let _ = persist_engine_locked(&fresh);
-                    fresh
+                    (MarmotEngine::new(&pubkey_hex)?, true)
                 }
             },
-            _ => {
-                let fresh = MarmotEngine::new(&pubkey_hex)?;
-                let _ = persist_engine_locked(&fresh);
-                fresh
-            }
+            _ => (MarmotEngine::new(&pubkey_hex)?, true),
+        };
+
+        let to_persist = if should_persist {
+            export_engine_snapshot_locked(&engine).ok()
+        } else {
+            None
         };
         refresh_group_signal_locked(&engine);
         *MARMOT_KEY_PACKAGE_REF.write() =
             secure_storage::get_secret(&kp_ref_storage_key(&pubkey_hex));
         *guard = Some(engine);
+        *loaded = Some(pubkey_hex.clone());
+        to_persist
+    };
+
+    if !restored_messages.is_empty() {
+        let mut map = MARMOT_MESSAGES.write();
+        let mut seen_guard = seen_events_lock().lock().ok();
+        for (gid, msgs) in restored_messages {
+            let entry = map.entry(gid).or_default();
+            for msg in msgs {
+                if let Some(ref mut seen) = seen_guard {
+                    seen.insert(msg.event_id.clone());
+                    if !msg.outer_event_id.is_empty() {
+                        seen.insert(msg.outer_event_id.clone());
+                    }
+                }
+                if !entry.iter().any(|existing| existing.event_id == msg.event_id) {
+                    entry.push(msg);
+                }
+            }
+            entry.sort_by_key(|m| (m.created_at, m.event_id.clone()));
+            if entry.len() > MAX_MESSAGES_PER_GROUP {
+                let excess = entry.len() - MAX_MESSAGES_PER_GROUP;
+                entry.drain(0..excess);
+            }
+        }
+    }
+
+    if let Some((key, snapshot)) = fresh_snapshot_to_persist {
+        let _ = persist_engine_snapshot_now(key, snapshot).await;
     }
 
     Ok(())
@@ -170,7 +363,7 @@ pub fn ensure_initialized() -> Result<(), String> {
 /// Ensure the local MLS leaf key carries a signed `0x8009` AccountIdentityProofV2
 /// (unpublished `kind 450` Schnorr authorization, signed once per MLS leaf key).
 async fn ensure_account_identity_proof_signed() -> Result<(), String> {
-    ensure_initialized()?;
+    ensure_initialized_async().await?;
     let now = timestamp::now_secs();
     let unsigned_req = {
         let guard = engine_lock()
@@ -193,14 +386,17 @@ async fn ensure_account_identity_proof_signed() -> Result<(), String> {
         .await
         .map_err(|e| format!("Failed to sign kind-450 MLS identity proof: {e}"))?;
 
-    let mut guard = engine_lock()
-        .lock()
-        .map_err(|_| "MLS engine lock poisoned".to_string())?;
-    let engine = guard
-        .as_mut()
-        .ok_or_else(|| "MLS engine not initialized".to_string())?;
-    engine.set_signed_account_identity_proof(&signed)?;
-    persist_engine_locked(engine)?;
+    let (key, snapshot) = {
+        let mut guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let engine = guard
+            .as_mut()
+            .ok_or_else(|| "MLS engine not initialized".to_string())?;
+        engine.set_signed_account_identity_proof(&signed)?;
+        export_engine_snapshot_locked(engine)?
+    };
+    persist_engine_snapshot_now(key, snapshot).await?;
     Ok(())
 }
 
@@ -211,7 +407,7 @@ pub async fn publish_key_package() -> Result<String, String> {
     let write_relays = fallback_group_relays();
     let now = timestamp::now_secs();
 
-    let (builder, kp_ref_hex, pubkey_hex) = {
+    let (builder, kp_ref_hex, pubkey_hex, state_pair) = {
         let guard = engine_lock()
             .lock()
             .map_err(|_| "MLS engine lock poisoned".to_string())?;
@@ -219,9 +415,10 @@ pub async fn publish_key_package() -> Result<String, String> {
             .as_ref()
             .ok_or_else(|| "MLS engine not initialized".to_string())?;
         let (builder, kp_ref_hex) = engine.create_key_package_event(DEFAULT_KP_SLOT, now)?;
-        persist_engine_locked(engine)?;
-        (builder, kp_ref_hex, engine.identity_pubkey_hex().to_string())
+        let state_pair = export_engine_snapshot_locked(engine)?;
+        (builder, kp_ref_hex, engine.identity_pubkey_hex().to_string(), state_pair)
     };
+    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
 
     let signed_event = publish_queue::signing::sign_event_builder(builder).await?;
     publish_queue::enqueue_targeted(
@@ -247,15 +444,19 @@ pub async fn create_group(name: String, description: String) -> Result<MarmotGro
     ensure_account_identity_proof_signed().await?;
     let relays = fallback_group_relays();
 
-    let mut guard = engine_lock()
-        .lock()
-        .map_err(|_| "MLS engine lock poisoned".to_string())?;
-    let engine = guard
-        .as_mut()
-        .ok_or_else(|| "MLS engine not initialized".to_string())?;
-    let summary = engine.create_group(trimmed, description.trim().to_string(), relays, Vec::new())?;
-    persist_engine_locked(engine)?;
-    refresh_group_signal_locked(engine);
+    let (summary, state_pair) = {
+        let mut guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let engine = guard
+            .as_mut()
+            .ok_or_else(|| "MLS engine not initialized".to_string())?;
+        let summary = engine.create_group(trimmed, description.trim().to_string(), relays, Vec::new())?;
+        let state_pair = export_engine_snapshot_locked(engine)?;
+        refresh_group_signal_locked(engine);
+        (summary, state_pair)
+    };
+    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
     Ok(summary)
 }
 
@@ -469,7 +670,7 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
     if let Ok(mut seen) = seen_events_lock().lock() {
         seen.insert(commit_id_hex);
     }
-    {
+    let state_pair = {
         let mut guard = engine_lock()
             .lock()
             .map_err(|_| "MLS engine lock poisoned".to_string())?;
@@ -477,9 +678,11 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
             .as_mut()
             .ok_or_else(|| "MLS engine not initialized".to_string())?;
         engine.commit_pending(mls_group_id_hex)?;
-        persist_engine_locked(engine)?;
+        let pair = export_engine_snapshot_locked(engine)?;
         refresh_group_signal_locked(engine);
-    }
+        pair
+    };
+    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
 
     // 6. NIP-59 gift-wrap the kind-444 Welcome rumor and deliver strictly to peer's
     //    kind-10050 inbox relays via `enqueue_targeted`.
@@ -509,10 +712,10 @@ pub async fn send_app_event(
     content: &str,
     tags: Vec<Vec<String>>,
 ) -> Result<DecryptedMarmotMessage, String> {
-    ensure_initialized()?;
+    ensure_initialized_async().await?;
     let now = timestamp::now_secs();
 
-    let (outer_event, local_msg, group_relays) = {
+    let (outer_event, local_msg, group_relays, state_pair) = {
         let mut guard = engine_lock()
             .lock()
             .map_err(|_| "MLS engine lock poisoned".to_string())?;
@@ -528,14 +731,17 @@ pub async fn send_app_event(
         }
         let (outer_event, local_msg) =
             engine.encrypt_group_app_event(mls_group_id_hex, inner_kind, content, tags, now)?;
-        persist_engine_locked(engine)?;
-        (outer_event, local_msg, group_relays)
+        let state_pair = export_engine_snapshot_locked(engine)?;
+        (outer_event, local_msg, group_relays, state_pair)
     };
 
     if let Ok(mut seen) = seen_events_lock().lock() {
         seen.insert(outer_event.id.to_hex());
+        seen.insert(local_msg.event_id.clone());
     }
     append_decrypted_message(local_msg.clone());
+    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
+    persist_messages_now().await;
 
     publish_queue::enqueue_targeted(
         outer_event,
@@ -595,21 +801,25 @@ async fn publish_and_commit_staged(
     if let Ok(mut seen) = seen_events_lock().lock() {
         seen.insert(commit_id);
     }
-    let mut guard = engine_lock()
-        .lock()
-        .map_err(|_| "MLS engine lock poisoned".to_string())?;
-    let engine = guard
-        .as_mut()
-        .ok_or_else(|| "MLS engine not initialized".to_string())?;
-    let summary = engine.commit_pending(mls_group_id_hex)?;
-    persist_engine_locked(engine)?;
-    refresh_group_signal_locked(engine);
+    let (summary, state_pair) = {
+        let mut guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let engine = guard
+            .as_mut()
+            .ok_or_else(|| "MLS engine not initialized".to_string())?;
+        let summary = engine.commit_pending(mls_group_id_hex)?;
+        let state_pair = export_engine_snapshot_locked(engine)?;
+        refresh_group_signal_locked(engine);
+        (summary, state_pair)
+    };
+    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
     Ok(summary)
 }
 
 /// Rotate group encryption keys via publish-before-apply MLS SelfUpdate (PCS).
 pub async fn rotate_group_keys(mls_group_id_hex: &str) -> Result<u64, String> {
-    ensure_initialized()?;
+    ensure_initialized_async().await?;
     let now = timestamp::now_secs();
     let (commit_event, group_relays) = {
         let mut guard = engine_lock()
@@ -639,7 +849,7 @@ pub async fn remove_member(
     mls_group_id_hex: &str,
     target_pubkey_hex: &str,
 ) -> Result<MarmotGroupSummary, String> {
-    ensure_initialized()?;
+    ensure_initialized_async().await?;
     let now = timestamp::now_secs();
     let (commit_event, group_relays) = {
         let mut guard = engine_lock()
@@ -673,7 +883,7 @@ pub async fn update_group_metadata(
     admin_pubkeys: Option<Vec<String>>,
     disband: bool,
 ) -> Result<MarmotGroupSummary, String> {
-    ensure_initialized()?;
+    ensure_initialized_async().await?;
     let now = timestamp::now_secs();
     let (commit_event, group_relays) = {
         let mut guard = engine_lock()
@@ -707,7 +917,7 @@ pub async fn update_group_metadata(
 /// local state for the group.
 #[allow(dead_code)]
 pub async fn leave_group(mls_group_id_hex: &str) -> Result<(), String> {
-    ensure_initialized()?;
+    ensure_initialized_async().await?;
     let now = timestamp::now_secs();
     let (self_remove_event, group_relays) = {
         let mut guard = engine_lock()
@@ -735,15 +945,15 @@ pub async fn leave_group(mls_group_id_hex: &str) -> Result<(), String> {
     )
     .await;
 
-    reset_group_local_state(mls_group_id_hex)
+    reset_group_local_state(mls_group_id_hex).await
 }
 
 /// Drop local MLS state & cached messages for a group (used when leaving or
 /// recovering from an unrecoverable epoch desync before requesting re-invite).
 #[allow(dead_code)]
-pub fn reset_group_local_state(mls_group_id_hex: &str) -> Result<(), String> {
-    ensure_initialized()?;
-    {
+pub async fn reset_group_local_state(mls_group_id_hex: &str) -> Result<(), String> {
+    ensure_initialized_async().await?;
+    let state_pair = {
         let mut guard = engine_lock()
             .lock()
             .map_err(|_| "MLS engine lock poisoned".to_string())?;
@@ -751,10 +961,16 @@ pub fn reset_group_local_state(mls_group_id_hex: &str) -> Result<(), String> {
             .as_mut()
             .ok_or_else(|| "MLS engine not initialized".to_string())?;
         engine.forget_local_group(mls_group_id_hex);
-        persist_engine_locked(engine)?;
+        let pair = export_engine_snapshot_locked(engine)?;
         refresh_group_signal_locked(engine);
-    }
+        pair
+    };
     MARMOT_MESSAGES.write().remove(mls_group_id_hex);
+    if ACTIVE_MLS_GROUP.peek().as_deref() == Some(mls_group_id_hex) {
+        *ACTIVE_MLS_GROUP.write() = None;
+    }
+    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
+    persist_messages_now().await;
     Ok(())
 }
 
@@ -768,7 +984,7 @@ pub fn dismiss_welcome(wrap_event_id: &str) {
 /// Accept a pending kind-`444` Welcome invite, join the MLS group, and sync its
 /// encrypted messages.
 pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, String> {
-    ensure_initialized()?;
+    ensure_initialized_async().await?;
     let pending = MARMOT_PENDING_WELCOMES
         .peek()
         .iter()
@@ -776,7 +992,7 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
         .cloned()
         .ok_or_else(|| "Pending MLS invite not found".to_string())?;
 
-    let summary = {
+    let (summary, state_pair) = {
         let mut guard = engine_lock()
             .lock()
             .map_err(|_| "MLS engine lock poisoned".to_string())?;
@@ -784,10 +1000,11 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
             .as_mut()
             .ok_or_else(|| "MLS engine not initialized".to_string())?;
         let summary = engine.join_from_welcome(&pending.rumor)?;
-        persist_engine_locked(engine)?;
+        let pair = export_engine_snapshot_locked(engine)?;
         refresh_group_signal_locked(engine);
-        summary
+        (summary, pair)
     };
+    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
 
     MARMOT_PENDING_WELCOMES
         .write()
@@ -800,7 +1017,7 @@ pub async fn accept_welcome(wrap_event_id: &str) -> Result<MarmotGroupSummary, S
 /// Sync incoming NIP-59 gift-wrapped kind-`444` Welcomes AND kind-`445` group
 /// events for all joined MLS groups.
 pub async fn sync_welcomes_and_messages() -> Result<usize, String> {
-    ensure_initialized()?;
+    ensure_initialized_async().await?;
     let mut processed_count = 0usize;
     processed_count += sync_pending_welcomes().await.unwrap_or(0);
     processed_count += sync_group_messages().await.unwrap_or(0);
@@ -898,10 +1115,22 @@ async fn sync_pending_welcomes() -> Result<usize, String> {
     Ok(added)
 }
 
-/// Process a single incoming `kind 445` group event (from live subscriptions or
-/// batch sync), buffering undecryptable future-epoch events and replaying them
-/// automatically whenever an intervening Commit advances the epoch.
-pub fn process_incoming_group_events(mut ordered: Vec<Event>) -> usize {
+/// Process a live `kind 445` group event arriving over the always-on
+/// subscription: decrypts/advances epoch, marks active-room messages read,
+/// fires a privacy-preserving OS notification for background inbound chat
+/// messages, and persists both MLS state and decrypted message history.
+pub fn process_live_group_event(event: Event) -> usize {
+    process_incoming_group_events_inner(vec![event], true)
+}
+
+/// Process a batch of incoming `kind 445` group events (from batch sync),
+/// buffering undecryptable future-epoch events and replaying them automatically
+/// whenever an intervening Commit advances the epoch.
+pub fn process_incoming_group_events(ordered: Vec<Event>) -> usize {
+    process_incoming_group_events_inner(ordered, false)
+}
+
+fn process_incoming_group_events_inner(mut ordered: Vec<Event>, notify_live: bool) -> usize {
     if ordered.is_empty() {
         return 0;
     }
@@ -910,6 +1139,7 @@ pub fn process_incoming_group_events(mut ordered: Vec<Event>) -> usize {
     let mut new_messages = Vec::new();
     let mut state_changed = false;
     let mut processed = 0usize;
+    let mut state_to_persist: Option<(String, String)> = None;
 
     {
         let Ok(mut guard) = engine_lock().lock() else {
@@ -934,6 +1164,7 @@ pub fn process_incoming_group_events(mut ordered: Vec<Event>) -> usize {
                 Ok(MarmotProcessedEvent::ApplicationMessage(msg)) => {
                     if let Ok(mut seen) = seen_events_lock().lock() {
                         seen.insert(eid);
+                        seen.insert(msg.event_id.clone());
                     }
                     new_messages.push(msg);
                     state_changed = true;
@@ -1000,6 +1231,7 @@ pub fn process_incoming_group_events(mut ordered: Vec<Event>) -> usize {
                         Ok(MarmotProcessedEvent::ApplicationMessage(msg)) => {
                             if let Ok(mut seen) = seen_events_lock().lock() {
                                 seen.insert(eid);
+                                seen.insert(msg.event_id.clone());
                             }
                             new_messages.push(msg);
                             state_changed = true;
@@ -1039,13 +1271,55 @@ pub fn process_incoming_group_events(mut ordered: Vec<Event>) -> usize {
         }
 
         if state_changed {
-            let _ = persist_engine_locked(engine);
+            state_to_persist = export_engine_snapshot_locked(engine).ok();
             refresh_group_signal_locked(engine);
         }
     }
 
-    for msg in new_messages {
-        append_decrypted_message(msg);
+    if let Some((key, snapshot)) = state_to_persist {
+        spawn_persist_engine_snapshot(key, snapshot);
+    }
+
+    if !new_messages.is_empty() {
+        let our_pk = auth_store::AUTH_STATE
+            .peek()
+            .pubkey
+            .clone()
+            .unwrap_or_default();
+        let active_gid = ACTIVE_MLS_GROUP.peek().clone();
+        let mut active_groups_touched: HashSet<String> = HashSet::new();
+        let mut should_notify = false;
+        let mut appended_any = false;
+
+        for msg in new_messages {
+            let gid = msg.mls_group_id_hex.clone();
+            let is_inbound = !our_pk.is_empty() && !msg.sender_pubkey_hex.eq_ignore_ascii_case(&our_pk);
+            let is_chat = msg.kind == KIND_INNER_CHAT_RUMOR;
+            if append_decrypted_message(msg) {
+                appended_any = true;
+                if active_gid.as_deref() == Some(gid.as_str()) {
+                    active_groups_touched.insert(gid);
+                } else if notify_live && is_inbound && is_chat {
+                    should_notify = true;
+                }
+            }
+        }
+
+        for gid in active_groups_touched {
+            dms::mark_mls_group_read(&gid);
+        }
+        if appended_any {
+            spawn_persist_messages();
+        }
+        if should_notify {
+            os_notify::send(
+                os_notify::NotifyKind::DirectMessage,
+                "New encrypted group message",
+                "You received a message in an MLS group",
+                Some("/dms"),
+                false,
+            );
+        }
     }
 
     processed
@@ -1105,11 +1379,11 @@ async fn sync_group_messages() -> Result<usize, String> {
     Ok(process_incoming_group_events(all_events))
 }
 
-fn append_decrypted_message(msg: DecryptedMarmotMessage) {
+fn append_decrypted_message(msg: DecryptedMarmotMessage) -> bool {
     let mut map = MARMOT_MESSAGES.write();
     let entry = map.entry(msg.mls_group_id_hex.clone()).or_default();
     if entry.iter().any(|m| m.event_id == msg.event_id) {
-        return;
+        return false;
     }
     entry.push(msg);
     entry.sort_by_key(|m| (m.created_at, m.event_id.clone()));
@@ -1117,4 +1391,5 @@ fn append_decrypted_message(msg: DecryptedMarmotMessage) {
         let excess = entry.len() - MAX_MESSAGES_PER_GROUP;
         entry.drain(0..excess);
     }
+    true
 }
