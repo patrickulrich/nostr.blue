@@ -145,6 +145,53 @@ pub fn Settings() -> Element {
                     }
                 }
             }
+            {
+                #[cfg(feature = "cashu")]
+                {
+                    rsx! { crate::components::cashu::LegacyWalletUpgradeBanner {} }
+                }
+                #[cfg(not(feature = "cashu"))]
+                {
+                    rsx! {}
+                }
+            }
+            if auth.is_authenticated {
+                div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
+                    div { class: "flex items-center justify-between gap-3 flex-wrap",
+                        div {
+                            h3 { class: "text-lg font-semibold text-gray-900 dark:text-white",
+                                "🔑 Unified Funds Recovery Phrase"
+                            }
+                            p { class: "text-xs text-gray-600 dark:text-gray-400 mt-1",
+                                if *crate::stores::onboarding::FUNDS_KEY_READY.read() {
+                                    "Your 12-word BIP-39 Funds Phrase is configured and synced encrypted to your relays."
+                                } else {
+                                    "Configure a 12-word BIP-39 phrase to deterministically back up your Cashu wallet and Mostro P2P trades."
+                                }
+                            }
+                        }
+                        div { class: "flex items-center gap-2",
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent transition",
+                                onclick: move |_| {
+                                    *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
+                                },
+                                if *crate::stores::onboarding::FUNDS_KEY_READY.read() {
+                                    "Update / Import Phrase"
+                                } else {
+                                    "Set Up Funds Phrase"
+                                }
+                            }
+                            Link {
+                                to: Route::Welcome {},
+                                class: "px-3 py-1.5 text-xs font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 transition",
+                                "Guided Setup"
+                            }
+                        }
+                    }
+                }
+            }
             {cloud_backup_section()}
             div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
                 div { class: "flex items-center justify-between mb-4",

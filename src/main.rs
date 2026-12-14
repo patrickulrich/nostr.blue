@@ -406,6 +406,7 @@ fn App() -> Element {
             Router::<routes::Route> {}
         }
         components::password_modal::PasswordModal {}
+        components::FundsKeyModal {}
         components::nip46_overlay::Nip46Overlay {}
         components::MediaLightbox {}
         components::GlobalToastDrainer {}

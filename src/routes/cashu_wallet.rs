@@ -156,7 +156,21 @@ pub fn CashuWallet() -> Element {
                     div { class: "text-6xl mb-4", "⚠️" }
                     h3 { class: "text-xl font-semibold mb-2 text-destructive", "Error loading wallet" }
                     p { class: "text-muted-foreground mb-4", "{error_msg}" }
-                    if error_msg.contains("private key login") {
+                    if error_msg.contains("FUNDS_KEY_REQUIRED") {
+                        div { class: "bg-card border border-border rounded-lg p-4 max-w-md mx-auto text-left space-y-3",
+                            p { class: "text-sm",
+                                "Set up a 12-word BIP-39 Funds Recovery Phrase so your Cashu wallet works deterministically with your external signer."
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-4 py-2 text-sm font-semibold bg-primary text-primary-foreground rounded-lg hover:bg-primary/90 transition",
+                                onclick: move |_| {
+                                    *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
+                                },
+                                "Set Up 12-Word Funds Phrase"
+                            }
+                        }
+                    } else if error_msg.contains("private key login") {
                         div { class: "bg-card border border-border rounded-lg p-4 max-w-md mx-auto text-left",
                             p { class: "text-sm mb-2",
                                 "NIP-60 Cashu wallets require access to your private key for encryption."
@@ -194,6 +208,7 @@ pub fn CashuWallet() -> Element {
                 }
             } else {
                 div { class: "max-w-4xl mx-auto p-4 pb-20",
+                    crate::components::cashu::LegacyWalletUpgradeBanner {}
                     crate::components::WalletBalanceCard {
                         on_send: move |_| show_send_modal.set(true),
                         on_receive: move |_| show_receive_modal.set(true),

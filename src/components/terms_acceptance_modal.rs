@@ -56,6 +56,10 @@ pub struct TermsCopy {
 /// accepting does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Terms {
+    /// Unified app-wide terms (general app use, decentralized relay/UGC
+    /// moderation policy, and self-custodial Cashu/Lightning/Mostro P2P disclaimers).
+    #[allow(dead_code)]
+    AppWide,
     /// The wallet's: it is experimental, and may lose funds.
     #[cfg(feature = "cashu")]
     CashuWallet,
@@ -67,6 +71,7 @@ impl Terms {
     /// Accept: record it on the device, and publish it.
     async fn accept(self) -> Result<(), String> {
         match self {
+            Self::AppWide => crate::stores::onboarding::accept_app_terms_and_sync().await,
             #[cfg(feature = "cashu")]
             Self::CashuWallet => crate::stores::cashu::accept_terms().await,
             Self::MostroTrading => nip78::accept_p2p_terms().await,
@@ -75,6 +80,38 @@ impl Terms {
 
     fn copy(self) -> TermsCopy {
         match self {
+            Self::AppWide => TermsCopy {
+                icon: "📜",
+                icon_class: "text-center text-5xl mb-4",
+                title: "nostr.blue — Terms of Use",
+                title_class: "text-xl font-bold text-center mb-4 text-foreground",
+                paragraphs: vec![
+                    vec![
+                        TermsText::Plain("nostr.blue is a "),
+                        TermsText::Emphasis("decentralized Nostr client"),
+                        TermsText::Plain(
+                            ". Content is served directly from independent relays chosen by you; you can mute, block, and report objectionable content at any time.",
+                        ),
+                    ],
+                    vec![
+                        TermsText::Plain("Financial features (Cashu ecash, Lightning zaps, and Mostro P2P trades) are "),
+                        TermsText::Emphasis("strictly self-custodial"),
+                        TermsText::Plain(
+                            ". nostr.blue never holds your keys or funds and cannot reverse, cancel, or recover lost keys or trades.",
+                        ),
+                    ],
+                ],
+                paragraphs_class: "space-y-3 text-sm text-muted-foreground mb-6",
+                warning: (
+                    TermsWarning::Caution,
+                    "Back up your Nostr key and your 12-word Funds Recovery Phrase safely. Start with small amounts while exploring financial tools."
+                        .to_string(),
+                ),
+                accept_label: "I Agree & Continue",
+                accept_class: "w-full py-3 bg-primary hover:bg-primary/90 \
+                    text-primary-foreground rounded-lg font-semibold transition \
+                    disabled:opacity-50 disabled:cursor-not-allowed",
+            },
             #[cfg(feature = "cashu")]
             Self::CashuWallet => TermsCopy {
                 icon: "⚠️",

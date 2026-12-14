@@ -60,6 +60,11 @@ pub struct UserPrefsBlob {
     #[serde(default)]
     pub notifications_checked_at: u64,
 
+    /// App-wide terms acceptance version (`Some(v)` if accepted).
+    /// When `>= CURRENT_APP_TERMS_VERSION`, satisfies both Cashu and Mostro P2P terms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_terms_accepted: Option<u32>,
+
     /// Cashu wallet terms acceptance version (`Some(v)` if accepted).
     #[serde(default)]
     pub cashu_terms_accepted: Option<u32>,
@@ -67,6 +72,27 @@ pub struct UserPrefsBlob {
     /// Mostro P2P terms acceptance version (`Some(v)` if accepted).
     #[serde(default)]
     pub p2p_terms_accepted: Option<u32>,
+
+    /// Unified 12/24-word BIP-39 Funds Recovery Phrase (deriving Cashu NUT-13
+    /// seed, Cashu P2PK key, and Mostro trade keys). Encrypted at the blob level
+    /// via NIP-44 to self; ALWAYS stripped by `sanitized_for_local_cache()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funds_mnemonic: Option<String>,
+
+    /// Archived legacy Cashu P2PK private keys (hex) retained after wallet
+    /// conversion so late-arriving NIP-61 nutzaps locked to previous pubkeys
+    /// redeem transparently. Stripped from plaintext cache.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_cashu_p2pk_privkeys: Vec<String>,
+
+    /// Archived legacy Cashu 64-byte wallet seeds (hex) retained after wallet
+    /// conversion for fallback NUT-27/NUT-13 recovery. Stripped from plaintext cache.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_cashu_seeds: Vec<String>,
+
+    /// Funds schema version (`1` = legacy, `2` = unified BIP-39 + seed-scoped DB).
+    #[serde(default = "default_funds_schema_version")]
+    pub funds_schema_version: u32,
 
     /// The Mostro BIP-39 mnemonic, backed up here so the Mostro identity
     /// survives a localStorage wipe and syncs across devices. Encrypted at
@@ -82,6 +108,10 @@ fn default_version() -> u32 {
     1
 }
 
+fn default_funds_schema_version() -> u32 {
+    1
+}
+
 impl std::fmt::Debug for UserPrefsBlob {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UserPrefsBlob")
@@ -91,8 +121,19 @@ impl std::fmt::Debug for UserPrefsBlob {
             .field("reactions_len", &self.reactions.len())
             .field("ai_credentials", &"<redacted>")
             .field("notifications_checked_at", &self.notifications_checked_at)
+            .field("app_terms_accepted", &self.app_terms_accepted)
             .field("cashu_terms_accepted", &self.cashu_terms_accepted)
             .field("p2p_terms_accepted", &self.p2p_terms_accepted)
+            .field(
+                "funds_mnemonic",
+                &self.funds_mnemonic.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "legacy_cashu_p2pk_privkeys_len",
+                &self.legacy_cashu_p2pk_privkeys.len(),
+            )
+            .field("legacy_cashu_seeds_len", &self.legacy_cashu_seeds.len())
+            .field("funds_schema_version", &self.funds_schema_version)
             .field(
                 "mostro_mnemonic",
                 &self.mostro_mnemonic.as_ref().map(|_| "<redacted>"),
@@ -110,8 +151,13 @@ impl Default for UserPrefsBlob {
             reactions: Vec::new(),
             ai_credentials: AiProviderState::default(),
             notifications_checked_at: 0,
+            app_terms_accepted: None,
             cashu_terms_accepted: None,
             p2p_terms_accepted: None,
+            funds_mnemonic: None,
+            legacy_cashu_p2pk_privkeys: Vec::new(),
+            legacy_cashu_seeds: Vec::new(),
+            funds_schema_version: default_funds_schema_version(),
             mostro_mnemonic: None,
         }
     }
@@ -120,14 +166,39 @@ impl Default for UserPrefsBlob {
 impl UserPrefsBlob {
     /// Merge `remote` into `local`, returning the merged value.
     ///
-    /// For `notifications_checked_at`, the maximum of local and remote wins
-    /// (monotonic across devices). All other fields: remote wins (the event
-    /// watermark in the SDK already ensures newer-wins at the event level;
-    /// this is the field-level fallback).
+    /// For `notifications_checked_at`, `app_terms_accepted`, and
+    /// `funds_schema_version`, the maximum wins; archived legacy Cashu key
+    /// lists are unioned so no archived recovery material is ever lost.
     pub fn merge(local: &Self, remote: &Self) -> Self {
         let mut merged = remote.clone();
         merged.notifications_checked_at =
             local.notifications_checked_at.max(remote.notifications_checked_at);
+        merged.app_terms_accepted = match (local.app_terms_accepted, remote.app_terms_accepted) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        merged.funds_schema_version = local.funds_schema_version.max(remote.funds_schema_version);
+        if merged.funds_mnemonic.is_none() {
+            merged.funds_mnemonic = local.funds_mnemonic.clone();
+        }
+        for key in &local.legacy_cashu_p2pk_privkeys {
+            if !merged
+                .legacy_cashu_p2pk_privkeys
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(key))
+            {
+                merged.legacy_cashu_p2pk_privkeys.push(key.clone());
+            }
+        }
+        for seed in &local.legacy_cashu_seeds {
+            if !merged
+                .legacy_cashu_seeds
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(seed))
+            {
+                merged.legacy_cashu_seeds.push(seed.clone());
+            }
+        }
         merged
     }
 }
@@ -149,9 +220,21 @@ impl PrefsBlob for UserPrefsBlob {
         let reactions = crate::stores::reactions_store::PREFERRED_REACTIONS.read().clone();
         let notifications_checked_at =
             *crate::stores::ui::notifications::NOTIFICATIONS_CHECKED_AT.read() as u64;
-        // Back up the Mostro mnemonic (if keys are ready) so the Mostro
-        // identity survives a localStorage wipe and syncs across devices.
+        // Back up the Mostro mnemonic (if keys are ready) and unified BIP-39
+        // funds recovery phrase + archived legacy Cashu keys so everything
+        // survives a storage wipe and syncs across devices (encrypted via NIP-44).
         let mostro_mnemonic = crate::stores::mostro::try_get().map(|k| k.mnemonic.0.clone());
+        let funds_mnemonic = crate::stores::onboarding::load_funds_mnemonic().map(|m| m.0.clone());
+        let legacy_cashu_p2pk_privkeys = crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys()
+            .into_iter()
+            .map(|k| k.0.clone())
+            .collect();
+        let legacy_cashu_seeds = crate::stores::onboarding::load_legacy_cashu_seeds_hex()
+            .into_iter()
+            .map(|s| s.0.clone())
+            .collect();
+        let funds_schema_version = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.read();
+        let app_terms_accepted = *crate::stores::onboarding::APP_TERMS_ACCEPTED.read();
 
         Self {
             version: 1,
@@ -160,8 +243,13 @@ impl PrefsBlob for UserPrefsBlob {
             reactions,
             ai_credentials: snapshot_ai_state(),
             notifications_checked_at,
+            app_terms_accepted,
             cashu_terms_accepted: snapshot_cashu_terms(),
             p2p_terms_accepted: snapshot_p2p_terms(),
+            funds_mnemonic,
+            legacy_cashu_p2pk_privkeys,
+            legacy_cashu_seeds,
+            funds_schema_version,
             mostro_mnemonic,
         }
     }
@@ -211,7 +299,20 @@ impl PrefsBlob for UserPrefsBlob {
             }
         }
 
-        // Terms.
+        // Unified app-wide terms — satisfies both Cashu and Mostro P2P terms
+        // when >= CURRENT_APP_TERMS_VERSION.
+        if let Some(version) = self.app_terms_accepted {
+            let local_v = crate::stores::onboarding::APP_TERMS_ACCEPTED
+                .peek()
+                .unwrap_or(0);
+            if version >= local_v {
+                *crate::stores::onboarding::APP_TERMS_ACCEPTED.write() = Some(version);
+            }
+            if version >= crate::stores::onboarding::CURRENT_APP_TERMS_VERSION {
+                crate::stores::onboarding::accept_app_terms_local(None);
+            }
+        }
+        // Legacy per-feature terms (honored without forcing re-acceptance).
         if let Some(_version) = self.cashu_terms_accepted {
             #[cfg(feature = "cashu")]
             {
@@ -221,6 +322,30 @@ impl PrefsBlob for UserPrefsBlob {
         if let Some(version) = self.p2p_terms_accepted {
             *crate::stores::mostro::nip78::P2P_TERMS_ACCEPTED.write() = Some(version >= 1);
             *crate::stores::mostro::nip78::P2P_TERMS_VERSION_ACCEPTED.write() = Some(version);
+        }
+
+        // Unified BIP-39 Funds Key & archived legacy Cashu keys — restore from
+        // authoritative encrypted relay/live blob only (never from plaintext cache).
+        if !matches!(source, BlobSource::Cache) {
+            if let Some(ref remote_funds) = self.funds_mnemonic {
+                let local_funds = crate::stores::onboarding::load_funds_mnemonic();
+                if local_funds.as_deref() != Some(remote_funds.as_str()) {
+                    if let Err(e) = crate::stores::onboarding::store_funds_mnemonic(remote_funds) {
+                        log::warn!("apply (main): failed to restore funds mnemonic: {e}");
+                    }
+                }
+            }
+            for legacy_pk in &self.legacy_cashu_p2pk_privkeys {
+                let _ = crate::stores::onboarding::archive_legacy_cashu_keys(Some(legacy_pk), None);
+            }
+            for legacy_seed in &self.legacy_cashu_seeds {
+                let _ =
+                    crate::stores::onboarding::archive_legacy_cashu_keys(None, Some(legacy_seed));
+            }
+            let local_schema = *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek();
+            if self.funds_schema_version > local_schema {
+                crate::stores::onboarding::set_funds_schema_version(self.funds_schema_version);
+            }
         }
 
         // Mostro mnemonic — restore from the (main-signer-encrypted) backup
@@ -283,6 +408,9 @@ impl PrefsBlob for UserPrefsBlob {
     fn sanitized_for_local_cache(&self) -> Self {
         let mut copy = self.clone();
         copy.mostro_mnemonic = None;
+        copy.funds_mnemonic = None;
+        copy.legacy_cashu_p2pk_privkeys.clear();
+        copy.legacy_cashu_seeds.clear();
         copy.ai_credentials = AiProviderState::default();
         copy
     }
@@ -355,5 +483,28 @@ mod tests {
         assert_eq!(ai_state_from_cache(Some(cached.clone())), cached);
         // No cache (fresh install / post-logout) → defaults, never stale.
         assert_eq!(ai_state_from_cache(None), AiProviderState::default());
+    }
+
+    #[test]
+    fn sanitized_for_local_cache_strips_all_secret_fields() {
+        let blob = UserPrefsBlob {
+            mostro_mnemonic: Some("secret mostro words".to_string()),
+            funds_mnemonic: Some("secret funds words".to_string()),
+            legacy_cashu_p2pk_privkeys: vec!["aa".repeat(32)],
+            legacy_cashu_seeds: vec!["bb".repeat(64)],
+            app_terms_accepted: Some(1),
+            funds_schema_version: 2,
+            ..Default::default()
+        };
+        let sanitized = blob.sanitized_for_local_cache();
+        assert!(sanitized.mostro_mnemonic.is_none());
+        assert!(sanitized.funds_mnemonic.is_none());
+        assert!(sanitized.legacy_cashu_p2pk_privkeys.is_empty());
+        assert!(sanitized.legacy_cashu_seeds.is_empty());
+        assert_eq!(sanitized.app_terms_accepted, Some(1));
+        assert_eq!(sanitized.funds_schema_version, 2);
+        let debug_str = format!("{blob:?}");
+        assert!(!debug_str.contains("secret funds words"));
+        assert!(!debug_str.contains("secret mostro words"));
     }
 }

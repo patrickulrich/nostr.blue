@@ -448,35 +448,60 @@ pub async fn is_following(pubkey: String) -> std::result::Result<bool, String> {
     let contacts = fetch_contacts(current_pubkey).await?;
     Ok(contacts.contains(&normalized_pubkey))
 }
-/// Batch follow multiple users in a single contact list publish
-/// Returns the number of newly followed users (skips already-followed)
+/// Batch follow multiple users in a single contact list publish.
+/// Returns the number of newly followed users (skips already-followed).
 pub async fn follow_users_batch(
     pubkeys_to_follow: Vec<String>,
 ) -> std::result::Result<usize, String> {
-    if pubkeys_to_follow.is_empty() {
+    let with_hints = pubkeys_to_follow
+        .into_iter()
+        .map(|pk| (pk, None))
+        .collect();
+    follow_users_batch_with_hints(with_hints).await
+}
+
+/// Batch follow multiple users in a single contact list publish, preserving
+/// optional NIP-02 relay hints (e.g. from NIP-51 Follow Packs).
+/// Returns the number of newly followed users (skips already-followed).
+pub async fn follow_users_batch_with_hints(
+    targets_with_hints: Vec<(String, Option<String>)>,
+) -> std::result::Result<usize, String> {
+    if targets_with_hints.is_empty() {
         return Ok(0);
     }
-    // One publish for the whole batch: every key is added unless present.
-    let mut targets: Vec<nostr::key::PublicKey> = Vec::new();
-    for pk in &pubkeys_to_follow {
-        match crate::utils::nips::nip19::normalize_pubkey(pk)
-            .and_then(|normalized| nostr::key::PublicKey::from_hex(&normalized).map_err(|e| e.to_string()))
-        {
-            Ok(target) => targets.push(target),
+    let mut seen = std::collections::HashSet::new();
+    let mut targets: Vec<(nostr::key::PublicKey, Option<String>)> = Vec::new();
+    for (pk, hint) in targets_with_hints {
+        match crate::utils::nips::nip19::normalize_pubkey(&pk).and_then(|normalized| {
+            nostr::key::PublicKey::from_hex(&normalized).map_err(|e| e.to_string())
+        }) {
+            Ok(target) => {
+                if seen.insert(target) {
+                    let clean_hint = hint
+                        .map(|h| h.trim().to_string())
+                        .filter(|h| crate::stores::relay::coverage::is_connectable_relay_url(h));
+                    targets.push((target, clean_hint));
+                }
+            }
             Err(e) => log::warn!("Skipping invalid pubkey '{}': {}", pk, e),
         }
     }
     if targets.is_empty() {
         return Ok(0);
     }
-    // `PublicKey` is `Copy`: each closure owns its key.
-    let first = targets[0];
-    let mut mutation = ListMutation::add_tag_unless(
-        nostr::event::Tag::public_key(first),
-        move |tag| tag_names_contact(tag, &first),
-    );
-    for target in targets.iter().skip(1).copied() {
-        mutation = mutation.and_add_tag_unless(nostr::event::Tag::public_key(target), move |tag| {
+    let make_tag = |pk: nostr::key::PublicKey, hint: Option<String>| -> nostr::event::Tag {
+        match hint {
+            Some(relay_url) => nostr::event::Tag::custom("p", [pk.to_hex(), relay_url]),
+            None => nostr::event::Tag::public_key(pk),
+        }
+    };
+    let mut iter = targets.into_iter();
+    let (first_pk, first_hint) = iter.next().unwrap();
+    let mut mutation = ListMutation::add_tag_unless(make_tag(first_pk, first_hint), move |tag| {
+        tag_names_contact(tag, &first_pk)
+    });
+    for (target, hint) in iter {
+        mutation = mutation.and_add_tag_unless(make_tag(target, hint), move |tag| {
             tag_names_contact(tag, &target)
         });
     }

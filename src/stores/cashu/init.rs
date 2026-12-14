@@ -20,8 +20,7 @@ use super::types::{WalletState, WalletStatus};
 use super::utils::normalize_mint_url;
 use crate::stores::{auth_store, cashu_cdk_bridge, nostr_client};
 use dioxus::prelude::*;
-use rand::RngCore;
-use nostr::prelude::{Event, Filter, Kind, PublicKey, SecretKey, Url};
+use nostr::prelude::{Event, Filter, Kind, PublicKey, Url};
 /// The NIP-60 wallet event payload: `[["privkey", hex], ["mint", url]…]`,
 /// plus an optional `["seed", hex]` — the 64-byte seed the local wallet
 /// database is encrypted with.
@@ -231,6 +230,10 @@ async fn initialize_wallet_from_event(wallet_event: &Event) -> Result<(), String
 /// did not settle it, the standalone `nostr.blue/cashu/terms` event, which
 /// is no longer written.
 pub async fn check_terms_accepted() -> Result<bool, String> {
+    if crate::stores::onboarding::has_accepted_app_terms() {
+        *TERMS_ACCEPTED.write() = Some(true);
+        return Ok(true);
+    }
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let cache_key = format!("cashu_terms_accepted/{pubkey_str}");
     // Instant UI: whatever the cache knows is on the signal before the
@@ -447,34 +450,19 @@ pub async fn init_wallet() -> Result<(), String> {
         }
     }
 }
-/// Create a new wallet with generated P2PK key
-pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
-    if is_wallet_initialized() {
-        return Err("Wallet already exists. Cannot overwrite existing wallet.".to_string());
-    }
-    if !*nostr_client::HAS_SIGNER.read() {
-        return Err("No signer attached".to_string());
-    }
-    let _client = nostr_client::NOSTR_CLIENT
-        .read()
-        .as_ref()
-        .ok_or("Client not initialized")?
-        .clone();
+/// Publish (or replace) the encrypted NIP-60 wallet snapshot event (`kind 17375`).
+pub(crate) async fn publish_wallet_snapshot_event(
+    wallet_privkey: &str,
+    seed_hex: &str,
+    mints: &[String],
+) -> Result<Vec<Url>, String> {
     let signer_type = crate::stores::signer::get_signer().ok_or("No signer available")?;
     let signer = signer_type.as_nostr_signer();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let wallet_secret = SecretKey::generate();
-    let wallet_privkey = wallet_secret.to_secret_hex();
-    // A fresh random seed, persisted in the (NIP-44-encrypted) wallet event so
-    // every later session derives the same database key and backup phrase.
-    let mut seed = [0u8; 64];
-    rand::thread_rng().fill_bytes(&mut seed);
-    let seed_hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
-    log::info!("Creating new wallet with {} mints", mints.len());
     let mut mint_urls = Vec::new();
     let mut invalid_mints = Vec::new();
-    for m in &mints {
+    for m in mints {
         match Url::parse(m) {
             Ok(url) => mint_urls.push(url),
             Err(e) => invalid_mints.push(format!("{}: {}", m, e)),
@@ -483,7 +471,11 @@ pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
     if !invalid_mints.is_empty() {
         return Err(format!("Invalid mint URLs: {}", invalid_mints.join(", ")));
     }
-    let wallet_event = WalletEvent::new(wallet_privkey.clone(), mint_urls.clone(), Some(seed_hex.clone()));
+    let wallet_event = WalletEvent::new(
+        wallet_privkey.to_string(),
+        mint_urls.clone(),
+        Some(seed_hex.to_string()),
+    );
     let json_content = wallet_event_content(&wallet_event)?;
     let encrypted_content = signer
         .nip44_encrypt(&pubkey, &json_content)
@@ -499,7 +491,46 @@ pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
     )
     .await
     .map_err(|e| format!("Failed to publish wallet event: {}", e))?;
+    Ok(mint_urls)
+}
+
+/// Create a new wallet backed by the unified BIP-39 Funds Recovery Phrase.
+///
+/// If a Funds Recovery Phrase is already stored (from Step 3 Welcome or Mostro
+/// promotion), derives both the NUT-13 64-byte wallet seed (`mnemonic.to_seed("")`)
+/// and the deterministic NIP-60/61 P2PK key (`m/44'/1237'/17375'/0/0`) from it.
+/// If none exists yet, generates a fresh 12-word BIP-39 phrase, persists it in
+/// per-account `secure_storage`, and backs it up inside the NIP-44 encrypted
+/// `UserPrefsBlob` so every new wallet is recoverably v2 from day one.
+pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
+    if is_wallet_initialized() {
+        return Err("Wallet already exists. Cannot overwrite existing wallet.".to_string());
+    }
+    if !*nostr_client::HAS_SIGNER.read() {
+        return Err("No signer attached".to_string());
+    }
+    let _client = nostr_client::NOSTR_CLIENT
+        .read()
+        .as_ref()
+        .ok_or("Client not initialized")?
+        .clone();
+    let funds_mnemonic = match crate::stores::onboarding::load_funds_mnemonic() {
+        Some(existing) => existing,
+        None => {
+            let generated = crate::stores::onboarding::generate_funds_mnemonic()?;
+            crate::stores::onboarding::store_funds_mnemonic(&generated)?;
+            generated
+        }
+    };
+    let seed = crate::stores::onboarding::derive_cashu_nut13_seed(&funds_mnemonic)?;
+    let wallet_privkey = crate::stores::onboarding::derive_cashu_p2pk_privkey_hex(&funds_mnemonic)?;
+    let seed_hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
+    log::info!("Creating new unified BIP-39 wallet with {} mints", mints.len());
+    let mint_urls = publish_wallet_snapshot_event(&wallet_privkey, &seed_hex, &mints).await?;
     log::info!("Wallet creation published to relays");
+    crate::stores::onboarding::set_funds_schema_version(
+        crate::stores::onboarding::FUNDS_SCHEMA_V2,
+    );
     super::internal::remember_wallet_seed(&seed);
     *WALLET_STATE.write() = Some(WalletState {
         privkey: Some(wallet_privkey),
@@ -511,6 +542,8 @@ pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
     if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
         log::warn!("Failed initial wallet state sync after creation: {}", e);
     }
+    // Sync encrypted UserPrefsBlob with the new unified funds phrase & schema v2.
+    let _ = crate::stores::user_prefs::sidecar::publish_main_now().await;
     *WALLET_STATUS.write() = WalletStatus::Ready;
     Ok(())
 }

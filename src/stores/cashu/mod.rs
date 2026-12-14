@@ -41,6 +41,7 @@ pub mod history;
 pub mod init;
 pub mod keyset;
 pub mod lightning;
+pub mod migration;
 pub mod mint_mgmt;
 pub mod mint_backup;
 pub mod mpp;

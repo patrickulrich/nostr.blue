@@ -19,6 +19,7 @@ pub mod badge_detail_modal;
 pub mod blossom_payment_modal;
 pub use blossom_payment_modal::BlossomPaymentModal;
 pub mod followers_modal;
+pub mod funds_key_modal;
 pub mod book_picker_modal;
 #[cfg(feature = "cashu")]
 pub mod cashu;
@@ -143,6 +144,7 @@ pub use article_card::{ArticleCard, ArticleCardSkeleton};
 pub use article_content::ArticleContent;
 pub use client_initializing::ClientInitializing;
 pub use followers_modal::{FollowersModal, FollowersTab};
+pub use funds_key_modal::FundsKeyModal;
 #[allow(unused_imports)]
 pub use shared_states::{
     podcast_index_auth_required, ApiAuthRequiredState, ApiInitializingState,

@@ -186,20 +186,32 @@ where
     Ok(created)
 }
 
+/// Seed-scoping tag (8 lowercase hex chars) for v2 unified-phrase wallets so
+/// a freshly converted wallet opens a clean DB (`counter = 0`) side-by-side
+/// without disturbing the pre-conversion legacy DB.
+pub(crate) fn active_seed_db_tag() -> Option<String> {
+    if *crate::stores::onboarding::FUNDS_SCHEMA_VERSION.peek()
+        < crate::stores::onboarding::FUNDS_SCHEMA_V2
+    {
+        return None;
+    }
+    {
+        let guard = get_seed_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            return Some(crate::stores::onboarding::seed_fingerprint_8hex(&cached.0));
+        }
+    }
+    crate::stores::onboarding::load_funds_mnemonic()
+        .and_then(|m| crate::stores::onboarding::derive_cashu_nut13_seed(&m).ok())
+        .map(|seed| crate::stores::onboarding::seed_fingerprint_8hex(&seed))
+}
+
 /// Construct the platform localstore: IndexedDB on wasm; cdk-redb at
-/// `<data_dir>/wallet.redb` on native. The redb backend replaces the
-/// cdk-sqlite dependency (rusqlite `links = "sqlite3"` conflicts with
-/// nostr-sqlite); before this wiring the native path unconditionally built
+/// `<data_dir>/wallet_<pk16>[_<seed8>].redb` on native. The redb backend
+/// replaces the cdk-sqlite dependency (rusqlite `links = "sqlite3"` conflicts
+/// with nostr-sqlite); before this wiring the native path unconditionally built
 /// the IndexedDB stub, which always errors off-wasm.
 async fn create_localstore() -> Result<crate::stores::wallet_database::SharedLocalstore, String> {
-    // Cashu enabled on a native target without `cashu_native` would fall
-    // through to the wasm-only IndexedDB stub below and fail at runtime on
-    // the first wallet op. No shipping config does that (web → cashu only,
-    // desktop/mobile → cashu_native; playstore ships no wallet at all per
-    // Play policy) — turn the mistake into a build error. The `not(web)`
-    // leg keeps host-side `cargo test` (default features = web) compiling:
-    // that harness intentionally builds the web graph on a native host,
-    // where this guard would otherwise fire spuriously.
     #[cfg(all(
         feature = "cashu",
         not(feature = "cashu_native"),
@@ -208,12 +220,19 @@ async fn create_localstore() -> Result<crate::stores::wallet_database::SharedLoc
     ))]
     compile_error!("cashu on a native target requires the `cashu_native` feature (cdk-redb localstore); the IndexedDB backend is wasm32-only");
 
+    let seed_tag = active_seed_db_tag();
+
     #[cfg(not(feature = "cashu_native"))]
     {
-        let store = crate::stores::indexeddb_database::IndexedDbDatabase::new()
-            .await
-            .map_err(|e| format!("Failed to create IndexedDB: {}", e))?;
-        log::info!("Created shared IndexedDB localstore");
+        let store = crate::stores::indexeddb_database::IndexedDbDatabase::new_for_seed(
+            seed_tag.as_deref(),
+        )
+        .await
+        .map_err(|e| format!("Failed to create IndexedDB: {}", e))?;
+        log::info!(
+            "Created shared IndexedDB localstore (seed_scoped={})",
+            seed_tag.is_some()
+        );
         Ok(crate::stores::wallet_database::SharedLocalstore::from_indexeddb(
             std::sync::Arc::new(store),
         ))
@@ -221,13 +240,16 @@ async fn create_localstore() -> Result<crate::stores::wallet_database::SharedLoc
     #[cfg(feature = "cashu_native")]
     {
         // `data_dir()` is Android-aware (JNI getFilesDir) and falls back to
-        // `dirs::data_dir()` on desktop. One database per account, so a
-        // shared device never opens one account's wallet under another.
+        // `dirs::data_dir()` on desktop. One database per account (and per seed
+        // for v2 unified-phrase wallets), so a shared device never opens one
+        // account's wallet under another and NUT-13 counters start at 0 on v2.
         let data_dir = crate::platform::storage::data_dir();
         let pubkey_hex = auth_store::get_pubkey()
             .and_then(|pubkey| crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok());
-        let path = account_redb_path(&data_dir, pubkey_hex.as_deref());
-        migrate_legacy_redb(&data_dir, &path);
+        let path = account_redb_path(&data_dir, pubkey_hex.as_deref(), seed_tag.as_deref());
+        if seed_tag.is_none() {
+            migrate_legacy_redb(&data_dir, &path);
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 format!(
@@ -386,13 +408,23 @@ pub(crate) async fn create_ephemeral_wallet(
     }
     Ok(wallet)
 }
-/// The redb file name for the signed-in account: `wallet_<first 16 hex chars
-/// of the pubkey>.redb`. Without a known pubkey the legacy shared name is
-/// kept (the wallet is only opened for a signed-in user).
+/// The redb file name for the signed-in account:
+/// - v2 seed-scoped: `wallet_<pk16>_<seed8>.redb`
+/// - legacy per-account: `wallet_<pk16>.redb`
+/// - fallback without known pubkey: `wallet.redb`
 #[cfg(feature = "cashu_native")]
-fn account_redb_path(data_dir: &std::path::Path, pubkey_hex: Option<&str>) -> std::path::PathBuf {
+fn account_redb_path(
+    data_dir: &std::path::Path,
+    pubkey_hex: Option<&str>,
+    seed_tag: Option<&str>,
+) -> std::path::PathBuf {
     match pubkey_hex.map(|hex| hex.get(..16).filter(|prefix| prefix.len() == 16)) {
-        Some(Some(prefix)) => data_dir.join(format!("wallet_{prefix}.redb")),
+        Some(Some(prefix)) => match seed_tag
+            .filter(|t| t.len() == 8 && t.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            Some(tag) => data_dir.join(format!("wallet_{prefix}_{tag}.redb")),
+            None => data_dir.join(format!("wallet_{prefix}.redb")),
+        },
         _ => data_dir.join(LEGACY_REDB_NAME),
     }
 }
@@ -460,11 +492,15 @@ fn migrate_legacy_redb(data_dir: &std::path::Path, account_path: &std::path::Pat
     }
 }
 
-/// Derive deterministic wallet seed from Nostr private key or signer
-///
-/// Works on every platform: the nsec branch is pure SHA-256 crypto, and the
-/// signer branch goes through the unified signer abstraction (NIP-07 browser
-/// extension, NIP-46 remote, NIP-55 Android) — no web-only APIs.
+/// Derive deterministic wallet seed:
+/// 1. Cached seed (hydrated from kind `17375` `seed` tag or unified Funds Key).
+/// 2. Unified BIP-39 Funds Recovery Phrase (`mnemonic.to_seed("")` per NUT-13).
+/// 3. Legacy `nsec` key derivation (backward compatibility for pre-v2 `nsec`
+///    wallets whose kind `17375` event predates explicit `seed` storage).
+/// 4. External signers without a kind-`17375` seed or unified Funds Phrase
+///    receive a deterministic `FUNDS_KEY_REQUIRED` error (and open the compact
+///    Funds Key setup sheet) instead of the broken non-deterministic BIP-340
+///    `sign_event` challenge.
 pub(crate) async fn derive_wallet_seed() -> Result<[u8; 64], String> {
     {
         let guard = get_seed_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -474,8 +510,11 @@ pub(crate) async fn derive_wallet_seed() -> Result<[u8; 64], String> {
         }
     }
     use sha2::{Digest, Sha256};
-    let mut seed = if let Some(keys) = auth_store::get_keys() {
-        log::info!("Deriving seed from private key (nsec login)");
+    let mut seed = if let Some(funds_mnemonic) = crate::stores::onboarding::load_funds_mnemonic() {
+        log::info!("Deriving Cashu NUT-13 seed from unified BIP-39 Funds Recovery Phrase");
+        crate::stores::onboarding::derive_cashu_nut13_seed(&funds_mnemonic)?
+    } else if let Some(keys) = auth_store::get_keys() {
+        log::info!("Deriving legacy Cashu seed from private key (nsec login)");
         let secret_key = keys.secret_key();
         let mut hasher = Sha256::new();
         hasher.update(secret_key.to_secret_bytes());
@@ -490,30 +529,11 @@ pub(crate) async fn derive_wallet_seed() -> Result<[u8; 64], String> {
         seed[32..].copy_from_slice(&hash2);
         seed
     } else {
-        log::info!("No local keys — deriving seed from a signer challenge (NIP-07/NIP-46/NIP-55)");
-        let signer = crate::stores::signer::get_signer()
-            .ok_or("No signer available for wallet seed derivation")?
-            .as_nostr_signer();
-        let challenge_content = "nostr.blue Cashu Wallet Seed Derivation - Sign this message to derive your wallet encryption key";
-        use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Kind};
-        use nostr::types::Timestamp;
-        let challenge_pubkey = signer
-            .get_public_key()
-            .await
-            .map_err(|e| format!("Failed to get public key for wallet derivation: {}", e))?;
-        let challenge_event = signer
-            .sign_event(
-                EventBuilder::new(Kind::TextNote, challenge_content)
-                    .custom_created_at(Timestamp::from(1700000000))
-                    .finalize_unsigned(challenge_pubkey),
-            )
-            .await
-            .map_err(|e| format!("Failed to sign challenge for wallet derivation: {}", e))?;
-        let sig_bytes = challenge_event.sig.to_bytes();
-        let mut seed = [0u8; 64];
-        seed.copy_from_slice(&sig_bytes);
-        log::info!("Wallet seed derived from signer challenge signature");
-        seed
+        *crate::stores::onboarding::FUNDS_KEY_MODAL_OPEN.write() = true;
+        return Err(
+            "FUNDS_KEY_REQUIRED: Set up your 12-word Funds Recovery Phrase to use your Cashu wallet with an external signer."
+                .to_string(),
+        );
     };
     let result = seed;
     {
@@ -847,6 +867,19 @@ pub(crate) async fn collect_p2pk_signing_keys() -> Vec<cdk::nuts::SecretKey> {
                 Err(e) => {
                     log::warn!("Failed to parse wallet privkey for P2PK: {}", e);
                 }
+            }
+        }
+    }
+    // Include archived legacy Cashu P2PK private keys so late-arriving NIP-61
+    // nutzaps locked to pre-conversion P2PK pubkeys redeem transparently.
+    for legacy_privkey in crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys() {
+        match cdk::nuts::SecretKey::from_hex(&legacy_privkey.0) {
+            Ok(key) => {
+                log::debug!("Added archived legacy Cashu P2PK key to signing keys");
+                keys.push(key);
+            }
+            Err(e) => {
+                log::warn!("Failed to parse archived legacy P2PK privkey: {}", e);
             }
         }
     }
@@ -1260,12 +1293,16 @@ mod redb_scoping_tests {
         let dir = std::path::Path::new("/data");
         let hex = "63fe6318dc5856c02833f6cdd5dce7f8e6f1d47a9faf1e569e7a5bdf8b0b2c0a";
         assert_eq!(
-            account_redb_path(dir, Some(hex)),
+            account_redb_path(dir, Some(hex), None),
             dir.join("wallet_63fe6318dc5856c0.redb")
         );
+        assert_eq!(
+            account_redb_path(dir, Some(hex), Some("deadbeef")),
+            dir.join("wallet_63fe6318dc5856c0_deadbeef.redb")
+        );
         // No (or a too-short) pubkey keeps the legacy shared name.
-        assert_eq!(account_redb_path(dir, None), dir.join(LEGACY_REDB_NAME));
-        assert_eq!(account_redb_path(dir, Some("abc")), dir.join(LEGACY_REDB_NAME));
+        assert_eq!(account_redb_path(dir, None, None), dir.join(LEGACY_REDB_NAME));
+        assert_eq!(account_redb_path(dir, Some("abc"), None), dir.join(LEGACY_REDB_NAME));
     }
 
     #[test]

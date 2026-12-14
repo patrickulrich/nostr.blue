@@ -1167,6 +1167,7 @@ fn run_post_login_init() {
     // that deep-links in during boot waits for them instead of answering
     // from an older source (`user_prefs::migration`).
     crate::stores::user_prefs::migration::mark_load_scheduled();
+    crate::stores::onboarding::init_for_active_account();
     dioxus_core::spawn_forever(async move {
         log::info!("Running post-login initialization...");
         // Settles the preference-load states if this pipeline ends before

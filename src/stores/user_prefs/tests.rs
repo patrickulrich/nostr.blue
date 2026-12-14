@@ -23,6 +23,7 @@ fn user_prefs_blob_round_trip() {
         cashu_terms_accepted: Some(1),
         p2p_terms_accepted: Some(3),
         mostro_mnemonic: None,
+        ..Default::default()
     };
     let json = serde_json::to_string(&blob).expect("serialize");
     let decoded: UserPrefsBlob = serde_json::from_str(&json).expect("deserialize");

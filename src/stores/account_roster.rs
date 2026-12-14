@@ -148,6 +148,7 @@ pub fn remove_account(pubkey_hex: &str) {
     let _ = secure_storage::delete_secret(&account_ncryptsec_key(&pk));
     let _ = secure_storage::delete_secret(&account_app_keys_key(&pk));
     crate::stores::mostro::keys::purge_account_storage(&pk);
+    crate::stores::onboarding::purge_account_funds_storage(&pk);
     let _ = storage::delete(&format!("nb_dm_last_read_v1:{pk}"));
     let _ = storage::delete(&format!("marmot_kp_ref_{pk}"));
     let _ = storage::delete(&format!("{}{pk}", crate::stores::user_prefs::PREFS_CACHE_PREFIX));

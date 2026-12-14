@@ -66,6 +66,7 @@ pub mod video_new_portrait;
 pub mod voice;
 pub mod weather;
 pub mod webbookmarks;
+pub mod welcome;
 pub mod wiki;
 pub mod zapgoals;
 pub mod places;
@@ -140,6 +141,7 @@ use video_new_portrait::VideoNewPortrait;
 use voice::{VoiceMessageNew, VoiceMessages};
 use weather::{WeatherDetail, WeatherHome, WeatherSearch};
 use webbookmarks::WebBookmarks;
+use welcome::Welcome;
 use wiki::{WikiDetail, WikiHome, WikiNew, WikiSlug};
 use zapgoals::{ZapGoalsHome, ZapGoalsNew};
 use places::{PlacesHome, PlacesMap};
@@ -152,6 +154,8 @@ pub enum Route {
     #[layout(Layout)]
     #[route("/?:list")]
     Home { list: String },
+    #[route("/welcome")]
+    Welcome {},
     #[route("/explore")]
     Explore {},
     #[route("/trending?:source")]
@@ -773,7 +777,7 @@ impl Route {
         Route::Home { .. } | Route::Search { .. } | Route::NoteNew { .. } | Route::Profile { .. }
             | Route::Note { .. } | Route::Hashtag { .. } | Route::Nip19Handler { .. }
             | Route::Terms { .. } | Route::Privacy { .. } | Route::Cookies { .. } | Route::Csae { .. }
-            | Route::About { .. } | Route::AddressViewer { .. } => Section::Home,
+            | Route::About { .. } | Route::Welcome { .. } | Route::AddressViewer { .. } => Section::Home,
         Route::Explore { .. } | Route::PlacesHome { .. } | Route::PlacesMap { .. }
             | Route::DeflockHome { .. } => Section::Explore,
         Route::Trending { .. } => Section::Trending,

@@ -149,12 +149,53 @@ fn cache_packs(packs: &[StarterPack]) {
 
 // ── Fetching ─────────────────────────────────────────────────────────
 
+/// Deduplicate addressable kind-39089 starter pack events by
+/// `(author_pubkey, d_tag)` keeping the newest `created_at` (tie-breaking on
+/// lowest `EventId` per NIP-01), drop 0-member spam packs, sort newest-first,
+/// and apply an optional result cap.
+fn dedupe_and_filter_packs(
+    events: Vec<nostr::event::Event>,
+    limit: Option<usize>,
+) -> Vec<StarterPack> {
+    let mut best_by_coord: std::collections::HashMap<(String, String), StarterPack> =
+        std::collections::HashMap::new();
+    for event in &events {
+        let Some(pack) = StarterPack::from_event(event) else {
+            continue;
+        };
+        if pack.members.is_empty() {
+            continue;
+        }
+        let key = (pack.author_pubkey.clone(), pack.d_tag.clone());
+        let replace = match best_by_coord.get(&key) {
+            None => true,
+            Some(existing) => {
+                pack.created_at > existing.created_at
+                    || (pack.created_at == existing.created_at && pack.event_id < existing.event_id)
+            }
+        };
+        if replace {
+            best_by_coord.insert(key, pack);
+        }
+    }
+    let mut packs: Vec<StarterPack> = best_by_coord.into_values().collect();
+    packs.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.event_id.cmp(&b.event_id))
+    });
+    if let Some(max) = limit {
+        packs.truncate(max);
+    }
+    packs
+}
+
 /// Fetch recent starter packs (global discovery)
 pub async fn fetch_starter_packs(limit: usize) -> StdResult<Vec<StarterPack>, String> {
     *LOADING_PACKS.write() = true;
     let filter = Filter::new()
         .kind(Kind::Custom(STARTER_PACK_KIND))
-        .limit(limit);
+        .limit(limit.saturating_mul(2).max(limit));
 
     let result =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15)).await;
@@ -162,10 +203,7 @@ pub async fn fetch_starter_packs(limit: usize) -> StdResult<Vec<StarterPack>, St
 
     match result {
         Ok(events) => {
-            let mut packs: Vec<StarterPack> =
-                events.iter().filter_map(StarterPack::from_event).collect();
-            packs.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-            packs.truncate(limit);
+            let packs = dedupe_and_filter_packs(events, Some(limit));
             cache_packs(&packs);
             log::info!("Fetched {} starter packs", packs.len());
             Ok(packs)
@@ -186,15 +224,13 @@ pub async fn fetch_packs_by_author(
     let filter = Filter::new()
         .kind(Kind::Custom(STARTER_PACK_KIND))
         .author(pubkey)
-        .limit(limit);
+        .limit(limit.saturating_mul(2).max(limit));
 
     let events =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
             .await?;
 
-    let mut packs: Vec<StarterPack> = events.iter().filter_map(StarterPack::from_event).collect();
-    packs.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    packs.truncate(limit);
+    let packs = dedupe_and_filter_packs(events, Some(limit));
     cache_packs(&packs);
     Ok(packs)
 }
@@ -207,15 +243,13 @@ pub async fn fetch_packs_containing_pubkey(
     let filter = Filter::new()
         .kind(Kind::Custom(STARTER_PACK_KIND))
         .custom_tag(SingleLetterTag::from_char('p').unwrap(), pubkey_hex)
-        .limit(limit);
+        .limit(limit.saturating_mul(2).max(limit));
 
     let events =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
             .await?;
 
-    let mut packs: Vec<StarterPack> = events.iter().filter_map(StarterPack::from_event).collect();
-    packs.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    packs.truncate(limit);
+    let packs = dedupe_and_filter_packs(events, Some(limit));
     cache_packs(&packs);
     Ok(packs)
 }
@@ -241,20 +275,19 @@ pub async fn fetch_packs_from_following(
     let filter = Filter::new()
         .kind(Kind::Custom(STARTER_PACK_KIND))
         .authors(authors)
-        .limit(limit);
+        .limit(limit.saturating_mul(2).max(limit));
 
     let events =
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(15))
             .await?;
 
-    let mut packs: Vec<StarterPack> = events.iter().filter_map(StarterPack::from_event).collect();
-    packs.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    packs.truncate(limit);
+    let packs = dedupe_and_filter_packs(events, Some(limit));
     cache_packs(&packs);
     Ok(packs)
 }
 
-/// Fetch a single pack by naddr (cache-first)
+/// Fetch a single pack by naddr (cache-first), selecting the newest version
+/// by `(created_at, Reverse(id))` across all responding relays.
 pub async fn fetch_pack_by_naddr(naddr: &str) -> StdResult<Option<StarterPack>, String> {
     if let Some(cached) = get_cached_pack(naddr) {
         return Ok(Some(cached));
@@ -271,7 +304,10 @@ pub async fn fetch_pack_by_naddr(naddr: &str) -> StdResult<Option<StarterPack>, 
         crate::stores::nostr_client::fetch_events_aggregated(filter, Duration::from_secs(10))
             .await?;
 
-    if let Some(event) = events.first() {
+    if let Some(event) = events
+        .iter()
+        .max_by_key(|e| (e.created_at, std::cmp::Reverse(e.id)))
+    {
         if let Some(pack) = StarterPack::from_event(event) {
             cache_pack(&pack);
             return Ok(Some(pack));
@@ -279,6 +315,56 @@ pub async fn fetch_pack_by_naddr(naddr: &str) -> StdResult<Option<StarterPack>, 
     }
 
     Ok(None)
+}
+
+/// Batch-fetch multiple starter packs by `naddr1...` in a single relay REQ,
+/// returning cached entries immediately and hydrating any cache misses together.
+pub async fn fetch_packs_by_naddrs(naddrs: &[&str]) -> StdResult<Vec<StarterPack>, String> {
+    if naddrs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut results = Vec::new();
+    let mut missing_filters = Vec::new();
+    let mut expected_coords = std::collections::HashSet::new();
+    for raw in naddrs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(cached) = get_cached_pack(trimmed) {
+            results.push(cached);
+            continue;
+        }
+        if let Ok(coord) = Coordinate::from_bech32(trimmed) {
+            expected_coords.insert((coord.public_key.to_hex(), coord.identifier.clone()));
+            missing_filters.push(
+                Filter::new()
+                    .kind(Kind::Custom(STARTER_PACK_KIND))
+                    .author(coord.public_key)
+                    .identifier(&coord.identifier),
+            );
+        }
+    }
+    if !missing_filters.is_empty() {
+        let Some(client) = crate::stores::nostr_client::get_client() else {
+            return Ok(results);
+        };
+        let events = crate::stores::nostr_client::fetch_with_client(
+            &client,
+            crate::stores::nostr_client::FetchTarget::Auto(missing_filters),
+            crate::stores::nostr_client::FetchProfile::Ui,
+        )
+        .await
+        .map_err(|e| format!("Failed to batch fetch starter packs: {e}"))?;
+        let fetched = dedupe_and_filter_packs(events, None);
+        for pack in fetched {
+            if expected_coords.contains(&(pack.author_pubkey.clone(), pack.d_tag.clone())) {
+                cache_pack(&pack);
+                results.push(pack);
+            }
+        }
+    }
+    Ok(results)
 }
 
 // ── Publishing ───────────────────────────────────────────────────────

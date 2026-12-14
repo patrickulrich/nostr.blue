@@ -694,8 +694,10 @@ pub async fn estimate_swap_proof_fee(mint_url: &str, proof_count: usize) -> Resu
         .active_keyset()
         .await
         .map_err(|e| format!("Failed to get active keyset: {}", e))?;
-    let fee_per_proof = active_keyset.input_fee_ppk.saturating_add(999) / 1000;
-    let total_fee = fee_per_proof.saturating_mul(proof_count as u64);
+    let total_ppk = active_keyset
+        .input_fee_ppk
+        .saturating_mul(proof_count as u64);
+    let total_fee = total_ppk.div_ceil(1000);
     Ok(total_fee)
 }
 #[cfg(test)]

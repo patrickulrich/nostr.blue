@@ -369,6 +369,11 @@ pub fn stored_mnemonic() -> Option<String> {
             return Some(legacy);
         }
     }
+    // Unified Funds Key fallback: if the user generated/imported a unified
+    // 12-word BIP-39 Funds Recovery Phrase, use it directly for Mostro P2P too.
+    if let Some(unified) = crate::stores::onboarding::load_funds_mnemonic() {
+        return Some(unified.0.clone());
+    }
     None
 }
 

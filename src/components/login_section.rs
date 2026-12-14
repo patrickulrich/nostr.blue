@@ -980,6 +980,13 @@ pub fn LoginSection() -> Element {
                     }
                 }
             }
+            div { class: "pt-2 text-center",
+                Link {
+                    to: Route::Welcome {},
+                    class: "inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline",
+                    "New to nostr.blue? Start Guided Welcome Setup →"
+                }
+            }
             if *show_help_modal.read() {
                 HelpModal { on_close: move |_| show_help_modal.set(false) }
             }

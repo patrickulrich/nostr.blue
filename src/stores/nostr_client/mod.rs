@@ -90,7 +90,8 @@ pub use articles::{
     publish_article_tracked, ARTICLES_PAGINATION_WINDOW_SECS,
 };
 pub use contacts::{
-    fetch_contacts, fetch_followed_pubkeys, follow_user, follow_users_batch, is_following,
+    fetch_contacts, fetch_followed_pubkeys, follow_user, follow_users_batch,
+    follow_users_batch_with_hints, is_following,
     is_following_cached, unfollow_user, warm_contacts_cache,
     FollowedAuthors,
 };

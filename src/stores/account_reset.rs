@@ -208,6 +208,7 @@ fn reset_per_account_content() {
     crate::stores::audio::radio_favorites::reset();
     crate::stores::social::group_store::reset_account_state();
     crate::stores::social::marmot_store::reset();
+    crate::stores::onboarding::reset();
 }
 
 /// Caches that hold the previous account's data: shop, DMs, search results,
@@ -387,6 +388,13 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/nwc_store.rs", "NWC_STATUS", "stores/nwc_store.rs"),
     ("stores/publish_queue/mod.rs", "PUBLISH_QUEUE", "stores/publish_queue/mod.rs"),
     ("stores/relay/coverage.rs", "RELAY_COVERAGE", "stores/relay/coverage.rs"),
+    ("stores/onboarding.rs", "APP_TERMS_ACCEPTED", "stores/onboarding.rs"),
+    ("stores/onboarding.rs", "CONVERSION_STAGE", "stores/onboarding.rs"),
+    ("stores/onboarding.rs", "FUNDS_KEY_MODAL_OPEN", "stores/onboarding.rs"),
+    ("stores/onboarding.rs", "FUNDS_KEY_READY", "stores/onboarding.rs"),
+    ("stores/onboarding.rs", "FUNDS_SCHEMA_VERSION", "stores/onboarding.rs"),
+    ("stores/onboarding.rs", "UNSWEPT_LEGACY_SECRETS", "stores/onboarding.rs"),
+    ("stores/onboarding.rs", "UPGRADE_BANNER_DISMISSED", "stores/onboarding.rs"),
     ("stores/relay/nip65.rs", "BLOCKED_RELAYS", "stores/account_reset.rs"),
     ("stores/relay/nip65.rs", "BROADCAST_RELAYS", "stores/account_reset.rs"),
     ("stores/relay/nip65.rs", "FAVORITE_RELAYS", "stores/account_reset.rs"),

@@ -913,10 +913,20 @@ fn validate_nutzap_p2pk(proofs_json: &[String], our_p2pk: &str) -> Result<(), St
             ));
         }
         if locked_pubkey != our_p2pk_lower {
-            return Err(format!(
-                "P2PK lock doesn't match our pubkey. Expected: {}, Got: {}",
-                our_p2pk_lower, locked_pubkey,
-            ));
+            let matches_legacy = crate::stores::onboarding::load_legacy_cashu_p2pk_privkeys()
+                .iter()
+                .filter_map(|hex_sk| cdk::nuts::SecretKey::from_hex(&hex_sk.0).ok())
+                .any(|sk| {
+                    let x_only = sk.public_key().x_only_public_key();
+                    let candidate = format!("02{}", hex::encode(x_only.serialize()));
+                    candidate == locked_pubkey
+                });
+            if !matches_legacy {
+                return Err(format!(
+                    "P2PK lock doesn't match our pubkey. Expected: {}, Got: {}",
+                    our_p2pk_lower, locked_pubkey,
+                ));
+            }
         }
         // Inspect optional NUT-11 spending condition tags to reject unsafe
         // conditions (multisig n_sigs > 1, SIG_ALL, or expired/imminent

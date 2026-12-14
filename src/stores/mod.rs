@@ -77,6 +77,7 @@ pub mod nostr_client;
 #[cfg(feature = "native")]
 pub mod ndb;
 pub mod nwc_store;
+pub mod onboarding;
 pub mod profiles;
 #[allow(clippy::disallowed_methods)] // DRY wrapper: sanctioned raw SDK access lives here (see clippy.toml)
 pub mod relay;

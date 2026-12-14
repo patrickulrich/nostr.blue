@@ -93,6 +93,11 @@ fn evaluate_event(event: &NostrEvent, user_pubkey: &PublicKey) -> Option<u32> {
 /// The legacy event can only turn acceptance on — an account whose blob says
 /// accepted stays accepted though no standalone event exists.
 pub async fn check_p2p_terms_accepted() -> Result<bool, String> {
+    if crate::stores::onboarding::has_accepted_app_terms() {
+        *P2P_TERMS_VERSION_ACCEPTED.write() = Some(P2P_TERMS_VERSION);
+        *P2P_TERMS_ACCEPTED.write() = Some(true);
+        return Ok(true);
+    }
     let cached = read_cache().is_some_and(|version| version >= P2P_TERMS_VERSION);
     let accepted = crate::stores::user_prefs::migration::resolve_terms_acceptance(
         cached,

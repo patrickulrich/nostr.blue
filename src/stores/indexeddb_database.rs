@@ -73,6 +73,11 @@ mod native_stub {
                 "IndexedDB is only available on wasm32 targets".to_string(),
             ))
         }
+        pub async fn new_for_seed(_seed_tag: Option<&str>) -> Result<Self, database::Error> {
+            Err(Self::make_error(
+                "IndexedDB is only available on wasm32 targets".to_string(),
+            ))
+        }
         pub async fn add_pending_event(
             &self,
             _event: &PendingNostrEvent,
@@ -681,6 +686,18 @@ pub fn account_db_name(pubkey_hex: &str) -> String {
         .unwrap_or_else(|| DB_NAME.to_string())
 }
 
+/// Seed-scoped database name: `cashu_wallet_db_<pk16>_<seed8>` for v2 wallets
+/// (so NUT-13 counters start cleanly at 0 and the legacy DB stays intact for
+/// crash-safe rollback), or `account_db_name` when `seed_tag` is `None`.
+#[cfg(all(target_arch = "wasm32", feature = "web", not(feature = "native")))]
+pub fn account_seed_db_name(pubkey_hex: &str, seed_tag: Option<&str>) -> String {
+    let base = account_db_name(pubkey_hex);
+    match seed_tag.filter(|t| t.len() == 8 && t.chars().all(|c| c.is_ascii_hexdigit())) {
+        Some(tag) => format!("{base}_{tag}"),
+        None => base,
+    }
+}
+
 /// Import the pre-scoping shared wallet database into `account_name`, once
 /// per account.
 ///
@@ -819,18 +836,29 @@ impl IndexedDbDatabase {
     /// [`import_legacy_database`]). Without a known account the legacy shared
     /// name is kept — the wallet is only opened for a signed-in user.
     pub async fn new() -> Result<Self, database::Error> {
+        Self::new_for_seed(None).await
+    }
+
+    /// Open either the legacy per-account database (`seed_tag == None`, importing
+    /// any pre-scoping shared DB once) or a fresh seed-scoped v2 database
+    /// (`cashu_wallet_db_<pk16>_<seed8>`, skipping legacy import so NUT-13
+    /// keyset counters always start cleanly at 0).
+    pub async fn new_for_seed(seed_tag: Option<&str>) -> Result<Self, database::Error> {
         let account = crate::stores::auth_store::get_pubkey()
             .and_then(|pubkey| crate::utils::nips::nip19::normalize_pubkey(&pubkey).ok())
             .filter(|hex| hex.len() >= 16);
         match account {
             Some(hex) => {
-                let name = account_db_name(&hex);
-                match import_legacy_database(&name, &hex).await {
-                    Ok(true) => log::info!("Imported the shared wallet database into {name}"),
-                    Ok(false) => {}
-                    Err(e) => log::warn!(
-                        "Could not import the shared wallet database into {name}: {e}                          (the wallet re-derives from NIP-60 events and the mints)"
-                    ),
+                let name = account_seed_db_name(&hex, seed_tag);
+                if seed_tag.is_none() {
+                    match import_legacy_database(&name, &hex).await {
+                        Ok(true) => log::info!("Imported the shared wallet database into {name}"),
+                        Ok(false) => {}
+                        Err(e) => log::warn!(
+                            "Could not import the shared wallet database into {name}: {e} \
+                             (the wallet re-derives from NIP-60 events and the mints)"
+                        ),
+                    }
                 }
                 Self::new_with_name(&name).await
             }
