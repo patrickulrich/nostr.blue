@@ -702,8 +702,8 @@ fn render_token(token: &ContentToken, ctx: &TokenRenderCtx<'_>) -> Element {
                     ResilientImage {
                         url: url.clone(),
                         alt: imeta.and_then(|m| m.alt.clone()).unwrap_or_else(|| "Image".to_string()),
-                        class: "w-full h-auto max-h-[36rem] object-contain".to_string(),
-                        container_class: "w-full".to_string(),
+                        class: "w-full h-full max-h-[36rem] object-contain".to_string(),
+                        container_class: "w-full max-h-[36rem] flex items-center justify-center".to_string(),
                         dim: imeta.and_then(|m| m.dim),
                         blurhash: imeta.and_then(|m| m.blurhash.clone()),
                         thumbhash: imeta.and_then(|m| m.thumbhash.clone()),

@@ -116,8 +116,8 @@ fn ImageTile(props: ImageTileProps) -> Element {
         (
             "group relative block w-full overflow-hidden rounded-lg border border-border cursor-pointer"
                 .to_string(),
-            "w-full".to_string(),
-            "w-full h-auto max-h-[36rem] object-contain transition duration-200 group-hover:opacity-90"
+            "w-full max-h-[36rem] flex items-center justify-center".to_string(),
+            "w-full h-full max-h-[36rem] object-contain transition duration-200 group-hover:opacity-90"
                 .to_string(),
             true,
         )

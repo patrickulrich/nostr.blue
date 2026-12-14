@@ -47,7 +47,7 @@ pub fn UserAvatar(
             ResilientImage {
                 url,
                 alt,
-                container_class: "{class} shrink-0".to_string(),
+                container_class: format!("{class} shrink-0"),
                 class: "w-full h-full object-cover".to_string(),
                 author_pubkey,
                 reserve_aspect: false,

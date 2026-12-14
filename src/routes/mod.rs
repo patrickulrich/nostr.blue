@@ -1381,7 +1381,7 @@ fn Layout() -> Element {
                 main {
                     class: match is_wide_page {
                         true => "w-full flex-1 min-w-0 overflow-x-hidden border-e border-border pb-20 sm:pb-safe-player",
-                        false => "w-full max-w-[600px] shrink grow border-e border-border pb-20 sm:pb-safe-player",
+                        false => "w-full max-w-[600px] min-w-0 shrink grow border-e border-border pb-20 sm:pb-safe-player",
                     },
                     div { class: "sticky top-0 z-30 bg-background/80 backdrop-blur-sm border-b border-border lg:hidden pt-safe-top",
                         div { class: "flex items-center justify-between p-4",

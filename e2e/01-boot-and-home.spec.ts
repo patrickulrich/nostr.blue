@@ -10,6 +10,17 @@ test('cold boot signs in as Alice and renders Bob note with zero panics and zero
   await relay.seed({
     note: {
       author: 'bob',
+      content: JSON.stringify({
+        name: 'Bob E2E',
+        about: 'Bob test account',
+        picture: 'https://cdn.nostrblue.example/avatar.svg',
+      }),
+      kind: 0,
+    },
+  });
+  await relay.seed({
+    note: {
+      author: 'bob',
       content: 'Embedded image test https://cdn.nostrblue.example/pixel.png',
       kind: 1,
     },
@@ -22,6 +33,11 @@ test('cold boot signs in as Alice and renders Bob note with zero panics and zero
   );
   await page.route('https://cdn.nostrblue.example/pixel.png', (route) =>
     route.fulfill({ status: 200, contentType: 'image/png', body: pixelPng }),
+  );
+  // Large intrinsic 512x512 avatar SVG to verify UserAvatar constrains size (never renders 512x512)
+  const avatarSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512"><rect width="512" height="512" fill="#3b82f6"/></svg>';
+  await page.route('https://cdn.nostrblue.example/avatar.svg', (route) =>
+    route.fulfill({ status: 200, contentType: 'image/svg+xml', body: avatarSvg }),
   );
 
   const requestedScripts: string[] = [];
@@ -45,6 +61,19 @@ test('cold boot signs in as Alice and renders Bob note with zero panics and zero
   await expect
     .poll(async () => loadedImg.evaluate((el) => (el as HTMLImageElement).naturalWidth))
     .toBe(1);
+
+  // Verify UserAvatar constrains a 512x512 intrinsic picture to its avatar box (<= 48px)
+  // and causes zero horizontal viewport overflow.
+  const avatarImg = page.locator('img[src="https://cdn.nostrblue.example/avatar.svg"]').first();
+  await expect(avatarImg).toBeVisible({ timeout: 20_000 });
+  const avatarBox = await avatarImg.boundingBox();
+  expect(avatarBox).not.toBeNull();
+  expect(avatarBox!.width).toBeLessThanOrEqual(48);
+  expect(avatarBox!.height).toBeLessThanOrEqual(48);
+  const overflowPx = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  expect(overflowPx).toBeLessThanOrEqual(2);
 
   // Verify Schedule & ZapRaiser panel is hidden until the toolbar icon is clicked
   await expect(page.getByText('Goal (sats):')).toBeHidden();
