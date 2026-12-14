@@ -11,7 +11,12 @@ use dioxus::prelude::*;
 use std::collections::HashMap;
 #[cfg(feature = "web")]
 use wasm_bindgen::prelude::*;
-use crate::hooks::use_stale_guard::use_stale_guard;
+use crate::hooks::{use_file_picker, use_stale_guard::use_stale_guard, FilePicked, FileSpec};
+
+const DM_ATTACHMENT_SPEC: FileSpec = FileSpec {
+    accept: "image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.zip",
+    max_bytes: nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES,
+};
 #[cfg(feature = "web")]
 #[wasm_bindgen(inline_js = r#"
 export function scroll_dms_to_bottom(elementId) {
@@ -629,6 +634,8 @@ fn ConversationView(
 ) -> Element {
     let mut message_input = use_signal(String::new);
     let mut sending = use_signal(|| false);
+    let uploading_media = use_signal(|| false);
+    let media_picker = use_file_picker();
     let mut decrypt_loading = use_signal(|| true);
     let mut profile = use_signal(|| None::<profiles::Profile>);
     let mut missing_inbox_peers = use_signal(Vec::<String>::new);
@@ -1022,27 +1029,98 @@ fn ConversationView(
                 }
             }
             div { class: "shrink-0 p-4 border-t border-border",
-                div { class: "flex gap-2",
-                    input {
-                        r#type: "text",
-                        class: "flex-1 px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                        placeholder: "Type a message...",
-                        value: "{message_input.read()}",
-                        oninput: move |evt| message_input.set(evt.value().clone()),
-                        onkeydown: move |evt| {
-                            if evt.key() == Key::Enter && !evt.modifiers().shift() {
-                                do_send(pubkey_for_input.clone());
+                {
+                    let pubkey_for_media = pubkey_for_display.clone();
+                    let subject_for_media = convo_snapshot.as_ref().and_then(|c| c.subject.clone());
+                    let on_media_picked = {
+                        let ck = pubkey_for_media.clone();
+                        let subj = subject_for_media.clone();
+                        let preview_cb = on_preview_update;
+                        move |answer: FilePicked| {
+                            let mut uploading_media = uploading_media;
+                            let mut send_feedback = send_feedback;
+                            match answer {
+                                Ok(file) => {
+                                    let ck = ck.clone();
+                                    let subj = subj.clone();
+                                    uploading_media.set(true);
+                                    send_feedback.set(None);
+                                    spawn(async move {
+                                        let preview = format!("[Encrypted {}]", file.mime_type);
+                                        match dms::send_dm_media(
+                                            ck.clone(),
+                                            file.bytes,
+                                            file.name,
+                                            file.mime_type,
+                                            None,
+                                            subj,
+                                        )
+                                        .await
+                                        {
+                                            Ok(_) => {
+                                                if let Some(cb) = preview_cb {
+                                                    cb.call((ck, preview));
+                                                }
+                                            }
+                                            Err(e) => {
+                                                send_feedback.set(Some((false, e)));
+                                            }
+                                        }
+                                        uploading_media.set(false);
+                                    });
+                                }
+                                Err(reason) => {
+                                    send_feedback.set(Some((false, reason)));
+                                }
                             }
-                        },
-                    }
-                    button {
-                        class: "px-6 py-2 bg-blue-500 hover:bg-blue-600 disabled:bg-gray-400 text-white rounded-lg font-medium transition",
-                        disabled: *sending.read() || message_input.read().trim().is_empty(),
-                        onclick: send_message,
-                        if *sending.read() {
-                            "Sending..."
-                        } else {
-                            "Send"
+                        }
+                    };
+                    let on_media_picked_btn = on_media_picked.clone();
+                    rsx! {
+                        div { class: "flex gap-2 items-center",
+                            input {
+                                id: "{media_picker.input_id()}",
+                                class: "hidden",
+                                r#type: "file",
+                                accept: "{DM_ATTACHMENT_SPEC.accept}",
+                                onchange: move |_| media_picker.take_input(DM_ATTACHMENT_SPEC, on_media_picked.clone()),
+                            }
+                            button {
+                                r#type: "button",
+                                class: "p-2.5 border border-border hover:bg-accent rounded-lg text-muted-foreground hover:text-foreground transition disabled:opacity-50 shrink-0",
+                                disabled: *sending.read() || *uploading_media.read(),
+                                title: "Send encrypted attachment (NIP-17)",
+                                aria_label: "Send encrypted attachment",
+                                onclick: move |_| media_picker.pick(DM_ATTACHMENT_SPEC, on_media_picked_btn.clone()),
+                                if *uploading_media.read() {
+                                    span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                                } else {
+                                    crate::components::icons::FileIcon { class: "w-4 h-4".to_string() }
+                                }
+                            }
+                            input {
+                                r#type: "text",
+                                class: "flex-1 px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500",
+                                placeholder: if *uploading_media.read() { "Encrypting & uploading attachment..." } else { "Type a message..." },
+                                disabled: *uploading_media.read(),
+                                value: "{message_input.read()}",
+                                oninput: move |evt| message_input.set(evt.value().clone()),
+                                onkeydown: move |evt| {
+                                    if evt.key() == Key::Enter && !evt.modifiers().shift() {
+                                        do_send(pubkey_for_input.clone());
+                                    }
+                                },
+                            }
+                            button {
+                                class: "px-6 py-2 bg-blue-500 hover:bg-blue-600 disabled:bg-gray-400 text-white rounded-lg font-medium transition",
+                                disabled: *sending.read() || *uploading_media.read() || message_input.read().trim().is_empty(),
+                                onclick: send_message,
+                                if *sending.read() {
+                                    "Sending..."
+                                } else {
+                                    "Send"
+                                }
+                            }
                         }
                     }
                 }

@@ -772,6 +772,170 @@ pub async fn send_message(
     .await
 }
 
+/// Encrypt an attachment under Marmot `encrypted-media-v2` (HKDF-SHA256-Expand
+/// from `MLS-Exporter("marmot", b"encrypted-media", 32)` + ChaCha20-Poly1305),
+/// upload ONLY the ciphertext to Blossom (failing fast — never unencrypted),
+/// verify the group epoch did not advance during upload, and send an inner
+/// `kind 9` message carrying the exact `imeta` tag (never `blurhash`).
+pub async fn send_group_media(
+    mls_group_id_hex: &str,
+    bytes: Vec<u8>,
+    filename: String,
+    mime_type: String,
+    caption: String,
+) -> Result<DecryptedMarmotMessage, String> {
+    use nostrblue_protocol::marmot::GroupLifecycle;
+    use nostrblue_protocol::marmot_media::{
+        encrypt_marmot_media_v2, MarmotMediaAttachment, BLOSSOM_LOCATOR_KIND_V1,
+    };
+
+    ensure_initialized_async().await?;
+    let clean_name = if filename.trim().is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        filename.trim().to_string()
+    };
+    let clean_mime = if mime_type.trim().is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        mime_type.trim().to_string()
+    };
+
+    // Strip EXIF/metadata and derive optional dim + ThumbHash (never blurhash)
+    // before client-side encryption.
+    let cleaned = nostrblue_protocol::media_strip::strip_media_metadata(&bytes, &clean_mime);
+    let (dim, _blurhash_omitted, thumbhash) =
+        crate::stores::blossom_store::extract_image_placeholder_meta(&cleaned, &clean_mime);
+
+    let (upload_epoch, media_secret) = {
+        let guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| "MLS engine not initialized".to_string())?;
+        let summary = engine.group_summary(mls_group_id_hex)?;
+        if summary.lifecycle == GroupLifecycle::Disbanded {
+            return Err("Cannot send attachments to a disbanded MLS group".to_string());
+        }
+        engine.export_media_secret(mls_group_id_hex)?
+    };
+
+    let encrypted = encrypt_marmot_media_v2(&media_secret, &cleaned, &clean_mime, &clean_name)?;
+    let uploaded_url =
+        crate::stores::blossom_store::upload_encrypted_blob(encrypted.ciphertext, None)
+            .await
+            .map_err(|e| format!("Encrypted attachment upload failed (not sent unencrypted): {e}"))?;
+
+    // Epoch-pinning guard: ensure no Commit advanced the group's epoch while
+    // the ciphertext was uploading to Blossom.
+    {
+        let guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| "MLS engine not initialized".to_string())?;
+        let current_epoch = engine
+            .group_summary(mls_group_id_hex)
+            .ok()
+            .map(|g| g.epoch);
+        if current_epoch != Some(upload_epoch) {
+            return Err(
+                "Group keys rotated while uploading attachment; please retry sending".to_string(),
+            );
+        }
+    }
+
+    let attachment = MarmotMediaAttachment {
+        version: encrypted.version,
+        locators: vec![(BLOSSOM_LOCATOR_KIND_V1.to_string(), uploaded_url)],
+        ciphertext_sha256: encrypted.ciphertext_sha256_hex,
+        plaintext_sha256: encrypted.plaintext_sha256_hex,
+        nonce_hex: encrypted.nonce_hex,
+        media_type: encrypted.canonical_mime,
+        filename: encrypted.filename,
+        dim,
+        thumbhash,
+    };
+
+    send_app_event(
+        mls_group_id_hex,
+        KIND_INNER_CHAT_RUMOR,
+        caption.trim(),
+        vec![attachment.build_imeta_tag()],
+    )
+    .await
+}
+
+/// Download a Marmot encrypted attachment from its `blossom-v1` locator(s),
+/// verify `ciphertext_sha256`, decrypt via current or retained past-epoch MLS
+/// `encrypted-media` exporter secrets, verify `plaintext_sha256`, and return a
+/// safe `data:<mime>;base64,...` URI.
+pub async fn fetch_and_decrypt_group_media(
+    mls_group_id_hex: &str,
+    attachment: &nostrblue_protocol::marmot_media::MarmotMediaAttachment,
+) -> Result<String, String> {
+    use base64::engine::general_purpose::STANDARD as BASE64_STD;
+    use base64::Engine;
+
+    ensure_initialized_async().await?;
+    let candidates = {
+        let guard = engine_lock()
+            .lock()
+            .map_err(|_| "MLS engine lock poisoned".to_string())?;
+        let engine = guard
+            .as_ref()
+            .ok_or_else(|| "MLS engine not initialized".to_string())?;
+        engine.candidate_media_secrets(mls_group_id_hex)?
+    };
+
+    let urls = attachment.blossom_urls();
+    if urls.is_empty() {
+        return Err("Attachment has no supported blossom-v1 locator URL".to_string());
+    }
+
+    let mut ciphertext = None;
+    let mut last_err = String::from("Failed to download encrypted attachment");
+    for url in urls {
+        match crate::stores::blossom_store::download_blob_checked(
+            &url,
+            Some(&attachment.ciphertext_sha256),
+        )
+        .await
+        {
+            Ok(bytes) => {
+                ciphertext = Some(bytes);
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    let ciphertext = ciphertext.ok_or(last_err)?;
+    let plaintext = nostrblue_protocol::marmot_media::decrypt_marmot_media(
+        &candidates,
+        &ciphertext,
+        attachment,
+    )?;
+
+    let mime = attachment.media_type.trim();
+    let safe_mime = if mime.starts_with("image/")
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/")
+    {
+        mime
+    } else {
+        "application/octet-stream"
+    };
+    Ok(format!(
+        "data:{};base64,{}",
+        safe_mime,
+        BASE64_STD.encode(&plaintext)
+    ))
+}
+
 /// Publish a staged Commit event to group relays with publish-before-apply
 /// semantics: merge locally only if ≥1 relay returns `OK`, otherwise roll back.
 async fn publish_and_commit_staged(

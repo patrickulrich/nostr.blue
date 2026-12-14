@@ -1,9 +1,17 @@
 //! Marmot / MLS (RFC 9420) encrypted group chat UI components.
 
+use crate::hooks::{use_file_picker, FilePicked, FileSpec};
 use crate::stores::social::marmot_store;
 use crate::stores::{auth_store, profiles};
 use crate::utils::{time, truncate_pubkey};
 use dioxus::prelude::*;
+use nostrblue_protocol::marmot::GroupLifecycle;
+use nostrblue_protocol::marmot_media::{parse_imeta_tags, MarmotMediaAttachment};
+
+const MARMOT_ATTACHMENT_SPEC: FileSpec = FileSpec {
+    accept: "image/*,video/*,audio/*,.pdf,.doc,.docx,.txt,.zip",
+    max_bytes: nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES,
+};
 
 /// Sidebar panel showing KeyPackage status, pending Welcome invites, new MLS
 /// group creator, and active Marmot MLS groups.
@@ -273,6 +281,8 @@ pub fn MarmotGroupChatView(
     let mut invite_input = use_signal(String::new);
     let mut show_invite = use_signal(|| false);
     let mut sending = use_signal(|| false);
+    let uploading_media = use_signal(|| false);
+    let media_picker = use_file_picker();
     let mut feedback = use_signal(|| None::<String>);
 
     let gid_for_read = mls_group_id_hex.clone();
@@ -308,6 +318,8 @@ pub fn MarmotGroupChatView(
     let gid_for_invite = mls_group_id_hex.clone();
     let gid_for_rotate = mls_group_id_hex.clone();
     let gid_for_send = mls_group_id_hex.clone();
+    let gid_for_media = mls_group_id_hex.clone();
+    let is_disbanded = group.lifecycle == GroupLifecycle::Disbanded;
 
     rsx! {
         div { class: "flex-1 flex flex-col overflow-hidden",
@@ -432,6 +444,8 @@ pub fn MarmotGroupChatView(
                             } else {
                                 "bg-muted text-foreground"
                             };
+                            let attachments = parse_imeta_tags(&msg.tags);
+                            let gid_for_att = mls_group_id_hex.clone();
                             rsx! {
                                 div {
                                     key: "{msg.event_id}",
@@ -442,7 +456,16 @@ pub fn MarmotGroupChatView(
                                                 "{sender_label}"
                                             }
                                         }
-                                        p { class: "text-sm whitespace-pre-wrap break-words", "{msg.content}" }
+                                        for (att_idx, att) in attachments.into_iter().enumerate() {
+                                            MarmotMediaAttachmentView {
+                                                key: "{msg.event_id}-att-{att_idx}",
+                                                mls_group_id_hex: gid_for_att.clone(),
+                                                attachment: att,
+                                            }
+                                        }
+                                        if !msg.content.is_empty() {
+                                            p { class: "text-sm whitespace-pre-wrap break-words", "{msg.content}" }
+                                        }
                                         p { class: "text-[10px] opacity-70 mt-1 text-end",
                                             "{time::format_relative_time(nostr::types::Timestamp::from(msg.created_at))} · ep {msg.epoch}"
                                         }
@@ -454,37 +477,190 @@ pub fn MarmotGroupChatView(
                 }
             }
 
-            form {
-                class: "p-3 border-t border-border bg-background flex items-center gap-2",
-                onsubmit: move |e| {
-                    e.prevent_default();
-                    let gid = gid_for_send.clone();
-                    let text = draft.read().clone();
-                    if text.trim().is_empty() || *sending.read() {
-                        return;
-                    }
-                    spawn(async move {
-                        sending.set(true);
-                        feedback.set(None);
-                        match marmot_store::send_message(&gid, &text).await {
-                            Ok(_) => draft.set(String::new()),
-                            Err(err) => feedback.set(Some(err)),
+            {
+                let on_media_picked = {
+                    let gid = gid_for_media.clone();
+                    move |answer: FilePicked| {
+                        let mut uploading_media = uploading_media;
+                        let mut feedback = feedback;
+                        let mut draft = draft;
+                        match answer {
+                            Ok(file) => {
+                                let gid = gid.clone();
+                                let caption = draft.read().clone();
+                                uploading_media.set(true);
+                                feedback.set(None);
+                                spawn(async move {
+                                    match marmot_store::send_group_media(
+                                        &gid,
+                                        file.bytes,
+                                        file.name,
+                                        file.mime_type,
+                                        caption,
+                                    )
+                                    .await
+                                    {
+                                        Ok(_) => {
+                                            draft.set(String::new());
+                                        }
+                                        Err(e) => {
+                                            feedback.set(Some(e));
+                                        }
+                                    }
+                                    uploading_media.set(false);
+                                });
+                            }
+                            Err(reason) => feedback.set(Some(reason)),
                         }
-                        sending.set(false);
-                    });
-                },
-                input {
-                    r#type: "text",
-                    placeholder: "Write an MLS-encrypted message…",
-                    class: "flex-1 px-3.5 py-2 text-sm rounded-full border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary",
-                    value: "{draft}",
-                    oninput: move |e| draft.set(e.value()),
+                    }
+                };
+                let on_media_picked_btn = on_media_picked.clone();
+                rsx! {
+                    form {
+                        class: "p-3 border-t border-border bg-background flex items-center gap-2",
+                        onsubmit: move |e| {
+                            e.prevent_default();
+                            if is_disbanded {
+                                return;
+                            }
+                            let gid = gid_for_send.clone();
+                            let text = draft.read().clone();
+                            if text.trim().is_empty() || *sending.read() || *uploading_media.read() {
+                                return;
+                            }
+                            spawn(async move {
+                                sending.set(true);
+                                feedback.set(None);
+                                match marmot_store::send_message(&gid, &text).await {
+                                    Ok(_) => draft.set(String::new()),
+                                    Err(err) => feedback.set(Some(err)),
+                                }
+                                sending.set(false);
+                            });
+                        },
+                        input {
+                            id: "{media_picker.input_id()}",
+                            class: "hidden",
+                            r#type: "file",
+                            accept: "{MARMOT_ATTACHMENT_SPEC.accept}",
+                            onchange: move |_| media_picker.take_input(MARMOT_ATTACHMENT_SPEC, on_media_picked.clone()),
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-2 rounded-full border border-border hover:bg-accent text-muted-foreground hover:text-foreground transition disabled:opacity-50 shrink-0",
+                            disabled: is_disbanded || *sending.read() || *uploading_media.read(),
+                            title: "Send MLS encrypted attachment (encrypted-media-v2)",
+                            aria_label: "Send MLS encrypted attachment",
+                            onclick: move |_| media_picker.pick(MARMOT_ATTACHMENT_SPEC, on_media_picked_btn.clone()),
+                            if *uploading_media.read() {
+                                span { class: "inline-block w-4 h-4 border-2 border-current border-t-transparent rounded-full animate-spin" }
+                            } else {
+                                crate::components::icons::FileIcon { class: "w-4 h-4".to_string() }
+                            }
+                        }
+                        input {
+                            r#type: "text",
+                            placeholder: if is_disbanded {
+                                "This MLS group has been disbanded"
+                            } else if *uploading_media.read() {
+                                "Encrypting & uploading attachment…"
+                            } else {
+                                "Write an MLS-encrypted message…"
+                            },
+                            disabled: is_disbanded || *uploading_media.read(),
+                            class: "flex-1 px-3.5 py-2 text-sm rounded-full border border-border bg-background focus:outline-hidden focus:ring-2 focus:ring-primary disabled:opacity-50",
+                            value: "{draft}",
+                            oninput: move |e| draft.set(e.value()),
+                        }
+                        button {
+                            r#type: "submit",
+                            class: "px-4 py-2 text-sm rounded-full bg-primary text-primary-foreground font-medium disabled:opacity-50",
+                            disabled: is_disbanded || *sending.read() || *uploading_media.read() || draft.read().trim().is_empty(),
+                            "Send"
+                        }
+                    }
                 }
-                button {
-                    r#type: "submit",
-                    class: "px-4 py-2 text-sm rounded-full bg-primary text-primary-foreground font-medium disabled:opacity-50",
-                    disabled: *sending.read() || draft.read().trim().is_empty(),
-                    "Send"
+            }
+        }
+    }
+}
+
+/// Renders an encrypted Marmot `encrypted-media-v2` / `v1` attachment inside an
+/// MLS message bubble with ThumbHash preview and on-demand AEAD decryption.
+#[component]
+fn MarmotMediaAttachmentView(
+    mls_group_id_hex: String,
+    attachment: MarmotMediaAttachment,
+) -> Element {
+    let mut decrypted_url = use_signal(|| None::<String>);
+    let mut loading = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+
+    let placeholder = attachment
+        .thumbhash
+        .as_deref()
+        .and_then(nostrblue_protocol::media_placeholder::thumbhash_to_data_url);
+
+    rsx! {
+        div { class: "mb-1.5",
+            if let Some(ref data_url) = *decrypted_url.read() {
+                if attachment.media_type.starts_with("image/") {
+                    img {
+                        src: "{data_url}",
+                        alt: "{attachment.filename}",
+                        class: "max-w-full max-h-72 rounded-lg object-contain",
+                    }
+                } else if attachment.media_type.starts_with("audio/") {
+                    audio { src: "{data_url}", controls: true, class: "max-w-full" }
+                } else if attachment.media_type.starts_with("video/") {
+                    video { src: "{data_url}", controls: true, class: "max-w-full max-h-72 rounded-lg" }
+                } else {
+                    a {
+                        href: "{data_url}",
+                        download: "{attachment.filename}",
+                        class: "underline text-xs font-medium",
+                        "Download {attachment.filename} ({attachment.media_type})"
+                    }
+                }
+            } else {
+                div { class: "flex flex-col gap-1.5",
+                    if let Some(ref ph) = placeholder {
+                        img {
+                            src: "{ph}",
+                            alt: "Encrypted attachment preview",
+                            class: "w-48 h-32 rounded-lg object-cover blur-xs opacity-85",
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "px-3 py-1.5 rounded-lg bg-black/20 hover:bg-black/30 text-xs font-medium transition self-start disabled:opacity-50",
+                        disabled: *loading.read(),
+                        onclick: {
+                            let gid = mls_group_id_hex.clone();
+                            let att = attachment.clone();
+                            move |_| {
+                                let gid = gid.clone();
+                                let att = att.clone();
+                                loading.set(true);
+                                error.set(None);
+                                spawn(async move {
+                                    match marmot_store::fetch_and_decrypt_group_media(&gid, &att).await {
+                                        Ok(url) => decrypted_url.set(Some(url)),
+                                        Err(e) => error.set(Some(e)),
+                                    }
+                                    loading.set(false);
+                                });
+                            }
+                        },
+                        if *loading.read() {
+                            "Decrypting…"
+                        } else {
+                            "🔒 Decrypt {attachment.filename} ({attachment.media_type})"
+                        }
+                    }
+                    if let Some(ref err) = *error.read() {
+                        p { class: "text-[11px] text-red-200", "{err}" }
+                    }
                 }
             }
         }

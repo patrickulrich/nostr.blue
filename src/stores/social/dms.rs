@@ -1352,14 +1352,17 @@ pub async fn send_dm(recipient_pubkey: String, content: String) -> Result<Publis
     send_dm_with_options(recipient_pubkey, content, None, subject).await
 }
 
-/// Full-featured NIP-17 send supporting multi-participant group fan-out,
-/// reply-to `e` tag, and optional group `subject`.
-pub async fn send_dm_with_options(
-    conversation_key: String,
-    content: String,
-    reply_to: Option<EventId>,
-    subject: Option<String>,
-) -> Result<PublishResult, String> {
+struct ResolvedNip17Delivery {
+    sender_pk: PublicKey,
+    recipient_pks: Vec<PublicKey>,
+    recipient_targets: Vec<(PublicKey, Vec<String>)>,
+    own_urls: Vec<String>,
+    signer_arc: std::sync::Arc<dyn crate::stores::signer::BlueSigner>,
+}
+
+async fn resolve_nip17_delivery(
+    conversation_key: &str,
+) -> Result<ResolvedNip17Delivery, String> {
     let client = nostr_client::NOSTR_CLIENT
         .read()
         .as_ref()
@@ -1383,11 +1386,6 @@ pub async fn send_dm_with_options(
         .ok_or("Failed to get signer: no signer available")?;
     let sender_pk = crate::stores::nostr_client::get_cached_pubkey()
         .map_err(|e| format!("Failed to get sender pubkey: {}", e))?;
-    log::info!(
-        "Sending NIP-17 DM from {} to {} recipient(s)",
-        sender_pk.to_hex(),
-        recipient_pks.len()
-    );
     nostr_client::ensure_relays_ready(&client).await;
 
     // Resolve each recipient's kind-10050 inbox relays (NIP-17: never broadcast
@@ -1430,19 +1428,24 @@ pub async fn send_dm_with_options(
         );
     }
 
-    let rumor = build_nip17_rumor(
+    Ok(ResolvedNip17Delivery {
         sender_pk,
-        &recipient_pks,
-        content.clone(),
-        reply_to,
-        subject.as_deref(),
-    );
-    let signer_arc = signer_type.as_nostr_signer();
+        recipient_pks,
+        recipient_targets,
+        own_urls,
+        signer_arc: signer_type.as_nostr_signer(),
+    })
+}
 
-    // Create and enqueue one individually-encrypted gift wrap per recipient.
+async fn deliver_nip17_rumor(
+    delivery: ResolvedNip17Delivery,
+    rumor: UnsignedEvent,
+    display_content: String,
+    subject: Option<String>,
+) -> Result<PublishResult, String> {
     let mut first_event_id = String::new();
-    for (r_pk, urls) in recipient_targets {
-        let wrap = crate::stores::signer::gift_wrap(&*signer_arc, r_pk, rumor.clone())
+    for (r_pk, urls) in delivery.recipient_targets {
+        let wrap = crate::stores::signer::gift_wrap(&*delivery.signer_arc, r_pk, rumor.clone())
             .await
             .map_err(|e| format!("Failed to create receiver gift wrap: {}", e))?;
         if first_event_id.is_empty() {
@@ -1460,19 +1463,19 @@ pub async fn send_dm_with_options(
 
     // Sender's own copy -> sender's kind-10050 inbox relays.
     let sender_gift_wrap =
-        crate::stores::signer::gift_wrap(&*signer_arc, sender_pk, rumor.clone())
+        crate::stores::signer::gift_wrap(&*delivery.signer_arc, delivery.sender_pk, rumor.clone())
             .await
             .map_err(|e| format!("Failed to create sender gift wrap: {}", e))?;
     let optimistic = build_sent_dm_multi(
         &rumor,
         sender_gift_wrap.clone(),
-        sender_pk,
-        &recipient_pks,
+        delivery.sender_pk,
+        &delivery.recipient_pks,
     );
     crate::stores::publish_queue::enqueue_targeted(
         sender_gift_wrap,
         crate::stores::publish_queue::types::QueueEventType::DirectMessage,
-        own_urls,
+        delivery.own_urls,
         std::collections::HashMap::new(),
     )
     .await
@@ -1481,9 +1484,13 @@ pub async fn send_dm_with_options(
 
     match optimistic {
         Some((message, key)) => {
-            let participants: Vec<String> = recipient_pks.iter().map(|p| p.to_hex()).collect();
+            let participants: Vec<String> = delivery
+                .recipient_pks
+                .iter()
+                .map(|p| p.to_hex())
+                .collect();
             upsert_message_with_meta(message.clone(), key.clone(), participants, subject);
-            upsert_decrypted(key, message, content);
+            upsert_decrypted(key, message, display_content);
         }
         None => {
             if let Err(e) = init_dms().await {
@@ -1502,6 +1509,106 @@ pub async fn send_dm_with_options(
         failed_relays: vec![],
         event: None,
     })
+}
+
+/// Full-featured NIP-17 send supporting multi-participant group fan-out,
+/// reply-to `e` tag, and optional group `subject`.
+pub async fn send_dm_with_options(
+    conversation_key: String,
+    content: String,
+    reply_to: Option<EventId>,
+    subject: Option<String>,
+) -> Result<PublishResult, String> {
+    let delivery = resolve_nip17_delivery(&conversation_key).await?;
+    log::info!(
+        "Sending NIP-17 DM from {} to {} recipient(s)",
+        delivery.sender_pk.to_hex(),
+        delivery.recipient_pks.len()
+    );
+    let rumor = build_nip17_rumor(
+        delivery.sender_pk,
+        &delivery.recipient_pks,
+        content.clone(),
+        reply_to,
+        subject.as_deref(),
+    );
+    deliver_nip17_rumor(delivery, rumor, content, subject).await
+}
+
+/// Encrypt a file locally with AES-256-GCM (NIP-17 `kind 15`), upload ONLY the
+/// ciphertext to the user's Blossom server (failing fast on error — never
+/// falling back to unencrypted upload), and gift-wrap the `kind 15` rumor to
+/// each recipient's `kind 10050` inbox relays plus a self copy.
+pub async fn send_dm_media(
+    conversation_key: String,
+    bytes: Vec<u8>,
+    filename: String,
+    mime_type: String,
+    reply_to: Option<EventId>,
+    subject: Option<String>,
+) -> Result<PublishResult, String> {
+    use nostr::event::{EventBuilder, FinalizeUnsignedEvent, Tag};
+    if bytes.is_empty() {
+        return Err("Cannot send an empty attachment".to_string());
+    }
+    if bytes.len() > nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES {
+        return Err("Attachment exceeds the 25 MiB limit".to_string());
+    }
+    let clean_mime = if mime_type.trim().is_empty() {
+        "application/octet-stream".to_string()
+    } else {
+        mime_type.trim().to_ascii_lowercase()
+    };
+
+    // Resolve kind-10050 inbox relays BEFORE uploading ciphertext to Blossom.
+    let delivery = resolve_nip17_delivery(&conversation_key).await?;
+
+    // Strip EXIF/container metadata and compute placeholders before encrypting.
+    let cleaned = nostrblue_protocol::media_strip::strip_media_metadata(&bytes, &clean_mime);
+    let (dim, blurhash, thumbhash) =
+        crate::stores::blossom_store::extract_image_placeholder_meta(&cleaned, &clean_mime);
+
+    let encrypted = nostrblue_protocol::nip17_media::encrypt_nip17_file(&cleaned)?;
+    let uploaded_url =
+        crate::stores::blossom_store::upload_encrypted_blob(encrypted.ciphertext.clone(), None)
+            .await
+            .map_err(|e| format!("Encrypted attachment upload failed (not sent unencrypted): {e}"))?;
+
+    let mut tags: Vec<Tag> = delivery
+        .recipient_pks
+        .iter()
+        .map(|pk| Tag::public_key(*pk))
+        .collect();
+    if let Some(reply_id) = reply_to {
+        tags.push(Tag::event(reply_id));
+    }
+    if let Some(subj) = subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("subject", [subj.to_string()]));
+    }
+    tags.extend(
+        nostrblue_protocol::nip17_media::build_nip17_file_tags_with_thumbhash(
+            &clean_mime,
+            &encrypted,
+            dim.as_deref(),
+            blurhash.as_deref(),
+            thumbhash.as_deref(),
+        ),
+    );
+
+    let mut rumor = EventBuilder::new(
+        Kind::Custom(nostrblue_protocol::nip17_media::KIND_ENCRYPTED_FILE_MESSAGE),
+        uploaded_url,
+    )
+    .tags(tags)
+    .finalize_unsigned(delivery.sender_pk);
+    rumor.ensure_id();
+
+    let preview = if filename.trim().is_empty() {
+        format!("[Encrypted {clean_mime}]")
+    } else {
+        format!("[Encrypted {clean_mime}: {}]", filename.trim())
+    };
+    deliver_nip17_rumor(delivery, rumor, preview, subject).await
 }
 
 /// Send a gift-wrapped private NIP-17 reaction (kind 7 rumor) to a DM message.

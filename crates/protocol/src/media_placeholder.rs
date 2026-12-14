@@ -483,6 +483,161 @@ pub fn decode_thumbhash_bytes(hash: &[u8]) -> Option<DecodedPlaceholder> {
     })
 }
 
+/// Encode an RGBA8 image (`1..=100` on each side) into a raw ThumbHash byte
+/// vector (Evan Wallace's MIT reference algorithm), compatible with
+/// [`decode_thumbhash_bytes`].
+pub fn encode_thumbhash_bytes(width: usize, height: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > 100 || height > 100 {
+        return None;
+    }
+    if rgba.len() != width.checked_mul(height)?.checked_mul(4)? {
+        return None;
+    }
+
+    let mut avg_r = 0.0f32;
+    let mut avg_g = 0.0f32;
+    let mut avg_b = 0.0f32;
+    let mut avg_a = 0.0f32;
+    let mut has_alpha = false;
+    for px in rgba.as_chunks::<4>().0 {
+        if px[3] < 255 {
+            has_alpha = true;
+        }
+        let a = px[3] as f32 / 255.0;
+        avg_r += a * (px[0] as f32 / 255.0);
+        avg_g += a * (px[1] as f32 / 255.0);
+        avg_b += a * (px[2] as f32 / 255.0);
+        avg_a += a;
+    }
+    if avg_a > 0.0 {
+        avg_r /= avg_a;
+        avg_g /= avg_a;
+        avg_b /= avg_a;
+    }
+
+    let l_limit = if has_alpha { 5usize } else { 7usize };
+    let max_dim = width.max(height) as f32;
+    let lx = ((l_limit * width) as f32 / max_dim)
+        .round()
+        .clamp(3.0, l_limit as f32) as usize;
+    let ly = ((l_limit * height) as f32 / max_dim)
+        .round()
+        .clamp(3.0, l_limit as f32) as usize;
+
+    let count = width * height;
+    let mut l_chan = Vec::with_capacity(count);
+    let mut p_chan = Vec::with_capacity(count);
+    let mut q_chan = Vec::with_capacity(count);
+    let mut a_chan = Vec::with_capacity(count);
+    for px in rgba.as_chunks::<4>().0 {
+        let a = px[3] as f32 / 255.0;
+        let r = avg_r * (1.0 - a) + (px[0] as f32 / 255.0) * a;
+        let g = avg_g * (1.0 - a) + (px[1] as f32 / 255.0) * a;
+        let b = avg_b * (1.0 - a) + (px[2] as f32 / 255.0) * a;
+        l_chan.push((r + g + b) / 3.0);
+        p_chan.push((r + g) / 2.0 - b);
+        q_chan.push(r - g);
+        a_chan.push(a);
+    }
+
+    let encode_channel = |channel: &[f32], nx: usize, ny: usize| -> (f32, Vec<f32>, f32) {
+        let mut dc = 0.0f32;
+        let mut ac = Vec::new();
+        let mut scale = 0.0f32;
+        let mut fx = vec![0.0f32; width];
+        for cy in 0..ny {
+            let mut cx = 0usize;
+            while cx * ny < nx * (ny - cy) {
+                let mut f = 0.0f32;
+                for (x, slot) in fx.iter_mut().enumerate().take(width) {
+                    *slot = ((PI / width as f32) * cx as f32 * (x as f32 + 0.5)).cos();
+                }
+                for y in 0..height {
+                    let fy = ((PI / height as f32) * cy as f32 * (y as f32 + 0.5)).cos();
+                    let row = y * width;
+                    for (x, &fx_val) in fx.iter().enumerate().take(width) {
+                        f += channel[row + x] * fx_val * fy;
+                    }
+                }
+                f /= count as f32;
+                if cx > 0 || cy > 0 {
+                    ac.push(f);
+                    scale = scale.max(f.abs());
+                } else {
+                    dc = f;
+                }
+                cx += 1;
+            }
+        }
+        if scale > 0.0 {
+            for v in &mut ac {
+                *v = 0.5 + 0.5 / scale * *v;
+            }
+        }
+        (dc, ac, scale)
+    };
+
+    let (l_dc, l_ac, l_scale) = encode_channel(&l_chan, lx, ly);
+    let (p_dc, p_ac, p_scale) = encode_channel(&p_chan, 3, 3);
+    let (q_dc, q_ac, q_scale) = encode_channel(&q_chan, 3, 3);
+    let (a_dc, a_ac, a_scale) = if has_alpha {
+        encode_channel(&a_chan, 5, 5)
+    } else {
+        (1.0, Vec::new(), 1.0)
+    };
+
+    let is_landscape = width > height;
+    let header24: u32 = (l_dc.clamp(0.0, 1.0) * 63.0).round() as u32
+        | ((((0.5 + 0.5 * p_dc).clamp(0.0, 1.0) * 63.0).round() as u32) << 6)
+        | ((((0.5 + 0.5 * q_dc).clamp(0.0, 1.0) * 63.0).round() as u32) << 12)
+        | (((l_scale.clamp(0.0, 1.0) * 31.0).round() as u32) << 18)
+        | if has_alpha { 1 << 23 } else { 0 };
+    let header16: u16 = ((if is_landscape { ly } else { lx }) as u16 & 7)
+        | ((((p_scale / 1.25).clamp(0.0, 1.0) * 63.0).round() as u16) << 3)
+        | ((((q_scale / 1.25).clamp(0.0, 1.0) * 63.0).round() as u16) << 9)
+        | if is_landscape { 1 << 15 } else { 0 };
+
+    let mut out = vec![
+        (header24 & 0xff) as u8,
+        ((header24 >> 8) & 0xff) as u8,
+        ((header24 >> 16) & 0xff) as u8,
+        (header16 & 0xff) as u8,
+        ((header16 >> 8) & 0xff) as u8,
+    ];
+    if has_alpha {
+        let a_byte = ((a_dc.clamp(0.0, 1.0) * 15.0).round() as u8)
+            | (((a_scale.clamp(0.0, 1.0) * 15.0).round() as u8) << 4);
+        out.push(a_byte);
+    }
+
+    let ac_start = out.len();
+    let mut ac_index = 0usize;
+    let mut push_ac = |vals: &[f32]| {
+        for &v in vals {
+            let nibble = (v.clamp(0.0, 1.0) * 15.0).round() as u8;
+            let byte_idx = ac_start + (ac_index >> 1);
+            if byte_idx >= out.len() {
+                out.push(0);
+            }
+            out[byte_idx] |= nibble << ((ac_index & 1) << 2);
+            ac_index += 1;
+        }
+    };
+    push_ac(&l_ac);
+    push_ac(&p_ac);
+    push_ac(&q_ac);
+    if has_alpha {
+        push_ac(&a_ac);
+    }
+    Some(out)
+}
+
+/// Encode an RGBA8 image (`1..=100` on each side) into a standard base64 ThumbHash string.
+pub fn encode_thumbhash_base64(width: usize, height: usize, rgba: &[u8]) -> Option<String> {
+    let bytes = encode_thumbhash_bytes(width, height, rgba)?;
+    Some(BASE64_STD.encode(bytes))
+}
+
 /// Decode a base64-encoded (standard or URL-safe, padded or unpadded) ThumbHash string.
 pub fn decode_thumbhash_base64(hash_b64: &str) -> Option<DecodedPlaceholder> {
     let trimmed = hash_b64.trim();
@@ -675,6 +830,24 @@ mod tests {
         let png = BASE64_STD.decode(b64).expect("valid base64");
         assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert_eq!(&png[12..16], b"IHDR");
+    }
+
+    #[test]
+    fn thumbhash_encode_decode_roundtrip_preserves_color() {
+        // 32x24 solid warm-orange image.
+        let (w, h) = (32usize, 24usize);
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&[230, 120, 40, 255]);
+        }
+        let encoded = encode_thumbhash_base64(w, h, &rgba).expect("encodes thumbhash");
+        let decoded = decode_thumbhash_base64(&encoded).expect("decodes encoded thumbhash");
+        assert!(decoded.width > decoded.height, "landscape ratio preserved");
+        let mid = ((decoded.height as usize / 2) * decoded.width as usize
+            + decoded.width as usize / 2)
+            * 4;
+        assert!(decoded.rgba[mid] > 180, "red channel preserved");
+        assert!(decoded.rgba[mid + 2] < 90, "blue channel preserved");
     }
 
     #[test]

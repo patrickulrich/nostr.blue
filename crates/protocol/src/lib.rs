@@ -14,6 +14,7 @@ pub mod format;
 pub mod identicon;
 pub mod list_kinds;
 pub mod marmot;
+pub mod marmot_media;
 pub mod media;
 pub mod media_placeholder;
 pub mod media_strip;

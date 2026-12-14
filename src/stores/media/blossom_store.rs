@@ -330,6 +330,34 @@ fn compute_blurhash(data: &[u8]) -> Option<String> {
     nostrblue_protocol::media_placeholder::encode_blurhash(thumb.as_raw(), w, h, 4, 3)
 }
 
+/// Compute a base64 ThumbHash from a decodable image by downsampling to ≤64×64.
+fn compute_thumbhash(data: &[u8]) -> Option<String> {
+    let img = image::load_from_memory(data).ok()?;
+    let thumb = img.thumbnail(64, 64).to_rgba8();
+    let (w, h) = thumb.dimensions();
+    nostrblue_protocol::media_placeholder::encode_thumbhash_base64(
+        w as usize,
+        h as usize,
+        thumb.as_raw(),
+    )
+}
+
+/// Extract `(dim, blurhash, thumbhash)` metadata from plaintext bytes before
+/// client-side encryption. Returns `(None, None, None)` for non-images or
+/// undecodable formats.
+pub fn extract_image_placeholder_meta(
+    data: &[u8],
+    mime_type: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    if !mime_type.to_ascii_lowercase().starts_with("image/") {
+        return (None, None, None);
+    }
+    let dim = sniff_dimensions(data).map(|(w, h)| format!("{w}x{h}"));
+    let blurhash = compute_blurhash(data);
+    let thumbhash = compute_thumbhash(data);
+    (dim, blurhash, thumbhash)
+}
+
 /// Check if a JPEG/PNG has a non-identity EXIF orientation tag so lossless
 /// stripping won't rotate a portrait photo sideways.
 fn has_non_identity_orientation(data: &[u8]) -> bool {
@@ -1017,6 +1045,30 @@ pub async fn upload_file_with_meta(
     result
 }
 
+
+/// Upload already-encrypted ciphertext bytes verbatim to the user's Blossom
+/// server as `application/octet-stream` — never stripping metadata, never
+/// invoking BUD-05 `/media` optimization, and never leaking the plaintext MIME
+/// type.
+pub async fn upload_encrypted_blob(
+    ciphertext: Vec<u8>,
+    server_url: Option<String>,
+) -> Result<String, String> {
+    let gen = next_upload_gen();
+    let mut progress_guard = UploadProgressGuard::new(gen);
+    set_progress_if_gen_matches(gen, Some(10.0));
+    let meta = upload_blob_with_auth(
+        ciphertext,
+        "application/octet-stream".to_string(),
+        "Upload encrypted attachment via nostr.blue".to_string(),
+        25.0,
+        server_url,
+        gen,
+    )
+    .await?;
+    progress_guard.disarm();
+    Ok(meta.url)
+}
 
 /// Phase 5.5 (M17): upload a raw blob signed with the trade key instead
 /// of the user's primary identity. This preserves the per-trade key

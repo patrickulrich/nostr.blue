@@ -105,6 +105,17 @@ pub fn build_nip17_file_tags(
     dim: Option<&str>,
     blurhash: Option<&str>,
 ) -> Vec<Tag> {
+    build_nip17_file_tags_with_thumbhash(file_type, encrypted, dim, blurhash, None)
+}
+
+/// Build NIP-17 kind-15 metadata tags including optional `thumbhash` placeholder.
+pub fn build_nip17_file_tags_with_thumbhash(
+    file_type: &str,
+    encrypted: &EncryptedNip17File,
+    dim: Option<&str>,
+    blurhash: Option<&str>,
+    thumbhash: Option<&str>,
+) -> Vec<Tag> {
     let mut tags = vec![
         Tag::custom("file-type", [file_type.to_string()]),
         Tag::custom("encryption-algorithm", ["aes-gcm".to_string()]),
@@ -119,6 +130,9 @@ pub fn build_nip17_file_tags(
     }
     if let Some(bh) = blurhash.filter(|s| !s.is_empty()) {
         tags.push(Tag::custom("blurhash", [bh.to_string()]));
+    }
+    if let Some(th) = thumbhash.filter(|s| !s.is_empty()) {
+        tags.push(Tag::custom("thumbhash", [th.to_string()]));
     }
     tags
 }
