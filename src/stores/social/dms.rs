@@ -14,6 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const MAX_DECRYPT_CACHE_SIZE: usize = 500;
+const MAX_GIFT_WRAP_CACHE_SIZE: usize = 1000;
 
 /// Cached decryption result for NIP-04 messages
 enum DecryptResult {
@@ -21,7 +22,15 @@ enum DecryptResult {
     RetryableFailure(Instant),
 }
 
+/// Cached unwrap result for NIP-59 kind-1059 gift wraps (shared between
+/// NIP-17 DMs and Marmot kind-444 Welcomes so signers never re-decrypt).
+enum GiftWrapCacheEntry {
+    Unwrapped(nostr::nips::nip59::UnwrappedGift),
+    RetryableFailure(Instant),
+}
+
 static DECRYPT_CACHE: OnceLock<Mutex<LruCache<EventId, DecryptResult>>> = OnceLock::new();
+static GIFT_WRAP_CACHE: OnceLock<Mutex<LruCache<EventId, GiftWrapCacheEntry>>> = OnceLock::new();
 
 fn get_decrypt_cache() -> &'static Mutex<LruCache<EventId, DecryptResult>> {
     DECRYPT_CACHE.get_or_init(|| {
@@ -31,7 +40,58 @@ fn get_decrypt_cache() -> &'static Mutex<LruCache<EventId, DecryptResult>> {
     })
 }
 
+fn get_gift_wrap_cache() -> &'static Mutex<LruCache<EventId, GiftWrapCacheEntry>> {
+    GIFT_WRAP_CACHE.get_or_init(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(MAX_GIFT_WRAP_CACHE_SIZE).unwrap(),
+        ))
+    })
+}
+
 const RETRY_COOLDOWN_SECS: u64 = 10;
+
+/// Unwrap a NIP-59 kind-1059 gift wrap using the shared bounded LRU cache.
+///
+/// Prevents NIP-07, NIP-46, and NIP-55 signers from being prompted repeatedly
+/// for the same gift wrap across DM init, self-sent recovery, live streams,
+/// and Marmot Welcome sync.
+pub async fn unwrap_gift_wrap_cached(
+    signer: &dyn crate::stores::signer::BlueSigner,
+    wrap: &Event,
+) -> Result<nostr::nips::nip59::UnwrappedGift, String> {
+    {
+        let mut cache = get_gift_wrap_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.get(&wrap.id) {
+            match cached {
+                GiftWrapCacheEntry::Unwrapped(unwrapped) => return Ok(unwrapped.clone()),
+                GiftWrapCacheEntry::RetryableFailure(failed_at) => {
+                    if failed_at.elapsed().as_secs() < RETRY_COOLDOWN_SECS {
+                        return Err("Gift wrap unwrap failed, retrying soon".to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    match crate::stores::signer::unwrap_gift_wrap(signer, wrap).await {
+        Ok(unwrapped) => {
+            let mut cache = get_gift_wrap_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.put(wrap.id, GiftWrapCacheEntry::Unwrapped(unwrapped.clone()));
+            Ok(unwrapped)
+        }
+        Err(e) => {
+            let mut cache = get_gift_wrap_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.put(wrap.id, GiftWrapCacheEntry::RetryableFailure(Instant::now()));
+            Err(e)
+        }
+    }
+}
 
 /// The newest kind-10050 (NIP-17) inbox list of `recipient_pk` found in
 /// `events`, as relay URLs.
@@ -170,12 +230,267 @@ async fn own_inbox_relay_urls(client: &nostr_sdk::client::Client) -> Vec<String>
         .unwrap_or_default()
 }
 
+/// Per-conversation and per-MLS-group last-read timestamps (unix seconds),
+/// persisted to `platform::storage` per signed-in account.
+pub static DM_LAST_READ: GlobalSignal<HashMap<String, u64>> = Signal::global(HashMap::new);
+
+/// Currently active DM conversation key (when `/dms` has a thread open),
+/// so background live delivery marks incoming messages read immediately
+/// instead of incrementing unread badges or firing OS notifications.
+pub static ACTIVE_DM_CONVERSATION: GlobalSignal<Option<String>> = Signal::global(|| None);
+
+fn read_state_storage_key(pubkey_hex: &str) -> String {
+    format!("nb_dm_last_read_v1:{}", pubkey_hex.to_ascii_lowercase())
+}
+
+fn mls_read_key(mls_group_id_hex: &str) -> String {
+    format!("mls:{}", mls_group_id_hex.to_ascii_lowercase())
+}
+
+fn persist_read_state(map: &HashMap<String, u64>) {
+    if let Some(pk) = auth_store::get_pubkey() {
+        let _ = crate::platform::storage::set(&read_state_storage_key(&pk), map);
+    }
+}
+
+fn compute_unread_for_messages(
+    messages: &[ConversationMessage],
+    our_pubkey_hex: &str,
+    last_read: u64,
+) -> usize {
+    messages
+        .iter()
+        .filter(|m| {
+            !m.sender().to_hex().eq_ignore_ascii_case(our_pubkey_hex)
+                && m.created_at().as_secs() > last_read
+        })
+        .count()
+}
+
+/// Load persisted per-conversation last-read cursors for `pubkey_hex` and
+/// recompute unread counts on any already-loaded conversations.
+pub fn load_read_state(pubkey_hex: &str) {
+    let loaded = crate::platform::storage::get::<HashMap<String, u64>>(
+        &read_state_storage_key(pubkey_hex),
+    )
+    .unwrap_or_default();
+    *DM_LAST_READ.write() = loaded.clone();
+    let our_hex = pubkey_hex.to_ascii_lowercase();
+    let mut conversations = CONVERSATIONS.read().data();
+    let mut store = conversations.write();
+    for convo in store.values_mut() {
+        let last_read = loaded.get(&convo.pubkey).copied().unwrap_or(0);
+        convo.unread_count = compute_unread_for_messages(&convo.messages, &our_hex, last_read);
+    }
+}
+
+/// Mark a single DM conversation read up to `max(now, newest_message_ts)`.
+pub fn mark_conversation_read(conversation_key: &str) {
+    let newest_ts = CONVERSATIONS
+        .read()
+        .data()
+        .peek()
+        .get(conversation_key)
+        .and_then(|c| c.messages.last())
+        .map(|m| m.created_at().as_secs())
+        .unwrap_or(0);
+    let cursor = crate::platform::timestamp::now_secs().max(newest_ts);
+    let snapshot = {
+        let mut map = DM_LAST_READ.write();
+        let entry = map.entry(conversation_key.to_string()).or_insert(0);
+        if cursor > *entry {
+            *entry = cursor;
+        }
+        map.clone()
+    };
+    if let Some(convo) = CONVERSATIONS.read().data().write().get_mut(conversation_key) {
+        convo.unread_count = 0;
+    }
+    persist_read_state(&snapshot);
+}
+
+/// Mark all DM conversations and active MLS groups read.
+pub fn mark_all_conversations_read() {
+    let now = crate::platform::timestamp::now_secs();
+    let snapshot = {
+        let mut map = DM_LAST_READ.write();
+        {
+            let mut conversations = CONVERSATIONS.read().data();
+            let mut store = conversations.write();
+            for (key, convo) in store.iter_mut() {
+                let newest = convo
+                    .messages
+                    .last()
+                    .map(|m| m.created_at().as_secs())
+                    .unwrap_or(0);
+                let cursor = now.max(newest);
+                let entry = map.entry(key.clone()).or_insert(0);
+                if cursor > *entry {
+                    *entry = cursor;
+                }
+                convo.unread_count = 0;
+            }
+        }
+        for group in crate::stores::social::marmot_store::MARMOT_GROUPS.peek().iter() {
+            let newest = crate::stores::social::marmot_store::MARMOT_MESSAGES
+                .peek()
+                .get(&group.mls_group_id_hex)
+                .and_then(|msgs| msgs.last())
+                .map(|m| m.created_at)
+                .unwrap_or(0);
+            let cursor = now.max(newest);
+            let entry = map.entry(mls_read_key(&group.mls_group_id_hex)).or_insert(0);
+            if cursor > *entry {
+                *entry = cursor;
+            }
+        }
+        map.clone()
+    };
+    persist_read_state(&snapshot);
+}
+
+/// Mark a Marmot MLS group read up to `max(now, newest_message_ts)`.
+pub fn mark_mls_group_read(mls_group_id_hex: &str) {
+    let newest = crate::stores::social::marmot_store::MARMOT_MESSAGES
+        .peek()
+        .get(mls_group_id_hex)
+        .and_then(|msgs| msgs.last())
+        .map(|m| m.created_at)
+        .unwrap_or(0);
+    let cursor = crate::platform::timestamp::now_secs().max(newest);
+    let snapshot = {
+        let mut map = DM_LAST_READ.write();
+        let entry = map.entry(mls_read_key(mls_group_id_hex)).or_insert(0);
+        if cursor > *entry {
+            *entry = cursor;
+        }
+        map.clone()
+    };
+    persist_read_state(&snapshot);
+}
+
+/// Unread message count for a single Marmot MLS group.
+pub fn mls_group_unread_count(mls_group_id_hex: &str) -> usize {
+    let our_hex = auth_store::AUTH_STATE
+        .read()
+        .pubkey
+        .clone()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let last_read = DM_LAST_READ
+        .read()
+        .get(&mls_read_key(mls_group_id_hex))
+        .copied()
+        .unwrap_or(0);
+    crate::stores::social::marmot_store::MARMOT_MESSAGES
+        .read()
+        .get(mls_group_id_hex)
+        .map(|msgs| {
+            msgs.iter()
+                .filter(|m| {
+                    !m.sender_pubkey_hex.eq_ignore_ascii_case(&our_hex) && m.created_at > last_read
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Total unread count across all DM conversations, pending MLS Welcomes, and
+/// unread MLS group messages. Drives navigation badges across desktop, tablet,
+/// and mobile shells.
+pub fn total_unread_count() -> usize {
+    let dm_unread: usize = CONVERSATIONS
+        .read()
+        .data()
+        .read()
+        .values()
+        .map(|c| c.unread_count)
+        .sum();
+    let pending_welcomes = crate::stores::social::marmot_store::MARMOT_PENDING_WELCOMES
+        .read()
+        .len();
+    let our_hex = auth_store::AUTH_STATE
+        .read()
+        .pubkey
+        .clone()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let last_read_map = DM_LAST_READ.read();
+    let mls_msgs = crate::stores::social::marmot_store::MARMOT_MESSAGES.read();
+    let mls_unread: usize = mls_msgs
+        .iter()
+        .map(|(gid, msgs)| {
+            let last_read = last_read_map.get(&mls_read_key(gid)).copied().unwrap_or(0);
+            msgs.iter()
+                .filter(|m| {
+                    !m.sender_pubkey_hex.eq_ignore_ascii_case(&our_hex) && m.created_at > last_read
+                })
+                .count()
+        })
+        .sum();
+    dm_unread
+        .saturating_add(pending_welcomes)
+        .saturating_add(mls_unread)
+}
+
+/// Normalize one or more comma/whitespace-separated recipient pubkeys (`npub1…`
+/// or 64-char hex) into the canonical sorted lowercase hex conversation key
+/// `(conversation_key, sorted_peer_hexes)` matching [`classify_nip17_conversation`].
+pub fn canonical_conversation_key(
+    raw: &str,
+    our_pubkey: Option<&str>,
+) -> Result<(String, Vec<String>), String> {
+    let our_hex = our_pubkey.and_then(|pk| PublicKey::parse(pk).ok().map(|p| p.to_hex()));
+    let mut parsed: Vec<String> = Vec::new();
+    for token in raw
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pk = PublicKey::parse(token)
+            .map_err(|e| format!("Invalid recipient pubkey '{}': {}", token, e))?;
+        let hex = pk.to_hex();
+        if !parsed.contains(&hex) {
+            parsed.push(hex);
+        }
+    }
+    if parsed.is_empty() {
+        return Err("At least one valid recipient pubkey is required".to_string());
+    }
+    let mut peers: Vec<String> = match our_hex {
+        Some(ref me) => {
+            let without_me: Vec<String> = parsed.iter().filter(|p| *p != me).cloned().collect();
+            if without_me.is_empty() {
+                vec![me.clone()]
+            } else {
+                without_me
+            }
+        }
+        None => parsed,
+    };
+    peers.sort();
+    peers.dedup();
+    let key = peers.join(",");
+    Ok((key, peers))
+}
+
+/// True once at least one DM sync has completed in this session.
+pub fn has_synced() -> bool {
+    LAST_DM_SYNC.peek().data().peek().as_secs() > 0
+}
+
 /// Clear DM caches (called on logout/account switch)
 pub fn clear_caches() {
     CONVERSATIONS.read().data().write().clear();
     DECRYPTED_BY_PARTNER.read().data().write().clear();
     *LAST_DM_SYNC.read().data().write() = Timestamp::from(0);
+    DM_LAST_READ.write().clear();
+    *ACTIVE_DM_CONVERSATION.write() = None;
     get_decrypt_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    get_gift_wrap_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
@@ -456,6 +771,32 @@ fn upsert_message_with_meta(
     participants: Vec<String>,
     subject: Option<String>,
 ) {
+    let our_hex = auth_store::get_pubkey()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let is_mine = !our_hex.is_empty() && msg.sender().to_hex().eq_ignore_ascii_case(&our_hex);
+    let is_active = ACTIVE_DM_CONVERSATION.peek().as_deref() == Some(conversation_key.as_str());
+    let msg_ts = msg.created_at().as_secs();
+
+    let mut updated_read_snapshot = None;
+    if is_mine || is_active {
+        let mut map = DM_LAST_READ.write();
+        let entry = map.entry(conversation_key.clone()).or_insert(0);
+        if msg_ts > *entry {
+            *entry = msg_ts;
+            updated_read_snapshot = Some(map.clone());
+        }
+    }
+    if let Some(snapshot) = updated_read_snapshot {
+        persist_read_state(&snapshot);
+    }
+
+    let last_read = DM_LAST_READ
+        .peek()
+        .get(&conversation_key)
+        .copied()
+        .unwrap_or(0);
+
     let mut conversations = CONVERSATIONS.read().data();
     let mut store = conversations.write();
     let convo = store
@@ -464,11 +805,15 @@ fn upsert_message_with_meta(
     if subject.is_some() {
         convo.subject = subject;
     }
-    if convo.messages.iter().any(|m| m.id() == msg.id()) {
-        return; // dedup by event/rumor id
+    if !convo.messages.iter().any(|m| m.id() == msg.id()) {
+        convo.messages.push(msg);
+        convo.messages.sort_by_key(|m| m.created_at());
     }
-    convo.messages.push(msg);
-    convo.messages.sort_by_key(|m| m.created_at());
+    convo.unread_count = if is_active {
+        0
+    } else {
+        compute_unread_for_messages(&convo.messages, &our_hex, last_read)
+    };
 }
 
 fn upsert_dm_reaction(
@@ -547,9 +892,20 @@ pub async fn upsert_raw_event(
         let signer = crate::stores::signer::get_signer()
             .ok_or("No signer available")?
             .as_nostr_signer();
-        let unwrapped = crate::stores::signer::unwrap_gift_wrap(&*signer, &event)
+        let unwrapped = unwrap_gift_wrap_cached(&*signer, &event)
             .await
             .map_err(|e| format!("unwrap_gift_wrap: {}", e))?;
+
+        // Route Marmot MLS kind-444 Welcomes directly to marmot_store so both
+        // DMs and MLS invites share one live kind-1059 stream & unwrap cache.
+        if unwrapped.rumor.kind.as_u16() == nostrblue_protocol::marmot::KIND_WELCOME_RUMOR {
+            crate::stores::social::marmot_store::ingest_unwrapped_welcome(
+                event.id.to_hex(),
+                &unwrapped,
+            );
+            return Ok(None);
+        }
+
         let Some((convo_key, participants, subject)) =
             classify_nip17_conversation(&unwrapped.rumor, unwrapped.sender, our_pubkey)
         else {
@@ -594,14 +950,72 @@ pub async fn upsert_raw_event(
         upsert_message_with_meta(msg.clone(), convo_key.clone(), participants, subject);
         Ok(Some((convo_key, msg)))
     } else if event.kind == Kind::EncryptedDirectMessage {
-        let partner = determine_partner_pubkey(&event, our_pubkey, None)
+        let raw_partner = determine_partner_pubkey(&event, our_pubkey, None)
             .ok_or_else(|| "Could not determine partner pubkey".to_string())?;
+        let partner = PublicKey::parse(&raw_partner)
+            .map(|p| p.to_hex())
+            .unwrap_or(raw_partner);
         let msg = ConversationMessage::Nip04 { event };
         upsert_message(msg.clone(), partner.clone());
         Ok(Some((partner, msg)))
     } else {
         Ok(None)
     }
+}
+
+/// Process a single event from an always-on live DM/Welcome subscription.
+/// Upserts into `CONVERSATIONS` (or dispatches Marmot Welcomes), decrypts
+/// immediately if the conversation is currently active, fires a
+/// privacy-preserving OS notification if inactive and inbound, and recovers
+/// any self-sent events from the local DB.
+pub async fn handle_live_dm_event(
+    event: Event,
+    our_pk_str: String,
+    client: std::sync::Arc<nostr_sdk::client::Client>,
+) {
+    let our_pk = match PublicKey::parse(&our_pk_str) {
+        Ok(pk) => pk,
+        Err(e) => {
+            log::warn!("Invalid pubkey in handle_live_dm_event: {}", e);
+            return;
+        }
+    };
+    let our_hex = our_pk.to_hex();
+
+    let (partner, upserted_msg) = match upsert_raw_event(event, &our_hex, &client).await {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return,
+        Err(e) => {
+            log::warn!("upsert_raw_event failed: {}", e);
+            return;
+        }
+    };
+
+    let is_active = ACTIVE_DM_CONVERSATION.peek().as_deref() == Some(partner.as_str());
+    let is_inbound = !upserted_msg.sender().to_hex().eq_ignore_ascii_case(&our_hex);
+
+    if is_active {
+        if let Ok(content) = decrypt_dm(&upserted_msg).await {
+            upsert_decrypted(partner.clone(), upserted_msg.clone(), content);
+        }
+    } else if is_inbound {
+        crate::platform::os_notify::send(
+            crate::platform::os_notify::NotifyKind::DirectMessage,
+            "New direct message",
+            "You received an encrypted message",
+            Some("/dms"),
+            false,
+        );
+    }
+
+    let since = *LAST_DM_SYNC.read().data().peek();
+    if let Ok(events) = fetch_self_sent_dms(&client, our_pk, since).await {
+        for e in events {
+            let _ = upsert_raw_event(e, &our_hex, &client).await;
+        }
+    }
+
+    *LAST_DM_SYNC.read().data().write() = Timestamp::now();
 }
 
 /// Append a decrypted message to `DECRYPTED_BY_PARTNER[partner]`.
@@ -669,9 +1083,12 @@ pub async fn init_dms() -> Result<(), String> {
         "init_dms",
     )
     .await;
+    if DM_LAST_READ.peek().is_empty() {
+        load_read_state(&pubkey_str);
+    }
+    let our_hex = pubkey.to_hex();
     let dm_relays = relay::specialty::ensure_dm_relays_connected(&client).await;
     if dm_relays.is_empty() {
-        CONVERSATIONS.read().data().write().clear();
         return Err("No DM relays could be connected".to_string());
     }
     log::info!(
@@ -682,8 +1099,9 @@ pub async fn init_dms() -> Result<(), String> {
     // Resume from the last sync, widened by the NIP-59 randomization window:
     // gift wraps and seals carry a `created_at` up to two days in the past,
     // so a fetch since the exact last sync misses every wrap randomized
-    // before it. The limits below still bound the result.
-    let since = dm_fetch_since(*LAST_DM_SYNC.read().data().read());
+    // before it. Incremental fetches MERGE into existing conversations so
+    // threads older than 48 hours are never dropped on refresh.
+    let since = dm_fetch_since(*LAST_DM_SYNC.read().data().peek());
     let received_nip04 = Filter::new()
         .kind(Kind::EncryptedDirectMessage)
         .pubkey(pubkey)
@@ -743,18 +1161,33 @@ pub async fn init_dms() -> Result<(), String> {
     }
     log::info!("Loaded {} total DM events", all_messages.len());
     let gift_signer = crate::stores::signer::get_signer().map(|s| s.as_nostr_signer());
-    let mut conversations: HashMap<String, Conversation> = HashMap::new();
-    let mut seen_msg_ids: HashMap<String, std::collections::HashSet<EventId>> = HashMap::new();
+    // Seed from existing conversations so incremental refreshes never wipe
+    // older threads.
+    let mut conversations: HashMap<String, Conversation> =
+        CONVERSATIONS.read().data().peek().clone();
+    let mut seen_msg_ids: HashMap<String, std::collections::HashSet<EventId>> = conversations
+        .iter()
+        .map(|(k, c)| (k.clone(), c.messages.iter().map(|m| m.id()).collect()))
+        .collect();
     for msg in all_messages {
         if msg.kind == Kind::GiftWrap {
             let Some(ref signer) = gift_signer else {
                 log::error!("Failed to unwrap gift wrap: no signer available");
                 continue;
             };
-            match crate::stores::signer::unwrap_gift_wrap(&**signer, &msg).await {
+            match unwrap_gift_wrap_cached(&**signer, &msg).await {
                 Ok(unwrapped) => {
+                    if unwrapped.rumor.kind.as_u16()
+                        == nostrblue_protocol::marmot::KIND_WELCOME_RUMOR
+                    {
+                        crate::stores::social::marmot_store::ingest_unwrapped_welcome(
+                            msg.id.to_hex(),
+                            &unwrapped,
+                        );
+                        continue;
+                    }
                     let Some((convo_key, participants, subject)) =
-                        classify_nip17_conversation(&unwrapped.rumor, unwrapped.sender, &pubkey_str)
+                        classify_nip17_conversation(&unwrapped.rumor, unwrapped.sender, &our_hex)
                     else {
                         log::warn!(
                             "Skipping NIP-17 gift wrap {}: current user is not a rumor participant",
@@ -825,7 +1258,7 @@ pub async fn init_dms() -> Result<(), String> {
                 }
             }
         } else {
-            let other_pubkey = if msg.pubkey.to_string() == pubkey_str {
+            let raw_other = if msg.pubkey.to_hex().eq_ignore_ascii_case(&our_hex) {
                 msg.tags
                     .iter()
                     .find(|tag| tag.kind() == "p")
@@ -833,11 +1266,14 @@ pub async fn init_dms() -> Result<(), String> {
                     .unwrap_or_default()
                     .to_string()
             } else {
-                msg.pubkey.to_string()
+                msg.pubkey.to_hex()
             };
-            if other_pubkey.is_empty() {
+            if raw_other.is_empty() {
                 continue;
             }
+            let other_pubkey = PublicKey::parse(&raw_other)
+                .map(|p| p.to_hex())
+                .unwrap_or(raw_other);
             let conversation_msg = ConversationMessage::Nip04 { event: msg };
             if !seen_msg_ids
                 .entry(other_pubkey.clone())
@@ -859,8 +1295,17 @@ pub async fn init_dms() -> Result<(), String> {
                 .push(conversation_msg);
         }
     }
+    let last_read_map = DM_LAST_READ.peek().clone();
+    let active_key = ACTIVE_DM_CONVERSATION.peek().clone();
     for conversation in conversations.values_mut() {
         conversation.messages.sort_by_key(|a| a.created_at());
+        if active_key.as_deref() == Some(conversation.pubkey.as_str()) {
+            conversation.unread_count = 0;
+        } else {
+            let last_read = last_read_map.get(&conversation.pubkey).copied().unwrap_or(0);
+            conversation.unread_count =
+                compute_unread_for_messages(&conversation.messages, &our_hex, last_read);
+        }
     }
     log::info!("Organized into {} conversations", conversations.len());
     *CONVERSATIONS.read().data().write() = conversations;
@@ -1163,6 +1608,34 @@ pub async fn fetch_and_decrypt_nip17_media(
         "application/octet-stream"
     };
     Ok(format!("data:{};base64,{}", safe_mime, BASE64_STD.encode(&plaintext)))
+}
+
+/// Return hex pubkeys of recipients in `conversation_key` who have not
+/// published NIP-17 kind-`10050` DM inbox relays.
+pub async fn check_recipients_missing_inbox_relays(conversation_key: &str) -> Vec<String> {
+    let Some(client) = nostr_client::NOSTR_CLIENT.read().as_ref().cloned() else {
+        return Vec::new();
+    };
+    let sender_hex = nostr_client::get_cached_pubkey()
+        .ok()
+        .map(|p| p.to_hex());
+    let mut missing = Vec::new();
+    let tokens: Vec<PublicKey> = conversation_key
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| PublicKey::parse(s).ok())
+        .collect();
+    for pk in &tokens {
+        let hex = pk.to_hex();
+        if tokens.len() > 1 && sender_hex.as_deref() == Some(hex.as_str()) {
+            continue;
+        }
+        if recipient_inbox_relays(&client, *pk).await.is_empty() {
+            missing.push(hex);
+        }
+    }
+    missing
 }
 
 /// Send an encrypted DM using a temporary generated key instead of the current
@@ -1579,6 +2052,91 @@ mod inbox_and_id_tests {
         assert!(
             !from_alice.tags.iter().any(|t| t.kind() == "client"),
             "private NIP-17 rumors must not emit client tags"
+        );
+    }
+
+    #[test]
+    fn canonical_conversation_key_normalizes_npub_hex_and_groups() {
+        use nostr::nips::nip19::ToBech32;
+        let me = Keys::generate();
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+
+        let (k1, peers1) = canonical_conversation_key(
+            &alice.public_key().to_bech32().unwrap(),
+            Some(&me.public_key().to_hex()),
+        )
+        .expect("single npub");
+        assert_eq!(k1, alice.public_key().to_hex());
+        assert_eq!(peers1, vec![alice.public_key().to_hex()]);
+
+        // Multi-recipient with self included and different input order must match
+        let raw_ab = format!(
+            "{}, {}, {}",
+            bob.public_key().to_bech32().unwrap(),
+            me.public_key().to_hex(),
+            alice.public_key().to_hex().to_uppercase(),
+        );
+        let raw_ba = format!(
+            "{},{}",
+            alice.public_key().to_hex(),
+            bob.public_key().to_hex(),
+        );
+        let (k_ab, p_ab) =
+            canonical_conversation_key(&raw_ab, Some(&me.public_key().to_hex())).unwrap();
+        let (k_ba, p_ba) =
+            canonical_conversation_key(&raw_ba, Some(&me.public_key().to_hex())).unwrap();
+        assert_eq!(k_ab, k_ba);
+        assert_eq!(p_ab, p_ba);
+        assert_eq!(p_ab.len(), 2);
+
+        // Note-to-self keeps own pubkey
+        let (k_self, p_self) = canonical_conversation_key(
+            &me.public_key().to_bech32().unwrap(),
+            Some(&me.public_key().to_hex()),
+        )
+        .unwrap();
+        assert_eq!(k_self, me.public_key().to_hex());
+        assert_eq!(p_self, vec![me.public_key().to_hex()]);
+    }
+
+    #[test]
+    fn unread_count_excludes_own_messages_and_respects_last_read() {
+        let me = Keys::generate();
+        let bob = Keys::generate();
+
+        let make_msg = |sender: &Keys, ts: u64| {
+            let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, "hi")
+                .custom_created_at(Timestamp::from(ts))
+                .finalize_unsigned(sender.public_key());
+            rumor.ensure_id();
+            let wrap = EventBuilder::new(Kind::GiftWrap, "x")
+                .finalize(&Keys::generate())
+                .unwrap();
+            ConversationMessage::Nip17 {
+                gift_wrap: wrap,
+                rumor,
+                sender: sender.public_key(),
+            }
+        };
+
+        let msgs = vec![
+            make_msg(&bob, 100),
+            make_msg(&me, 150),
+            make_msg(&bob, 200),
+            make_msg(&bob, 300),
+        ];
+        assert_eq!(
+            compute_unread_for_messages(&msgs, &me.public_key().to_hex(), 0),
+            3
+        );
+        assert_eq!(
+            compute_unread_for_messages(&msgs, &me.public_key().to_hex(), 150),
+            2
+        );
+        assert_eq!(
+            compute_unread_for_messages(&msgs, &me.public_key().to_hex(), 300),
+            0
         );
     }
 }

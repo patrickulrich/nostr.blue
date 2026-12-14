@@ -404,6 +404,8 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/social/dms.rs", "CONVERSATIONS", "stores/social/dms.rs"),
     ("stores/social/dms.rs", "DECRYPTED_BY_PARTNER", "stores/social/dms.rs"),
     ("stores/social/dms.rs", "LAST_DM_SYNC", "stores/social/dms.rs"),
+    ("stores/social/dms.rs", "DM_LAST_READ", "stores/social/dms.rs"),
+    ("stores/social/dms.rs", "ACTIVE_DM_CONVERSATION", "stores/social/dms.rs"),
     ("stores/social/marmot_store.rs", "MARMOT_GROUPS", "stores/social/marmot_store.rs"),
     ("stores/social/marmot_store.rs", "MARMOT_KEY_PACKAGE_REF", "stores/social/marmot_store.rs"),
     ("stores/social/marmot_store.rs", "MARMOT_MESSAGES", "stores/social/marmot_store.rs"),

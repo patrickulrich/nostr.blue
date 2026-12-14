@@ -239,7 +239,6 @@ pub fn follow_reports_for_event(event_id_hex: &str) -> Vec<FollowReport> {
 }
 
 /// Return follow-authored NIP-56 reports targeting `pubkey_hex`.
-#[allow(dead_code)]
 pub fn follow_reports_for_pubkey(pubkey_hex: &str) -> Vec<FollowReport> {
     index()
         .read()

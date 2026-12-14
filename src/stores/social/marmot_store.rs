@@ -397,6 +397,48 @@ pub async fn sync_welcomes_and_messages() -> Result<usize, String> {
     Ok(processed_count)
 }
 
+/// Ingest an already-unwrapped NIP-59 gift wrap if its inner rumor is a
+/// Marmot kind-`444` Welcome. Returns `true` if a new pending invite was added.
+///
+/// Called by the shared NIP-59 dispatcher in `dms.rs` and by
+/// `sync_pending_welcomes` so gift wraps are never unwrapped twice across
+/// stores.
+pub fn ingest_unwrapped_welcome(
+    wrap_event_id: String,
+    unwrapped: &nostr::nips::nip59::UnwrappedGift,
+) -> bool {
+    if let Ok(mut seen) = seen_events_lock().lock() {
+        if !seen.insert(wrap_event_id.clone()) {
+            return false;
+        }
+    }
+    if unwrapped.rumor.kind.as_u16() != KIND_WELCOME_RUMOR {
+        return false;
+    }
+    let relays: Vec<String> = unwrapped
+        .rumor
+        .tags
+        .iter()
+        .filter(|t| t.as_slice().first().map(String::as_str) == Some("relays"))
+        .flat_map(|t| t.as_slice().iter().skip(1).cloned())
+        .collect();
+
+    let pending = PendingMarmotWelcome {
+        wrap_event_id: wrap_event_id.clone(),
+        sender_pubkey_hex: unwrapped.sender.to_hex(),
+        created_at: unwrapped.rumor.created_at.as_secs(),
+        relays,
+        rumor: unwrapped.rumor.clone(),
+    };
+    let mut list = MARMOT_PENDING_WELCOMES.write();
+    if !list.iter().any(|existing| existing.wrap_event_id == wrap_event_id) {
+        list.push(pending);
+        true
+    } else {
+        false
+    }
+}
+
 async fn sync_pending_welcomes() -> Result<usize, String> {
     let pubkey_hex = active_pubkey_hex()?;
     let our_pk = PublicKey::parse(&pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
@@ -423,33 +465,11 @@ async fn sync_pending_welcomes() -> Result<usize, String> {
         if already_seen {
             continue;
         }
-        let Ok(unwrapped) = signer::unwrap_gift_wrap(&*active_signer, &wrap).await else {
+        let Ok(unwrapped) = crate::stores::dms::unwrap_gift_wrap_cached(&*active_signer, &wrap).await
+        else {
             continue;
         };
-        if unwrapped.rumor.kind.as_u16() != KIND_WELCOME_RUMOR {
-            continue;
-        }
-        if let Ok(mut seen) = seen_events_lock().lock() {
-            seen.insert(wrap_id.clone());
-        }
-        let relays: Vec<String> = unwrapped
-            .rumor
-            .tags
-            .iter()
-            .filter(|t| t.as_slice().first().map(String::as_str) == Some("relays"))
-            .flat_map(|t| t.as_slice().iter().skip(1).cloned())
-            .collect();
-
-        let pending = PendingMarmotWelcome {
-            wrap_event_id: wrap_id.clone(),
-            sender_pubkey_hex: unwrapped.sender.to_hex(),
-            created_at: unwrapped.rumor.created_at.as_secs(),
-            relays,
-            rumor: unwrapped.rumor,
-        };
-        let mut list = MARMOT_PENDING_WELCOMES.write();
-        if !list.iter().any(|existing| existing.wrap_event_id == wrap_id) {
-            list.push(pending);
+        if ingest_unwrapped_welcome(wrap_id, &unwrapped) {
             added += 1;
         }
     }

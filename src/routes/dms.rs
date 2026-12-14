@@ -1,13 +1,14 @@
-use crate::components::{ClientInitializing, SensitiveContent};
+use crate::components::{ClientInitializing, LoginModal, SensitiveContent};
 use crate::routes::Route;
-use crate::stores::dms::{DecryptedByPartnerStoreStoreExt, LastDmSyncStoreStoreExt};
+use crate::stores::dms::{
+    ConversationsStoreStoreExt, DecryptedByPartnerStoreStoreExt, LastDmSyncStoreStoreExt,
+};
 use crate::stores::{auth_store, dms, nostr_client, profiles};
 use crate::utils::nip36;
 use crate::utils::time;
 use crate::utils::truncate_pubkey;
 use dioxus::prelude::*;
 use std::collections::HashMap;
-use std::sync::Arc;
 #[cfg(feature = "web")]
 use wasm_bindgen::prelude::*;
 use crate::hooks::use_stale_guard::use_stale_guard;
@@ -84,91 +85,6 @@ async fn decrypt_previews_sequentially(
     }
 }
 
-/// Process a single event from a live DM subscription. Classifies the
-/// event, upserts it into the conversation store, and (if it belongs to
-/// the currently-selected conversation) decrypts and appends to
-/// `DECRYPTED_BY_PARTNER`. Also opportunistically queries the local DB
-/// for self-sent DMs that the SDK's live notification stream excludes.
-#[allow(clippy::too_many_arguments)]
-async fn process_dm_event(
-    event: nostr::event::Event,
-    our_pk_str: String,
-    client: Arc<nostr_sdk::client::Client>,
-    active_partner: Option<String>,
-    mut previews: Option<Signal<HashMap<String, String>>>,
-) {
-    let our_pk = match nostr::key::PublicKey::parse(&our_pk_str) {
-        Ok(pk) => pk,
-        Err(e) => {
-            log::warn!("Invalid pubkey in process_dm_event: {}", e);
-            return;
-        }
-    };
-
-    // 1. Upsert the inbound event into CONVERSATIONS. For NIP-17, `upserted_msg.id()`
-    //    is the unwrapped rumor ID (never the outer gift wrap `event.id`).
-    let (partner, upserted_msg) = match dms::upsert_raw_event(event.clone(), &our_pk_str, &client).await {
-        Ok(Some(pair)) => pair,
-        Ok(None) => return, // not a relevant kind, reaction-only, or rejected
-        Err(e) => {
-            log::warn!("upsert_raw_event failed: {}", e);
-            return;
-        }
-    };
-
-    // Privacy-preserving OS alert for incoming live DMs (never exposes plaintext on lock screens).
-    if upserted_msg.sender().to_hex() != our_pk_str {
-        crate::platform::os_notify::send(
-            crate::platform::os_notify::NotifyKind::DirectMessage,
-            "New direct message",
-            "You received an encrypted message",
-            Some("/dms"),
-            false,
-        );
-    }
-
-    // 2. If the event belongs to the active conversation, decrypt & append immediately
-    if Some(&partner) == active_partner.as_ref() {
-        if let Ok(content) = dms::decrypt_dm(&upserted_msg).await {
-            dms::upsert_decrypted(partner.clone(), upserted_msg.clone(), content);
-        }
-    } else if let Some(ref mut previews_signal) = previews {
-        // 3. For non-active conversations, refresh the sidebar preview when the
-        //    newly arrived message is the latest in that conversation.
-        if let Some(convo) = dms::get_conversation(&partner) {
-            if let Some(last) = convo.messages.last() {
-                if last.id() == upserted_msg.id() {
-                    let preview = match dms::decrypt_dm(last).await {
-                        Ok(content) => {
-                            if content.chars().count() > 50 {
-                                let truncated: String = content.chars().take(50).collect();
-                                format!("{}...", truncated)
-                            } else {
-                                content
-                            }
-                        }
-                        Err(_) => "[Unable to decrypt]".to_string(),
-                    };
-                    previews_signal.write().insert(partner.clone(), preview);
-                }
-            }
-        }
-    }
-
-    // 4. Opportunistic self-sent recovery: the SDK's live notification
-    //    stream excludes events this client sent (pool/mod.rs:40-58).
-    //    Query the local DB for any we may have missed since last sync.
-    let since = *dms::LAST_DM_SYNC.read().data().read();
-    if let Ok(events) = dms::fetch_self_sent_dms(&client, our_pk, since).await {
-        for e in events {
-            let _ = dms::upsert_raw_event(e, &our_pk_str, &client).await;
-        }
-    }
-
-    // 5. Update the last sync timestamp
-    *dms::LAST_DM_SYNC.read().data().write() = nostr::types::time::Timestamp::now();
-}
-
 #[component]
 pub fn DMs() -> Element {
     let auth = auth_store::AUTH_STATE.read();
@@ -176,22 +92,37 @@ pub fn DMs() -> Element {
     let mut refreshing = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut selected_conversation = use_signal(|| None::<String>);
-    let selected_mls_group = use_signal(|| None::<String>);
+    let mut selected_mls_group = use_signal(|| None::<String>);
     let mut new_dm_mode = use_signal(|| false);
     let mut active_tab = use_signal(|| "known");
     let mut previews = use_signal(HashMap::<String, String>::new);
     let mut decrypting = use_signal(|| false);
-    // Single unified loading effect. Gates on three conditions:
-    //   1. CLIENT_INITIALIZED — anonymous client with default relays is ready
-    //   2. is_authenticated    — user has logged in
-    //   3. USER_RELAYS_APPLIED — kind 10002/10050 relay lists fetched and
-    //                            applied to the pool (set by set_signer's
-    //                            background task after init_user_relay_lists)
-    // This eliminates the race condition where ensure_dm_relays_connected()
-    // reads USER_RELAY_METADATA before it is populated, falling through to
-    // wrong relay tiers. Same gate pattern as the home feed's
-    // wait_for_user_relays() used by streaming.rs / fetching.rs.
-    let mut dm_relay_urls: Signal<Vec<String>> = use_signal(Vec::new);
+    let mut show_login_modal = use_signal(|| false);
+
+    // Close login modal automatically once authentication succeeds.
+    use_effect(move || {
+        if auth_store::AUTH_STATE.read().is_authenticated && *show_login_modal.peek() {
+            show_login_modal.set(false);
+        }
+    });
+
+    // Keep the global active conversation tracker in sync so the always-on
+    // background DM watcher marks active-thread arrivals read immediately.
+    use_effect(move || {
+        let active = if *active_tab.read() == "mls" {
+            None
+        } else {
+            selected_conversation.read().clone()
+        };
+        *dms::ACTIVE_DM_CONVERSATION.write() = active;
+    });
+    use_drop(|| {
+        *dms::ACTIVE_DM_CONVERSATION.write() = None;
+    });
+
+    // Initial load gate: if the background watcher has not yet populated DMs,
+    // fetch once relays are ready; otherwise immediately decrypt previews from
+    // the already-synced store.
     use_effect(use_reactive(
         (
             &*nostr_client::CLIENT_INITIALIZED.read(),
@@ -205,33 +136,32 @@ pub fn DMs() -> Element {
             if !is_authenticated {
                 previews.write().clear();
                 decrypting.set(false);
+                selected_conversation.set(None);
+                selected_mls_group.set(None);
+                new_dm_mode.set(false);
                 return;
             }
             if !user_relays_applied {
                 return;
             }
+            if let Some(pk) = auth_store::get_pubkey() {
+                if dms::DM_LAST_READ.peek().is_empty() {
+                    dms::load_read_state(&pk);
+                }
+            }
             spawn(async move {
                 crate::stores::social::wot_store::refresh_local_wot_from_db().await;
             });
+            let already_synced = dms::LAST_DM_SYNC.peek().data().peek().as_secs() > 0;
+            if already_synced {
+                spawn(async move {
+                    run_decrypt_if_idle(decrypting, previews).await;
+                });
+                return;
+            }
             loading.set(true);
             error.set(None);
             spawn(async move {
-                let client = match nostr_client::get_client() {
-                    Some(c) => c,
-                    None => {
-                        loading.set(false);
-                        return;
-                    }
-                };
-                let urls = crate::stores::relay::specialty::ensure_dm_relays_connected(
-                    &client,
-                )
-                .await;
-                if urls.is_empty() {
-                    loading.set(false);
-                    return;
-                }
-                dm_relay_urls.set(urls);
                 match dms::init_dms().await {
                     Ok(_) => {
                         log::info!("DMs loaded successfully");
@@ -245,120 +175,29 @@ pub fn DMs() -> Element {
             });
         },
     ));
-    // Self-sent recovery runs once after the DM relays are connected.
-    // The SDK's live notification stream excludes events this client
-    // sent, so we recover them by querying the local database.
-    let dm_relays_ready = !dm_relay_urls.read().is_empty();
+
+    // Refresh sidebar previews whenever live background sync adds or updates
+    // conversations while `/dms` is mounted.
+    let convo_revision: usize = {
+        let store = dms::CONVERSATIONS.read();
+        let data = store.data();
+        let map = data.read();
+        map.values().map(|c| c.messages.len()).sum::<usize>() + map.len()
+    };
     use_effect(use_reactive(
-        &dm_relays_ready,
-        move |ready| {
-            if !ready {
+        &convo_revision,
+        move |rev| {
+            if rev == 0 || !auth_store::AUTH_STATE.peek().is_authenticated {
                 return;
             }
             spawn(async move {
-                let client = match nostr_client::get_client() {
-                    Some(c) => c,
-                    None => return,
-                };
-                let our_pk = match nostr_client::get_cached_pubkey() {
-                    Ok(pk) => pk,
-                    Err(_) => return,
-                };
-                let our_pk_str = our_pk.to_string();
-                let since = *dms::LAST_DM_SYNC.read().data().read();
-                if let Ok(events) =
-                    dms::fetch_self_sent_dms(&client, our_pk, since).await
-                {
-                    for e in events {
-                        let _ = dms::upsert_raw_event(e, &our_pk_str, &client).await;
-                    }
-                }
+                run_decrypt_if_idle(decrypting, previews).await;
             });
         },
     ));
-    // Filter A: events tagging us with #p
-    //   - NIP-17 (kind 1059): sent + received (sender's own copy has #p=sender)
-    //   - NIP-04 (kind 4): received only (author != us)
-    // Use a 2-day back-window for gift wraps to handle NIP-59's
-    // randomized timestamps and relay re-broadcasts. Computed once per
-    // mount: recomputed per render it drifted every time, and since the
-    // subscription hook tracks its filter by `PartialEq`, every re-render
-    // of this component resubscribed both DM filters.
-    let two_days_ago = use_hook(|| {
-        nostr::types::time::Timestamp::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60)
-    });
-    // If we're not authenticated yet, use an empty filter that
-    // matches nothing — the hooks still get called (rules of hooks)
-    // but the subscription is a no-op until pubkey is available.
-    let our_pk_pubkey = nostr_client::get_cached_pubkey().ok();
-    let (filter_a, filter_b) = match our_pk_pubkey {
-        Some(our_pk) => {
-            let a = nostr::filter::Filter::new()
-                .kinds([
-                    nostr::event::Kind::GiftWrap,
-                    nostr::event::Kind::EncryptedDirectMessage,
-                ])
-                .pubkey(our_pk)
-                .since(two_days_ago);
-            let b = nostr::filter::Filter::new()
-                .kind(nostr::event::Kind::EncryptedDirectMessage)
-                .author(our_pk)
-                .since(*dms::LAST_DM_SYNC.read().data().read());
-            (Some(a), Some(b))
-        }
-        None => (None, None),
-    };
 
-    let selected_for_a = selected_conversation;
-    let selected_for_b = selected_conversation;
-    let previews_for_a = previews;
-    let previews_for_b = previews;
-
-    crate::hooks::use_relay_subscription_to(
-        filter_a,
-        None,
-        dm_relay_urls.read().clone(),
-        move |event: &nostr::event::Event| {
-            let event = event.clone();
-            let active = selected_for_a.cloned();
-            let prevs = Some(previews_for_a);
-            spawn(async move {
-                let client = match nostr_client::get_client() {
-                    Some(c) => c,
-                    None => return,
-                };
-                let our_pk_str = match nostr_client::get_cached_pubkey() {
-                    Ok(pk) => pk.to_string(),
-                    Err(_) => return,
-                };
-                process_dm_event(event, our_pk_str, client, active, prevs).await;
-            });
-        },
-    );
-
-    crate::hooks::use_relay_subscription_to(
-        filter_b,
-        None,
-        dm_relay_urls.read().clone(),
-        move |event: &nostr::event::Event| {
-            let event = event.clone();
-            let active = selected_for_b.cloned();
-            let prevs = Some(previews_for_b);
-            spawn(async move {
-                let client = match nostr_client::get_client() {
-                    Some(c) => c,
-                    None => return,
-                };
-                let our_pk_str = match nostr_client::get_cached_pubkey() {
-                    Ok(pk) => pk.to_string(),
-                    Err(_) => return,
-                };
-                process_dm_event(event, our_pk_str, client, active, prevs).await;
-            });
-        },
-    );
     let refresh_dms = move |_| {
-        if *refreshing.read() {
+        if *refreshing.read() || !auth_store::AUTH_STATE.peek().is_authenticated {
             return;
         }
         refreshing.set(true);
@@ -375,39 +214,70 @@ pub fn DMs() -> Element {
             refreshing.set(false);
         });
     };
+    let total_unread = if auth.is_authenticated {
+        dms::total_unread_count()
+    } else {
+        0
+    };
     rsx! {
         div { class: "h-screen flex flex-col overflow-hidden",
             div { class: "shrink-0 z-20 bg-background/80 backdrop-blur-sm border-b border-border",
-                div { class: "px-4 py-3 flex items-center justify-between",
+                div { class: "px-4 py-3 flex items-center justify-between gap-2",
                     h2 { class: "text-xl font-bold", "✉️ Messages" }
-                    div { class: "flex items-center gap-2",
-                        button {
-                            class: "px-3 py-1 border border-border hover:bg-accent rounded-lg text-sm transition disabled:opacity-50",
-                            disabled: *refreshing.read(),
-                            onclick: refresh_dms,
-                            if *refreshing.read() {
-                                "↻ Refreshing..."
-                            } else {
-                                "↻ Refresh"
+                    if auth.is_authenticated {
+                        div { class: "flex items-center gap-2",
+                            if total_unread > 0 {
+                                button {
+                                    r#type: "button",
+                                    class: "px-2.5 py-1 border border-border hover:bg-accent rounded-lg text-xs sm:text-sm transition",
+                                    onclick: move |_| dms::mark_all_conversations_read(),
+                                    "Mark all read"
+                                }
                             }
-                        }
-                        button {
-                            class: "px-3 py-1 bg-blue-500 hover:bg-blue-600 text-white rounded-lg text-sm transition",
-                            onclick: move |_| {
-                                new_dm_mode.set(true);
-                                selected_conversation.set(None);
-                            },
-                            "+ New DM"
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1 border border-border hover:bg-accent rounded-lg text-sm transition disabled:opacity-50",
+                                disabled: *refreshing.read(),
+                                onclick: refresh_dms,
+                                if *refreshing.read() {
+                                    "↻ Refreshing..."
+                                } else {
+                                    "↻ Refresh"
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-3 py-1 bg-blue-500 hover:bg-blue-600 text-white rounded-lg text-sm transition",
+                                onclick: move |_| {
+                                    active_tab.set("known");
+                                    new_dm_mode.set(true);
+                                    selected_conversation.set(None);
+                                },
+                                "+ New DM"
+                            }
                         }
                     }
                 }
             }
             if !auth.is_authenticated {
-                div { class: "text-center py-12",
-                    div { class: "text-6xl mb-4", "🔐" }
-                    h3 { class: "text-xl font-semibold mb-2", "Sign in to view messages" }
-                    p { class: "text-muted-foreground",
-                        "Connect your account to send and receive encrypted messages"
+                div { class: "flex-1 flex items-center justify-center p-6",
+                    div { class: "text-center max-w-sm",
+                        div { class: "text-6xl mb-4", "🔐" }
+                        h3 { class: "text-xl font-semibold mb-2", "Sign in to view messages" }
+                        p { class: "text-muted-foreground mb-6",
+                            "Connect your account to send and receive encrypted messages"
+                        }
+                        button {
+                            r#type: "button",
+                            class: "px-5 py-2.5 bg-blue-500 hover:bg-blue-600 text-white rounded-lg font-medium transition cursor-pointer",
+                            onclick: move |_| show_login_modal.set(true),
+                            "Sign In"
+                        }
+                    }
+                }
+                if *show_login_modal.read() {
+                    LoginModal {
+                        on_close: move |_| show_login_modal.set(false),
                     }
                 }
             } else {
@@ -427,119 +297,141 @@ pub fn DMs() -> Element {
                         }
                     }
                 } else {
-                    div { class: "flex-1 flex overflow-hidden h-full",
-                        div { class: "w-full sm:w-80 border-r border-border overflow-y-auto shrink-0 scrollbar-hide",
-                            {
-                                let all_conversations = dms::get_conversations_sorted();
-                                let my_pk_hex = auth.pubkey.as_deref().unwrap_or_default();
-                                let is_known_convo = |c: &dms::Conversation| -> bool {
-                                    // Known if we have ever sent a message in this thread OR any participant is in local 2-hop WoT / NIP-85.
-                                    if !my_pk_hex.is_empty()
-                                        && c.messages.iter().any(|m| m.sender().to_hex() == my_pk_hex)
+                    {
+                        let current_tab = *active_tab.read();
+                        let has_active_pane = *new_dm_mode.read()
+                            || (current_tab != "mls" && selected_conversation.read().is_some())
+                            || (current_tab == "mls" && selected_mls_group.read().is_some());
+                        let sidebar_visibility = if has_active_pane {
+                            "hidden sm:block sm:w-80 border-r border-border overflow-y-auto shrink-0 scrollbar-hide"
+                        } else {
+                            "w-full sm:w-80 border-r border-border overflow-y-auto shrink-0 scrollbar-hide"
+                        };
+                        let detail_visibility = if has_active_pane {
+                            "flex-1 flex flex-col overflow-hidden min-w-0"
+                        } else {
+                            "hidden sm:flex flex-1 flex-col overflow-hidden min-w-0"
+                        };
+                        rsx! {
+                            div { class: "flex-1 flex overflow-hidden h-full",
+                                div { class: "{sidebar_visibility}",
                                     {
-                                        return true;
-                                    }
-                                    let peers = if c.participants.is_empty() {
-                                        vec![c.pubkey.clone()]
-                                    } else {
-                                        c.participants.clone()
-                                    };
-                                    peers.iter().any(|pk| {
-                                        pk == my_pk_hex
-                                            || crate::stores::social::wot_store::is_known_or_trusted(pk)
-                                    })
-                                };
-                                let (known_convos, request_convos): (Vec<_>, Vec<_>) =
-                                    all_conversations.into_iter().partition(is_known_convo);
-                                let known_count = known_convos.len();
-                                let requests_count = request_convos.len();
-                                let mls_count =
-                                    crate::stores::social::marmot_store::MARMOT_GROUPS.read().len()
-                                        + crate::stores::social::marmot_store::MARMOT_PENDING_WELCOMES
-                                            .read()
-                                            .len();
-                                let current_tab = *active_tab.read();
-                                let showing_requests = current_tab == "requests";
-                                let showing_mls = current_tab == "mls";
-                                let conversations = if showing_requests {
-                                    request_convos
-                                } else {
-                                    known_convos
-                                };
-                                rsx! {
-                                    div { class: "flex border-b border-border bg-background/80 sticky top-0 z-10",
-                                        button {
-                                            r#type: "button",
-                                            class: if current_tab == "known" {
-                                                "flex-1 py-2.5 text-xs font-semibold border-b-2 border-primary text-foreground"
-                                            } else {
-                                                "flex-1 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
-                                            },
-                                            onclick: move |_| active_tab.set("known"),
-                                            "Known ({known_count})"
-                                        }
-                                        button {
-                                            r#type: "button",
-                                            class: if showing_requests {
-                                                "flex-1 py-2.5 text-xs font-semibold border-b-2 border-primary text-foreground"
-                                            } else {
-                                                "flex-1 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
-                                            },
-                                            onclick: move |_| active_tab.set("requests"),
-                                            "Requests ({requests_count})"
-                                        }
-                                        button {
-                                            r#type: "button",
-                                            class: if showing_mls {
-                                                "flex-1 py-2.5 text-xs font-semibold border-b-2 border-primary text-foreground"
-                                            } else {
-                                                "flex-1 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
-                                            },
-                                            onclick: move |_| {
-                                                active_tab.set("mls");
-                                                new_dm_mode.set(false);
-                                                spawn(async move {
-                                                    let _ = crate::stores::social::marmot_store::sync_welcomes_and_messages().await;
+                                        let all_conversations = dms::get_conversations_sorted();
+                                        let my_pk_hex = auth.pubkey.as_deref().unwrap_or_default();
+                                        let is_known_convo = |c: &dms::Conversation| -> bool {
+                                            // Classify using actual message senders (not tagged `p` tags)
+                                            // so an untrusted sender tagging a followed account in a
+                                            // group DM cannot bypass the Requests tab.
+                                            if !c.messages.is_empty() {
+                                                return c.messages.iter().any(|m| {
+                                                    let sender_hex = m.sender().to_hex();
+                                                    (!my_pk_hex.is_empty() && sender_hex.eq_ignore_ascii_case(my_pk_hex))
+                                                        || crate::stores::social::wot_store::is_known_or_trusted(&sender_hex)
                                                 });
-                                            },
-                                            "MLS ({mls_count})"
-                                        }
-                                    }
-                                    if showing_mls {
-                                        crate::components::marmot_groups_panel::MarmotGroupsSidebar {
-                                            selected_group_id: selected_mls_group,
-                                        }
-                                    } else if conversations.is_empty() && !*new_dm_mode.read() {
-                                        div { class: "text-center py-12 px-4",
-                                            div { class: "text-6xl mb-4", "📭" }
-                                            h3 { class: "text-lg font-semibold mb-2",
-                                                if showing_requests { "No message requests" } else { "No messages yet" }
                                             }
-                                            p { class: "text-sm text-muted-foreground",
-                                                if showing_requests {
-                                                    "Messages from accounts outside your Web of Trust appear here."
-                                                } else {
-                                                    "Start a conversation by clicking '+ New DM'"
+                                            let peers = if c.participants.is_empty() {
+                                                vec![c.pubkey.clone()]
+                                            } else {
+                                                c.participants.clone()
+                                            };
+                                            peers.iter().any(|pk| {
+                                                pk.eq_ignore_ascii_case(my_pk_hex)
+                                                    || crate::stores::social::wot_store::is_known_or_trusted(pk)
+                                            })
+                                        };
+                                        let (known_convos, request_convos): (Vec<_>, Vec<_>) =
+                                            all_conversations.into_iter().partition(is_known_convo);
+                                        let known_count = known_convos.len();
+                                        let requests_count = request_convos.len();
+                                        let mls_count =
+                                            crate::stores::social::marmot_store::MARMOT_GROUPS.read().len()
+                                                + crate::stores::social::marmot_store::MARMOT_PENDING_WELCOMES
+                                                    .read()
+                                                    .len();
+                                        let showing_requests = current_tab == "requests";
+                                        let showing_mls = current_tab == "mls";
+                                        let conversations = if showing_requests {
+                                            request_convos
+                                        } else {
+                                            known_convos
+                                        };
+                                        rsx! {
+                                            div { class: "flex border-b border-border bg-background/80 sticky top-0 z-10",
+                                                button {
+                                                    r#type: "button",
+                                                    class: if current_tab == "known" {
+                                                        "flex-1 py-2.5 text-xs font-semibold border-b-2 border-primary text-foreground"
+                                                    } else {
+                                                        "flex-1 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                                                    },
+                                                    onclick: move |_| active_tab.set("known"),
+                                                    "Known ({known_count})"
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: if showing_requests {
+                                                        "flex-1 py-2.5 text-xs font-semibold border-b-2 border-primary text-foreground"
+                                                    } else {
+                                                        "flex-1 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                                                    },
+                                                    onclick: move |_| active_tab.set("requests"),
+                                                    "Requests ({requests_count})"
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: if showing_mls {
+                                                        "flex-1 py-2.5 text-xs font-semibold border-b-2 border-primary text-foreground"
+                                                    } else {
+                                                        "flex-1 py-2.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+                                                    },
+                                                    onclick: move |_| {
+                                                        active_tab.set("mls");
+                                                        new_dm_mode.set(false);
+                                                        spawn(async move {
+                                                            let _ = crate::stores::social::marmot_store::sync_welcomes_and_messages().await;
+                                                        });
+                                                    },
+                                                    "MLS ({mls_count})"
                                                 }
                                             }
-                                        }
-                                    } else {
-                                        div { class: "divide-y divide-border",
-                                            for conversation in conversations {
-                                                {
-                                                    let conv_pubkey = conversation.pubkey.clone();
-                                                    let preview = previews.read().get(&conv_pubkey).cloned().unwrap_or_else(|| "Decrypting...".to_string());
-                                                    rsx! {
-                                                        ConversationListItem {
-                                                            key: "{conv_pubkey}",
-                                                            conversation: conversation.clone(),
-                                                            selected: selected_conversation.read().as_ref() == Some(&conversation.pubkey),
-                                                            preview,
-                                                            on_select: move |pk: String| {
-                                                                log::info!("Selected conversation: {}", pk);
-                                                                selected_conversation.set(Some(pk));
-                                                                new_dm_mode.set(false);
-                                                            },
+                                            if showing_mls {
+                                                crate::components::marmot_groups_panel::MarmotGroupsSidebar {
+                                                    selected_group_id: selected_mls_group,
+                                                }
+                                            } else if conversations.is_empty() && !*new_dm_mode.read() {
+                                                div { class: "text-center py-12 px-4",
+                                                    div { class: "text-6xl mb-4", "📭" }
+                                                    h3 { class: "text-lg font-semibold mb-2",
+                                                        if showing_requests { "No message requests" } else { "No messages yet" }
+                                                    }
+                                                    p { class: "text-sm text-muted-foreground",
+                                                        if showing_requests {
+                                                            "Messages from accounts outside your Web of Trust appear here."
+                                                        } else {
+                                                            "Start a conversation by clicking '+ New DM'"
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                div { class: "divide-y divide-border",
+                                                    for conversation in conversations {
+                                                        {
+                                                            let conv_pubkey = conversation.pubkey.clone();
+                                                            let preview = previews.read().get(&conv_pubkey).cloned().unwrap_or_else(|| "Decrypting...".to_string());
+                                                            rsx! {
+                                                                ConversationListItem {
+                                                                    key: "{conv_pubkey}",
+                                                                    conversation: conversation.clone(),
+                                                                    selected: selected_conversation.read().as_ref() == Some(&conversation.pubkey),
+                                                                    preview,
+                                                                    on_select: move |pk: String| {
+                                                                        log::info!("Selected conversation: {}", pk);
+                                                                        dms::mark_conversation_read(&pk);
+                                                                        selected_conversation.set(Some(pk));
+                                                                        new_dm_mode.set(false);
+                                                                    },
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -547,43 +439,61 @@ pub fn DMs() -> Element {
                                         }
                                     }
                                 }
-                            }
-                        }
-                        div { class: "flex-1 flex flex-col overflow-hidden",
-                            if *active_tab.read() == "mls" {
-                                if let Some(gid) = selected_mls_group.read().as_ref() {
-                                    crate::components::marmot_groups_panel::MarmotGroupChatView {
-                                        key: "{gid}",
-                                        mls_group_id_hex: gid.clone(),
-                                    }
-                                } else {
-                                    div { class: "flex-1 flex items-center justify-center",
-                                        div { class: "text-center text-muted-foreground max-w-xs px-4",
-                                            div { class: "text-5xl mb-3", "🔐" }
-                                            p { class: "text-sm font-medium text-foreground mb-1",
-                                                "Marmot MLS Encrypted Groups"
+                                div { class: "{detail_visibility}",
+                                    if current_tab == "mls" {
+                                        if let Some(gid) = selected_mls_group.read().as_ref() {
+                                            crate::components::marmot_groups_panel::MarmotGroupChatView {
+                                                key: "{gid}",
+                                                mls_group_id_hex: gid.clone(),
+                                                on_back: move |_| selected_mls_group.set(None),
                                             }
-                                            p { class: "text-xs",
-                                                "Forward-secret, post-compromise secure group chat over Nostr (kinds 30443 / 444 / 445)."
+                                        } else {
+                                            div { class: "flex-1 flex items-center justify-center",
+                                                div { class: "text-center text-muted-foreground max-w-xs px-4",
+                                                    div { class: "text-5xl mb-3", "🔐" }
+                                                    p { class: "text-sm font-medium text-foreground mb-1",
+                                                        "Marmot MLS Encrypted Groups"
+                                                    }
+                                                    p { class: "text-xs",
+                                                        "Forward-secret, post-compromise secure group chat over Nostr (kinds 30443 / 444 / 445)."
+                                                    }
+                                                }
                                             }
                                         }
-                                    }
-                                }
-                            } else if *new_dm_mode.read() {
-                                NewDMComposer {
-                                    on_cancel: move |_| new_dm_mode.set(false),
-                                    on_send: move |recipient: String| {
-                                        selected_conversation.set(Some(recipient));
-                                        new_dm_mode.set(false);
-                                    },
-                                }
-                            } else if let Some(pubkey) = selected_conversation.read().as_ref() {
-                                ConversationView { key: "{pubkey}", pubkey: pubkey.clone() }
-                            } else {
-                                div { class: "flex-1 flex items-center justify-center",
-                                    div { class: "text-center text-muted-foreground",
-                                        div { class: "text-6xl mb-4", "💬" }
-                                        p { "Select a conversation to start messaging" }
+                                    } else if *new_dm_mode.read() {
+                                        NewDMComposer {
+                                            on_cancel: move |_| new_dm_mode.set(false),
+                                            on_send: move |canonical_key: String| {
+                                                dms::mark_conversation_read(&canonical_key);
+                                                selected_conversation.set(Some(canonical_key));
+                                                new_dm_mode.set(false);
+                                                spawn(async move {
+                                                    run_decrypt_if_idle(decrypting, previews).await;
+                                                });
+                                            },
+                                        }
+                                    } else if let Some(pubkey) = selected_conversation.read().as_ref() {
+                                        ConversationView {
+                                            key: "{pubkey}",
+                                            pubkey: pubkey.clone(),
+                                            on_back: move |_| selected_conversation.set(None),
+                                            on_preview_update: move |(k, text): (String, String)| {
+                                                let preview = if text.chars().count() > 50 {
+                                                    let truncated: String = text.chars().take(50).collect();
+                                                    format!("{truncated}...")
+                                                } else {
+                                                    text
+                                                };
+                                                previews.write().insert(k, preview);
+                                            },
+                                        }
+                                    } else {
+                                        div { class: "flex-1 flex items-center justify-center",
+                                            div { class: "text-center text-muted-foreground",
+                                                div { class: "text-6xl mb-4", "💬" }
+                                                p { "Select a conversation to start messaging" }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -602,6 +512,7 @@ fn ConversationListItem(
     on_select: EventHandler<String>,
 ) -> Element {
     let mut profile = use_signal(|| None::<profiles::Profile>);
+    let mut group_names = use_signal(Vec::<String>::new);
     let is_group = conversation.is_group();
     let primary_peer = conversation
         .participants
@@ -609,8 +520,22 @@ fn ConversationListItem(
         .cloned()
         .unwrap_or_else(|| conversation.pubkey.clone());
     let pubkey = primary_peer.clone();
+    let group_peers = conversation.participants.clone();
     use_effect(move || {
         if is_group {
+            let peers: Vec<String> = group_peers.iter().take(3).cloned().collect();
+            spawn(async move {
+                let mut names = Vec::with_capacity(peers.len());
+                for pk in peers {
+                    let name = profiles::fetch_profile(pk.clone())
+                        .await
+                        .ok()
+                        .map(|p| p.get_display_name())
+                        .unwrap_or_else(|| truncate_pubkey(&pk));
+                    names.push(name);
+                }
+                group_names.set(names);
+            });
             return;
         }
         let pk = pubkey.clone();
@@ -622,10 +547,20 @@ fn ConversationListItem(
         });
     });
     let display_name = if is_group {
-        conversation
-            .subject
-            .clone()
-            .unwrap_or_else(|| format!("Group ({} people)", conversation.participants.len() + 1))
+        conversation.subject.clone().unwrap_or_else(|| {
+            let names = group_names.read();
+            if names.is_empty() {
+                format!("Group ({} people)", conversation.participants.len() + 1)
+            } else if conversation.participants.len() > names.len() {
+                format!(
+                    "{} +{}",
+                    names.join(", "),
+                    conversation.participants.len() - names.len()
+                )
+            } else {
+                names.join(", ")
+            }
+        })
     } else {
         profile
             .read()
@@ -679,11 +614,16 @@ fn ConversationListItem(
     }
 }
 #[component]
-fn ConversationView(pubkey: String) -> Element {
+fn ConversationView(
+    pubkey: String,
+    #[props(default = None)] on_back: Option<EventHandler<()>>,
+    #[props(default = None)] on_preview_update: Option<EventHandler<(String, String)>>,
+) -> Element {
     let mut message_input = use_signal(String::new);
     let mut sending = use_signal(|| false);
     let mut decrypt_loading = use_signal(|| true);
     let mut profile = use_signal(|| None::<profiles::Profile>);
+    let mut missing_inbox_peers = use_signal(Vec::<String>::new);
     let messages_container_id = use_signal(|| format!("messages-{}", uuid::Uuid::new_v4()));
     let mut send_feedback = use_signal(|| Option::<(bool, String)>::None);
     let feedback_version = use_stale_guard();
@@ -693,8 +633,18 @@ fn ConversationView(pubkey: String) -> Element {
     let pubkey_for_send = pubkey.clone();
     let pubkey_for_input = pubkey.clone();
     let pubkey_for_display = pubkey.clone();
+    let pubkey_for_recheck = pubkey.clone();
     let is_group = pubkey.contains(',');
     let pubkey_for_profile = pubkey.clone();
+    let pubkey_for_inbox_check = pubkey.clone();
+    use_effect(move || {
+        let pk = pubkey_for_inbox_check.clone();
+        dms::mark_conversation_read(&pk);
+        spawn(async move {
+            let missing = dms::check_recipients_missing_inbox_relays(&pk).await;
+            missing_inbox_peers.set(missing);
+        });
+    });
     use_effect(move || {
         if is_group {
             return;
@@ -804,6 +754,9 @@ fn ConversationView(pubkey: String) -> Element {
         }
         sending.set(true);
         send_feedback.set(None);
+        let preview_cb = on_preview_update;
+        let recipient_for_preview = recipient.clone();
+        let content_for_preview = content.clone();
         spawn(async move {
             match dms::send_dm(recipient, content).await {
                 Ok(result) => {
@@ -819,6 +772,9 @@ fn ConversationView(pubkey: String) -> Element {
                         }
                     } else if result.has_failures() {
                         message_input.set(String::new());
+                        if let Some(cb) = preview_cb {
+                            cb.call((recipient_for_preview, content_for_preview));
+                        }
                         log::info!("Message sent successfully");
                         feedback_version.bump();
                         let current_version = feedback_version.current();
@@ -837,6 +793,9 @@ fn ConversationView(pubkey: String) -> Element {
                         }
                     } else {
                         message_input.set(String::new());
+                        if let Some(cb) = preview_cb {
+                            cb.call((recipient_for_preview, content_for_preview));
+                        }
                         log::info!("Message sent successfully");
                     }
                 }
@@ -884,10 +843,25 @@ fn ConversationView(pubkey: String) -> Element {
             nostrblue_protocol::identicon::identicon_data_url(&pubkey_for_display)
         });
     let nip05 = profile.read().as_ref().and_then(|p| p.nip05.clone());
+    let peer_reports = if !is_group {
+        crate::stores::social::wot_store::follow_reports_for_pubkey(&pubkey_for_display)
+    } else {
+        Vec::new()
+    };
+    let missing_peers = missing_inbox_peers.read().clone();
     let container_id = messages_container_id.read().clone();
     rsx! {
         div { class: "flex-1 flex flex-col overflow-hidden h-full",
             div { class: "shrink-0 p-4 border-b border-border flex items-center gap-3",
+                if let Some(back) = on_back {
+                    button {
+                        r#type: "button",
+                        aria_label: "Back to conversations",
+                        class: "sm:hidden p-1.5 -ml-1 rounded-lg hover:bg-accent text-foreground transition shrink-0",
+                        onclick: move |_| back.call(()),
+                        "←"
+                    }
+                }
                 img {
                     src: "{avatar_url}",
                     alt: "{display_name}",
@@ -906,6 +880,26 @@ fn ConversationView(pubkey: String) -> Element {
                         }
                     } else {
                         p { class: "text-xs text-muted-foreground", "NIP-17 encrypted group chat" }
+                    }
+                }
+            }
+            if !peer_reports.is_empty() {
+                div { class: "shrink-0 px-4 py-2 bg-amber-500/10 border-b border-amber-500/20 text-amber-700 dark:text-amber-300 text-xs flex items-center gap-2",
+                    span { "⚠️" }
+                    span {
+                        {
+                            let reasons: Vec<String> = peer_reports
+                                .iter()
+                                .map(|r| r.report_type.clone())
+                                .collect::<std::collections::BTreeSet<_>>()
+                                .into_iter()
+                                .collect();
+                            format!(
+                                "Reported by {} account(s) you follow ({})",
+                                peer_reports.len(),
+                                reasons.join(", ")
+                            )
+                        }
                     }
                 }
             }
@@ -983,6 +977,29 @@ fn ConversationView(pubkey: String) -> Element {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            if !missing_peers.is_empty() {
+                div { class: "mx-4 mb-2 p-3 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-700 dark:text-amber-300 text-xs flex items-center justify-between gap-2",
+                    p {
+                        if is_group {
+                            "⚠️ {missing_peers.len()} participant(s) have not published NIP-17 inbox relays (kind 10050) and will not receive encrypted group messages."
+                        } else {
+                            "⚠️ This recipient has not published NIP-17 inbox relays (kind 10050). Ask them to configure DM relays in their Nostr client to receive private messages."
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        class: "shrink-0 px-2.5 py-1 rounded border border-amber-500/40 hover:bg-amber-500/15 font-medium transition",
+                        onclick: move |_| {
+                            let pk = pubkey_for_recheck.clone();
+                            spawn(async move {
+                                let missing = dms::check_recipients_missing_inbox_relays(&pk).await;
+                                missing_inbox_peers.set(missing);
+                            });
+                        },
+                        "Re-check"
                     }
                 }
             }
@@ -1219,22 +1236,39 @@ fn MessageBubble(
 #[component]
 fn NewDMComposer(on_cancel: EventHandler<()>, on_send: EventHandler<String>) -> Element {
     let mut recipient_input = use_signal(String::new);
+    let mut subject_input = use_signal(String::new);
     let mut message_input = use_signal(String::new);
     let mut sending = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let is_multi_recipient = recipient_input.read().contains(',');
     let send_message = move |_| {
-        let recipient = recipient_input.read().clone();
+        let raw_recipient = recipient_input.read().clone();
         let content = message_input.read().clone();
-        if recipient.trim().is_empty() || content.trim().is_empty() {
+        let subject = subject_input
+            .read()
+            .trim()
+            .to_string();
+        let subject_opt = (!subject.is_empty()).then_some(subject);
+        if raw_recipient.trim().is_empty() || content.trim().is_empty() {
             error.set(Some("Please enter both recipient and message".to_string()));
             return;
         }
+        let my_pk = auth_store::get_pubkey();
+        let (canonical_key, _) =
+            match dms::canonical_conversation_key(&raw_recipient, my_pk.as_deref()) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    error.set(Some(e));
+                    return;
+                }
+            };
         sending.set(true);
         error.set(None);
         spawn(async move {
-            match dms::send_dm(recipient.clone(), content).await {
+            match dms::send_dm_with_options(canonical_key.clone(), content, None, subject_opt).await
+            {
                 Ok(_) => {
-                    on_send.call(recipient);
+                    on_send.call(canonical_key);
                 }
                 Err(e) => {
                     error.set(Some(e));
@@ -1245,10 +1279,19 @@ fn NewDMComposer(on_cancel: EventHandler<()>, on_send: EventHandler<String>) -> 
     };
     rsx! {
         div { class: "flex-1 flex flex-col p-4",
-            div { class: "mb-4",
-                h3 { class: "text-lg font-semibold mb-2", "New Direct Message" }
-                p { class: "text-sm text-muted-foreground",
-                    "Enter the recipient's public key (npub or hex)"
+            div { class: "mb-4 flex items-center gap-2",
+                button {
+                    r#type: "button",
+                    aria_label: "Back to conversations",
+                    class: "sm:hidden p-1.5 -ml-1 rounded-lg hover:bg-accent text-foreground transition shrink-0",
+                    onclick: move |_| on_cancel.call(()),
+                    "←"
+                }
+                div {
+                    h3 { class: "text-lg font-semibold mb-1", "New Direct Message" }
+                    p { class: "text-sm text-muted-foreground",
+                        "Enter one or more recipient public keys (npub or hex, comma-separated for a NIP-17 group DM)"
+                    }
                 }
             }
             if let Some(err) = error.read().as_ref() {
@@ -1258,13 +1301,25 @@ fn NewDMComposer(on_cancel: EventHandler<()>, on_send: EventHandler<String>) -> 
             }
             div { class: "space-y-4",
                 div {
-                    label { class: "block text-sm font-medium mb-2", "Recipient" }
+                    label { class: "block text-sm font-medium mb-2", "Recipient(s)" }
                     input {
                         r#type: "text",
                         class: "w-full px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500",
-                        placeholder: "npub... or hex pubkey",
+                        placeholder: "npub1... or hex (comma-separated for group)",
                         value: "{recipient_input.read()}",
                         oninput: move |evt| recipient_input.set(evt.value().clone()),
+                    }
+                }
+                if is_multi_recipient {
+                    div {
+                        label { class: "block text-sm font-medium mb-2", "Group Subject (optional)" }
+                        input {
+                            r#type: "text",
+                            class: "w-full px-4 py-2 border border-border rounded-lg bg-background focus:outline-hidden focus:ring-2 focus:ring-blue-500",
+                            placeholder: "e.g. Project Discussion",
+                            value: "{subject_input.read()}",
+                            oninput: move |evt| subject_input.set(evt.value().clone()),
+                        }
                     }
                 }
                 div {

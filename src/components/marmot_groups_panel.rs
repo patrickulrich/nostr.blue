@@ -199,6 +199,7 @@ pub fn MarmotGroupsSidebar(
                     {
                         let gid = group.mls_group_id_hex.clone();
                         let is_selected = selected_group_id.read().as_ref() == Some(&gid);
+                        let unread = crate::stores::dms::mls_group_unread_count(&gid);
                         let row_class = if is_selected {
                             "p-3.5 cursor-pointer bg-accent transition"
                         } else {
@@ -208,11 +209,21 @@ pub fn MarmotGroupsSidebar(
                             div {
                                 key: "{gid}",
                                 class: "{row_class}",
-                                onclick: move |_| selected_group_id.set(Some(gid.clone())),
+                                onclick: move |_| {
+                                    crate::stores::dms::mark_mls_group_read(&gid);
+                                    selected_group_id.set(Some(gid.clone()));
+                                },
                                 div { class: "flex items-center justify-between gap-2",
                                     p { class: "font-semibold text-sm truncate", "{group.name}" }
-                                    span { class: "text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground shrink-0",
-                                        "Epoch {group.epoch}"
+                                    div { class: "flex items-center gap-1.5 shrink-0",
+                                        if unread > 0 {
+                                            span { class: "min-w-[20px] h-5 px-1.5 rounded-full bg-blue-500 text-white text-[10px] font-bold flex items-center justify-center",
+                                                "{unread}"
+                                            }
+                                        }
+                                        span { class: "text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground",
+                                            "Epoch {group.epoch}"
+                                        }
                                     }
                                 }
                                 if !group.description.is_empty() {
@@ -233,12 +244,20 @@ pub fn MarmotGroupsSidebar(
 /// Active Marmot MLS group chat pane with member invitation, PCS key rotation,
 /// and encrypted message composer.
 #[component]
-pub fn MarmotGroupChatView(mls_group_id_hex: String) -> Element {
+pub fn MarmotGroupChatView(
+    mls_group_id_hex: String,
+    #[props(default = None)] on_back: Option<EventHandler<()>>,
+) -> Element {
     let mut draft = use_signal(String::new);
     let mut invite_input = use_signal(String::new);
     let mut show_invite = use_signal(|| false);
     let mut sending = use_signal(|| false);
     let mut feedback = use_signal(|| None::<String>);
+
+    let gid_for_read = mls_group_id_hex.clone();
+    use_effect(move || {
+        crate::stores::dms::mark_mls_group_read(&gid_for_read);
+    });
 
     let group = marmot_store::MARMOT_GROUPS
         .read()
@@ -272,17 +291,28 @@ pub fn MarmotGroupChatView(mls_group_id_hex: String) -> Element {
     rsx! {
         div { class: "flex-1 flex flex-col overflow-hidden",
             div { class: "px-4 py-3 border-b border-border bg-background flex items-center justify-between gap-3",
-                div { class: "min-w-0",
-                    div { class: "flex items-center gap-2",
-                        h2 { class: "font-semibold text-base truncate", "{group.name}" }
-                        span { class: "text-[11px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-medium shrink-0",
-                            "MLS · Epoch {group.epoch}"
+                div { class: "flex items-center gap-2 min-w-0",
+                    if let Some(back) = on_back {
+                        button {
+                            r#type: "button",
+                            aria_label: "Back to conversations",
+                            class: "sm:hidden p-1.5 -ml-1 rounded-lg hover:bg-accent text-foreground transition shrink-0",
+                            onclick: move |_| back.call(()),
+                            "←"
                         }
                     }
-                    p { class: "text-xs text-muted-foreground truncate",
-                        "{group.members.len()} member(s)"
-                        if !group.description.is_empty() {
-                            " · {group.description}"
+                    div { class: "min-w-0",
+                        div { class: "flex items-center gap-2",
+                            h2 { class: "font-semibold text-base truncate", "{group.name}" }
+                            span { class: "text-[11px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-medium shrink-0",
+                                "MLS · Epoch {group.epoch}"
+                            }
+                        }
+                        p { class: "text-xs text-muted-foreground truncate",
+                            "{group.members.len()} member(s)"
+                            if !group.description.is_empty() {
+                                " · {group.description}"
+                            }
                         }
                     }
                 }

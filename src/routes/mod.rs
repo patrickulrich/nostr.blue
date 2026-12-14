@@ -1151,6 +1151,115 @@ fn LayoutBackgroundWatchers() -> Element {
         }
     });
 
+    // Always-on DM & Marmot Welcome background watcher:
+    // connects DM inbox relays once authenticated, loads persisted read cursors,
+    // runs an initial DM sync if none has completed yet, and maintains a single
+    // non-churning live subscription for NIP-59 gift wraps (NIP-17 DMs + Marmot
+    // kind-444 Welcomes) and legacy NIP-04 DMs so unread badges and OS alerts
+    // work across every route.
+    let mut bg_dm_relays: Signal<Vec<String>> = use_signal(Vec::new);
+    use_effect(use_reactive(
+        (
+            &*crate::stores::nostr_client::CLIENT_INITIALIZED.read(),
+            &crate::stores::auth_store::AUTH_STATE.read().is_authenticated,
+            &*crate::stores::relay::USER_RELAYS_APPLIED.read(),
+        ),
+        move |(client_init, is_auth, relays_ready)| {
+            if !client_init || !is_auth {
+                bg_dm_relays.set(Vec::new());
+                return;
+            }
+            if !relays_ready {
+                return;
+            }
+            spawn(async move {
+                if let Some(pk) = crate::stores::auth_store::get_pubkey() {
+                    crate::stores::dms::load_read_state(&pk);
+                }
+                let Some(client) = crate::stores::nostr_client::get_client() else {
+                    return;
+                };
+                let urls = crate::stores::relay::specialty::ensure_dm_relays_connected(&client).await;
+                if urls.is_empty() {
+                    return;
+                }
+                bg_dm_relays.set(urls);
+                if !crate::stores::dms::has_synced() {
+                    if let Err(e) = crate::stores::dms::init_dms().await {
+                        log::debug!("Background initial DM sync skipped/failed: {e}");
+                    }
+                }
+            });
+        },
+    ));
+
+    // Pinned once per layout mount so incoming events never mutate the filter
+    // and tear down the live subscription.
+    let dm_live_two_days_ago = use_hook(|| {
+        nostr::types::time::Timestamp::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60)
+    });
+    let dm_live_mount_now = use_hook(nostr::types::time::Timestamp::now);
+    let dm_our_pk = if crate::stores::auth_store::AUTH_STATE.read().is_authenticated {
+        crate::stores::nostr_client::get_cached_pubkey().ok()
+    } else {
+        None
+    };
+    let (bg_dm_filter_a, bg_dm_filter_b) = match dm_our_pk {
+        Some(our_pk) => (
+            Some(
+                nostr::filter::Filter::new()
+                    .kinds([
+                        nostr::event::Kind::GiftWrap,
+                        nostr::event::Kind::EncryptedDirectMessage,
+                    ])
+                    .pubkey(our_pk)
+                    .since(dm_live_two_days_ago),
+            ),
+            Some(
+                nostr::filter::Filter::new()
+                    .kind(nostr::event::Kind::EncryptedDirectMessage)
+                    .author(our_pk)
+                    .since(dm_live_mount_now),
+            ),
+        ),
+        None => (None, None),
+    };
+    let bg_dm_urls = bg_dm_relays.read().clone();
+    crate::hooks::use_relay_subscription_to(
+        bg_dm_filter_a,
+        None,
+        bg_dm_urls.clone(),
+        move |event: &nostr::event::Event| {
+            let event = event.clone();
+            spawn(async move {
+                let Some(client) = crate::stores::nostr_client::get_client() else {
+                    return;
+                };
+                let Ok(our_pk) = crate::stores::nostr_client::get_cached_pubkey() else {
+                    return;
+                };
+                crate::stores::dms::handle_live_dm_event(event, our_pk.to_hex(), client).await;
+            });
+        },
+    );
+    crate::hooks::use_relay_subscription_to(
+        bg_dm_filter_b,
+        None,
+        bg_dm_urls,
+        move |event: &nostr::event::Event| {
+            let event = event.clone();
+            spawn(async move {
+                let Some(client) = crate::stores::nostr_client::get_client() else {
+                    return;
+                };
+                let Ok(our_pk) = crate::stores::nostr_client::get_cached_pubkey() else {
+                    return;
+                };
+                crate::stores::dms::handle_live_dm_event(event, our_pk.to_hex(), client).await;
+            });
+        },
+    );
+
     rsx! {}
 }
 
@@ -1510,6 +1619,7 @@ fn CompactNavRail() -> Element {
 
     let auth = auth_store::AUTH_STATE.read();
     let notif_count = use_memo(notif_store::get_unread_count);
+    let dm_unread = use_memo(crate::stores::dms::total_unread_count);
     let current_route = use_route::<Route>();
     let navigator = navigator();
     let mut sidebar_open = back_navigation::MOBILE_SIDEBAR_OPEN.signal();
@@ -1588,11 +1698,19 @@ fn CompactNavRail() -> Element {
                 title: "Messages",
                 aria_label: "Messages",
                 class: if matches!(current_route, Route::DMs {}) {
-                    "p-3 rounded-full bg-accent text-foreground transition"
+                    "relative p-3 rounded-full bg-accent text-foreground transition"
                 } else {
-                    "p-3 rounded-full text-muted-foreground hover:bg-accent hover:text-foreground transition"
+                    "relative p-3 rounded-full text-muted-foreground hover:bg-accent hover:text-foreground transition"
                 },
                 {render_sidebar_icon(&SidebarItem::Messages, "w-6 h-6")}
+                if *dm_unread.read() > 0 {
+                    span { class: "absolute top-1.5 right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-blue-500 text-white text-[10px] font-bold flex items-center justify-center",
+                        {
+                            let c = *dm_unread.read();
+                            if c > 99 { "99+".to_string() } else { c.to_string() }
+                        }
+                    }
+                }
             }
             if let Some(ref pubkey) = auth.pubkey {
                 Link {
@@ -1631,6 +1749,7 @@ fn MobileBottomBar() -> Element {
 
     let auth = auth_store::AUTH_STATE.read();
     let notif_count = use_memo(notif_store::get_unread_count);
+    let dm_unread = use_memo(crate::stores::dms::total_unread_count);
     let current_route = use_route::<Route>();
     let navigator = navigator();
     let mut mobile_search_open = back_navigation::MOBILE_SEARCH_OPEN.signal();
@@ -1711,11 +1830,19 @@ fn MobileBottomBar() -> Element {
                         to: Route::DMs {},
                         aria_label: "Messages",
                         class: if matches!(current_route, Route::DMs {}) {
-                            "flex flex-col items-center justify-center gap-0.5 py-1 text-primary"
+                            "relative flex flex-col items-center justify-center gap-0.5 py-1 text-primary"
                         } else {
-                            "flex flex-col items-center justify-center gap-0.5 py-1 text-muted-foreground"
+                            "relative flex flex-col items-center justify-center gap-0.5 py-1 text-muted-foreground"
                         },
                         {render_sidebar_icon(&SidebarItem::Messages, "w-6 h-6")}
+                        if *dm_unread.read() > 0 {
+                            span { class: "absolute top-1 right-3 min-w-[16px] h-[16px] px-1 rounded-full bg-blue-500 text-white text-[10px] font-bold flex items-center justify-center",
+                                {
+                                    let c = *dm_unread.read();
+                                    if c > 99 { "99+".to_string() } else { c.to_string() }
+                                }
+                            }
+                        }
                     }
                 } else {
                     Link {
@@ -1748,6 +1875,7 @@ fn SidebarNav(mobile: bool) -> Element {
 
     let auth = auth_store::AUTH_STATE.read();
     let notif_count = use_memo(notif_store::get_unread_count);
+    let dm_unread = use_memo(crate::stores::dms::total_unread_count);
     let navigator = navigator();
     let current_route = use_route::<Route>();
     let sidebar_open = back_navigation::MOBILE_SIDEBAR_OPEN.signal();
@@ -1893,6 +2021,21 @@ fn SidebarNav(mobile: bool) -> Element {
                                 }
                             }
                         },
+                        SidebarItem::Messages => {
+                            let unread = *dm_unread.read();
+                            rsx! {
+                                div {
+                                    key: "{item:?}",
+                                    onclick: move |_| choose(),
+                                    NavLink {
+                                        to: Route::DMs {},
+                                        icon: render_sidebar_icon(&SidebarItem::Messages, "w-7 h-7"),
+                                        label: SidebarItem::Messages.label(),
+                                        badge: if unread > 0 { Some(unread) } else { None },
+                                    }
+                                }
+                            }
+                        }
                         SidebarItem::Mostro => {
                             let trade_unread = *crate::stores::mostro::TRADE_UNREAD.read();
                             let notif_unread = crate::stores::mostro::notification_store::unread_count();
