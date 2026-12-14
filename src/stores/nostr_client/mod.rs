@@ -770,25 +770,11 @@ async fn open_shared_gossip() -> Arc<dyn NostrGossip> {
     ))
 }
 
-/// Default per-relay options (used for the bootstrap DEFAULT_RELAYS).
-fn relay_options_default() -> nostr_sdk::relay::RelayOptions {
-    nostr_sdk::relay::RelayOptions::new()
-        .max_avg_latency(Some(Duration::from_secs(2)))
-        .verify_subscriptions(true)
-        // DO NOT enable `ban_relay_on_mismatch`: the SDK's verification
-        // includes the filter's `since` (`MatchEventOptions::new()` has
-        // `since: true`, nostr-sdk `relay/inner.rs` MATCH_EVENT_OPTS), so a
-        // relay delivering legitimately-stored events older than a live
-        // subscription's `since` — or more pre-EOSE events than a filter's
-        // `limit` — gets PERMANENTLY banned (terminal status, no unban in
-        // 0.45). This silently ejected users' own NIP-65 relays mid-session
-        // and degraded every later fetch/publish. Keeping
-        // `verify_subscriptions(true)` still validates and drops mismatched
-        // events; we just never escalate to a ban.
-        .ban_relay_on_mismatch(false)
-        .adjust_retry_interval(true)
-        .reconnect(true)
-}
+// Note: bootstrap relays use granular `AddRelay` methods (never `.opts(...)`)
+// so `base_client_builder`'s native SOCKS5/Tor proxy and idle-sleep config are
+// preserved. Do NOT enable `ban_relay_on_mismatch`: the SDK's verification
+// includes the filter's `since`, so legitimate stored-event replay on a
+// `since`-bearing live subscription would permanently ban the relay.
 
 /// Runtime-free mirror of `AppSettings.proxy_url` so `base_client_builder` and
 /// `coverage::is_connectable_relay_url` can read the active SOCKS5/Tor proxy
@@ -937,14 +923,17 @@ fn base_client_builder(
 }
 
 /// Add the bootstrap relays (defaults + DISCOVERY-only indexers) to a fresh
-/// client.
+/// client. Uses granular `AddRelay` methods (never `.opts(...)`) so the
+/// client-level native SOCKS5/Tor proxy and idle-sleep config are preserved.
 async fn bootstrap_relay_pool(client: &Client) {
-    let relay_opts = relay_options_default();
     if let Some(e2e_url) = crate::stores::relay::e2e_override::active_e2e_relay() {
         log::info!("E2E mode active: routing all bootstrap + discovery traffic to {e2e_url}");
         let status = match client
             .add_relay(&e2e_url)
-            .opts(relay_opts)
+            .max_avg_latency(Some(Duration::from_secs(2)))
+            .verify_subscriptions(true)
+            .ban_relay_on_mismatch(false)
+            .adjust_retry_interval(true)
             .capabilities(
                 nostr_sdk::relay::RelayCapabilities::READ
                     | nostr_sdk::relay::RelayCapabilities::WRITE
@@ -970,10 +959,16 @@ async fn bootstrap_relay_pool(client: &Client) {
         .filter_map(|relay_url| {
             Url::parse(relay_url).ok().map(|_| {
                 let url_str = relay_url.to_string();
-                let opts = relay_opts.clone();
                 let url = *relay_url;
                 async move {
-                    match client.add_relay(url).opts(opts).await {
+                    match client
+                        .add_relay(url)
+                        .max_avg_latency(Some(Duration::from_secs(2)))
+                        .verify_subscriptions(true)
+                        .ban_relay_on_mismatch(false)
+                        .adjust_retry_interval(true)
+                        .await
+                    {
                         Ok(_) => {
                             log::debug!("Added relay with opts: {}", url_str);
                             RelayInfo::new(url_str, RelayStatus::Connecting)

@@ -128,10 +128,17 @@ pub async fn publish_mostro_now() -> Result<(), String> {
 /// is preserved). `flush_all` at logout remains the explicit bypass.
 async fn debounce_and_publish<B: PrefsBlob>() {
     let name = B::SLOT.name;
+    let session_gen = crate::stores::auth_store::session_generation();
     loop {
         crate::platform::timer::sleep(B::SLOT.debounce).await;
-        if !wait_for_signer_before_publish(name).await {
-            return; // Logged out: flush_all (or nothing) owns the queue now.
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
+        if !wait_for_signer_before_publish(name, session_gen).await {
+            return; // Logged out or switched account: stop draining previous session.
+        }
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
         }
         if let Some((blob, _in_flight)) = save::take::<B>() {
             if let Err(e) = save::publish(&blob).await {
@@ -145,20 +152,25 @@ async fn debounce_and_publish<B: PrefsBlob>() {
 
 /// Hold until the main signer attaches, in bounded 10s windows (mostro
 /// restore-loop convention: re-poll rather than hard give-up). Returns false
-/// once the user is no longer authenticated (logout) so the caller exits
-/// without dropping the snapshot.
-async fn wait_for_signer_before_publish(which: &str) -> bool {
+/// once the session ends or changes so the caller exits without publishing
+/// stale account data.
+async fn wait_for_signer_before_publish(which: &str, session_gen: u64) -> bool {
     loop {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return false;
+        }
         if crate::stores::nostr_client::wait_for_signer(
             Duration::from_secs(10),
             &format!("user_prefs sidecar ({which}) publish"),
         )
         .await
         {
-            return true;
+            return crate::stores::auth_store::session_current(session_gen);
         }
-        if !crate::stores::auth_store::is_authenticated() {
-            log::debug!("user_prefs sidecar: {which} publish aborted — logged out");
+        if !crate::stores::auth_store::is_authenticated()
+            || !crate::stores::auth_store::session_current(session_gen)
+        {
+            log::debug!("user_prefs sidecar: {which} publish aborted — session ended");
             return false;
         }
     }
@@ -205,6 +217,7 @@ async fn start_slot_subscription<B: PrefsBlob>() {
     if !crate::stores::auth_store::is_authenticated() {
         return;
     }
+    let session_gen = crate::stores::auth_store::session_generation();
     let slot = B::SLOT;
     if slot.subscription.read().is_some() {
         return; // already running
@@ -213,15 +226,18 @@ async fn start_slot_subscription<B: PrefsBlob>() {
         Ok(pk) => pk,
         Err(_) => return,
     };
-    let client = match crate::stores::nostr_client::get_client() {
-        Some(c) => c,
-        None => return,
-    };
     wait_for_user_relays(
         RELAY_GATE,
         &format!("user_prefs::start_{}_subscription", slot.name),
     )
     .await;
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
+    let client = match crate::stores::nostr_client::get_client() {
+        Some(c) => c,
+        None => return,
+    };
     let filter = nostr::filter::Filter::new()
         .author(pubkey)
         .kind(nostr::event::Kind::from(30078))
@@ -231,18 +247,22 @@ async fn start_slot_subscription<B: PrefsBlob>() {
         client,
         crate::stores::subscription_manager::SubTarget::Auto(filter),
         None, // stay open indefinitely
-        // App-lifetime listener: no stale check (stop_subscriptions owns
-        // the lifecycle).
         #[allow(clippy::arc_with_non_send_sync)]
-        Arc::new(Mutex::new(Box::new(|| false))),
+        Arc::new(Mutex::new(Box::new(move || {
+            !crate::stores::auth_store::session_current(session_gen)
+        }))),
         #[allow(clippy::arc_with_non_send_sync)]
         Arc::new(Mutex::new(Box::new(
-            move |event: &nostr::event::Event| apply_live_event::<B>(event),
+            move |event: &nostr::event::Event| apply_live_event::<B>(event, session_gen, pubkey),
         ))),
     )
     .await
     {
         Ok(sub) => {
+            if !crate::stores::auth_store::session_current(session_gen) {
+                sub.shutdown().await;
+                return;
+            }
             *slot.subscription.write() = Some(sub);
             log::info!("user_prefs: live subscription started ({})", slot.name);
         }
@@ -252,19 +272,34 @@ async fn start_slot_subscription<B: PrefsBlob>() {
     }
 }
 
-/// Decrypt + apply a live event of one slot.
-///
-/// Goes through `apply::check_and_lock` — event-id dedup, phantom-self skip
-/// and the apply mutex — exactly like the bootstrap load. Without the dedup,
-/// the relay's replay of the already-applied blob at subscription open would
-/// decrypt again (a NIP-07/46/55 prompt on every login) and re-apply the
-/// remote blob over local edits made since the load.
-///
-/// The async decrypt+apply runs in a root-scoped task, so the sync callback
-/// wrapper keeps the dispatcher listener non-blocking.
-fn apply_live_event<B: PrefsBlob>(event: &nostr::event::Event) {
+fn apply_live_event<B: PrefsBlob>(
+    event: &nostr::event::Event,
+    session_gen: u64,
+    expected_pubkey: nostr::key::PublicKey,
+) {
+    if !crate::stores::auth_store::session_current(session_gen) {
+        return;
+    }
+    if event.pubkey != expected_pubkey {
+        log::warn!(
+            "user_prefs live ({}): ignoring event {} authored by unexpected pubkey {}",
+            B::SLOT.name,
+            event.id,
+            event.pubkey
+        );
+        return;
+    }
     let slot = B::SLOT;
     let event_id = event.id;
+    let event_ts = event.created_at.as_secs();
+    // Monotonicity: never roll back newer local/relay prefs with an older replay.
+    if slot
+        .event_created_at
+        .peek()
+        .is_some_and(|prev_ts| event_ts < prev_ts)
+    {
+        return;
+    }
     // Phantom-decrypt prevention: skip our own published events, before
     // anything is spawned.
     if slot.last_published.peek().as_ref() == Some(&event_id) {
@@ -278,6 +313,9 @@ fn apply_live_event<B: PrefsBlob>(event: &nostr::event::Event) {
     }
     let content = event.content.clone();
     crate::platform::spawn::spawn_forever_catch_unwind("user_prefs_live_apply", async move {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
         let Some(guard) = check_and_lock(
             event_id,
             BlobSource::LiveSubscription,
@@ -288,18 +326,24 @@ fn apply_live_event<B: PrefsBlob>(event: &nostr::event::Event) {
         else {
             return;
         };
-        // Re-check under the apply mutex: `check_and_lock` tests the dedup
-        // signal *before* locking, so two deliveries of the same event (the
-        // SDK emits both `Event` and `Message` notifications) can both pass
-        // it and would otherwise both prompt the signer. `mark_applied`
-        // records the id while still holding the mutex, so this read is
-        // authoritative once the lock is ours.
-        if slot.event_id.peek().as_ref() == Some(&event_id) {
+        if !crate::stores::auth_store::session_current(session_gen) {
+            return;
+        }
+        if slot.event_id.peek().as_ref() == Some(&event_id)
+            || slot
+                .event_created_at
+                .peek()
+                .is_some_and(|prev_ts| event_ts < prev_ts)
+        {
             return;
         }
         match B::open(content).await {
             Ok(blob) => {
+                if !crate::stores::auth_store::session_current(session_gen) {
+                    return;
+                }
                 blob.apply(BlobSource::LiveSubscription);
+                *slot.event_created_at.write() = Some(event_ts);
                 mark_applied(guard, slot.event_id, slot.load_state);
             }
             Err(e) => {

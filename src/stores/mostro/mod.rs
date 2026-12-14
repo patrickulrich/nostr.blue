@@ -191,7 +191,7 @@ pub fn reset_mostro_memory() {
 /// still-queued monitor callback cannot repopulate the cleared stores) stays
 /// with the caller; see [`reset_mostro`].
 pub fn reset_mostro_state() {
-    reset_mostro_storage(true);
+    reset_mostro_storage_inner(true, false);
 }
 
 /// Reset the Mostro stores for the "Reset Mostro data" settings action.
@@ -208,13 +208,17 @@ pub async fn reset_mostro(publish_node_config: bool) -> Result<(), String> {
     if publish_node_config {
         node_config::clear_config().await?;
     }
-    reset_mostro_storage(!publish_node_config);
+    reset_mostro_storage_inner(!publish_node_config, true);
     reset_mostro_memory();
     Ok(())
 }
 
-fn reset_mostro_storage(reset_node_config: bool) {
-    keys::reset();
+fn reset_mostro_storage_inner(reset_node_config: bool, wipe_persisted_mnemonic: bool) {
+    if wipe_persisted_mnemonic {
+        keys::reset();
+    } else {
+        keys::clear_memory();
+    }
     if reset_node_config {
         node_config::reset();
     }

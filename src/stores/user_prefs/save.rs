@@ -194,15 +194,17 @@ async fn publish_now_with<T: 'static>(
         Box<dyn std::future::Future<Output = Result<(), String>> + '_>,
     >,
 ) -> Result<(), String> {
+    let session_gen = crate::stores::auth_store::session_generation();
     // Whatever was waiting is replaced: `blob` is newer by construction.
     enqueue_in(queue, blob);
     let Some((blob, _in_flight)) = take_from(queue) else {
         return Ok(()); // A drain is in flight and took it; that drain publishes it.
     };
     let result = publish(&blob).await;
-    if result.is_err() {
-        // Keep it for the next flush (route leave, logout) rather than drop
-        // a change the user just made.
+    if result.is_err() && crate::stores::auth_store::session_current(session_gen) {
+        // Keep it for the next flush (route leave, logout) ONLY while still in
+        // the same account session — never re-enqueue Account A's secrets after
+        // logout/account switch!
         enqueue_in(queue, blob);
     }
     result

@@ -1791,7 +1791,10 @@ pub async fn fetch_events_ndb_first(
                         if let Ok(event) =
                             crate::stores::ndb::queries::note_data_to_event(&note_data)
                         {
-                            events.push(event);
+                            if !crate::stores::ndb::policy_db::is_event_suppressed_by_policy(&event)
+                            {
+                                events.push(event);
+                            }
                         }
                     }
                     Err(e) => log::warn!("Failed to get note data: {}", e),

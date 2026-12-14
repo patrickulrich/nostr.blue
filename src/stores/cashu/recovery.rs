@@ -611,6 +611,10 @@ pub async fn sync_orphaned_cdk_proofs_to_nostr() -> CashuResult<OrphanSyncResult
         let tokens = data.read();
         tokens
             .iter()
+            // Only proofs backed by a real NIP-60 event_id count as synced;
+            // proofs hydrated from CDK localstore with an empty event_id must
+            // still be published to NIP-60.
+            .filter(|t| !t.event_id.is_empty())
             .flat_map(|t| {
                 t.proofs.iter().filter_map(|p| {
                     hash_to_curve(p.secret.as_bytes())
@@ -2454,6 +2458,11 @@ pub async fn mint_all_pending_quotes() -> (usize, u64) {
     let mut wallets_checked = 0;
     let mut total_minted_sats: u64 = 0;
     for wallet in &wallets {
+        let pre_secrets: std::collections::HashSet<String> = wallet
+            .get_unspent_proofs()
+            .await
+            .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+            .unwrap_or_default();
         match wallet.mint_unissued_quotes().await {
             Ok(amount) => {
                 let sats = u64::from(amount);
@@ -2463,6 +2472,45 @@ pub async fn mint_all_pending_quotes() -> (usize, u64) {
                         sats,
                         wallet.mint_url
                     );
+                    if let Ok(post_proofs) = wallet.get_unspent_proofs().await {
+                        let newly_minted: Vec<super::types::ProofData> = post_proofs
+                            .iter()
+                            .filter(|p| !pre_secrets.contains(&p.secret.to_string()))
+                            .map(super::proofs::cdk_proof_to_proof_data)
+                            .collect();
+                        if !newly_minted.is_empty() {
+                            let mint_url_norm = super::utils::normalize_mint_url(&wallet.mint_url.to_string());
+                            match super::events::publish_token_event(
+                                &mint_url_norm,
+                                &wallet.unit.to_string(),
+                                &newly_minted,
+                                vec![],
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(event_id) => {
+                                    let store = super::signals::WALLET_TOKENS.read();
+                                    let mut data = store.data();
+                                    data.write().push(super::types::TokenData {
+                                        event_id: event_id.clone(),
+                                        mint: mint_url_norm,
+                                        unit: wallet.unit.to_string(),
+                                        proofs: newly_minted.clone(),
+                                        created_at: crate::platform::timestamp::now_secs(),
+                                    });
+                                    super::proofs::register_proofs_in_event_map(&event_id, &newly_minted);
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "Failed to publish NIP-60 event for recovered pending quote proofs at {}: {}",
+                                        wallet.mint_url,
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
                 total_minted_sats += sats;
                 wallets_checked += 1;

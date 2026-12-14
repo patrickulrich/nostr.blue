@@ -8,7 +8,7 @@ use super::proofs::{
 };
 use super::signals::{try_acquire_mint_lock, TRANSFER_PROGRESS, WALLET_TOKENS};
 use super::types::{
-    ProofData, TokenData, TransferProgress, TransferResult,
+    PendingMintQuotesStoreStoreExt, ProofData, TokenData, TransferProgress, TransferResult,
     WalletTokensStoreStoreExt,
 };
 use super::utils::normalize_mint_url;
@@ -91,6 +91,23 @@ pub async fn transfer_between_mints(
             error
         })?;
     log::info!("Mint quote created: {}", mint_quote.id);
+    // Register target mint quote immediately so recovery can claim paid quotes
+    // if polling times out or the app crashes after source melt settles.
+    let pending_mint_quote = super::types::MintQuoteInfo::from_cdk(&mint_quote, target_mint.clone());
+    super::signals::PENDING_MINT_QUOTES
+        .read()
+        .data()
+        .write()
+        .push(pending_mint_quote);
+    if let Err(e) = super::events::publish_quote_event(
+        &mint_quote.id,
+        &target_mint,
+        14,
+    )
+    .await
+    {
+        log::warn!("Failed to publish NIP-60 kind-7374 for transfer target quote: {}", e);
+    }
     log::info!("Creating melt quote at source mint");
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::CreatingMeltQuote);
     let source_wallet = get_or_create_wallet(&source_mint).await?;
@@ -134,7 +151,10 @@ pub async fn transfer_between_mints(
         let store = WALLET_TOKENS.read();
         let data = store.data();
         let tokens = data.read();
-        let mint_tokens: Vec<_> = tokens.iter().filter(|t| t.mint == source_mint).collect();
+        let mint_tokens: Vec<_> = tokens
+            .iter()
+            .filter(|t| super::utils::mint_matches(&t.mint, &source_mint))
+            .collect();
         let mut all_proofs = Vec::new();
         let mut event_ids = Vec::new();
         for token in &mint_tokens {
@@ -174,6 +194,73 @@ pub async fn transfer_between_mints(
         .get_unspent_proofs()
         .await
         .map_err(|e| format!("Failed to get remaining proofs: {}", e))?;
+    // Immediately reconcile source mint state (local + NIP-60) right after the
+    // source melt confirms, BEFORE polling target mint, so a polling timeout or
+    // transient error at the target never strands source change proofs or leaves
+    // spent source token events undeleted.
+    let mut source_new_event_id: Option<String> = None;
+    if !source_keep_proofs.is_empty() {
+        let proof_data: Vec<ProofData> = source_keep_proofs
+            .iter()
+            .map(cdk_proof_to_proof_data)
+            .collect();
+        match super::events::publish_token_event(
+            &source_mint,
+            "sat",
+            &proof_data,
+            event_ids_to_delete.clone(),
+            None,
+        )
+        .await
+        {
+            Ok(event_id) => {
+                source_new_event_id = Some(event_id);
+                log::info!("Queued source token event: {:?}", source_new_event_id);
+            }
+            Err(e) => {
+                log::warn!("Failed to publish source change token event after melt: {}", e);
+            }
+        }
+    }
+    if !event_ids_to_delete.is_empty() {
+        let deleted: Vec<EventId> = event_ids_to_delete
+            .iter()
+            .filter_map(|id| EventId::parse(id).ok())
+            .collect();
+        if !deleted.is_empty() {
+            if let Err(queue_err) = super::events::publish_deletion_request(&deleted, "").await {
+                log::warn!("Failed to queue transfer source deletion event: {}", queue_err);
+            }
+        }
+    }
+    {
+        let store = WALLET_TOKENS.read();
+        let mut data = store.data();
+        let mut tokens = data.write();
+        tokens.retain(|t| !event_ids_to_delete.contains(&t.event_id));
+        if !source_keep_proofs.is_empty() {
+            let proof_data: Vec<ProofData> = source_keep_proofs
+                .iter()
+                .map(cdk_proof_to_proof_data)
+                .collect();
+            let event_id = source_new_event_id.clone().unwrap_or_else(|| {
+                format!(
+                    "pending_{}",
+                    uuid::Uuid::new_v4(),
+                )
+            });
+            tokens.push(TokenData {
+                event_id: event_id.clone(),
+                mint: source_mint.clone(),
+                unit: "sat".to_string(),
+                proofs: proof_data.clone(),
+                created_at: crate::platform::timestamp::now_secs(),
+            });
+            register_proofs_in_event_map(&event_id, &proof_data);
+        }
+    }
+    super::proofs::rebuild_proof_event_map();
+    super::signals::update_wallet_balances();
     log::info!("Payment sent, waiting for mint quote to be paid");
     *TRANSFER_PROGRESS.write() = Some(TransferProgress::WaitingForPayment);
     let max_attempts = 60;
@@ -232,31 +319,6 @@ pub async fn transfer_between_mints(
         .as_ref()
         .ok_or("Client not initialized")?
         .clone();
-    let mut source_new_event_id: Option<String> = None;
-    if !source_keep_proofs.is_empty() {
-        let proof_data: Vec<ProofData> = source_keep_proofs
-            .iter()
-            .map(cdk_proof_to_proof_data)
-            .collect();
-        let event_id = super::events::publish_token_event(
-            &source_mint,
-            "sat",
-            &proof_data,
-            event_ids_to_delete.clone(),
-            None,
-        )
-        .await?;
-        source_new_event_id = Some(event_id.clone());
-        log::info!("Queued source token event: {:?}", source_new_event_id);
-    } else if !event_ids_to_delete.is_empty() {
-        let deleted: Vec<EventId> = event_ids_to_delete
-            .iter()
-            .filter_map(|id| EventId::parse(id).ok())
-            .collect();
-        super::events::publish_deletion_request(&deleted, "").await.map_err(|queue_err| {
-            format!("Failed to queue transfer deletion event for retry: {}", queue_err)
-        })?;
-    }
     let target_new_event_id: String = {
         let proof_data: Vec<ProofData> =
             target_proofs.iter().map(cdk_proof_to_proof_data).collect();
@@ -270,28 +332,6 @@ pub async fn transfer_between_mints(
         let store = WALLET_TOKENS.read();
         let mut data = store.data();
         let mut tokens = data.write();
-        tokens.retain(|t| !event_ids_to_delete.contains(&t.event_id));
-        if !source_keep_proofs.is_empty() {
-            let proof_data: Vec<ProofData> = source_keep_proofs
-                .iter()
-                .map(cdk_proof_to_proof_data)
-                .collect();
-            let event_id = source_new_event_id.unwrap_or_else(|| {
-                format!(
-                    "local-{}-src-{:08x}",
-                    chrono::Utc::now().timestamp_millis(),
-                    rand::random::<u32>(),
-                )
-            });
-            tokens.push(TokenData {
-                event_id: event_id.clone(),
-                mint: source_mint.clone(),
-                unit: "sat".to_string(),
-                proofs: proof_data.clone(),
-                created_at: chrono::Utc::now().timestamp() as u64,
-            });
-            register_proofs_in_event_map(&event_id, &proof_data);
-        }
         let target_proof_data: Vec<ProofData> =
             target_proofs.iter().map(cdk_proof_to_proof_data).collect();
         let target_event_id = target_new_event_id.clone();
@@ -300,10 +340,15 @@ pub async fn transfer_between_mints(
             mint: target_mint.clone(),
             unit: "sat".to_string(),
             proofs: target_proof_data.clone(),
-            created_at: chrono::Utc::now().timestamp() as u64,
+            created_at: crate::platform::timestamp::now_secs(),
         });
         register_proofs_in_event_map(&target_event_id, &target_proof_data);
     }
+    super::signals::PENDING_MINT_QUOTES
+        .read()
+        .data()
+        .write()
+        .retain(|q| q.quote_id != mint_quote.id);
     super::signals::update_wallet_balances();
     let amount_sent = amount + fee_paid;
     let result = TransferResult {

@@ -19,7 +19,7 @@ use super::nutzap_signals::*;
 use super::proofs::cdk_proof_to_proof_data;
 use super::signals::{try_acquire_mint_lock, WALLET_STATE, WALLET_TOKENS};
 use super::types::{
-    ProofData, TokenData, WalletTokensStoreStoreExt,
+    ProofData, TokenData, WalletHistoryStoreStoreExt, WalletTokensStoreStoreExt,
 };
 use super::utils::{mint_matches, normalize_mint_url};
 use crate::stores::notification_dispatcher::DispatcherHandle;
@@ -528,37 +528,45 @@ pub async fn send_nutzap(
     let signed_event = match crate::stores::publish_queue::signing::sign_event_builder(builder.clone()).await {
         Ok(e) => e,
         Err(e) => {
-            log::warn!("Failed to sign nutzap, queuing unsigned for retry: {}", e);
-            super::events::enqueue_cashu_event(
-                builder,
-                Some(pending_event_id.clone()),
-                Some(mint_url.to_string()),
-            )
-            .await
-            .map_err(|queue_err| {
-                format!(
-                    "Failed to publish nutzap and persist retry state: {}",
-                    queue_err
-                )
-            })?;
-            if let Err(e) = super::events::create_history_event(
-                "out",
-                amount,
-                vec![],
-                event_ids_to_delete.clone(),
-            )
-            .await
-            {
-                log::error!("Failed to create history event: {}", e);
+            // CRITICAL FUND SAFETY: `send_proofs` have ALREADY been swapped at
+            // the mint and locked to the recipient's P2PK pubkey. Persist the
+            // encoded Cashu token + metadata locally so the user never loses
+            // these locked proofs when NIP-07/46/55 signing is dismissed or
+            // times out.
+            let recovery_token = mint_url
+                .parse::<cdk::mint_url::MintUrl>()
+                .ok()
+                .map(|url| {
+                    let unit = <cdk::nuts::CurrencyUnit as std::str::FromStr>::from_str(
+                        &compatible_mint.unit,
+                    )
+                    .unwrap_or(cdk::nuts::CurrencyUnit::Sat);
+                    cdk::nuts::Token::new(url, send_proofs.clone(), None, unit).to_string()
+                });
+            if let (Some(pk), Some(ref tok)) = (auth_store::get_pubkey(), &recovery_token) {
+                let key = format!("nostr_blue_unsent_nutzaps_{pk}");
+                let mut saved: Vec<serde_json::Value> =
+                    crate::platform::storage::get(&key).unwrap_or_default();
+                saved.push(serde_json::json!({
+                    "id": pending_event_id,
+                    "recipient": recipient_pubkey,
+                    "mint": mint_url,
+                    "amount": amount,
+                    "token": tok,
+                    "created_at": crate::platform::timestamp::now_secs(),
+                }));
+                let _ = crate::platform::storage::set(&key, &saved);
             }
-            if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
-                log::warn!("Failed to sync wallet state after nutzap: {}", e);
-            }
-            return Ok(NutzapSendResult {
-                event_id: pending_event_id,
-                amount,
-                fee: fee_u64,
-                is_pending_retry: true,
+            log::error!(
+                "Failed to sign kind-9321 nutzap after swap ({}). Saved recovery token locally (id={}).",
+                e,
+                pending_event_id
+            );
+            return Err(match recovery_token {
+                Some(tok) => format!(
+                    "Signing the nutzap event failed ({e}), but the {amount} sat locked token was preserved locally so funds were not lost. You can share this token directly with the recipient: {tok}"
+                ),
+                None => format!("Signing the nutzap event failed ({e})."),
             });
         }
     };
@@ -910,6 +918,43 @@ fn validate_nutzap_p2pk(proofs_json: &[String], our_p2pk: &str) -> Result<(), St
                 our_p2pk_lower, locked_pubkey,
             ));
         }
+        // Inspect optional NUT-11 spending condition tags to reject unsafe
+        // conditions (multisig n_sigs > 1, SIG_ALL, or expired/imminent
+        // locktime with a third-party refund key).
+        if let Some(tags) = secret.get(1).and_then(|obj| obj.get("tags")).and_then(|t| t.as_array()) {
+            let mut locktime_val: Option<u64> = None;
+            let mut has_refund = false;
+            for tag in tags {
+                let Some(arr) = tag.as_array() else { continue };
+                let Some(tag_name) = arr.first().and_then(|v| v.as_str()) else { continue };
+                match tag_name {
+                    "n_sigs" => {
+                        let n = arr.get(1).and_then(|v| v.as_str()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
+                        if n > 1 {
+                            return Err(format!("Unsupported P2PK n_sigs={n} (>1) on nutzap proof"));
+                        }
+                    }
+                    "sigflag" => {
+                        if arr.get(1).and_then(|v| v.as_str()) == Some("SIG_ALL") {
+                            return Err("Unsupported SIG_ALL spending condition on nutzap proof".to_string());
+                        }
+                    }
+                    "locktime" => {
+                        locktime_val = arr.get(1).and_then(|v| v.as_str()).and_then(|s| s.parse::<u64>().ok());
+                    }
+                    "refund" if arr.len() > 1 => {
+                        has_refund = true;
+                    }
+                    _ => {}
+                }
+            }
+            if has_refund {
+                let now = crate::platform::timestamp::now_secs();
+                if locktime_val.is_none_or(|lt| lt <= now.saturating_add(60)) {
+                    return Err("Nutzap proof has expired or imminent refund locktime".to_string());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1030,6 +1075,7 @@ pub async fn redeem_nutzap(event_id: &str) -> Result<NutzapRedeemResult, String>
     match redeem_nutzap_inner(&pending, event_id).await {
         Ok(result) => {
             update_pending_nutzap_status(event_id, NutzapStatus::Redeemed);
+            record_redeemed_nutzap_id(event_id);
             remove_pending_nutzap(event_id);
             Ok(result)
         }
@@ -1098,6 +1144,17 @@ async fn update_local_state_after_nutzap_send(
                 );
             }
             return Err(format!("Failed to update wallet tokens: {}", e));
+        }
+        if !event_ids_to_delete.is_empty() {
+            if let Err(e) =
+                super::events::publish_token_deletion(event_ids_to_delete, "Nutzap exact spend")
+                    .await
+            {
+                log::warn!(
+                    "Failed to publish NIP-09 deletion after exact-amount nutzap spend: {}",
+                    e
+                );
+            }
         }
         return Ok(());
     }
@@ -1172,6 +1229,45 @@ async fn publish_redeemed_token_event(
 ) -> Result<String, String> {
     publish_change_token_event(mint_url, unit, proofs, &[]).await
 }
+fn redeemed_nutzaps_storage_key(pubkey_hex: &str) -> String {
+    format!("nostr_blue_redeemed_nutzaps_{pubkey_hex}")
+}
+
+fn load_redeemed_nutzap_ids(pubkey_hex: &str) -> std::collections::HashSet<String> {
+    let mut set: std::collections::HashSet<String> = crate::platform::storage::get::<Vec<String>>(
+        &redeemed_nutzaps_storage_key(pubkey_hex),
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+    // Also union with NIP-60 kind-7376 history "redeemed" tags already synced
+    // into WALLET_HISTORY so fresh logins skip already-redeemed nutzaps too.
+    let history = super::signals::WALLET_HISTORY.read().data().read().clone();
+    for item in history {
+        for redeemed_id in item.redeemed_events {
+            set.insert(redeemed_id);
+        }
+    }
+    set
+}
+
+fn record_redeemed_nutzap_id(event_id: &str) {
+    let Some(pk) = auth_store::get_pubkey() else {
+        return;
+    };
+    let key = redeemed_nutzaps_storage_key(&pk);
+    let mut ids: Vec<String> = crate::platform::storage::get(&key).unwrap_or_default();
+    if !ids.iter().any(|existing| existing == event_id) {
+        ids.push(event_id.to_string());
+        // Bound persistence to latest 500 redeemed nutzap IDs
+        if ids.len() > 500 {
+            let drain = ids.len() - 500;
+            ids.drain(0..drain);
+        }
+        let _ = crate::platform::storage::set(&key, &ids);
+    }
+}
+
 /// Fetch existing nutzaps from relays (for initial load)
 pub async fn fetch_pending_nutzaps() -> Result<usize, String> {
     let _my_info = match MY_NUTZAP_INFO.read().clone() {
@@ -1179,6 +1275,7 @@ pub async fn fetch_pending_nutzaps() -> Result<usize, String> {
         None => return Ok(0),
     };
     let my_pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
+    let already_redeemed = load_redeemed_nutzap_ids(&my_pubkey_str);
     let my_pubkey =
         PublicKey::parse(&my_pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
     let client = nostr_client::NOSTR_CLIENT
@@ -1200,10 +1297,15 @@ pub async fn fetch_pending_nutzaps() -> Result<usize, String> {
     .map_err(|e| format!("Failed to fetch nutzaps: {}", e))?;
     let mut new_count = 0;
     for event in events {
+        let ev_id = event.id.to_hex();
+        if already_redeemed.contains(&ev_id) {
+            log::debug!("Skipping already-redeemed nutzap {}", ev_id);
+            continue;
+        }
         match process_nutzap_event(&event).await {
             Ok(true) => new_count += 1,
             Ok(false) => {}
-            Err(e) => log::warn!("Failed to process nutzap {}: {}", event.id.to_hex(), e),
+            Err(e) => log::warn!("Failed to process nutzap {}: {}", ev_id, e),
         }
     }
     log::info!("Fetched {} new pending nutzaps", new_count);
@@ -1211,7 +1313,7 @@ pub async fn fetch_pending_nutzaps() -> Result<usize, String> {
 }
 #[cfg(test)]
 mod tests {
-    use super::is_transient_error;
+    use super::{is_transient_error, validate_nutzap_p2pk};
     /// Test transient (network/connectivity) errors - safe to retry
     /// CDK pattern: These map to temporary failures, not protocol violations
     #[test]
@@ -1318,5 +1420,51 @@ mod tests {
     fn test_pattern_precedence() {
         assert!(is_transient_error("network returned invalid response"));
         assert!(!is_transient_error("connection expired keyset"));
+    }
+
+    #[test]
+    fn validate_nutzap_p2pk_rejects_unsafe_spending_conditions() {
+        let our_pk = format!("02{}", "ab".repeat(32));
+        let valid_c = format!("02{}", "cd".repeat(32));
+        let make_proof = |secret: &str| {
+            serde_json::json!({
+                "id": "00ad268c4d1f5826",
+                "amount": 10,
+                "secret": secret,
+                "C": valid_c,
+            })
+            .to_string()
+        };
+
+        // Valid simple P2PK secret
+        let ok_secret = serde_json::json!(["P2PK", { "data": our_pk, "nonce": "n1" }]).to_string();
+        assert!(validate_nutzap_p2pk(&[make_proof(&ok_secret)], &our_pk).is_ok());
+
+        // Reject n_sigs > 1
+        let multisig = serde_json::json!(["P2PK", {
+            "data": our_pk,
+            "nonce": "n2",
+            "tags": [["n_sigs", "2"]]
+        }])
+        .to_string();
+        assert!(validate_nutzap_p2pk(&[make_proof(&multisig)], &our_pk).is_err());
+
+        // Reject SIG_ALL
+        let sig_all = serde_json::json!(["P2PK", {
+            "data": our_pk,
+            "nonce": "n3",
+            "tags": [["sigflag", "SIG_ALL"]]
+        }])
+        .to_string();
+        assert!(validate_nutzap_p2pk(&[make_proof(&sig_all)], &our_pk).is_err());
+
+        // Reject expired refund locktime
+        let expired_refund = serde_json::json!(["P2PK", {
+            "data": our_pk,
+            "nonce": "n4",
+            "tags": [["locktime", "100"], ["refund", our_pk]]
+        }])
+        .to_string();
+        assert!(validate_nutzap_p2pk(&[make_proof(&expired_refund)], &our_pk).is_err());
     }
 }

@@ -808,21 +808,21 @@ pub async fn connect_ephemeral_relays(client: &Client, urls: &[String]) -> Ephem
     // `sleep_when_idle(SleepWhenIdle::Enabled { timeout })`; relays that
     // never connect are reclaimed by the failed-connect path below, and
     // dormant connected ones by `cleanup_gossip_relays`.
-    let opts = RelayOptions::new()
-        .reconnect(false)
-        .sleep_when_idle(SleepWhenIdle::Enabled {
-            timeout: Duration::from_secs(300),
-        });
     // `Ok(true)` means this call added the relay; `Ok(false)` means it was
     // already a member. Only relays this call added may be force-removed
     // again — a pre-existing member's connection failure is its own business.
+    // Use granular AddRelay builder methods (never `.opts(...)`) so the client's
+    // configured native SOCKS5/Tor proxy is preserved.
     let mut added_by_us: Vec<bool> = Vec::with_capacity(to_add.len());
     for url in &to_add {
         let added = matches!(
             client
                 .add_relay(url.as_str())
                 .capabilities(RelayCapabilities::GOSSIP)
-                .opts(opts.clone())
+                .reconnect(false)
+                .sleep_when_idle(SleepWhenIdle::Enabled {
+                    timeout: Duration::from_secs(300),
+                })
                 .await,
             Ok(true)
         );

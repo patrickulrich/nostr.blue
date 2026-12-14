@@ -112,5 +112,5 @@ pub use specialty::{
     ensure_radio_relay, ensure_radio_relays_connected_bounded, ensure_search_relays_connected,
     ensure_video_relay, ensure_video_relay_connected_bounded, p2p_urls,
     remove_relays, urls as specialty_urls,
-    resolve_p2p_relay_urls, specialty_relay_options, p2p_relay_options,
+    resolve_p2p_relay_urls,
 };

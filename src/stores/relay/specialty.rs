@@ -30,23 +30,41 @@ pub mod urls {
     /// chat (kind 1311) flows through the events' `relays` tag.
     pub const LIVELIER: &str = "wss://livestream.livelier.live";
 }
-/// Default options for specialty relays
-pub fn specialty_relay_options() -> RelayOptions {
-    RelayOptions::new()
+/// Add a specialty relay using granular `AddRelay` options (preserving the
+/// client's native SOCKS5/Tor proxy configuration).
+async fn add_specialty_relay(
+    client: &Client,
+    url: RelayUrl,
+    caps: Option<RelayCapabilities>,
+) -> Result<bool, nostr_sdk::error::Error> {
+    let builder = client
+        .add_relay(url)
         .max_avg_latency(Some(Duration::from_secs(5)))
         .verify_subscriptions(true)
+        .ban_relay_on_mismatch(false)
         .adjust_retry_interval(true)
-        .reconnect(true)
+        .reconnect(true);
+    match caps {
+        Some(c) => builder.capabilities(c).await,
+        None => builder.await,
+    }
 }
 
-/// Relay options for P2P daemon relays. No `sleep_when_idle` because these
-/// relays must maintain persistent GiftWrap subscriptions.
-pub fn p2p_relay_options() -> RelayOptions {
-    RelayOptions::new()
+/// Add a P2P daemon relay using granular `AddRelay` options (preserving proxy
+/// and disabling idle sleep so persistent GiftWrap subscriptions stay live).
+async fn add_p2p_relay(
+    client: &Client,
+    url: RelayUrl,
+) -> Result<bool, nostr_sdk::error::Error> {
+    client
+        .add_relay(url)
         .max_avg_latency(Some(Duration::from_secs(5)))
         .verify_subscriptions(true)
+        .ban_relay_on_mismatch(false)
         .adjust_retry_interval(true)
         .reconnect(true)
+        .sleep_when_idle(SleepWhenIdle::Disabled)
+        .await
 }
 /// Add relays temporarily, returning which ones were newly added.
 /// Uses SDK's add_relay() which returns `Result<bool, Error>`:
@@ -111,13 +129,7 @@ pub async fn ensure_connected_with_capabilities(
             }
         }
         None => {
-            let builder = client
-                .add_relay(url.clone())
-                .opts(specialty_relay_options());
-            let add_result = match caps {
-                Some(c) => builder.capabilities(c).await,
-                None => builder.await,
-            };
+            let add_result = add_specialty_relay(client, url.clone(), caps).await;
             match add_result {
                 Ok(true) => log::info!("Added specialty relay: {}", relay_url),
                 Ok(false) => log::debug!("Specialty relay already existed: {}", relay_url),
@@ -215,11 +227,7 @@ pub async fn ensure_radio_relays_connected_bounded(client: &Client, timeout: Dur
     for url in &radio_urls {
         let in_pool = client.relays().all().await.contains_key(url);
         if !in_pool {
-            match client
-                .add_relay(url.clone())
-                .opts(specialty_relay_options())
-                .await
-            {
+            match add_specialty_relay(client, url.clone(), None).await {
                 Ok(true) => log::info!("Added specialty relay: {}", url),
                 Ok(false) => {}
                 Err(e) => {
@@ -305,11 +313,7 @@ pub async fn ensure_livestream_relays_connected(client: &Client) {
     };
     let already_in_pool = client.relays().all().await.contains_key(&url);
     if !already_in_pool {
-        match client
-            .add_relay(url.clone())
-            .opts(specialty_relay_options())
-            .await
-        {
+        match add_specialty_relay(client, url.clone(), None).await {
             Ok(true) => log::info!("Added Livelier livestream relay: {}", urls::LIVELIER),
             Ok(false) => {}
             Err(e) => {
@@ -632,7 +636,7 @@ pub async fn ensure_p2p_relays_connected(client: &Client) -> Vec<String> {
         if already_in_pool {
             log::debug!("P2P relay already in pool: {}", relay_url);
         } else {
-            match client.add_relay(url.clone()).opts(p2p_relay_options()).await {
+            match add_p2p_relay(client, url.clone()).await {
                 Ok(true) => {
                     log::info!("Added P2P relay to pool: {}", relay_url);
                 }

@@ -126,6 +126,8 @@ pub struct PasswordPromptState {
     pub required: bool,
     /// The encrypted key to decrypt (None = migration from plaintext nsec)
     pub ncryptsec: Option<String>,
+    /// Optional expected hex pubkey when switching to a specific roster account.
+    pub expected_pubkey: Option<String>,
     /// Error message from last attempt
     pub error: Option<String>,
     /// Whether decryption is in progress
@@ -270,6 +272,7 @@ fn prompt_for_password(ncryptsec: String) {
     *PASSWORD_PROMPT.write() = PasswordPromptState {
         required: true,
         ncryptsec: Some(ncryptsec),
+        expected_pubkey: None,
         error: None,
         loading: false,
     };
@@ -310,6 +313,7 @@ pub async fn restore_session_async() {
                     *PASSWORD_PROMPT.write() = PasswordPromptState {
                         required: true,
                         ncryptsec: None,
+                        expected_pubkey: None,
                         error: Some(
                             "Your key needs to be encrypted for security. Please set a password."
                                 .to_string(),
@@ -381,11 +385,15 @@ pub async fn restore_session_async() {
                             if let Ok(cached_pk) =
                                 crate::platform::storage::get::<String>(STORAGE_KEY_NPUB)
                             {
-                                write_auth_state(AuthState {
-                                    pubkey: Some(cached_pk),
-                                    is_authenticated: false,
-                                    login_method: Some(LoginMethod::RemoteSigner),
-                                });
+                                if let Ok(normalized_pk) =
+                                    crate::utils::nips::nip19::normalize_pubkey(&cached_pk)
+                                {
+                                    write_auth_state(AuthState {
+                                        pubkey: Some(normalized_pk),
+                                        is_authenticated: false,
+                                        login_method: Some(LoginMethod::RemoteSigner),
+                                    });
+                                }
                             }
                             set_bunker_reconnect_error(Some(e));
                         }
@@ -752,6 +760,40 @@ async fn store_key_from_google_restore(
     Ok(())
 }
 
+/// Cleanly tear down a previous account session when signing into a different
+/// account directly (e.g. from ReadOnly mode or `LoginModal`), and remove stale
+/// unrelated auth markers such as `STORAGE_KEY_GOOGLE_BACKUP_USER`.
+async fn prepare_for_login_transition(incoming_pubkey_hex: &str, preserve_google_marker: bool) {
+    if !preserve_google_marker {
+        let _ = crate::platform::storage::delete(STORAGE_KEY_GOOGLE_BACKUP_USER);
+    }
+    let prev_account = AUTH_STATE.peek().pubkey.clone();
+    if let Some(ref prev) = prev_account {
+        if !prev.eq_ignore_ascii_case(incoming_pubkey_hex) {
+            log::info!(
+                "Transitioning active session from {} to {}; resetting previous account state",
+                prev,
+                incoming_pubkey_hex
+            );
+            supersede_session();
+            crate::stores::notifications::stop_realtime_subscription().await;
+            crate::stores::relay::stop_relay_list_subscription().await;
+            crate::stores::user_prefs::sidecar::stop_subscriptions().await;
+            crate::stores::user_prefs::sidecar::flush_all().await;
+            crate::stores::user_prefs::save::discard_pending();
+            let _ = nostr_client::set_read_only().await;
+            set_bunker_reconnect_error(None);
+            clear_nip46_auth_url();
+            crate::stores::nwc_store::disconnect_nwc(false);
+            crate::stores::mostro::client::unregister_monitors().await;
+            clear_auth();
+            crate::stores::account_reset::reset_all_account_state(Some(prev.as_str()));
+            crate::stores::signer::clear_signer();
+            crate::stores::account_reset::reset_all_account_state_async().await;
+        }
+    }
+}
+
 /// Login with private key (nsec) and encrypt with password (NIP-49)
 ///
 /// The nsec will be encrypted with the provided password before storage.
@@ -763,9 +805,17 @@ pub async fn login_with_nsec(nsec: &str, password: &str) -> Result<(), String> {
     }
     let keys = Keys::parse(nsec).map_err(|e| format!("Invalid private key: {}", e))?;
     let pubkey = keys.public_key();
-    let pubkey_str = pubkey.to_string();
+    let pubkey_str = pubkey.to_hex();
     let ncryptsec = crate::utils::nip49::encrypt_secret_key(keys.secret_key(), password)
         .map_err(|e| format!("Encryption failed: {}", e))?;
+    prepare_for_login_transition(&pubkey_str, false).await;
+    // Write credential keys BEFORE `write_auth_state` so `record_active_account`
+    // mirrors this account's ncryptsec rather than missing it or copying a prior
+    // account's ciphertext.
+    crate::platform::storage::set(STORAGE_KEY_NCRYPTSEC, &ncryptsec)?;
+    crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_str)?;
+    crate::platform::storage::set(STORAGE_KEY_METHOD, "private_key")?;
+    let _ = crate::platform::storage::delete(STORAGE_KEY_NSEC);
     *KEYS.write() = Some(keys.clone());
     let signer = SignerType::Keys(keys);
     set_signer_with_pubkey(signer.clone(), pubkey).await?;
@@ -775,10 +825,6 @@ pub async fn login_with_nsec(nsec: &str, password: &str) -> Result<(), String> {
         is_authenticated: true,
         login_method: Some(LoginMethod::PrivateKey),
     });
-    crate::platform::storage::set(STORAGE_KEY_NCRYPTSEC, &ncryptsec)?;
-    crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_str)?;
-    crate::platform::storage::set(STORAGE_KEY_METHOD, "private_key")?;
-    crate::platform::storage::delete(STORAGE_KEY_NSEC)?;
     log::info!(
         "Successfully logged in with encrypted key, pubkey: {}",
         pubkey
@@ -912,7 +958,10 @@ pub async fn login_with_browser_extension() -> Result<(), String> {
             .public_key()
             .await
             .map_err(|e| format!("Failed to get public key from extension: {}", e))?;
-        let pubkey_str = pubkey.to_string();
+        let pubkey_str = pubkey.to_hex();
+        prepare_for_login_transition(&pubkey_str, false).await;
+        crate::platform::storage::set(STORAGE_KEY_METHOD, "extension")?;
+        crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_str)?;
         set_signer_with_pubkey(signer.clone(), pubkey).await?;
         nostr_client::set_signer(signer).await?;
         write_auth_state(AuthState {
@@ -920,8 +969,6 @@ pub async fn login_with_browser_extension() -> Result<(), String> {
             is_authenticated: true,
             login_method: Some(LoginMethod::BrowserExtension),
         });
-        crate::platform::storage::set(STORAGE_KEY_METHOD, "extension")?;
-        crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_str)?;
         log::info!(
             "Successfully logged in via browser extension with pubkey: {}",
             pubkey_str
@@ -1632,6 +1679,7 @@ pub async fn complete_nostr_connect_pairing(nostr_connect: NostrConnect) -> Resu
         .await
         .map_err(|e| format!("Failed to get public key from remote signer: {e}"))?;
     let pubkey_str = public_key.to_hex();
+    prepare_for_login_transition(&pubkey_str, false).await;
     // Always persist the secret-stripped bunker URI so one-time pairing
     // secrets are never written to disk or replayed on reconnect.
     let clean_bunker_uri = nostr_connect
@@ -1814,6 +1862,20 @@ pub async fn restore_with_password(password: &str) -> Result<(), String> {
     if let Some(ncryptsec) = prompt_state.ncryptsec {
         match crate::utils::nip49::decrypt_ncryptsec(&ncryptsec, password) {
             Ok(keys) => {
+                if let Some(ref expected) = prompt_state.expected_pubkey {
+                    let decrypted_hex = keys.public_key().to_hex();
+                    if !decrypted_hex.eq_ignore_ascii_case(expected) {
+                        let err = format!(
+                            "Decrypted key ({}) does not match selected account ({})",
+                            crate::utils::format::truncate_pubkey(&decrypted_hex),
+                            crate::utils::format::truncate_pubkey(expected),
+                        );
+                        PASSWORD_PROMPT.write().loading = false;
+                        PASSWORD_PROMPT.write().error = Some(err.clone());
+                        return Err(err);
+                    }
+                }
+                let _ = crate::platform::storage::set(STORAGE_KEY_NPUB, &keys.public_key().to_hex());
                 if let Err(e) = login_with_keys_internal(keys).await {
                     PASSWORD_PROMPT.write().loading = false;
                     PASSWORD_PROMPT.write().error = Some(e.clone());
@@ -1951,6 +2013,12 @@ pub async fn login_with_android_signer(
         let package = signer_package
             .unwrap_or_else(|| Nip55Signer::default_package())
             .to_string();
+        prepare_for_login_transition(&pubkey_hex, false).await;
+        // Write signer package & storage keys BEFORE `write_auth_state` so
+        // `record_active_account` snapshots the right package for this account.
+        crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_hex)?;
+        crate::platform::storage::set(STORAGE_KEY_METHOD, "android_signer")?;
+        crate::platform::storage::set(STORAGE_KEY_SIGNER_PACKAGE, &package)?;
 
         let signer = Nip55Signer::new(public_key, package.clone());
         let signer_type = SignerType::AndroidSigner(Arc::new(signer));
@@ -1958,15 +2026,11 @@ pub async fn login_with_android_signer(
         set_signer_with_pubkey(signer_type.clone(), public_key).await?;
         nostr_client::set_signer(signer_type).await?;
 
-    write_auth_state(AuthState {
-        pubkey: Some(pubkey_hex.clone()),
-        is_authenticated: true,
-        login_method: Some(LoginMethod::AndroidSigner),
-    });
-
-        crate::platform::storage::set(STORAGE_KEY_NPUB, &pubkey_hex)?;
-        crate::platform::storage::set(STORAGE_KEY_METHOD, "android_signer")?;
-        crate::platform::storage::set(STORAGE_KEY_SIGNER_PACKAGE, &package)?;
+        write_auth_state(AuthState {
+            pubkey: Some(pubkey_hex.clone()),
+            is_authenticated: true,
+            login_method: Some(LoginMethod::AndroidSigner),
+        });
 
         log::info!(
             "Successfully logged in via Android signer with pubkey: {}",
@@ -2145,28 +2209,49 @@ pub async fn switch_to_account(target_pubkey_hex: &str) -> Result<(), String> {
             }
         }
         RosterLoginMethod::RemoteSigner => {
-            if let Some(app_keys) = crate::platform::secure_storage::get_secret(
-                &account_roster::account_app_keys_key(&account.pubkey_hex),
-            ) {
-                let _ = crate::platform::secure_storage::set_secret(STORAGE_KEY_APP_KEYS, &app_keys);
-            }
             let uri = account
                 .bunker_uri
                 .ok_or_else(|| "Saved bunker URI missing; please reconnect".to_string())?;
-            login_with_nostr_connect(&uri).await?;
+            if let Some(app_keys) = crate::platform::secure_storage::get_secret(
+                &account_roster::account_app_keys_key(&account.pubkey_hex),
+            ) {
+                let (nostr_connect, public_key) = restore_nostr_connect(&uri, &app_keys).await?;
+                if !public_key.to_hex().eq_ignore_ascii_case(&account.pubkey_hex) {
+                    return Err("Remote signer returned a different account pubkey".to_string());
+                }
+                let _ = crate::platform::secure_storage::set_secret(STORAGE_KEY_APP_KEYS, &app_keys);
+                let _ = crate::platform::storage::set(STORAGE_KEY_BUNKER_URI, &uri);
+                let _ = crate::platform::storage::set(STORAGE_KEY_METHOD, "remote_signer");
+                let _ = crate::platform::storage::set(STORAGE_KEY_NPUB, &public_key.to_hex());
+                set_bunker_reconnect_error(None);
+                clear_nip46_auth_url();
+                let signer_type = SignerType::NostrConnect(Arc::new(nostr_connect));
+                set_signer_with_pubkey(signer_type.clone(), public_key).await?;
+                nostr_client::set_signer(signer_type).await?;
+                write_auth_state(AuthState {
+                    pubkey: Some(public_key.to_hex()),
+                    is_authenticated: true,
+                    login_method: Some(LoginMethod::RemoteSigner),
+                });
+                run_post_login_init();
+            } else {
+                login_with_nostr_connect(&uri).await?;
+            }
         }
         RosterLoginMethod::PrivateKey => {
             let ncryptsec = crate::platform::secure_storage::get_secret(
                 &account_roster::account_ncryptsec_key(&account.pubkey_hex),
             )
             .ok_or_else(|| {
-                "No encrypted key stored for this account; please sign in with your nsec".to_string()
+                "No encrypted key stored for this account; please sign in with your nsec or Google backup".to_string()
             })?;
-            let _ = crate::platform::storage::set_string(STORAGE_KEY_NCRYPTSEC, &ncryptsec);
-            let _ = crate::platform::storage::set_string(STORAGE_KEY_METHOD, "private_key");
+            let _ = crate::platform::storage::set(STORAGE_KEY_NCRYPTSEC, &ncryptsec);
+            let _ = crate::platform::storage::set(STORAGE_KEY_NPUB, &account.pubkey_hex);
+            let _ = crate::platform::storage::set(STORAGE_KEY_METHOD, "private_key");
             *PASSWORD_PROMPT.write() = PasswordPromptState {
                 required: true,
                 ncryptsec: Some(ncryptsec),
+                expected_pubkey: Some(account.pubkey_hex.clone()),
                 error: None,
                 loading: false,
             };
@@ -2174,10 +2259,15 @@ pub async fn switch_to_account(target_pubkey_hex: &str) -> Result<(), String> {
         RosterLoginMethod::AndroidSigner => {
             #[cfg(feature = "mobile_platform")]
             {
-                if let Some(pkg) = account.signer_package {
-                    let _ = crate::platform::storage::set_string(STORAGE_KEY_SIGNER_PACKAGE, &pkg);
+                if let Some(pkg) = account.signer_package.clone() {
+                    let _ = crate::platform::storage::set(STORAGE_KEY_SIGNER_PACKAGE, &pkg);
+                    login_with_android_signer(&account.pubkey_hex, Some(&pkg)).await?;
+                } else {
+                    match login_with_android_signer_auto().await? {
+                        AndroidSignerAutoResult::LoggedIn(_) => {}
+                        AndroidSignerAutoResult::Error(e) => return Err(e),
+                    }
                 }
-                let _ = login_with_android_signer_auto().await?;
             }
             #[cfg(not(feature = "mobile_platform"))]
             {

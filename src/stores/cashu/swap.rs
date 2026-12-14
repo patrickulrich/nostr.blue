@@ -142,6 +142,15 @@ pub async fn execute_swap(
     let wallet = get_or_create_wallet(mint_url).await?;
     let amount = options.amount.map(cdk::Amount::from);
     let split_target = options.denomination.to_split_target();
+    let pre_secrets: std::collections::HashSet<String> = if amount.is_none() {
+        wallet
+            .get_unspent_proofs()
+            .await
+            .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+            .unwrap_or_default()
+    } else {
+        std::collections::HashSet::new()
+    };
     let output_proofs = wallet
         .swap(
             amount,
@@ -153,7 +162,20 @@ pub async fn execute_swap(
         )
         .await
         .map_err(|e| format!("Swap failed: {}", e))?;
-    let output_proofs = output_proofs.ok_or("Swap returned no proofs")?;
+    let output_proofs = match output_proofs {
+        Some(proofs) => proofs,
+        None if amount.is_none() => {
+            // CDK stores outputs in localstore and returns Ok(None) when amount == None.
+            wallet
+                .get_unspent_proofs()
+                .await
+                .map_err(|e| format!("Failed to read swapped proofs from localstore: {}", e))?
+                .into_iter()
+                .filter(|p| !pre_secrets.contains(&p.secret.to_string()))
+                .collect()
+        }
+        None => return Err("Swap returned no proofs".to_string()),
+    };
     let output_value: u64 = output_proofs
         .iter()
         .map(|p| u64::from(p.amount))

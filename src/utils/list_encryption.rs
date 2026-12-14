@@ -58,6 +58,13 @@ pub async fn decrypt_private_tags(event: &Event) -> Result<Vec<Tag>, String> {
     if event.content.is_empty() {
         return Ok(Vec::new());
     }
+    // NIP-51 private tags are encrypted to self by the list author. Refusing
+    // other authors' events prevents cross-user private-tag injection and
+    // unsolicited NIP-07/46/55 signer decrypt prompts when viewing others' lists.
+    let our_pubkey = nostr_client::get_cached_pubkey()?;
+    if event.pubkey != our_pubkey {
+        return Ok(Vec::new());
+    }
     let signer = crate::stores::signer::get_signer()
         .ok_or("Client not initialized")?
         .as_nostr_signer();

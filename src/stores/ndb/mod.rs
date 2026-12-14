@@ -72,6 +72,9 @@ pub fn start_ndb_event_processor() {
                     for note_data in new_notes {
                         match crate::stores::ndb::queries::note_data_to_event(&note_data) {
                             Ok(e) => {
+                                if crate::stores::ndb::policy_db::is_event_suppressed_by_policy(&e) {
+                                    continue;
+                                }
                                 log::debug!(
                                     "NDB live event for subscription '{}': kind={}",
                                     key,
@@ -210,10 +213,14 @@ pub fn cache_events_batch(events: &[nostr::event::Event]) {
 
 #[cfg(feature = "native")]
 pub fn get_cached_event(id: &[u8; 32]) -> Option<nostr::event::Event> {
-    EVENT_BRIDGE_CACHE
+    let ev = EVENT_BRIDGE_CACHE
         .lock()
         .ok()
-        .and_then(|mut guard| guard.lru.get(id).cloned())
+        .and_then(|mut guard| guard.lru.get(id).cloned())?;
+    if policy_db::is_event_suppressed_by_policy(&ev) {
+        return None;
+    }
+    Some(ev)
 }
 
 #[cfg(feature = "native")]
@@ -229,6 +236,9 @@ pub fn get_cached_replies(event_id: &EventId, kinds: &[Kind]) -> Vec<nostr::even
         .into_iter()
         .filter_map(|id| {
             let event = guard.lru.get(&id).cloned()?;
+            if policy_db::is_event_suppressed_by_policy(&event) {
+                return None;
+            }
             if !kinds.is_empty() && !kinds.contains(&event.kind) {
                 return None;
             }

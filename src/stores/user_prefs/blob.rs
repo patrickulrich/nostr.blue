@@ -31,7 +31,7 @@ use crate::stores::user_prefs::{BlobSlot, BoxFuture, PrefsBlob, MAIN_SLOT, SIDEB
 /// During Phase 1 (dual-read), this blob is assembled from legacy d-tags
 /// when `nostr.blue/prefs` is not found on relays. See [`super::encrypt`]
 /// for the encrypt/decrypt helpers.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserPrefsBlob {
     /// Schema version. Bumped on breaking changes; old versions trigger
     /// per-field serde defaults and a re-save in the new format.
@@ -80,6 +80,25 @@ pub struct UserPrefsBlob {
 
 fn default_version() -> u32 {
     1
+}
+
+impl std::fmt::Debug for UserPrefsBlob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserPrefsBlob")
+            .field("version", &self.version)
+            .field("settings", &self.settings)
+            .field("sidebar", &self.sidebar)
+            .field("reactions_len", &self.reactions.len())
+            .field("ai_credentials", &"<redacted>")
+            .field("notifications_checked_at", &self.notifications_checked_at)
+            .field("cashu_terms_accepted", &self.cashu_terms_accepted)
+            .field("p2p_terms_accepted", &self.p2p_terms_accepted)
+            .field(
+                "mostro_mnemonic",
+                &self.mostro_mnemonic.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl Default for UserPrefsBlob {
@@ -259,6 +278,13 @@ impl PrefsBlob for UserPrefsBlob {
 
     fn open(content: String) -> BoxFuture<Result<Self, String>> {
         Box::pin(async move { encrypt::decrypt_from_self_signer(&content).await })
+    }
+
+    fn sanitized_for_local_cache(&self) -> Self {
+        let mut copy = self.clone();
+        copy.mostro_mnemonic = None;
+        copy.ai_credentials = AiProviderState::default();
+        copy
     }
 
     fn queue() -> Queue<Self> {

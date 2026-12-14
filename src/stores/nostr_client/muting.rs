@@ -402,7 +402,10 @@ pub async fn report_post(
                 let Ok(url) = nostr::types::Url::parse(&server) else {
                     continue;
                 };
-                let client = nostr_blossom::client::BlossomClient::new(url);
+                let Ok(http) = crate::platform::http::http_client_cloned() else {
+                    continue;
+                };
+                let client = nostr_blossom::client::BlossomClient::with_client(url, http);
                 match client.report_blobs(&report_event).await {
                     Ok(()) => log::info!("BUD-09 report accepted by {server}"),
                     Err(e) => log::debug!("BUD-09 report to {server} failed: {e}"),

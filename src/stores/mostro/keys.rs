@@ -32,10 +32,35 @@ use crate::utils::nips::nip06;
 /// 38383 = `NOSTR_ORDER_EVENT_KIND`, used as the "account" branch in derivation.
 pub const MOSTRO_ACCOUNT: u32 = 38383;
 
-/// Storage keys
+/// Storage keys (legacy unscoped defaults; active sessions scope per Nostr account pubkey)
 const KEY_MNEMONIC: &str = "mostro_mnemonic";
 const KEY_TRADE_INDEX: &str = "mostro_trade_index";
 const KEY_PRIVACY_MODE: &str = "mostro_privacy_mode";
+
+fn active_account_scope() -> Option<String> {
+    crate::stores::auth_store::get_pubkey()
+        .map(|pk| pk.trim().to_ascii_lowercase())
+        .filter(|pk| !pk.is_empty())
+}
+
+fn scoped_key(base: &str, pubkey_hex: Option<&str>) -> String {
+    match pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pk) => format!("{base}_{}", pk.to_ascii_lowercase()),
+        None => base.to_string(),
+    }
+}
+
+fn active_mnemonic_key() -> String {
+    scoped_key(KEY_MNEMONIC, active_account_scope().as_deref())
+}
+
+fn active_trade_index_key() -> String {
+    scoped_key(KEY_TRADE_INDEX, active_account_scope().as_deref())
+}
+
+fn active_privacy_mode_key() -> String {
+    scoped_key(KEY_PRIVACY_MODE, active_account_scope().as_deref())
+}
 
 /// State of the Mostro key store.
 #[derive(Clone, Debug)]
@@ -90,7 +115,7 @@ impl MostroKeys {
         // saturating_add avoids a u32::MAX→0 wrap (which would collide with
         // the index-0 derivation path); saturating pins at MAX instead.
         self.trade_index = n.saturating_add(1);
-        if let Err(e) = storage::set(KEY_TRADE_INDEX, &self.trade_index) {
+        if let Err(e) = storage::set(&active_trade_index_key(), &self.trade_index) {
             return Err(format!("failed to persist trade index: {e}"));
         }
         Ok(key)
@@ -113,7 +138,7 @@ impl MostroKeys {
     pub fn sync_trade_index(&mut self, remote: u32) -> Result<(), String> {
         if remote >= self.trade_index {
             self.trade_index = remote.saturating_add(1);
-            storage::set(KEY_TRADE_INDEX, &self.trade_index)
+            storage::set(&active_trade_index_key(), &self.trade_index)
                 .map_err(|e| format!("failed to persist trade index: {e}"))?;
         }
         Ok(())
@@ -183,30 +208,34 @@ pub fn ensure_generated() {
     }
 }
 
-/// Load keys from secure storage (auto-migrating any legacy plaintext copy).
+/// Load keys from per-account secure storage (auto-migrating any legacy unscoped copy).
 /// Returns `Ok(None)` if no mnemonic is stored (new user, before ToS acceptance).
 fn load() -> Result<Option<MostroKeys>, String> {
-    let mnemonic = match crate::platform::secure_storage::get_or_migrate(KEY_MNEMONIC) {
-        Some(m) if !m.is_empty() => m,
-        _ => return Ok(None),
+    let Some(mnemonic) = stored_mnemonic() else {
+        return Ok(None);
     };
     Ok(Some(materialize(&mnemonic)?))
 }
 
-/// Generate a fresh mnemonic, persist it in secure storage, and return the keys.
+/// Generate a fresh mnemonic, persist it in per-account secure storage, and return the keys.
 fn generate() -> Result<MostroKeys, String> {
     let m = nip06::generate_mnemonic()?;
-    crate::platform::secure_storage::set_secret(KEY_MNEMONIC, &m)
+    crate::platform::secure_storage::set_secret(&active_mnemonic_key(), &m)
         .map_err(|e| format!("failed to persist mnemonic: {e}"))?;
     materialize(&m)
 }
 
 /// Derive the full key set from a mnemonic string, reading the persisted
-/// trade index + privacy mode from storage. Shared by [`load`],
-/// [`generate`] and [`import_mnemonic`].
+/// per-account trade index + privacy mode from storage (with legacy fallback).
 fn materialize(mnemonic: &str) -> Result<MostroKeys, String> {
-    let trade_index: u32 = storage::get(KEY_TRADE_INDEX).unwrap_or(1u32);
-    let privacy_mode: bool = storage::get(KEY_PRIVACY_MODE).unwrap_or(false);
+    let idx_key = active_trade_index_key();
+    let trade_index: u32 = storage::get(&idx_key)
+        .or_else(|_| storage::get(KEY_TRADE_INDEX))
+        .unwrap_or(1u32);
+    let priv_key = active_privacy_mode_key();
+    let privacy_mode: bool = storage::get(&priv_key)
+        .or_else(|_| storage::get(KEY_PRIVACY_MODE))
+        .unwrap_or(false);
     *MOSTRO_PRIVACY_MODE.write() = privacy_mode;
 
     let identity_keys = nip06::derive_at(mnemonic, None, MOSTRO_ACCOUNT, 0, 0)?;
@@ -240,7 +269,7 @@ pub fn write_back_trade_index(new_index: u32) {
 
 /// Set privacy mode and persist. Idempotent.
 pub fn set_privacy_mode(enabled: bool) -> Result<(), String> {
-    storage::set(KEY_PRIVACY_MODE, &enabled)
+    storage::set(&active_privacy_mode_key(), &enabled)
         .map_err(|e| format!("failed to persist privacy mode: {e}"))?;
     *MOSTRO_PRIVACY_MODE.write() = enabled;
     MOSTRO_KEYS.with_mut(|state| {
@@ -271,9 +300,9 @@ pub fn import_mnemonic(words: &str) -> Result<(), String> {
     let identity_keys = nip06::derive_at(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
     drop(identity_keys);
 
-    crate::platform::secure_storage::set_secret(KEY_MNEMONIC, trimmed)
+    crate::platform::secure_storage::set_secret(&active_mnemonic_key(), trimmed)
         .map_err(|e| format!("failed to persist mnemonic: {e}"))?;
-    storage::set(KEY_TRADE_INDEX, &1u32)
+    storage::set(&active_trade_index_key(), &1u32)
         .map_err(|e| format!("failed to reset trade index: {e}"))?;
 
     // Reload the keys to refresh the global state.
@@ -285,21 +314,62 @@ pub fn import_mnemonic(words: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Wipe all Mostro state from disk and in-memory. Use for "Reset Mostro".
-pub fn reset() {
-    let _ = crate::platform::secure_storage::delete_secret(KEY_MNEMONIC);
-    let _ = storage::delete(KEY_MNEMONIC);
-    let _ = storage::delete(KEY_TRADE_INDEX);
-    let _ = storage::delete(KEY_PRIVACY_MODE);
+/// Clear only in-memory Mostro key signals on logout or account switch,
+/// keeping the account's scoped `mostro_mnemonic_{pk}` intact in secure
+/// storage so switching accounts offline never destroys active-trade seeds.
+pub fn clear_memory() {
     *MOSTRO_KEYS.write() = MostroKeyState::NotInitialized;
     *MOSTRO_PRIVACY_MODE.write() = false;
     bump_version();
 }
 
-/// Read the persisted mnemonic from secure storage (without touching the keys
-/// signal). Used to diff against a remote backup before restoring.
+/// Permanently delete a specific account's scoped Mostro keys from secure
+/// storage (called when removing an account from the account roster).
+pub fn purge_account_storage(pubkey_hex: &str) {
+    let pk = pubkey_hex.trim().to_ascii_lowercase();
+    if pk.is_empty() {
+        return;
+    }
+    let _ = crate::platform::secure_storage::delete_secret(&scoped_key(KEY_MNEMONIC, Some(&pk)));
+    let _ = storage::delete(&scoped_key(KEY_MNEMONIC, Some(&pk)));
+    let _ = storage::delete(&scoped_key(KEY_TRADE_INDEX, Some(&pk)));
+    let _ = storage::delete(&scoped_key(KEY_PRIVACY_MODE, Some(&pk)));
+}
+
+/// Wipe all Mostro state for the active account from disk and in-memory.
+/// Use for explicit "Reset Mostro" action only (NOT logout/account switch).
+pub fn reset() {
+    if let Some(pk) = active_account_scope() {
+        purge_account_storage(&pk);
+    }
+    let _ = crate::platform::secure_storage::delete_secret(KEY_MNEMONIC);
+    let _ = storage::delete(KEY_MNEMONIC);
+    let _ = storage::delete(KEY_TRADE_INDEX);
+    let _ = storage::delete(KEY_PRIVACY_MODE);
+    clear_memory();
+}
+
+/// Read the persisted mnemonic for the active account from secure storage
+/// (migrating any legacy unscoped `mostro_mnemonic` into the scoped slot).
 pub fn stored_mnemonic() -> Option<String> {
-    crate::platform::secure_storage::get_or_migrate(KEY_MNEMONIC).filter(|m| !m.is_empty())
+    let scoped = active_mnemonic_key();
+    if let Some(m) = crate::platform::secure_storage::get_or_migrate(&scoped)
+        .filter(|m| !m.is_empty())
+    {
+        return Some(m);
+    }
+    if scoped != KEY_MNEMONIC {
+        if let Some(legacy) = crate::platform::secure_storage::get_or_migrate(KEY_MNEMONIC)
+            .filter(|m| !m.is_empty())
+        {
+            if crate::platform::secure_storage::set_secret(&scoped, &legacy).is_ok() {
+                let _ = crate::platform::secure_storage::delete_secret(KEY_MNEMONIC);
+                let _ = storage::delete(KEY_MNEMONIC);
+            }
+            return Some(legacy);
+        }
+    }
+    None
 }
 
 /// Restore a mnemonic from backup (cross-device / cleared-storage recovery).
@@ -316,7 +386,7 @@ pub fn restore_mnemonic(words: &str) -> Result<(), String> {
     }
     // Validate by deriving (also guards against garbage in the blob).
     let _ = nip06::derive_at(trimmed, None, MOSTRO_ACCOUNT, 0, 0)?;
-    crate::platform::secure_storage::set_secret(KEY_MNEMONIC, trimmed)
+    crate::platform::secure_storage::set_secret(&active_mnemonic_key(), trimmed)
         .map_err(|e| format!("failed to persist restored mnemonic: {e}"))?;
     let keys = materialize(trimmed)?;
     *MOSTRO_KEYS.write() = MostroKeyState::Ready(keys);

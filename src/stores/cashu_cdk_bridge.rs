@@ -39,9 +39,30 @@ pub async fn init_multi_wallet(
     *MULTI_WALLET.write() = None;
     *WALLET_BALANCES.write() = WalletBalances::default();
     log::info!("Initializing WalletRepository");
-    let repo = WalletRepositoryBuilder::new()
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+    let mut builder = WalletRepositoryBuilder::new()
         .localstore(localstore.erased())
-        .seed(seed)
+        .seed(seed);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(proxy_spec) = crate::stores::ui::settings_store::get_proxy_url() {
+        let trimmed = proxy_spec.trim();
+        if !trimmed.is_empty() {
+            let normalized = if let Some(rest) = trimmed.strip_prefix("onion://") {
+                format!("socks5h://{rest}")
+            } else if trimmed.contains("://") {
+                trimmed.to_string()
+            } else {
+                format!("socks5h://{trimmed}")
+            };
+            if let Ok(parsed_proxy) = url::Url::parse(&normalized) {
+                log::info!("Configuring Cashu WalletRepository with native proxy");
+                builder = builder.proxy_url(parsed_proxy);
+            } else {
+                log::warn!("Ignoring invalid proxy URL for Cashu WalletRepository: {trimmed}");
+            }
+        }
+    }
+    let repo = builder
         .build()
         .await
         .map_err(|e| format!("Failed to create WalletRepository: {}", e))?;
@@ -49,6 +70,32 @@ pub async fn init_multi_wallet(
     *MULTI_WALLET.write() = Some(repo_arc.clone());
     log::info!("WalletRepository initialized successfully");
     Ok(repo_arc)
+}
+
+/// Rebuild the active `WalletRepository` so a newly changed native proxy URL
+/// takes effect immediately on all mint connections. No-op if the Cashu wallet
+/// has not been initialized yet.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn reapply_proxy() -> Result<(), String> {
+    if MULTI_WALLET.peek().is_none() {
+        return Ok(());
+    }
+    let mints: Vec<nostr::types::url::Url> = WALLET_STATE
+        .peek()
+        .as_ref()
+        .map(|s| {
+            s.mints
+                .iter()
+                .filter_map(|m| nostr::types::url::Url::parse(m).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    if mints.is_empty() {
+        return Ok(());
+    }
+    super::cashu::internal::init_multi_mint_wallet(&mints).await?;
+    let _ = sync_wallet_state().await;
+    Ok(())
 }
 /// Add a mint to the WalletRepository
 pub async fn add_mint(mint_url: &str) -> Result<(), String> {
@@ -144,17 +191,42 @@ pub async fn sync_wallet_state() -> Result<(), String> {
         .list_proofs()
         .await
         .map_err(|e| format!("Failed to list proofs: {}", e))?;
+    let existing_tokens = WALLET_TOKENS.read().data().read().clone();
+    // Map every proof secret currently tracked under a NIP-60 event_id back to
+    // its owning TokenData metadata so reconciling CDK proofs preserves
+    // distinct NIP-60 event IDs, created_at timestamps, and currency units
+    // rather than collapsing multiple token events per mint into one.
+    let mut secret_to_owner: std::collections::HashMap<String, (String, u64)> =
+        std::collections::HashMap::new();
+    for existing in &existing_tokens {
+        if !existing.event_id.is_empty() {
+            for p in &existing.proofs {
+                secret_to_owner.insert(
+                    p.secret.clone(),
+                    (existing.event_id.clone(), existing.created_at),
+                );
+            }
+        }
+    }
     let mut tokens: Vec<TokenData> = Vec::new();
     for (wallet_key, proofs) in proofs_map {
         if proofs.is_empty() {
             continue;
         }
-        let proof_data: Vec<ProofData> = proofs
-            .iter()
-            .map(|p| ProofData {
+        let mint_str = super::cashu::normalize_mint_url(&wallet_key.mint_url.to_string());
+        let unit_str = wallet_key.unit.to_string();
+        let mut grouped: std::collections::BTreeMap<(String, u64), Vec<ProofData>> =
+            std::collections::BTreeMap::new();
+        for p in &proofs {
+            let secret_str = p.secret.to_string();
+            let owner = secret_to_owner
+                .get(&secret_str)
+                .cloned()
+                .unwrap_or_else(|| (String::new(), 0));
+            grouped.entry(owner).or_default().push(ProofData {
                 id: p.keyset_id.to_string(),
                 amount: u64::from(p.amount),
-                secret: p.secret.to_string(),
+                secret: secret_str,
                 c: p.c.to_string(),
                 witness: p
                     .witness
@@ -178,24 +250,20 @@ pub async fn sync_wallet_state() -> Result<(), String> {
                 state: ProofState::Unspent,
                 transaction_id: None,
                 state_set_at: None,
-            })
-            .collect();
-        tokens.push(TokenData {
-            event_id: String::new(),
-            mint: wallet_key.mint_url.to_string(),
-            unit: "sat".to_string(),
-            proofs: proof_data,
-            created_at: 0,
-        });
-    }
-    let existing_tokens = WALLET_TOKENS.read().data().read().clone();
-    for token in &mut tokens {
-        if let Some(existing) = existing_tokens.iter().find(|t| t.mint == token.mint) {
-            token.event_id = existing.event_id.clone();
-            token.created_at = existing.created_at;
+            });
+        }
+        for ((event_id, created_at), proof_data) in grouped {
+            tokens.push(TokenData {
+                event_id,
+                mint: mint_str.clone(),
+                unit: unit_str.clone(),
+                proofs: proof_data,
+                created_at,
+            });
         }
     }
     *WALLET_TOKENS.read().data().write() = tokens;
+    super::cashu::proofs::rebuild_proof_event_map();
     super::cashu::signals::update_wallet_balances();
     *WALLET_STATUS.write() = WalletStatus::Ready;
     let balance = WALLET_BALANCES.read().available;

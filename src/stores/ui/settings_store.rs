@@ -498,6 +498,18 @@ pub async fn update_link_preview_policy(policy: LinkPreviewPolicy) {
     .await;
 }
 
+/// Return the configured native SOCKS5/Tor proxy URL (untracked peek).
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(feature = "cashu"), allow(dead_code))]
+pub fn get_proxy_url() -> Option<String> {
+    SETTINGS
+        .peek()
+        .proxy_url
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Update the native SOCKS5/Tor proxy URL, applying it to both HTTP requests
 /// and the Nostr relay pool. Pass `None` or an empty string to disable.
 pub async fn update_proxy_url(proxy_url: Option<String>) -> Result<(), String> {
@@ -520,6 +532,10 @@ pub async fn update_proxy_url(proxy_url: Option<String>) -> Result<(), String> {
     })
     .await;
     crate::stores::nostr_client::apply_proxy_change().await?;
+    #[cfg(all(feature = "cashu", not(target_arch = "wasm32")))]
+    if let Err(e) = crate::stores::cashu_cdk_bridge::reapply_proxy().await {
+        log::warn!("Failed to apply updated proxy to Cashu wallet repository: {e}");
+    }
     Ok(())
 }
 

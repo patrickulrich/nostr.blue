@@ -405,7 +405,7 @@ pub async fn melt_tokens(
         .amount
         .checked_add(quote_info.fee_reserve)
         .ok_or("Amount + fee overflow")?;
-    let (all_proofs, event_ids_to_delete) = get_proofs_and_events_for_mint(&mint_url)?;
+    let (all_proofs, _initial_event_ids) = get_proofs_and_events_for_mint(&mint_url)?;
     if all_proofs.is_empty() {
         return Err("No tokens found for this mint".to_string());
     }
@@ -497,6 +497,9 @@ pub async fn melt_tokens(
     } else {
         *MELT_PROGRESS.write() = Some(MeltProgress::WaitingForConfirmation);
     }
+    // Re-read active event IDs AFTER retry so any TokenAlreadySpent cleanup
+    // event ID created inside execute_melt_with_retry is included in deletions.
+    let (_, event_ids_to_delete) = get_proofs_and_events_for_mint(&mint_url)?;
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     update_local_state_after_melt(
         &mint_url,

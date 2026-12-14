@@ -744,7 +744,8 @@ async fn upload_pipeline<T>(
 where
     T: nostr::key::AsyncGetPublicKey + nostr::event::AsyncSignEvent,
 {
-    let client = BlossomClient::new(server.clone());
+    let http = crate::platform::http::http_client_cloned()?;
+    let client = BlossomClient::with_client(server.clone(), http);
     // Single owned buffer for the whole pipeline (see the ownership note
     // above): the Vec hands its allocation to Bytes, clones below are
     // refcount bumps.
@@ -1087,7 +1088,8 @@ pub async fn upload_raw_blob_with_signer(
 ) -> Result<String, String> {
     let server_url = server_url.unwrap_or_else(get_primary_server);
     let url = Url::parse(&server_url).map_err(|e| format!("Invalid server URL: {}", e))?;
-    let client = BlossomClient::new(url);
+    let http = crate::platform::http::http_client_cloned()?;
+    let client = BlossomClient::with_client(url, http);
     log::info!("Uploading to {} with trade-key auth", server_url);
     let auth_options = Some(BlossomAuthorizationOptions {
         content: Some("Upload encrypted attachment via nostr.blue".to_string()),
@@ -1146,11 +1148,8 @@ pub async fn download_blob_checked(
     if !resp.status().is_success() {
         return Err(format!("download HTTP {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("read body failed: {e}"))?;
+    let max_bytes = nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES;
+    let bytes = crate::platform::http::read_response_bytes_bounded(resp, max_bytes).await?;
     if let Some(expected) = expected_sha256 {
         let actual = sha256_hex(&bytes);
         if !actual.eq_ignore_ascii_case(expected) {
@@ -1541,7 +1540,8 @@ async fn list_server_blobs_paginated<T>(
 where
     T: nostr::key::AsyncGetPublicKey + nostr::event::AsyncSignEvent,
 {
-    let client = BlossomClient::new(server.clone());
+    let http = crate::platform::http::http_client_cloned()?;
+    let client = BlossomClient::with_client(server.clone(), http);
     let mut blobs: Vec<nostr_blossom::bud02::BlobDescriptor> = Vec::new();
     let mut cursor: Option<bitcoin_hashes_1::sha256::Hash> = None;
     loop {

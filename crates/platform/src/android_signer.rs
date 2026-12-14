@@ -533,17 +533,32 @@ impl Nip55Signer {
     }
 
     /// Launch `operation` for foreground approval under a fresh nonce and
-    /// wait for the response that carries that nonce back. `launch_error`
-    /// formats a launch failure for the calling operation.
+    /// wait for the response that carries that nonce back. Serialized behind a
+    /// process-wide async mutex so concurrent NIP-55 requests never collide on
+    /// the shared Kotlin activity result slot.
     async fn approve_foreground(
         &self,
         signer_package: &str,
         operation: ForegroundOperation<'_>,
         launch_error: impl FnOnce(String) -> String + Send,
     ) -> Result<String, SignerError> {
+        static FOREGROUND_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let _guard = FOREGROUND_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
         let nonce = generate_operation_nonce()?;
-        Self::launch_foreground_operation(signer_package, &operation, &nonce)
-            .map_err(|e| SignerError::from(launch_error(e)))?;
+        let launched = match Self::launch_foreground_operation(signer_package, &operation, &nonce) {
+            Ok(launched) => launched,
+            Err(e) => return Err(SignerError::from(launch_error(e))),
+        };
+        if !launched {
+            return Err(SignerError::from(launch_error(
+                "another NIP-55 signer approval is already in flight".to_string(),
+            )));
+        }
         self.wait_for_foreground_operation(operation, &nonce)
             .await
     }
@@ -564,25 +579,21 @@ impl Nip55Signer {
                     rejected,
                     nonce: echoed_nonce,
                 } => {
-                    Self::clear_pending_result();
-
-                    // Correlation first: the result slot is shared by every
-                    // operation, so this may be a stale response to an
-                    // earlier request.
+                    // Correlation BEFORE clearing the slot: only clear when the
+                    // nonce matches ours (or legacy no-nonce response) so a
+                    // response belonging to another operation is never stolen.
                     if let Err(err) = validate_response_nonce(
                         nonce,
                         echoed_nonce.as_deref(),
                         RESPONSE_NONCE_SUPPORTED,
                     ) {
                         if echoed_nonce.is_some() {
-                            // Another request's response (cleared above):
-                            // discard it and keep waiting for ours — under
-                            // the same approval deadline.
                             log::warn!(
-                                "NIP-55: discarding a signer response to a stale request: {}",
+                                "NIP-55: ignoring signer response for mismatched nonce: {}",
                                 err
                             );
                             if start.elapsed() >= APPROVAL_TIMEOUT {
+                                Self::clear_pending_result();
                                 return Err(SignerError::from(
                                     "NIP-55 signer operation approval timed out",
                                 ));
@@ -590,8 +601,10 @@ impl Nip55Signer {
                             tokio::time::sleep(APPROVAL_POLL_INTERVAL).await;
                             continue;
                         }
+                        Self::clear_pending_result();
                         return Err(err);
                     }
+                    Self::clear_pending_result();
 
                     if let Some(package) = package.as_deref() {
                         if package != self.signer_package {

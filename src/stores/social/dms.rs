@@ -29,10 +29,11 @@ enum GiftWrapCacheEntry {
     RetryableFailure(Instant),
 }
 
-static DECRYPT_CACHE: OnceLock<Mutex<LruCache<EventId, DecryptResult>>> = OnceLock::new();
-static GIFT_WRAP_CACHE: OnceLock<Mutex<LruCache<EventId, GiftWrapCacheEntry>>> = OnceLock::new();
+static DECRYPT_CACHE: OnceLock<Mutex<LruCache<(String, EventId), DecryptResult>>> = OnceLock::new();
+static GIFT_WRAP_CACHE: OnceLock<Mutex<LruCache<(String, EventId), GiftWrapCacheEntry>>> =
+    OnceLock::new();
 
-fn get_decrypt_cache() -> &'static Mutex<LruCache<EventId, DecryptResult>> {
+fn get_decrypt_cache() -> &'static Mutex<LruCache<(String, EventId), DecryptResult>> {
     DECRYPT_CACHE.get_or_init(|| {
         Mutex::new(LruCache::new(
             NonZeroUsize::new(MAX_DECRYPT_CACHE_SIZE).unwrap(),
@@ -40,7 +41,7 @@ fn get_decrypt_cache() -> &'static Mutex<LruCache<EventId, DecryptResult>> {
     })
 }
 
-fn get_gift_wrap_cache() -> &'static Mutex<LruCache<EventId, GiftWrapCacheEntry>> {
+fn get_gift_wrap_cache() -> &'static Mutex<LruCache<(String, EventId), GiftWrapCacheEntry>> {
     GIFT_WRAP_CACHE.get_or_init(|| {
         Mutex::new(LruCache::new(
             NonZeroUsize::new(MAX_GIFT_WRAP_CACHE_SIZE).unwrap(),
@@ -48,9 +49,15 @@ fn get_gift_wrap_cache() -> &'static Mutex<LruCache<EventId, GiftWrapCacheEntry>
     })
 }
 
+fn active_cache_owner() -> String {
+    auth_store::get_pubkey()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
 const RETRY_COOLDOWN_SECS: u64 = 10;
 
-/// Unwrap a NIP-59 kind-1059 gift wrap using the shared bounded LRU cache.
+/// Unwrap a NIP-59 kind-1059 gift wrap using the shared per-account bounded LRU cache.
 ///
 /// Prevents NIP-07, NIP-46, and NIP-55 signers from being prompted repeatedly
 /// for the same gift wrap across DM init, self-sent recovery, live streams,
@@ -59,11 +66,12 @@ pub async fn unwrap_gift_wrap_cached(
     signer: &dyn crate::stores::signer::BlueSigner,
     wrap: &Event,
 ) -> Result<nostr::nips::nip59::UnwrappedGift, String> {
+    let cache_key = (active_cache_owner(), wrap.id);
     {
         let mut cache = get_gift_wrap_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = cache.get(&wrap.id) {
+        if let Some(cached) = cache.get(&cache_key) {
             match cached {
                 GiftWrapCacheEntry::Unwrapped(unwrapped) => return Ok(unwrapped.clone()),
                 GiftWrapCacheEntry::RetryableFailure(failed_at) => {
@@ -80,14 +88,14 @@ pub async fn unwrap_gift_wrap_cached(
             let mut cache = get_gift_wrap_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.put(wrap.id, GiftWrapCacheEntry::Unwrapped(unwrapped.clone()));
+            cache.put(cache_key, GiftWrapCacheEntry::Unwrapped(unwrapped.clone()));
             Ok(unwrapped)
         }
         Err(e) => {
             let mut cache = get_gift_wrap_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.put(wrap.id, GiftWrapCacheEntry::RetryableFailure(Instant::now()));
+            cache.put(cache_key, GiftWrapCacheEntry::RetryableFailure(Instant::now()));
             Err(e)
         }
     }
@@ -259,6 +267,9 @@ pub struct DmDeliveryRecord {
     pub reply_to: Option<EventId>,
     pub subject: Option<String>,
     pub expiration_secs: Option<u64>,
+    /// Preserved original rumor (including kind-15 encrypted media tags & URL)
+    /// so `retry_dm` re-sends the exact rumor rather than downgrading media to text.
+    pub rumor: Option<UnsignedEvent>,
 }
 
 /// Session-local outgoing DM delivery tracking keyed by rumor `EventId`.
@@ -603,7 +614,33 @@ impl ConversationMessage {
             .and_then(|t| t.content())
             .and_then(|hex| EventId::from_hex(hex).ok())
     }
+    /// NIP-40 expiration timestamp (unix seconds) if this message carries an
+    /// `expiration` tag on its inner rumor (NIP-17) or event (NIP-04).
+    pub fn expiration_at(&self) -> Option<u64> {
+        self.tags()
+            .iter()
+            .find(|t| t.kind() == "expiration")
+            .and_then(|t| t.content())
+            .and_then(|s| s.parse::<u64>().ok())
+    }
+    /// True if this message carries a NIP-40 `expiration` tag in the past.
+    pub fn is_expired(&self) -> bool {
+        self.expiration_at()
+            .is_some_and(|exp| exp <= crate::platform::timestamp::now_secs())
+    }
 }
+
+/// Check whether an unwrapped NIP-17 rumor has passed its NIP-40 `expiration`.
+fn is_rumor_expired(rumor: &UnsignedEvent) -> bool {
+    rumor
+        .tags
+        .iter()
+        .find(|t| t.kind() == "expiration")
+        .and_then(|t| t.content())
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|exp| exp <= crate::platform::timestamp::now_secs())
+}
+
 /// Represents a 1:1 or multi-party NIP-17 DM conversation
 #[derive(Clone, Debug, PartialEq)]
 pub struct Conversation {
@@ -615,9 +652,13 @@ pub struct Conversation {
     pub participants: Vec<String>,
     /// Optional NIP-17 `subject` tag for group chats.
     pub subject: Option<String>,
+    /// Timestamp of the message that set `subject` so older replays cannot overwrite newer subjects.
+    pub subject_updated_at: u64,
     pub messages: Vec<ConversationMessage>,
     /// Gift-wrapped NIP-17 kind-7 reactions keyed by target rumor `EventId`.
     pub reactions: HashMap<EventId, Vec<(PublicKey, String)>>,
+    /// Timestamp per `(target_id, sender)` reaction so older replays never overwrite newer reactions.
+    pub reaction_timestamps: HashMap<(EventId, PublicKey), u64>,
     pub unread_count: usize,
 }
 impl Conversation {
@@ -638,8 +679,10 @@ impl Conversation {
             pubkey: key,
             participants,
             subject,
+            subject_updated_at: 0,
             messages: Vec::new(),
             reactions: HashMap::new(),
+            reaction_timestamps: HashMap::new(),
             unread_count: 0,
         }
     }
@@ -798,6 +841,9 @@ fn upsert_message_with_meta(
     participants: Vec<String>,
     subject: Option<String>,
 ) {
+    if msg.is_expired() {
+        return;
+    }
     let our_hex = auth_store::get_pubkey()
         .unwrap_or_default()
         .to_ascii_lowercase();
@@ -829,9 +875,11 @@ fn upsert_message_with_meta(
     let convo = store
         .entry(conversation_key.clone())
         .or_insert_with(|| Conversation::new_for_key(conversation_key.clone(), participants, subject.clone()));
-    if subject.is_some() {
+    if subject.is_some() && msg_ts >= convo.subject_updated_at {
         convo.subject = subject;
+        convo.subject_updated_at = msg_ts;
     }
+    convo.messages.retain(|m| !m.is_expired());
     if !convo.messages.iter().any(|m| m.id() == msg.id()) {
         convo.messages.push(msg);
         convo.messages.sort_by_key(|m| m.created_at());
@@ -849,12 +897,22 @@ fn upsert_dm_reaction(
     target_id: EventId,
     sender: PublicKey,
     content: String,
+    created_at: u64,
 ) {
     let mut conversations = CONVERSATIONS.read().data();
     let mut store = conversations.write();
     let convo = store
         .entry(conversation_key.clone())
         .or_insert_with(|| Conversation::new_for_key(conversation_key, participants, None));
+    let ts_key = (target_id, sender);
+    if convo
+        .reaction_timestamps
+        .get(&ts_key)
+        .is_some_and(|&prev| created_at < prev)
+    {
+        return;
+    }
+    convo.reaction_timestamps.insert(ts_key, created_at);
     let list = convo.reactions.entry(target_id).or_default();
     if let Some(existing) = list.iter_mut().find(|(pk, _)| *pk == sender) {
         existing.1 = content;
@@ -957,8 +1015,19 @@ pub async fn upsert_raw_event(
                 } else {
                     unwrapped.rumor.content.trim().to_string()
                 };
-                upsert_dm_reaction(convo_key, participants, target_id, unwrapped.sender, emoji);
+                upsert_dm_reaction(
+                    convo_key,
+                    participants,
+                    target_id,
+                    unwrapped.sender,
+                    emoji,
+                    unwrapped.rumor.created_at.as_secs(),
+                );
             }
+            return Ok(None);
+        }
+
+        if is_rumor_expired(&unwrapped.rumor) {
             return Ok(None);
         }
 
@@ -977,6 +1046,13 @@ pub async fn upsert_raw_event(
         upsert_message_with_meta(msg.clone(), convo_key.clone(), participants, subject);
         Ok(Some((convo_key, msg)))
     } else if event.kind == Kind::EncryptedDirectMessage {
+        let msg = ConversationMessage::Nip04 { event };
+        if msg.is_expired() {
+            return Ok(None);
+        }
+        let ConversationMessage::Nip04 { event } = msg else {
+            unreachable!();
+        };
         let raw_partner = determine_partner_pubkey(&event, our_pubkey, None)
             .ok_or_else(|| "Could not determine partner pubkey".to_string())?;
         let partner = PublicKey::parse(&raw_partner)
@@ -1000,6 +1076,7 @@ pub async fn handle_live_dm_event(
     our_pk_str: String,
     client: std::sync::Arc<nostr_sdk::client::Client>,
 ) {
+    let session_gen = auth_store::session_generation();
     let our_pk = match PublicKey::parse(&our_pk_str) {
         Ok(pk) => pk,
         Err(e) => {
@@ -1017,12 +1094,18 @@ pub async fn handle_live_dm_event(
             return;
         }
     };
+    if !auth_store::session_current(session_gen) {
+        return;
+    }
 
     let is_active = ACTIVE_DM_CONVERSATION.peek().as_deref() == Some(partner.as_str());
     let is_inbound = !upserted_msg.sender().to_hex().eq_ignore_ascii_case(&our_hex);
 
     if is_active {
         if let Ok(content) = decrypt_dm(&upserted_msg).await {
+            if !auth_store::session_current(session_gen) {
+                return;
+            }
             upsert_decrypted(partner.clone(), upserted_msg.clone(), content);
         }
     } else if is_inbound {
@@ -1035,11 +1118,17 @@ pub async fn handle_live_dm_event(
         );
     }
 
-    let since = *LAST_DM_SYNC.read().data().peek();
+    let since = dm_fetch_since(*LAST_DM_SYNC.read().data().peek());
     if let Ok(events) = fetch_self_sent_dms(&client, our_pk, since).await {
         for e in events {
+            if !auth_store::session_current(session_gen) {
+                return;
+            }
             let _ = upsert_raw_event(e, &our_hex, &client).await;
         }
+    }
+    if !auth_store::session_current(session_gen) {
+        return;
     }
 
     *LAST_DM_SYNC.read().data().write() = Timestamp::now();
@@ -1097,6 +1186,7 @@ pub async fn fetch_self_sent_dms(
 }
 /// Initialize DMs by fetching conversations from relays
 pub async fn init_dms() -> Result<(), String> {
+    let session_gen = auth_store::session_generation();
     let pubkey_str = auth_store::get_pubkey().ok_or("Not authenticated")?;
     let client = nostr_client::NOSTR_CLIENT
         .read()
@@ -1110,11 +1200,17 @@ pub async fn init_dms() -> Result<(), String> {
         "init_dms",
     )
     .await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     if DM_LAST_READ.peek().is_empty() {
         load_read_state(&pubkey_str);
     }
     let our_hex = pubkey.to_hex();
     let dm_relays = relay::specialty::ensure_dm_relays_connected(&client).await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     if dm_relays.is_empty() {
         return Err("No DM relays could be connected".to_string());
     }
@@ -1187,6 +1283,9 @@ pub async fn init_dms() -> Result<(), String> {
         log::error!("Failed to fetch NIP-17 DMs: {}", e);
     }
     log::info!("Loaded {} total DM events", all_messages.len());
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     let gift_signer = crate::stores::signer::get_signer().map(|s| s.as_nostr_signer());
     // Seed from existing conversations so incremental refreshes never wipe
     // older threads.
@@ -1197,6 +1296,9 @@ pub async fn init_dms() -> Result<(), String> {
         .map(|(k, c)| (k.clone(), c.messages.iter().map(|m| m.id()).collect()))
         .collect();
     for msg in all_messages {
+        if !auth_store::session_current(session_gen) {
+            return Ok(());
+        }
         if msg.kind == Kind::GiftWrap {
             let Some(ref signer) = gift_signer else {
                 log::error!("Failed to unwrap gift wrap: no signer available");
@@ -1204,6 +1306,9 @@ pub async fn init_dms() -> Result<(), String> {
             };
             match unwrap_gift_wrap_cached(&**signer, &msg).await {
                 Ok(unwrapped) => {
+                    if !auth_store::session_current(session_gen) {
+                        return Ok(());
+                    }
                     if unwrapped.rumor.kind.as_u16()
                         == nostrblue_protocol::marmot::KIND_WELCOME_RUMOR
                     {
@@ -1237,9 +1342,19 @@ pub async fn init_dms() -> Result<(), String> {
                             } else {
                                 unwrapped.rumor.content.trim().to_string()
                             };
+                            let react_ts = unwrapped.rumor.created_at.as_secs();
                             let convo = conversations.entry(convo_key.clone()).or_insert_with(|| {
                                 Conversation::new_for_key(convo_key.clone(), participants, subject)
                             });
+                            let ts_key = (target_id, unwrapped.sender);
+                            if convo
+                                .reaction_timestamps
+                                .get(&ts_key)
+                                .is_some_and(|&prev| react_ts < prev)
+                            {
+                                continue;
+                            }
+                            convo.reaction_timestamps.insert(ts_key, react_ts);
                             let list = convo.reactions.entry(target_id).or_default();
                             if let Some(existing) =
                                 list.iter_mut().find(|(pk, _)| *pk == unwrapped.sender)
@@ -1252,6 +1367,10 @@ pub async fn init_dms() -> Result<(), String> {
                         continue;
                     }
 
+                    if is_rumor_expired(&unwrapped.rumor) {
+                        continue;
+                    }
+
                     let is_dm_kind = unwrapped.rumor.kind == Kind::PrivateDirectMessage
                         || unwrapped.rumor.kind.as_u16()
                             == nostrblue_protocol::nip17_media::KIND_ENCRYPTED_FILE_MESSAGE;
@@ -1259,6 +1378,7 @@ pub async fn init_dms() -> Result<(), String> {
                         continue;
                     }
 
+                    let msg_ts = unwrapped.rumor.created_at.as_secs();
                     let conversation_msg = ConversationMessage::Nip17 {
                         gift_wrap: msg,
                         rumor: unwrapped.rumor,
@@ -1274,8 +1394,9 @@ pub async fn init_dms() -> Result<(), String> {
                     let convo = conversations.entry(convo_key.clone()).or_insert_with(|| {
                         Conversation::new_for_key(convo_key.clone(), participants, subject.clone())
                     });
-                    if subject.is_some() {
+                    if subject.is_some() && msg_ts >= convo.subject_updated_at {
                         convo.subject = subject;
+                        convo.subject_updated_at = msg_ts;
                     }
                     convo.messages.push(conversation_msg);
                 }
@@ -1285,6 +1406,13 @@ pub async fn init_dms() -> Result<(), String> {
                 }
             }
         } else {
+            let candidate = ConversationMessage::Nip04 { event: msg };
+            if candidate.is_expired() {
+                continue;
+            }
+            let ConversationMessage::Nip04 { event: msg } = candidate else {
+                unreachable!();
+            };
             let raw_other = if msg.pubkey.to_hex().eq_ignore_ascii_case(&our_hex) {
                 msg.tags
                     .iter()
@@ -1322,9 +1450,13 @@ pub async fn init_dms() -> Result<(), String> {
                 .push(conversation_msg);
         }
     }
+    if !auth_store::session_current(session_gen) {
+        return Ok(());
+    }
     let last_read_map = DM_LAST_READ.peek().clone();
     let active_key = ACTIVE_DM_CONVERSATION.peek().clone();
     for conversation in conversations.values_mut() {
+        conversation.messages.retain(|m| !m.is_expired());
         conversation.messages.sort_by_key(|a| a.created_at());
         if active_key.as_deref() == Some(conversation.pubkey.as_str()) {
             conversation.unread_count = 0;
@@ -1436,7 +1568,9 @@ async fn resolve_nip17_delivery(
     // private messages to public write relays).
     let mut recipient_targets: Vec<(PublicKey, Vec<String>)> = Vec::new();
     for &r_pk in &recipient_pks {
-        if r_pk == sender_pk && recipient_pks.len() > 1 {
+        // Never duplicate sender self-wrap: the sender's own copy is always
+        // delivered to `own_urls` below (including for note-to-self DMs).
+        if r_pk == sender_pk {
             continue;
         }
         let urls = relay_urls(&recipient_inbox_relays(&client, r_pk).await);
@@ -1457,7 +1591,8 @@ async fn resolve_nip17_delivery(
         }
         recipient_targets.push((r_pk, urls));
     }
-    if recipient_targets.is_empty() {
+    let is_self_dm = recipient_pks.iter().all(|pk| *pk == sender_pk);
+    if !is_self_dm && recipient_targets.is_empty() {
         return Err(
             "No recipients have NIP-17 inbox relays configured (kind 10050).".to_string(),
         );
@@ -1515,6 +1650,7 @@ async fn deliver_nip17_rumor(
                 reply_to,
                 subject: subject.clone(),
                 expiration_secs,
+                rumor: Some(rumor.clone()),
             },
         );
     }
@@ -1692,13 +1828,27 @@ pub async fn send_dm_full(
     .await
 }
 
-/// Retry sending a previously failed or partial outgoing DM rumor.
+/// Retry sending a previously failed or partial outgoing DM rumor, preserving
+/// original rumor kind & tags (including NIP-17 kind-15 encrypted media).
 pub async fn retry_dm(rumor_id: EventId) -> Result<PublishResult, String> {
     let rec = DM_DELIVERY_STATUS
         .peek()
         .get(&rumor_id)
         .cloned()
         .ok_or_else(|| "Original message delivery record not found".to_string())?;
+    if let Some(saved_rumor) = rec.rumor {
+        let delivery = resolve_nip17_delivery(&rec.conversation_key).await?;
+        return deliver_nip17_rumor(
+            delivery,
+            rec.conversation_key,
+            saved_rumor,
+            rec.content,
+            rec.reply_to,
+            rec.subject,
+            rec.expiration_secs,
+        )
+        .await;
+    }
     send_dm_full(
         rec.conversation_key,
         rec.content,
@@ -1885,12 +2035,20 @@ pub async fn send_dm_reaction(
         }
     }
     let participants: Vec<String> = recipient_pks.iter().map(|p| p.to_hex()).collect();
-    upsert_dm_reaction(conversation_key, participants, target_rumor_id, sender_pk, emoji);
+    upsert_dm_reaction(
+        conversation_key,
+        participants,
+        target_rumor_id,
+        sender_pk,
+        emoji,
+        crate::platform::timestamp::now_secs(),
+    );
     Ok(())
 }
 
 /// Download and AES-256-GCM decrypt a NIP-17 kind-15 encrypted media attachment,
-/// returning a `data:<mime>;base64,...` URI for safe in-memory rendering.
+/// enforcing a 25 MiB streaming download cap and strict MIME allowlist (excluding
+/// active `image/svg+xml`) before returning a `data:<mime>;base64,...` URI.
 pub async fn fetch_and_decrypt_nip17_media(
     attachment: &nostrblue_protocol::nip17_media::Nip17FileAttachment,
 ) -> Result<String, String> {
@@ -1908,20 +2066,11 @@ pub async fn fetch_and_decrypt_nip17_media(
     if !resp.status().is_success() {
         return Err(format!("Attachment server returned HTTP {}", resp.status()));
     }
-    let ciphertext = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read encrypted media bytes: {e}"))?;
+    let max_bytes = nostrblue_protocol::marmot_media::MAX_ENCRYPTED_MEDIA_BYTES;
+    let ciphertext = crate::platform::http::read_response_bytes_bounded(resp, max_bytes).await?;
     let plaintext = nostrblue_protocol::nip17_media::decrypt_nip17_file(&ciphertext, attachment)?;
-    let mime = attachment.file_type.trim();
-    let safe_mime = if mime.starts_with("image/")
-        || mime.starts_with("audio/")
-        || mime.starts_with("video/")
-    {
-        mime
-    } else {
-        "application/octet-stream"
-    };
+    let safe_mime =
+        crate::stores::social::marmot_store::sanitize_encrypted_media_mime(&attachment.file_type);
     Ok(format!("data:{};base64,{}", safe_mime, BASE64_STD.encode(&plaintext)))
 }
 
@@ -2046,12 +2195,13 @@ pub async fn decrypt_dm(msg: &ConversationMessage) -> Result<String, NostrBlueEr
             "Message is not encrypted (missing IV) and was not displayed".to_string(),
         ));
     }
-    // Check decrypt cache first
+    // Check decrypt cache first (scoped per signed-in account pubkey)
+    let cache_key = (active_cache_owner(), event.id);
     {
         let mut cache = get_decrypt_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = cache.get(&event.id) {
+        if let Some(cached) = cache.get(&cache_key) {
             match cached {
                 DecryptResult::Success(content) => return Ok(content.clone()),
                 DecryptResult::RetryableFailure(failed_at) => {
@@ -2090,7 +2240,7 @@ pub async fn decrypt_dm(msg: &ConversationMessage) -> Result<String, NostrBlueEr
             let mut cache = get_decrypt_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.put(event.id, DecryptResult::Success(decrypted.clone()));
+            cache.put(cache_key, DecryptResult::Success(decrypted.clone()));
             Ok(decrypted)
         }
         Err(e) => {
@@ -2098,7 +2248,7 @@ pub async fn decrypt_dm(msg: &ConversationMessage) -> Result<String, NostrBlueEr
             let mut cache = get_decrypt_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.put(event.id, DecryptResult::RetryableFailure(Instant::now()));
+            cache.put(cache_key, DecryptResult::RetryableFailure(Instant::now()));
             Err(NostrBlueError::Other(format!(
                 "Failed to decrypt NIP-04 message: {}",
                 e
@@ -2106,11 +2256,13 @@ pub async fn decrypt_dm(msg: &ConversationMessage) -> Result<String, NostrBlueEr
         }
     }
 }
-/// Get a specific conversation
+/// Get a specific conversation (filtering out any newly expired NIP-40 messages)
 pub fn get_conversation(pubkey: &str) -> Option<Conversation> {
-    CONVERSATIONS.read().data().read().get(pubkey).cloned()
+    let mut convo = CONVERSATIONS.read().data().read().get(pubkey).cloned()?;
+    convo.messages.retain(|m| !m.is_expired());
+    Some(convo)
 }
-/// Get all conversations sorted by last message time
+/// Get all conversations sorted by last message time (filtering out expired NIP-40 messages)
 pub fn get_conversations_sorted() -> Vec<Conversation> {
     let mut convos: Vec<Conversation> = CONVERSATIONS
         .read()
@@ -2118,6 +2270,10 @@ pub fn get_conversations_sorted() -> Vec<Conversation> {
         .read()
         .values()
         .cloned()
+        .map(|mut c| {
+            c.messages.retain(|m| !m.is_expired());
+            c
+        })
         .collect();
     convos.sort_by(|a, b| {
         let last_a = a

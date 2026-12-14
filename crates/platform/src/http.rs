@@ -4,16 +4,22 @@
 //! across 10 service modules. Provides a 15-second timeout on native platforms
 //! (in the client) and on wasm (per request, in [`get_with_timeout`]: the
 //! client there has no timeout of its own).
+#![allow(clippy::disallowed_methods)] // Owns reqwest::Client construction so native proxy is honored everywhere.
 
 /// How long a request is given before it is given up on.
 pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Returns a shared, lazily-initialized default HTTP client (no proxy override).
+/// Returns an HTTP client honoring the configured native SOCKS5/Tor proxy
+/// (when set), falling back to a shared default pooled client.
 ///
 /// On native platforms, [`REQUEST_TIMEOUT`] is configured on the client. On
 /// WASM the client has no timeout of its own: [`get_with_timeout`] applies it
 /// to each request.
-pub fn http_client() -> Result<&'static reqwest::Client, &'static reqwest::Error> {
+pub fn http_client() -> Result<reqwest::Client, String> {
+    http_client_cloned()
+}
+
+fn default_http_client() -> Result<&'static reqwest::Client, &'static reqwest::Error> {
     static CLIENT: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
         std::sync::OnceLock::new();
     match CLIENT.get_or_init(|| {
@@ -34,8 +40,36 @@ pub fn http_client() -> Result<&'static reqwest::Client, &'static reqwest::Error
 static PROXY_CLIENT: std::sync::LazyLock<std::sync::RwLock<Option<reqwest::Client>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
 
-/// Configure (or clear) the native SOCKS5/HTTP proxy used by [`http_client_cloned`]
-/// and [`get_with_timeout`].
+#[cfg(not(target_arch = "wasm32"))]
+static PROXY_DOWNLOAD_CLIENT: std::sync::LazyLock<std::sync::RwLock<Option<reqwest::Client>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_proxy_for_spec(spec: &str) -> Result<reqwest::Proxy, String> {
+    let (onion_only, normalized) = if let Some(rest) = spec.strip_prefix("onion://") {
+        (true, format!("socks5h://{rest}"))
+    } else if spec.contains("://") {
+        (false, spec.to_string())
+    } else {
+        (false, format!("socks5h://{spec}"))
+    };
+    if onion_only {
+        let proxy_target = normalized;
+        Ok(reqwest::Proxy::custom(move |url| {
+            if url.host_str().is_some_and(|h| h.ends_with(".onion")) {
+                Some(proxy_target.clone())
+            } else {
+                None
+            }
+        }))
+    } else {
+        reqwest::Proxy::all(&normalized)
+            .map_err(|e| format!("Invalid proxy URL '{spec}': {e}"))
+    }
+}
+
+/// Configure (or clear) the native SOCKS5/HTTP proxy used by [`http_client`],
+/// [`http_client_cloned`], [`download_http_client`], and [`get_with_timeout`].
 ///
 /// Supports `socks5h://host:port`, `socks5://host:port`, `http://host:port`,
 /// bare `host:port` (treated as `socks5h://host:port`), and `onion://host:port`
@@ -50,29 +84,10 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let raw = proxy_url.map(str::trim).filter(|s| !s.is_empty());
-        let next_client = match raw {
-            None => None,
+        let (next_client, next_dl_client) = match raw {
+            None => (None, None),
             Some(spec) => {
-                let (onion_only, normalized) = if let Some(rest) = spec.strip_prefix("onion://") {
-                    (true, format!("socks5h://{rest}"))
-                } else if spec.contains("://") {
-                    (false, spec.to_string())
-                } else {
-                    (false, format!("socks5h://{spec}"))
-                };
-                let proxy = if onion_only {
-                    let proxy_target = normalized.clone();
-                    reqwest::Proxy::custom(move |url| {
-                        if url.host_str().is_some_and(|h| h.ends_with(".onion")) {
-                            Some(proxy_target.clone())
-                        } else {
-                            None
-                        }
-                    })
-                } else {
-                    reqwest::Proxy::all(&normalized)
-                        .map_err(|e| format!("Invalid proxy URL '{spec}': {e}"))?
-                };
+                let proxy = build_proxy_for_spec(spec)?;
                 let built = reqwest::Client::builder()
                     .user_agent("Mozilla/5.0 (compatible; NostrBlueBot/1.0)")
                     .timeout(REQUEST_TIMEOUT)
@@ -80,16 +95,24 @@ pub fn set_http_proxy(proxy_url: Option<&str>) -> Result<(), String> {
                     .proxy(proxy)
                     .build()
                     .map_err(|e| format!("Failed to build proxied HTTP client: {e}"))?;
-                Some(built)
+                let dl_proxy = build_proxy_for_spec(spec)?;
+                let built_dl = reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(30))
+                    .read_timeout(std::time::Duration::from_secs(30))
+                    .proxy(dl_proxy)
+                    .build()
+                    .map_err(|e| format!("Failed to build proxied download HTTP client: {e}"))?;
+                (Some(built), Some(built_dl))
             }
         };
         *PROXY_CLIENT.write().unwrap_or_else(|e| e.into_inner()) = next_client;
+        *PROXY_DOWNLOAD_CLIENT.write().unwrap_or_else(|e| e.into_inner()) = next_dl_client;
         Ok(())
     }
 }
 
 /// Return a cloned [`reqwest::Client`] honoring the active native proxy (when
-/// configured), falling back to the shared default [`http_client`].
+/// configured), falling back to the shared default client.
 pub fn http_client_cloned() -> Result<reqwest::Client, String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -101,9 +124,33 @@ pub fn http_client_cloned() -> Result<reqwest::Client, String> {
             return Ok(proxied.clone());
         }
     }
-    http_client()
+    default_http_client()
         .cloned()
         .map_err(|e| format!("HTTP client init failed: {}", e))
+}
+
+/// Return a streaming media download [`reqwest::Client`] (30s connect/read stall
+/// timeouts, no hard total deadline) that honors the active native proxy.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn download_http_client() -> Result<reqwest::Client, String> {
+    if let Some(proxied) = PROXY_DOWNLOAD_CLIENT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return Ok(proxied.clone());
+    }
+    static DEFAULT_DL: std::sync::OnceLock<Result<reqwest::Client, reqwest::Error>> =
+        std::sync::OnceLock::new();
+    match DEFAULT_DL.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .read_timeout(std::time::Duration::from_secs(30))
+            .build()
+    }) {
+        Ok(client) => Ok(client.clone()),
+        Err(e) => Err(format!("Download HTTP client init failed: {e}")),
+    }
 }
 
 /// Send `request`, giving up after [`REQUEST_TIMEOUT`] with "Request
@@ -142,4 +189,53 @@ pub async fn send_with_timeout(
 pub async fn get_with_timeout(url: &str, error_context: &str) -> Result<reqwest::Response, String> {
     let client = http_client_cloned()?;
     send_with_timeout(client.get(url), error_context).await
+}
+
+/// Read an HTTP response body into memory while enforcing a hard byte ceiling.
+///
+/// On native targets this streams chunk-by-chunk and aborts as soon as the
+/// ceiling would be exceeded; on WASM (`reqwest` without `chunk()`) it rejects
+/// oversized `Content-Length` headers upfront and validates the decoded length.
+pub async fn read_response_bytes_bounded(
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "Response exceeds maximum allowed size ({len} > {max_bytes} bytes)"
+            ));
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut out = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Failed to read response body: {e}"))?
+        {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(format!(
+                    "Response exceeded maximum allowed size ({max_bytes} bytes)"
+                ));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed to read response body: {e}"))?;
+        if bytes.len() > max_bytes {
+            return Err(format!(
+                "Response exceeded maximum allowed size ({} > {max_bytes} bytes)",
+                bytes.len()
+            ));
+        }
+        Ok(bytes.to_vec())
+    }
 }

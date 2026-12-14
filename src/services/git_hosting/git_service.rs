@@ -80,9 +80,12 @@ impl GitService {
             true
         }
     }
-    /// Get the directory path for a repository
+    /// Get a collision-resistant directory path for a repository by hashing the
+    /// full `repo.naddr` with SHA-256 (32 hex chars = 128 bits).
     fn get_dir(repo: &Repository) -> String {
-        let id: String = repo.naddr.chars().take(24).collect();
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(repo.naddr.as_bytes());
+        let id: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
         #[cfg(feature = "web")]
         {
             format!("/repos/{}", id)
@@ -127,6 +130,14 @@ impl GitService {
         let dir = Self::get_dir(repo);
         let clone_url =
             Self::select_clone_url(repo).ok_or_else(|| "No clone URL available".to_string())?;
+        // Refuse local filesystem paths, file://, ssh://, loopback, and private
+        // network targets from untrusted NIP-34 kind-30617 clone tags.
+        if !nostrblue_protocol::validation::is_public_media_url(&clone_url) {
+            return Err(format!(
+                "Refusing to clone repository from non-public or non-HTTPS URL: {}",
+                redact_url_for_log(&clone_url)
+            ));
+        }
         #[cfg(feature = "web")]
         {
             if GitWorkerManager::repo_exists(&dir).await {
@@ -137,17 +148,38 @@ impl GitService {
         }
         #[cfg(not(feature = "web"))]
         {
+            use std::collections::HashMap;
+            use std::sync::{Arc, Mutex, OnceLock};
+            static CLONE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+                OnceLock::new();
+            let repo_lock = {
+                let mut map = CLONE_LOCKS
+                    .get_or_init(|| Mutex::new(HashMap::new()))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.entry(dir.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone()
+            };
+            let _guard = repo_lock.lock().await;
             let native_dir = Self::native_path(&dir);
-            let path = std::path::Path::new(&native_dir);
-            if path.join(".git").exists() {
+            if std::path::Path::new(&native_dir).join(".git").exists() {
                 return Ok(dir);
             }
-            std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
             log::info!("Cloning {} to {}", redact_url_for_log(&clone_url), dir);
             let dir_clone = native_dir.clone();
             tokio::task::spawn_blocking(move || {
-                git2::build::RepoBuilder::new()
-                    .clone(&clone_url, std::path::Path::new(&dir_clone))
+                let path = std::path::Path::new(&dir_clone);
+                if path.join(".git").exists() {
+                    return Ok(());
+                }
+                std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
+                let mut fetch_opts = git2::FetchOptions::new();
+                fetch_opts.depth(1);
+                let mut builder = git2::build::RepoBuilder::new();
+                builder.fetch_options(fetch_opts);
+                builder
+                    .clone(&clone_url, path)
                     .map(|_| ())
                     .map_err(|e| e.to_string())
             })

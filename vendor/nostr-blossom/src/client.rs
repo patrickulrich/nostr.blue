@@ -81,6 +81,15 @@ impl BlossomClient {
         }
     }
 
+    /// Creates a new `BlossomClient` using a caller-supplied `reqwest::Client`
+    /// (e.g. a SOCKS5/Tor proxied client on native builds).
+    pub fn with_client(mut base_url: Url, client: reqwest::Client) -> Self {
+        base_url.set_path("/");
+        base_url.set_query(None);
+        base_url.set_fragment(None);
+        Self { base_url, client }
+    }
+
     /// Builds the reqwest client
     fn build_client() -> reqwest::Result<reqwest::Client> {
         let builder = reqwest::Client::builder();

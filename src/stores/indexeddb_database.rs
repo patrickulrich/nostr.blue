@@ -1597,16 +1597,33 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
             .object_store(STORE_KEYSET_BY_ID)
             .map_err(|e| Self::make_error(format!("Store error: {:?}", e)))?;
         let key = mint_url.to_string();
-        let json_str = serde_json::to_string(&keysets)
-            .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
         let js_key = JsValue::from_str(&key);
-        let js_value = JsValue::from_str(&json_str);
-        keysets_store
-            .put_key_val(&js_key, &js_value)
-            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
+        let existing_keysets: Vec<KeySetInfo> = match keysets_store
+            .get(&js_key)
+            .map_err(|e| Self::make_error(format!("Get error: {:?}", e)))?
+            .await
+            .map_err(|e| Self::make_error(format!("Get await error: {:?}", e)))?
+            .and_then(|v| v.as_string())
+        {
+            Some(s) => serde_json::from_str(&s).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mut merged_by_id: std::collections::HashMap<Id, KeySetInfo> = existing_keysets
+            .into_iter()
+            .map(|ks| (ks.id, ks))
+            .collect();
         for keyset in keysets {
-            let keyset_key = keyset.id.to_string();
-            let keyset_json = serde_json::to_string(&keyset)
+            let entry = merged_by_id
+                .entry(keyset.id)
+                .and_modify(|existing| {
+                    existing.unit = keyset.unit.clone();
+                    existing.active = keyset.active;
+                    existing.input_fee_ppk = keyset.input_fee_ppk;
+                    existing.final_expiry = keyset.final_expiry;
+                })
+                .or_insert(keyset);
+            let keyset_key = entry.id.to_string();
+            let keyset_json = serde_json::to_string(entry)
                 .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
             let js_keyset_key = JsValue::from_str(&keyset_key);
             let js_keyset_value = JsValue::from_str(&keyset_json);
@@ -1614,6 +1631,13 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
                 .put_key_val(&js_keyset_key, &js_keyset_value)
                 .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
         }
+        let merged_vec: Vec<KeySetInfo> = merged_by_id.into_values().collect();
+        let json_str = serde_json::to_string(&merged_vec)
+            .map_err(|e| Self::make_error(format!("JSON serialization error: {}", e)))?;
+        let js_value = JsValue::from_str(&json_str);
+        keysets_store
+            .put_key_val(&js_key, &js_value)
+            .map_err(|e| Self::make_error(format!("Put error: {:?}", e)))?;
         tx.await
             .into_result()
             .map_err(|e| Self::make_error(format!("Transaction commit error: {:?}", e)))?;
@@ -1766,7 +1790,9 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         } else {
             0
         };
-        let new_value = current + count;
+        let new_value = current
+            .checked_add(count)
+            .ok_or(database::Error::AmountOverflow)?;
         let js_value = JsValue::from_f64(new_value as f64);
         store
             .put_key_val(&key, &js_value)
@@ -2029,7 +2055,10 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         let all: Vec<MintQuote> = self.get_all_values(STORE_MINT_QUOTES).await?;
         Ok(all
             .into_iter()
-            .filter(|q| q.amount_issued < q.amount.unwrap_or_default())
+            .filter(|q| {
+                q.amount_issued == cdk_common::Amount::ZERO
+                    || q.payment_method == cdk_common::nuts::PaymentMethod::BOLT12
+            })
             .collect())
     }
     async fn get_proofs_by_ys(
@@ -2233,10 +2262,30 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         secondary_namespace: &str,
         key: &str,
     ) -> Result<Option<Vec<u8>>, database::Error> {
-        let composite_key = format!("{}:{}:{}", primary_namespace, secondary_namespace, key);
-        self.get_value::<String>(STORE_KV, &composite_key)
-            .await
-            .map(|opt| opt.map(|s| s.into_bytes()))
+        use base64::Engine as _;
+        let encoded_key = serde_json::to_string(&(primary_namespace, secondary_namespace, key))
+            .map_err(|e| Self::make_error(format!("KV key encode error: {}", e)))?;
+        let raw = match self.get_value::<String>(STORE_KV, &encoded_key).await? {
+            Some(v) => Some(v),
+            None => {
+                // Backward compatibility for pre-migration colon-joined keys
+                let legacy_key = format!("{}:{}:{}", primary_namespace, secondary_namespace, key);
+                self.get_value::<String>(STORE_KV, &legacy_key).await?
+            }
+        };
+        match raw {
+            None => Ok(None),
+            Some(s) => {
+                if let Some(b64) = s.strip_prefix("b64:") {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| Self::make_error(format!("KV base64 decode error: {}", e)))?;
+                    Ok(Some(bytes))
+                } else {
+                    Ok(Some(s.into_bytes()))
+                }
+            }
+        }
     }
     async fn kv_list(
         &self,
@@ -2244,12 +2293,20 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         secondary_namespace: &str,
     ) -> Result<Vec<String>, database::Error> {
         let all: Vec<(String, String)> = self.get_all_key_values(STORE_KV).await?;
-        let prefix = format!("{}:{}:", primary_namespace, secondary_namespace);
-        Ok(all
-            .into_iter()
-            .filter(|(k, _)| k.starts_with(&prefix))
-            .map(|(k, _)| k[prefix.len()..].to_string())
-            .collect())
+        let legacy_prefix = format!("{}:{}:", primary_namespace, secondary_namespace);
+        let mut out = std::collections::BTreeSet::new();
+        for (k, _) in all {
+            if let Ok((p, s, key)) = serde_json::from_str::<(String, String, String)>(&k) {
+                if p == primary_namespace && s == secondary_namespace {
+                    out.insert(key);
+                    continue;
+                }
+            }
+            if let Some(rest) = k.strip_prefix(&legacy_prefix) {
+                out.insert(rest.to_string());
+            }
+        }
+        Ok(out.into_iter().collect())
     }
     async fn kv_write(
         &self,
@@ -2258,10 +2315,14 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         key: &str,
         value: &[u8],
     ) -> Result<(), database::Error> {
-        let composite_key = format!("{}:{}:{}", primary_namespace, secondary_namespace, key);
-        let val_str = String::from_utf8(value.to_vec())
-            .map_err(|e| Self::make_error(format!("KV value not valid UTF-8: {}", e)))?;
-        self.put_value(STORE_KV, &composite_key, &val_str).await
+        use base64::Engine as _;
+        let encoded_key = serde_json::to_string(&(primary_namespace, secondary_namespace, key))
+            .map_err(|e| Self::make_error(format!("KV key encode error: {}", e)))?;
+        let val_str = format!(
+            "b64:{}",
+            base64::engine::general_purpose::STANDARD.encode(value)
+        );
+        self.put_value(STORE_KV, &encoded_key, &val_str).await
     }
     async fn kv_remove(
         &self,
@@ -2269,8 +2330,12 @@ impl WalletDatabase<database::Error> for IndexedDbDatabase {
         secondary_namespace: &str,
         key: &str,
     ) -> Result<(), database::Error> {
-        let composite_key = format!("{}:{}:{}", primary_namespace, secondary_namespace, key);
-        self.delete_value(STORE_KV, &composite_key).await
+        let encoded_key = serde_json::to_string(&(primary_namespace, secondary_namespace, key))
+            .map_err(|e| Self::make_error(format!("KV key encode error: {}", e)))?;
+        self.delete_value(STORE_KV, &encoded_key).await?;
+        let legacy_key = format!("{}:{}:{}", primary_namespace, secondary_namespace, key);
+        let _ = self.delete_value(STORE_KV, &legacy_key).await;
+        Ok(())
     }
     async fn add_p2pk_key(
         &self,

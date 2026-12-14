@@ -44,16 +44,16 @@ use openmls::extensions::{
     RequiredCapabilitiesExtension,
 };
 use openmls::group::{
-    MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, StagedWelcome,
+    GroupContext, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, StagedCommit, StagedWelcome,
     PURE_PLAINTEXT_WIRE_FORMAT_POLICY,
 };
 use openmls::key_packages::KeyPackage;
 use openmls::messages::proposals::{AppDataUpdateOperation, AppDataUpdateProposal};
 use openmls::prelude::{
     BasicCredential, Capabilities, Ciphersuite, Credential, CredentialType, CredentialWithKey,
-    GroupId, LeafNodeIndex, LeafNodeParameters, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut,
-    ProcessedMessageContent, Proposal, ProposalType, ProtocolMessage, ProtocolVersion,
-    SenderRatchetConfiguration,
+    GroupId, LeafNode, LeafNodeIndex, LeafNodeParameters, MlsMessageBodyIn, MlsMessageIn,
+    MlsMessageOut, ProcessedMessageContent, Proposal, ProposalOrRefType, ProposalType,
+    ProtocolMessage, ProtocolVersion, QueuedProposal, Sender, SenderRatchetConfiguration,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
@@ -556,7 +556,7 @@ pub fn verify_account_identity_proof_v2(
         build_account_identity_proof_event(account_pk, mls_signature_public_key, created_at)?;
     let signed = unsigned
         .add_signature(sig)
-        .map_err(|e| format!("assemble kind-450 event for verification: {e}"))?;
+        .map_err(|e| format!("0x8009 assemble kind-450 event for verification: {e}"))?;
     signed
         .verify()
         .map_err(|e| format!("0x8009 account identity proof verification failed: {e}"))?;
@@ -1554,9 +1554,34 @@ impl MarmotEngine {
             .build();
         let staged = StagedWelcome::new_from_welcome(&self.provider, &join_config, welcome, None)
             .map_err(|e| format!("stage MLS Welcome: {e:?}"))?;
-        let group = staged
+        let require_proof = staged
+            .group_context()
+            .extensions()
+            .app_data_dictionary()
+            .is_some();
+        let welcome_group_data =
+            extract_group_data_from_extensions(staged.group_context().extensions())?;
+        // Verify the Welcome sender's leaf 0x8009 proof AND admin authorization
+        // BEFORE accepting the Welcome into local storage.
+        let welcome_sender_leaf = staged
+            .welcome_sender()
+            .map_err(|e| format!("Welcome missing sender leaf: {e:?}"))?;
+        verify_leaf_account_identity_proof(welcome_sender_leaf, require_proof)?;
+        let welcome_sender_pk = extract_basic_credential_identity(welcome_sender_leaf.credential())?;
+        if !is_admin_pubkey(&welcome_group_data, &welcome_sender_pk) {
+            return Err(format!(
+                "Welcome sender `{welcome_sender_pk}` is not an authorized group admin"
+            ));
+        }
+        let mut group = staged
             .into_group(&self.provider)
             .map_err(|e| format!("join MLS group from Welcome: {e:?}"))?;
+        // Verify every existing member leaf in the ratchet tree carries a valid
+        // 0x8009 Schnorr binding to its claimed Nostr BasicCredential.
+        if let Err(e) = verify_all_ratchet_tree_leaves(&group, require_proof) {
+            let _ = group.delete(self.provider.storage());
+            return Err(e);
+        }
 
         let group_data = extract_group_data_from_group(&group)?;
         let mls_group_id_hex = hex::encode(group.group_id().as_slice());
@@ -1694,7 +1719,7 @@ impl MarmotEngine {
                 self.provider.rand(),
                 self.provider.crypto(),
                 &self.signer,
-                |_| true,
+                allow_safe_pending_proposal,
             )
             .map_err(|e| format!("build remove commit: {e:?}"))?
             .stage_commit(&self.provider)
@@ -1801,7 +1826,7 @@ impl MarmotEngine {
                 self.provider.rand(),
                 self.provider.crypto(),
                 &self.signer,
-                |_| true,
+                allow_safe_pending_proposal,
             )
             .map_err(|e| format!("build metadata commit: {e:?}"))?
             .stage_commit(&self.provider)
@@ -1882,17 +1907,29 @@ impl MarmotEngine {
         Ok(out)
     }
 
+    /// Return `true` if any joined MLS group currently has an uncommitted
+    /// staged pending commit (waiting for relay `OK`). Snapshots must not be
+    /// persisted while a pending commit is uncommitted.
+    pub fn has_any_pending_commit(&self) -> bool {
+        self.group_index.keys().any(|gid| {
+            self.load_group(gid)
+                .is_ok_and(|g| g.pending_commit().is_some())
+        })
+    }
+
     /// Encrypt an inner `MarmotAppEvent` (`kind 9` chat, `7` reaction, `5` delete,
-    /// `1009` edit) with arbitrary tags into an ephemeral-signed `kind 445` event.
+    /// `1009` edit) with arbitrary tags into an ephemeral-signed `kind 445` event,
+    /// optionally enforcing that the group's current epoch matches `expected_epoch`.
     ///
     /// Outer kind-445 `created_at` is bound to `now_secs == inner.created_at`.
-    pub fn encrypt_group_app_event(
+    pub fn encrypt_group_app_event_at_epoch(
         &mut self,
         mls_group_id_hex: &str,
         inner_kind: u16,
         content: &str,
         tags: Vec<Vec<String>>,
         now_secs: u64,
+        expected_epoch: Option<u64>,
     ) -> Result<(Event, DecryptedMarmotMessage), String> {
         let group_data = self
             .group_index
@@ -1905,6 +1942,13 @@ impl MarmotEngine {
         let nostr_group_id_hex = group_data.nostr_group_id_hex();
         let mut group = self.load_group(mls_group_id_hex)?;
         let epoch = group.epoch().as_u64();
+        if let Some(expected) = expected_epoch {
+            if epoch != expected {
+                return Err(format!(
+                    "Group keys rotated while preparing attachment (expected epoch {expected}, current epoch {epoch}); please retry"
+                ));
+            }
+        }
 
         let sender_pk = PublicKey::from_slice(&self.identity_pubkey_bytes)
             .map_err(|e| format!("parse sender pubkey: {e}"))?;
@@ -1937,6 +1981,28 @@ impl MarmotEngine {
             epoch,
         };
         Ok((outer_event, local_copy))
+    }
+
+    /// Encrypt an inner `MarmotAppEvent` (`kind 9` chat, `7` reaction, `5` delete,
+    /// `1009` edit) with arbitrary tags into an ephemeral-signed `kind 445` event.
+    ///
+    /// Outer kind-445 `created_at` is bound to `now_secs == inner.created_at`.
+    pub fn encrypt_group_app_event(
+        &mut self,
+        mls_group_id_hex: &str,
+        inner_kind: u16,
+        content: &str,
+        tags: Vec<Vec<String>>,
+        now_secs: u64,
+    ) -> Result<(Event, DecryptedMarmotMessage), String> {
+        self.encrypt_group_app_event_at_epoch(
+            mls_group_id_hex,
+            inner_kind,
+            content,
+            tags,
+            now_secs,
+            None,
+        )
     }
 
     /// Encrypt a plaintext `kind 9` chat message into an MLS ApplicationMessage
@@ -1986,6 +2052,11 @@ impl MarmotEngine {
 
         let sender_identity = extract_basic_credential_identity(processed.credential())?;
         let msg_epoch = processed.epoch().as_u64();
+        let current_group_data = self
+            .group_index
+            .get(&mls_group_id_hex)
+            .cloned()
+            .ok_or_else(|| format!("unknown MLS group {mls_group_id_hex}"))?;
 
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app_msg) => {
@@ -2020,29 +2091,53 @@ impl MarmotEngine {
                 ))
             }
             ProcessedMessageContent::StagedCommitMessage(staged_commit) => {
+                let validated_group_data = validate_staged_commit(
+                    &group,
+                    &current_group_data,
+                    &sender_identity,
+                    &staged_commit,
+                )?;
+                let self_removed = staged_commit.self_removed();
                 self.record_epoch_exporters(&mls_group_id_hex, &group);
                 group
                     .merge_staged_commit(&self.provider, *staged_commit)
                     .map_err(|e| format!("merge staged MLS commit: {e:?}"))?;
-                self.record_epoch_exporters(&mls_group_id_hex, &group);
-                if let Ok(updated_data) = extract_group_data_from_group(&group) {
-                    self.group_index
-                        .insert(mls_group_id_hex.clone(), updated_data);
-                }
+                let new_epoch = group.epoch().as_u64();
                 let members = collect_group_members(&group);
+                if self_removed || !group.is_active() {
+                    self.forget_local_group(&mls_group_id_hex);
+                } else {
+                    self.record_epoch_exporters(&mls_group_id_hex, &group);
+                    self.group_index
+                        .insert(mls_group_id_hex.clone(), validated_group_data);
+                }
                 Ok(MarmotProcessedEvent::EpochAdvanced {
                     mls_group_id_hex,
-                    new_epoch: group.epoch().as_u64(),
+                    new_epoch,
                     members,
                 })
             }
             ProcessedMessageContent::ProposalMessage(proposal) => {
+                let require_proof = group.extensions().app_data_dictionary().is_some();
+                validate_proposal_authorization(
+                    &group,
+                    &current_group_data,
+                    require_proof,
+                    proposal.proposal(),
+                    proposal.sender(),
+                    None,
+                )?;
                 group
                     .store_pending_proposal(self.provider.storage(), *proposal)
                     .map_err(|e| format!("store pending MLS proposal: {e:?}"))?;
                 Ok(MarmotProcessedEvent::ProposalQueued { mls_group_id_hex })
             }
             ProcessedMessageContent::UnresolvedAppDataCommit(unresolved) => {
+                if !is_admin_pubkey(&current_group_data, &sender_identity) {
+                    return Err(format!(
+                        "rejecting AppDataUpdate commit from non-admin `{sender_identity}`"
+                    ));
+                }
                 let mut updater = group.app_data_dictionary_updater();
                 for prop in unresolved.app_data_update_proposals() {
                     let cid = prop.component_id();
@@ -2051,6 +2146,11 @@ impl MarmotEngine {
                             updater.set(ComponentData::from_parts(cid, data.clone()));
                         }
                         AppDataUpdateOperation::Remove => {
+                            if is_mandatory_group_component(cid) {
+                                return Err(format!(
+                                    "rejecting AppDataUpdate commit removing mandatory component 0x{cid:04x}"
+                                ));
+                            }
                             updater.remove(&cid);
                         }
                     }
@@ -2059,19 +2159,29 @@ impl MarmotEngine {
                 let staged_commit = group
                     .stage_app_data_commit(&self.provider, *unresolved, changes)
                     .map_err(|e| format!("stage resolved AppDataUpdate commit: {e:?}"))?;
+                let validated_group_data = validate_staged_commit(
+                    &group,
+                    &current_group_data,
+                    &sender_identity,
+                    &staged_commit,
+                )?;
+                let self_removed = staged_commit.self_removed();
                 self.record_epoch_exporters(&mls_group_id_hex, &group);
                 group
                     .merge_staged_commit(&self.provider, staged_commit)
                     .map_err(|e| format!("merge resolved AppDataUpdate commit: {e:?}"))?;
-                self.record_epoch_exporters(&mls_group_id_hex, &group);
-                if let Ok(updated_data) = extract_group_data_from_group(&group) {
-                    self.group_index
-                        .insert(mls_group_id_hex.clone(), updated_data);
-                }
+                let new_epoch = group.epoch().as_u64();
                 let members = collect_group_members(&group);
+                if self_removed || !group.is_active() {
+                    self.forget_local_group(&mls_group_id_hex);
+                } else {
+                    self.record_epoch_exporters(&mls_group_id_hex, &group);
+                    self.group_index
+                        .insert(mls_group_id_hex.clone(), validated_group_data);
+                }
                 Ok(MarmotProcessedEvent::EpochAdvanced {
                     mls_group_id_hex,
-                    new_epoch: group.epoch().as_u64(),
+                    new_epoch,
                     members,
                 })
             }
@@ -2386,8 +2496,172 @@ fn extract_basic_credential_identity(credential: &Credential) -> Result<String, 
     ))
 }
 
+fn is_admin_pubkey(data: &MarmotGroupData, pubkey_hex: &str) -> bool {
+    data.admin_pubkeys
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(pubkey_hex))
+}
+
+fn is_mandatory_group_component(component_id: u16) -> bool {
+    matches!(
+        component_id,
+        COMP_APP_COMPONENTS
+            | COMP_GROUP_PROFILE
+            | COMP_GROUP_ADMIN_POLICY
+            | COMP_NOSTR_ROUTING
+            | COMP_ACCOUNT_IDENTITY_PROOF_V2
+            | COMP_GROUP_LIFECYCLE
+    )
+}
+
+/// Explicit allowlist predicate for `CommitBuilder::build` so admin commits
+/// include our own inline proposals (`ProposalOrRefType::Proposal`) while never
+/// blindly sweeping queued privileged proposals from non-admin members.
+fn allow_safe_pending_proposal(qp: &QueuedProposal) -> bool {
+    qp.proposal_or_ref_type() == ProposalOrRefType::Proposal
+        || matches!(qp.proposal(), Proposal::SelfRemove | Proposal::Update(_))
+}
+
+fn verify_leaf_account_identity_proof(leaf: &LeafNode, require_proof: bool) -> Result<(), String> {
+    let identity_hex = extract_basic_credential_identity(leaf.credential())?;
+    let pk = PublicKey::parse(&identity_hex)
+        .map_err(|e| format!("invalid pubkey `{identity_hex}` in MLS leaf: {e}"))?;
+    let dict = leaf
+        .extensions()
+        .app_data_dictionary()
+        .map(|ext| ext.dictionary());
+    match dict.and_then(|d| d.get(&COMP_ACCOUNT_IDENTITY_PROOF_V2)) {
+        Some(proof_bytes) => {
+            verify_account_identity_proof_v2(
+                proof_bytes,
+                &pk.to_bytes(),
+                leaf.signature_key().as_slice(),
+            )?;
+            Ok(())
+        }
+        None if require_proof => Err(format!(
+            "MLS leaf for `{identity_hex}` is missing mandatory 0x8009 account identity proof"
+        )),
+        None => Ok(()),
+    }
+}
+
+fn verify_all_ratchet_tree_leaves(group: &MlsGroup, require_proof: bool) -> Result<(), String> {
+    let tree = group.export_ratchet_tree();
+    for leaf in tree.leaves() {
+        verify_leaf_account_identity_proof(leaf, require_proof)?;
+    }
+    Ok(())
+}
+
+fn sender_pubkey_hex(group: &MlsGroup, sender: &Sender) -> Option<String> {
+    match sender {
+        Sender::Member(leaf_index) => group
+            .member(*leaf_index)
+            .and_then(|cred| extract_basic_credential_identity(cred).ok()),
+        _ => None,
+    }
+}
+
+fn validate_proposal_authorization(
+    group: &MlsGroup,
+    group_data: &MarmotGroupData,
+    require_proof: bool,
+    proposal: &Proposal,
+    proposal_sender: &Sender,
+    committer_is_admin: Option<bool>,
+) -> Result<(), String> {
+    let proposer_is_admin = sender_pubkey_hex(group, proposal_sender)
+        .is_some_and(|pk| is_admin_pubkey(group_data, &pk));
+    let admin_authorized = proposer_is_admin && committer_is_admin.unwrap_or(true);
+
+    match proposal {
+        Proposal::SelfRemove => Ok(()),
+        Proposal::Update(update) => {
+            verify_leaf_account_identity_proof(update.leaf_node(), require_proof)
+        }
+        Proposal::Remove(remove) => {
+            if matches!(proposal_sender, Sender::Member(idx) if *idx == remove.removed())
+                || admin_authorized
+            {
+                Ok(())
+            } else {
+                Err("rejecting non-admin MLS Remove proposal for another member".to_string())
+            }
+        }
+        Proposal::Add(add) => {
+            if !admin_authorized {
+                return Err("rejecting non-admin MLS Add proposal".to_string());
+            }
+            verify_leaf_account_identity_proof(add.key_package().leaf_node(), require_proof)
+        }
+        Proposal::AppDataUpdate(_) => {
+            if !admin_authorized {
+                return Err("rejecting non-admin MLS AppDataUpdate proposal".to_string());
+            }
+            Ok(())
+        }
+        Proposal::GroupContextExtensions(_) => {
+            if !admin_authorized {
+                return Err(
+                    "rejecting non-admin MLS GroupContextExtensions proposal".to_string(),
+                );
+            }
+            Ok(())
+        }
+        Proposal::ReInit(_)
+        | Proposal::ExternalInit(_)
+        | Proposal::PreSharedKey(_)
+        | Proposal::AppEphemeral(_)
+        | Proposal::Custom(_) => Err(format!(
+            "rejecting unsupported MLS proposal type {:?}",
+            proposal.proposal_type()
+        )),
+    }
+}
+
+fn validate_staged_commit(
+    group: &MlsGroup,
+    current_group_data: &MarmotGroupData,
+    sender_identity: &str,
+    staged_commit: &StagedCommit,
+) -> Result<MarmotGroupData, String> {
+    let require_proof = group.extensions().app_data_dictionary().is_some();
+    let committer_is_admin = is_admin_pubkey(current_group_data, sender_identity);
+
+    for qp in staged_commit.queued_proposals() {
+        validate_proposal_authorization(
+            group,
+            current_group_data,
+            require_proof,
+            qp.proposal(),
+            qp.sender(),
+            Some(committer_is_admin),
+        )?;
+    }
+
+    if let Some(update_leaf) = staged_commit.update_path_leaf_node() {
+        verify_leaf_account_identity_proof(update_leaf, require_proof)?;
+    }
+
+    let updated_data = extract_group_data_from_extensions(staged_commit.group_context().extensions())?;
+    if updated_data.nostr_group_id != current_group_data.nostr_group_id {
+        return Err("rejecting MLS commit that alters immutable nostr_group_id".to_string());
+    }
+    if updated_data.admin_pubkeys.is_empty() {
+        return Err("rejecting MLS commit with empty admin list".to_string());
+    }
+    Ok(updated_data)
+}
+
 fn extract_group_data_from_group(group: &MlsGroup) -> Result<MarmotGroupData, String> {
-    if let Some(app_dict_ext) = group.extensions().app_data_dictionary() {
+    extract_group_data_from_extensions(group.extensions())
+}
+
+fn extract_group_data_from_extensions(
+    extensions: &Extensions<GroupContext>,
+) -> Result<MarmotGroupData, String> {
+    if let Some(app_dict_ext) = extensions.app_data_dictionary() {
         let dict = app_dict_ext.dictionary();
         let routing_bytes = dict
             .get(&COMP_NOSTR_ROUTING)
@@ -2432,8 +2706,7 @@ fn extract_group_data_from_group(group: &MlsGroup) -> Result<MarmotGroupData, St
     }
 
     // Legacy read-only fallback for older 0xF2EE groups.
-    let ext = group
-        .extensions()
+    let ext = extensions
         .unknown(MARMOT_GROUP_DATA_EXT_TYPE)
         .ok_or_else(|| {
             "MLS group has neither 0x0006 AppDataDictionary nor legacy 0xF2EE GroupData".to_string()
@@ -2795,5 +3068,167 @@ mod tests {
         );
         assert!(open_local_blob(&mk, "slot-b", &sealed).is_err());
         assert!(open_local_blob(&[0x44u8; 32], "slot-a", &sealed).is_err());
+    }
+
+    #[test]
+    fn incoming_commits_enforce_admin_auth_and_allow_non_admin_self_update_and_self_remove() {
+        let now = 1_770_000_000;
+        let alice_keys = Keys::generate();
+        let bob_keys = Keys::generate();
+        let charlie_keys = Keys::generate();
+        let mut alice = init_signed_engine(&alice_keys, now);
+        let mut bob = init_signed_engine(&bob_keys, now);
+        let charlie = init_signed_engine(&charlie_keys, now);
+
+        let group = alice
+            .create_group(
+                "Authz Group".to_string(),
+                String::new(),
+                vec!["wss://relay.damus.io".to_string()],
+                vec![],
+            )
+            .unwrap();
+        let (bob_kp_b, _) = bob.create_key_package_event("default", now + 1).unwrap();
+        let bob_kp_ev = sign_builder(bob_kp_b, &bob_keys);
+        let bundle = alice
+            .add_member(&group.mls_group_id_hex, &bob_kp_ev, now + 2)
+            .unwrap();
+        bob.join_from_welcome(&bundle.welcome_rumor_444).unwrap();
+
+        // 1. Non-admin Bob CAN perform a PCS SelfUpdate commit (carrying valid 0x8009 leaf).
+        let (bob_self_update, _) = bob
+            .self_update(&group.mls_group_id_hex, now + 3)
+            .unwrap();
+        let res = alice.process_group_event(&bob_self_update).unwrap();
+        assert!(matches!(res, MarmotProcessedEvent::EpochAdvanced { .. }));
+
+        // 2. Non-admin Bob tries to craft a forged MLS Remove commit kicking admin Alice.
+        let forged_remove = {
+            let mut bob_group = bob.load_group(&group.mls_group_id_hex).unwrap();
+            let pre_key = bob.export_group_event_key(&bob_group).unwrap();
+            let alice_leaf = bob_group
+                .members()
+                .find(|m| {
+                    extract_basic_credential_identity(&m.credential)
+                        .is_ok_and(|id| id == alice_keys.public_key().to_hex())
+                })
+                .unwrap()
+                .index;
+            let commit_bundle = bob_group
+                .commit_builder()
+                .propose_removals(vec![alice_leaf])
+                .load_psks(bob.provider.storage())
+                .unwrap()
+                .build(
+                    bob.provider.rand(),
+                    bob.provider.crypto(),
+                    &bob.signer,
+                    |_| true,
+                )
+                .unwrap()
+                .stage_commit(&bob.provider)
+                .unwrap();
+            let bytes = commit_bundle.into_commit().tls_serialize_detached().unwrap();
+            bob.abort_pending_commit(&group.mls_group_id_hex).unwrap();
+            bob.seal_kind_445(&group.nostr_group_id_hex, &pre_key, &bytes, now + 4)
+                .unwrap()
+        };
+        let err = alice.process_group_event(&forged_remove).unwrap_err();
+        assert!(
+            err.contains("non-admin"),
+            "expected non-admin rejection, got: {err}"
+        );
+
+        // 3. Non-admin Bob tries to craft a forged MLS Add commit adding Charlie.
+        let (charlie_kp_b, _) = charlie
+            .create_key_package_event("default", now + 4)
+            .unwrap();
+        let charlie_kp_ev = sign_builder(charlie_kp_b, &charlie_keys);
+        let (charlie_kp, _) = alice.parse_and_validate_key_package(&charlie_kp_ev).unwrap();
+        let forged_add = {
+            let mut bob_group = bob.load_group(&group.mls_group_id_hex).unwrap();
+            let pre_key = bob.export_group_event_key(&bob_group).unwrap();
+            let (commit_out, _, _) = bob_group
+                .add_members(&bob.provider, &bob.signer, &[charlie_kp])
+                .unwrap();
+            let bytes = commit_out.tls_serialize_detached().unwrap();
+            bob.abort_pending_commit(&group.mls_group_id_hex).unwrap();
+            bob.seal_kind_445(&group.nostr_group_id_hex, &pre_key, &bytes, now + 5)
+                .unwrap()
+        };
+        let err = alice.process_group_event(&forged_add).unwrap_err();
+        assert!(
+            err.contains("non-admin"),
+            "expected non-admin Add rejection, got: {err}"
+        );
+
+        // 4. Non-admin Bob CAN send a SelfRemove proposal, and Alice accepts & queues it.
+        let self_rm = bob
+            .create_self_remove(&group.mls_group_id_hex, now + 6)
+            .unwrap();
+        let queued = alice.process_group_event(&self_rm).unwrap();
+        assert!(matches!(queued, MarmotProcessedEvent::ProposalQueued { .. }));
+
+        // 5. When admin Alice removes Bob, Bob's engine evicts the group from group_index.
+        let (rm_bob_commit, _) = alice
+            .stage_remove_member(
+                &group.mls_group_id_hex,
+                &bob_keys.public_key().to_hex(),
+                now + 7,
+            )
+            .unwrap();
+        alice.commit_pending(&group.mls_group_id_hex).unwrap();
+        let bob_res = bob.process_group_event(&rm_bob_commit).unwrap();
+        assert!(matches!(bob_res, MarmotProcessedEvent::EpochAdvanced { .. }));
+        assert!(
+            bob.list_groups().is_empty(),
+            "removed member must evict inactive group from group_index"
+        );
+    }
+
+    #[test]
+    fn incoming_welcome_rejects_missing_or_forged_0x8009_proof() {
+        let now = 1_770_000_000;
+        let victim_keys = Keys::generate();
+        let attacker_keys = Keys::generate();
+        let bob_keys = Keys::generate();
+        let mut bob = init_signed_engine(&bob_keys, now);
+
+        // Attacker builds an engine claiming victim_keys' Nostr pubkey with a forged/wrong 0x8009 proof.
+        let mut forged_attacker = MarmotEngine::new(victim_keys.public_key().to_hex()).unwrap();
+        let fake_req = forged_attacker.account_identity_proof_request(now).unwrap();
+        // Sign with attacker_keys instead of victim_keys, then stuff wrong pubkey bytes.
+        let attacker_sig = sign_unsigned(
+            EventBuilder::new(Kind::Custom(KIND_ACCOUNT_IDENTITY_PROOF), "fake")
+                .finalize_unsigned(attacker_keys.public_key()),
+            &attacker_keys,
+        );
+        let mut bogus_proof = Vec::with_capacity(104);
+        bogus_proof.extend_from_slice(&victim_keys.public_key().to_bytes());
+        bogus_proof.extend_from_slice(&now.to_be_bytes());
+        bogus_proof.extend_from_slice(&attacker_sig.sig.to_bytes());
+        let _ = fake_req;
+        forged_attacker.account_identity_proof_v2 = Some(bogus_proof);
+
+        let group = forged_attacker
+            .create_group(
+                "Impersonated".to_string(),
+                String::new(),
+                vec!["wss://relay.damus.io".to_string()],
+                vec![],
+            )
+            .unwrap();
+        let (bob_kp_b, _) = bob.create_key_package_event("default", now + 1).unwrap();
+        let bob_kp_ev = sign_builder(bob_kp_b, &bob_keys);
+        let bundle = forged_attacker
+            .add_member(&group.mls_group_id_hex, &bob_kp_ev, now + 2)
+            .unwrap();
+
+        let err = bob.join_from_welcome(&bundle.welcome_rumor_444).unwrap_err();
+        assert!(
+            err.contains("0x8009"),
+            "expected 0x8009 rejection on forged Welcome, got: {err}"
+        );
+        assert!(bob.list_groups().is_empty());
     }
 }

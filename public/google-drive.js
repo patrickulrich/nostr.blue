@@ -66,18 +66,28 @@ window.nostrBlueDrive = {
       client_id: this.CLIENT_ID,
       scope: this.SCOPE,
       callback: "",
+      error_callback: "",
     });
   },
 
   async _getAccessToken() {
     await this._initTokenClient();
     return new Promise((resolve, reject) => {
+      let settled = false;
       this.tokenClient.callback = (resp) => {
+        if (settled) return;
+        settled = true;
         if (resp.error) {
           reject(new Error(resp.error));
           return;
         }
         resolve(resp.access_token);
+      };
+      this.tokenClient.error_callback = (err) => {
+        if (settled) return;
+        settled = true;
+        const msg = (err && (err.message || err.type)) || "Google sign-in popup closed or failed";
+        reject(new Error(msg));
       };
       this.tokenClient.requestAccessToken({ prompt: "consent" });
     });

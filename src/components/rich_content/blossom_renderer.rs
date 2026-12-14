@@ -454,7 +454,8 @@ async fn resolve_verified(
         .next()
         .cloned()
         .ok_or("no candidate servers to resolve the blob from")?;
-    let client = nostr_blossom::client::BlossomClient::new(anchor);
+    let http = crate::platform::http::http_client_cloned()?;
+    let client = nostr_blossom::client::BlossomClient::with_client(anchor, http);
     client
         .resolve_uri(uri, author_servers, fallback)
         .await
@@ -477,7 +478,8 @@ async fn fetch_with_proof(
     let sha = bitcoin_hashes_1::sha256::Hash::from_byte_array(sha_arr);
     // Anonymous GET (no signer) + BUD-07 proof; verifies the sha256 of the
     // returned bytes before handing them back.
-    let client = BlossomClient::new(parsed);
+    let http = crate::platform::http::http_client_cloned()?;
+    let client = BlossomClient::with_client(parsed, http);
     client
         .get_blob_with_payment(sha, None, None, None::<&nostr::key::Keys>, Some(proof))
         .await

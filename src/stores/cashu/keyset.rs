@@ -20,8 +20,16 @@ use std::str::FromStr;
 pub(crate) async fn wallet_keyset_infos(
     wallet: &cdk::wallet::Wallet,
 ) -> Result<Vec<cdk::nuts::KeySetInfo>, cdk::Error> {
+    wallet_keyset_infos_with_policy(wallet, cdk_common::wallet::KeysetLoadPolicy::CacheThenNetwork)
+        .await
+}
+
+pub(crate) async fn wallet_keyset_infos_with_policy(
+    wallet: &cdk::wallet::Wallet,
+    policy: cdk_common::wallet::KeysetLoadPolicy,
+) -> Result<Vec<cdk::nuts::KeySetInfo>, cdk::Error> {
     Ok(wallet
-        .keysets(cdk_common::wallet::KeysetLoadPolicy::CacheThenNetwork)
+        .keysets(policy)
         .await?
         .into_iter()
         .map(|k| cdk::nuts::KeySetInfo {
@@ -71,8 +79,8 @@ pub struct KeysetMigrationResult {
     pub value_migrated: u64,
     /// Fee paid for migration swap
     pub fee_paid: u64,
-    /// New keyset ID proofs were migrated to
-    pub target_keyset: Id,
+    /// New keyset ID proofs were migrated to (`None` when no proofs needed migration)
+    pub target_keyset: Option<Id>,
 }
 /// Get cached keysets for a mint
 fn get_cached_keysets(mint_url: &str) -> Vec<CachedKeyset> {
@@ -172,9 +180,12 @@ pub async fn refresh_keysets(mint_url: &str) -> Result<KeysetRefreshResult, Stri
         .map(|k| k.id.clone())
         .collect();
     let wallet = get_or_create_wallet(mint_url).await?;
-    let fresh_keysets = wallet_keyset_infos(&wallet)
-        .await
-        .map_err(|e| format!("Failed to fetch keysets: {}", e))?;
+    let fresh_keysets = wallet_keyset_infos_with_policy(
+        &wallet,
+        cdk_common::wallet::KeysetLoadPolicy::Refresh,
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch keysets: {}", e))?;
     {
         let now = now_secs();
         let mut cache = MINT_CACHE.write();
@@ -238,20 +249,27 @@ pub async fn refresh_keysets(mint_url: &str) -> Result<KeysetRefreshResult, Stri
 /// Should be called after detecting keyset rotation to prevent loss of funds.
 pub async fn migrate_inactive_proofs(mint_url: &str) -> Result<KeysetMigrationResult, String> {
     use super::internal::get_or_create_wallet;
-    use super::proofs::proof_data_to_cdk_proof;
+    use super::proofs::{cdk_proof_to_proof_data, proof_data_to_cdk_proof, rebuild_proof_event_map};
+    use super::signals::try_acquire_mint_lock;
+    use super::types::TokenData;
+    use super::utils::normalize_mint_url;
     use cdk::amount::SplitTarget;
+    use dioxus::prelude::WritableExt;
+    let mint_url = normalize_mint_url(mint_url);
     log::info!(
         "Migrating proofs from inactive keysets for mint: {}",
         mint_url
     );
-    let proofs_to_migrate = get_proofs_to_migrate(mint_url);
+    let _lock = try_acquire_mint_lock(&mint_url)
+        .ok_or_else(|| format!("Another operation is in progress for mint: {}", mint_url))?;
+    let proofs_to_migrate = get_proofs_to_migrate(&mint_url);
     if proofs_to_migrate.is_empty() {
         log::info!("No proofs to migrate");
         return Ok(KeysetMigrationResult {
             proofs_migrated: 0,
             value_migrated: 0,
             fee_paid: 0,
-            target_keyset: Id::from_str("00000000").unwrap(),
+            target_keyset: None,
         });
     }
     let total_value: u64 = proofs_to_migrate
@@ -275,25 +293,105 @@ pub async fn migrate_inactive_proofs(mint_url: &str) -> Result<KeysetMigrationRe
             proof_count
         );
     }
-    let wallet = get_or_create_wallet(mint_url).await?;
+    if cdk_proofs.is_empty() {
+        return Err("No valid inactive proofs could be parsed for migration".to_string());
+    }
+    let event_ids_to_delete: Vec<String> = {
+        let store = WALLET_TOKENS.read();
+        let data = store.data();
+        let tokens = data.read();
+        tokens
+            .iter()
+            .filter(|t| mint_matches(&t.mint, &mint_url))
+            .map(|t| t.event_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect()
+    };
+    let wallet = get_or_create_wallet(&mint_url).await?;
     let active_keyset = wallet
         .active_keyset()
         .await
         .map_err(|e| format!("Failed to get active keyset: {}", e))?;
+    let pre_secrets: std::collections::HashSet<String> = wallet
+        .get_unspent_proofs()
+        .await
+        .map(|ps| ps.into_iter().map(|p| p.secret.to_string()).collect())
+        .unwrap_or_default();
     let swap_result = wallet
-        .swap(None, SplitTarget::default(), cdk_proofs.clone(), None, true, false)
+        .swap(None, SplitTarget::default(), cdk_proofs, None, true, false)
         .await
         .map_err(|e| format!("Swap failed: {}", e))?;
-    let output_value: u64 = swap_result
-        .as_ref()
-        .map(|proofs| {
-            proofs
-                .iter()
-                .map(|p| u64::from(p.amount))
-                .fold(0u64, |acc, amt| acc.saturating_add(amt))
-        })
-        .unwrap_or(0);
+    // For amount=None swaps, CDK stores all newly minted proofs in its
+    // localstore and returns Ok(None). Collect all current unspent proofs for
+    // this mint so NIP-60 stays 100% synced and compute the exact output value
+    // from newly created proofs.
+    let all_unspent_after = wallet
+        .get_unspent_proofs()
+        .await
+        .map_err(|e| format!("Failed to read proofs after migration swap: {}", e))?;
+    let migrated_outputs: Vec<cdk::nuts::Proof> = match swap_result {
+        Some(proofs) if !proofs.is_empty() => proofs,
+        _ => all_unspent_after
+            .iter()
+            .filter(|p| !pre_secrets.contains(&p.secret.to_string()))
+            .cloned()
+            .collect(),
+    };
+    let output_value: u64 = migrated_outputs
+        .iter()
+        .map(|p| u64::from(p.amount))
+        .fold(0u64, |acc, amt| acc.saturating_add(amt));
     let fee_paid = total_value.saturating_sub(output_value);
+    let all_proof_data: Vec<ProofData> = all_unspent_after
+        .iter()
+        .map(cdk_proof_to_proof_data)
+        .collect();
+    let filtered_del: Vec<String> = event_ids_to_delete
+        .iter()
+        .filter(|id| nostr::event::EventId::from_hex(id).is_ok())
+        .cloned()
+        .collect();
+    let new_event_id = if !all_proof_data.is_empty() {
+        match super::events::publish_token_event(
+            &mint_url,
+            "sat",
+            &all_proof_data,
+            filtered_del,
+            None,
+        )
+        .await
+        {
+            Ok(id) => Some(id),
+            Err(e) => {
+                log::warn!("Keyset migration NIP-60 publish failed (keeping local): {}", e);
+                Some(format!("pending_{}", uuid::Uuid::new_v4()))
+            }
+        }
+    } else {
+        None
+    };
+    {
+        let store = WALLET_TOKENS.read();
+        let mut data = store.data();
+        let mut tokens = data.write();
+        tokens.retain(|t| !mint_matches(&t.mint, &mint_url));
+        if let Some(ev_id) = new_event_id {
+            tokens.push(TokenData {
+                event_id: ev_id,
+                mint: mint_url.clone(),
+                unit: "sat".to_string(),
+                proofs: all_proof_data,
+                created_at: crate::platform::timestamp::now_secs(),
+            });
+        }
+    }
+    rebuild_proof_event_map();
+    super::signals::update_wallet_balances();
+    if !event_ids_to_delete.is_empty() {
+        if let Err(e) = super::events::publish_token_deletion(&event_ids_to_delete, "Keyset migration").await {
+            log::warn!("Failed to publish NIP-09 deletion for migrated keyset events: {}", e);
+        }
+    }
     log::info!(
         "Migration complete: {} proofs ({} sats) migrated to keyset {}, fee: {} sats",
         proof_count,
@@ -305,7 +403,7 @@ pub async fn migrate_inactive_proofs(mint_url: &str) -> Result<KeysetMigrationRe
         proofs_migrated: proof_count,
         value_migrated: output_value,
         fee_paid,
-        target_keyset: active_keyset.id,
+        target_keyset: Some(active_keyset.id),
     })
 }
 /// Check if migration is recommended for a mint
@@ -331,13 +429,34 @@ pub fn get_keyset_fee_ppk(mint_url: &str, keyset_id: &str) -> Option<u64> {
         .find(|ks| ks.id == keyset_id)
         .map(|ks| ks.input_fee_ppk)
 }
-/// Calculate total fee for a set of proofs
+/// Compute the NUT-02 input fee in base units from per-proof `input_fee_ppk` values:
+/// `ceil(sum(input_fee_ppk) / 1000)`.
+pub fn nut02_fee_from_ppk(ppks: impl IntoIterator<Item = u64>) -> u64 {
+    let total_ppk: u64 = ppks.into_iter().fold(0u64, |acc, v| acc.saturating_add(v));
+    total_ppk.div_ceil(1000)
+}
+
+/// Calculate total fee for a set of proofs per Cashu NUT-02:
+/// `ceil(sum(input_fee_ppk) / 1000)`.
 pub fn calculate_proofs_fee(mint_url: &str, proofs: &[ProofData]) -> u64 {
-    let mut total_fee = 0u64;
-    for proof in proofs {
-        if let Some(fee_ppk) = get_keyset_fee_ppk(mint_url, &proof.id) {
-            total_fee = total_fee.saturating_add(fee_ppk.saturating_add(999) / 1000);
-        }
+    nut02_fee_from_ppk(
+        proofs
+            .iter()
+            .filter_map(|proof| get_keyset_fee_ppk(mint_url, &proof.id)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nut02_fee_from_ppk;
+
+    #[test]
+    fn nut02_fee_sums_ppk_before_div_ceil() {
+        // 10 proofs at 100 ppk each = 1000 ppk -> ceil(1000 / 1000) = 1 sat (NOT 10 sats).
+        assert_eq!(nut02_fee_from_ppk([100u64; 10]), 1);
+        // 11 proofs at 100 ppk each = 1100 ppk -> ceil(1100 / 1000) = 2 sats.
+        assert_eq!(nut02_fee_from_ppk([100u64; 11]), 2);
+        // 0 ppk -> 0 sats.
+        assert_eq!(nut02_fee_from_ppk([]), 0);
     }
-    total_fee
 }

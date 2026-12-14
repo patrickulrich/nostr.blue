@@ -20,7 +20,7 @@ use nostrblue_protocol::marmot::{
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const MAX_MESSAGES_PER_GROUP: usize = 500;
@@ -65,6 +65,31 @@ static SEEN_EVENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static PENDING_FUTURE_EVENTS: OnceLock<Mutex<HashMap<String, Vec<Event>>>> = OnceLock::new();
 static STATE_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
 static MESSAGES_SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+/// Async write mutexes serializing all encrypted vault writes so out-of-order
+/// background tasks can never roll back MLS epoch state or message history.
+static STATE_WRITE_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static MESSAGES_WRITE_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+/// Per-group async commit mutex serializing `stage_*` → relay `OK` → `commit_pending`/`abort_pending_commit`.
+static GROUP_COMMIT_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn state_write_mutex() -> &'static tokio::sync::Mutex<()> {
+    STATE_WRITE_MUTEX.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn messages_write_mutex() -> &'static tokio::sync::Mutex<()> {
+    MESSAGES_WRITE_MUTEX.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn group_commit_lock(mls_group_id_hex: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = GROUP_COMMIT_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(mls_group_id_hex.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 fn engine_lock() -> &'static Mutex<Option<MarmotEngine>> {
     ENGINE.get_or_init(|| Mutex::new(None))
@@ -111,6 +136,7 @@ fn export_engine_snapshot_locked(engine: &MarmotEngine) -> Result<(String, Strin
 
 async fn persist_engine_snapshot_now(key: String, snapshot: String) -> Result<(), String> {
     let gen = STATE_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let _write_guard = state_write_mutex().lock().await;
     if STATE_SAVE_GEN.load(Ordering::SeqCst) != gen {
         return Ok(());
     }
@@ -122,6 +148,7 @@ async fn persist_engine_snapshot_now(key: String, snapshot: String) -> Result<()
 fn spawn_persist_engine_snapshot(key: String, snapshot: String) {
     let gen = STATE_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     platform_spawn::spawn_detached(async move {
+        let _write_guard = state_write_mutex().lock().await;
         if STATE_SAVE_GEN.load(Ordering::SeqCst) != gen {
             return;
         }
@@ -143,6 +170,7 @@ async fn persist_messages_now() {
         return;
     };
     let gen = MESSAGES_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let _write_guard = messages_write_mutex().lock().await;
     if MESSAGES_SAVE_GEN.load(Ordering::SeqCst) != gen {
         return;
     }
@@ -157,6 +185,7 @@ fn spawn_persist_messages() {
     };
     let gen = MESSAGES_SAVE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     platform_spawn::spawn_detached(async move {
+        let _write_guard = messages_write_mutex().lock().await;
         if MESSAGES_SAVE_GEN.load(Ordering::SeqCst) != gen {
             return;
         }
@@ -612,7 +641,14 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
         );
     }
 
-    // 3. Stage the Add commit (publish-before-apply: does NOT merge locally yet).
+    // 3. Serialize staging + relay OK + commit/abort per group so concurrent
+    //    commits or incoming events never persist an uncommitted pending commit.
+    let session_gen = auth_store::session_generation();
+    let commit_lock = group_commit_lock(mls_group_id_hex);
+    let _commit_guard = commit_lock.lock().await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed during MLS invite".to_string());
+    }
     let (bundle, commit_relays) = {
         let mut guard = engine_lock()
             .lock()
@@ -649,6 +685,9 @@ pub async fn invite_member(mls_group_id_hex: &str, peer_input: &str) -> Result<S
     let commit_id_hex = bundle.commit_event_445.id.to_hex();
     let publish_res =
         nostr_client::send_presigned_event_confirmed(bundle.commit_event_445, commit_relays).await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed during MLS invite commit".to_string());
+    }
     let commit_accepted = publish_res.as_ref().is_ok_and(|r| r.is_success());
     if !commit_accepted {
         if let Ok(mut guard) = engine_lock().lock() {
@@ -712,7 +751,21 @@ pub async fn send_app_event(
     content: &str,
     tags: Vec<Vec<String>>,
 ) -> Result<DecryptedMarmotMessage, String> {
+    send_app_event_at_epoch(mls_group_id_hex, inner_kind, content, tags, None).await
+}
+
+async fn send_app_event_at_epoch(
+    mls_group_id_hex: &str,
+    inner_kind: u16,
+    content: &str,
+    tags: Vec<Vec<String>>,
+    expected_epoch: Option<u64>,
+) -> Result<DecryptedMarmotMessage, String> {
+    let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     let now = timestamp::now_secs();
 
     let (outer_event, local_msg, group_relays, state_pair) = {
@@ -729,9 +782,19 @@ pub async fn send_app_event(
         if group_relays.is_empty() {
             group_relays = fallback_group_relays();
         }
-        let (outer_event, local_msg) =
-            engine.encrypt_group_app_event(mls_group_id_hex, inner_kind, content, tags, now)?;
-        let state_pair = export_engine_snapshot_locked(engine)?;
+        let (outer_event, local_msg) = engine.encrypt_group_app_event_at_epoch(
+            mls_group_id_hex,
+            inner_kind,
+            content,
+            tags,
+            now,
+            expected_epoch,
+        )?;
+        let state_pair = if engine.has_any_pending_commit() {
+            None
+        } else {
+            Some(export_engine_snapshot_locked(engine)?)
+        };
         (outer_event, local_msg, group_relays, state_pair)
     };
 
@@ -740,7 +803,9 @@ pub async fn send_app_event(
         seen.insert(local_msg.event_id.clone());
     }
     append_decrypted_message(local_msg.clone());
-    persist_engine_snapshot_now(state_pair.0, state_pair.1).await?;
+    if let Some((key, snapshot)) = state_pair {
+        persist_engine_snapshot_now(key, snapshot).await?;
+    }
     persist_messages_now().await;
 
     publish_queue::enqueue_targeted(
@@ -827,26 +892,6 @@ pub async fn send_group_media(
             .await
             .map_err(|e| format!("Encrypted attachment upload failed (not sent unencrypted): {e}"))?;
 
-    // Epoch-pinning guard: ensure no Commit advanced the group's epoch while
-    // the ciphertext was uploading to Blossom.
-    {
-        let guard = engine_lock()
-            .lock()
-            .map_err(|_| "MLS engine lock poisoned".to_string())?;
-        let engine = guard
-            .as_ref()
-            .ok_or_else(|| "MLS engine not initialized".to_string())?;
-        let current_epoch = engine
-            .group_summary(mls_group_id_hex)
-            .ok()
-            .map(|g| g.epoch);
-        if current_epoch != Some(upload_epoch) {
-            return Err(
-                "Group keys rotated while uploading attachment; please retry sending".to_string(),
-            );
-        }
-    }
-
     let attachment = MarmotMediaAttachment {
         version: encrypted.version,
         locators: vec![(BLOSSOM_LOCATOR_KIND_V1.to_string(), uploaded_url)],
@@ -859,11 +904,14 @@ pub async fn send_group_media(
         thumbhash,
     };
 
-    send_app_event(
+    // Atomic epoch check inside the same ENGINE lock as `encrypt_group_app_event`
+    // eliminates the TOCTOU window between upload and inner locator emission.
+    send_app_event_at_epoch(
         mls_group_id_hex,
         KIND_INNER_CHAT_RUMOR,
         caption.trim(),
         vec![attachment.build_imeta_tag()],
+        Some(upload_epoch),
     )
     .await
 }
@@ -920,20 +968,38 @@ pub async fn fetch_and_decrypt_group_media(
         attachment,
     )?;
 
-    let mime = attachment.media_type.trim();
-    let safe_mime = if mime.starts_with("image/")
-        || mime.starts_with("audio/")
-        || mime.starts_with("video/")
-    {
-        mime
-    } else {
-        "application/octet-stream"
-    };
+    let safe_mime = sanitize_encrypted_media_mime(&attachment.media_type);
     Ok(format!(
         "data:{};base64,{}",
         safe_mime,
         BASE64_STD.encode(&plaintext)
     ))
+}
+
+/// Strict allowlist for decrypted encrypted-media MIME types so active content
+/// such as `image/svg+xml` or injected `;`/`,` parameters can never be
+/// rendered inside a `data:` URI.
+pub(crate) fn sanitize_encrypted_media_mime(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "image/png",
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        "image/avif" => "image/avif",
+        "image/bmp" => "image/bmp",
+        "video/mp4" => "video/mp4",
+        "video/webm" => "video/webm",
+        "video/quicktime" => "video/quicktime",
+        "video/ogg" => "video/ogg",
+        "audio/mpeg" | "audio/mp3" => "audio/mpeg",
+        "audio/ogg" => "audio/ogg",
+        "audio/wav" | "audio/x-wav" => "audio/wav",
+        "audio/webm" => "audio/webm",
+        "audio/mp4" | "audio/aac" => "audio/mp4",
+        "audio/flac" => "audio/flac",
+        "application/pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
 }
 
 /// Publish a staged Commit event to group relays with publish-before-apply
@@ -983,7 +1049,13 @@ async fn publish_and_commit_staged(
 
 /// Rotate group encryption keys via publish-before-apply MLS SelfUpdate (PCS).
 pub async fn rotate_group_keys(mls_group_id_hex: &str) -> Result<u64, String> {
+    let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
+    let commit_lock = group_commit_lock(mls_group_id_hex);
+    let _commit_guard = commit_lock.lock().await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     let now = timestamp::now_secs();
     let (commit_event, group_relays) = {
         let mut guard = engine_lock()
@@ -1012,7 +1084,13 @@ pub async fn remove_member(
     mls_group_id_hex: &str,
     target_pubkey_hex: &str,
 ) -> Result<MarmotGroupSummary, String> {
+    let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
+    let commit_lock = group_commit_lock(mls_group_id_hex);
+    let _commit_guard = commit_lock.lock().await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     let now = timestamp::now_secs();
     let (commit_event, group_relays) = {
         let mut guard = engine_lock()
@@ -1045,7 +1123,13 @@ pub async fn update_group_metadata(
     admin_pubkeys: Option<Vec<String>>,
     disband: bool,
 ) -> Result<MarmotGroupSummary, String> {
+    let session_gen = auth_store::session_generation();
     ensure_initialized_async().await?;
+    let commit_lock = group_commit_lock(mls_group_id_hex);
+    let _commit_guard = commit_lock.lock().await;
+    if !auth_store::session_current(session_gen) {
+        return Err("Account session changed".to_string());
+    }
     let now = timestamp::now_secs();
     let (commit_event, group_relays) = {
         let mut guard = engine_lock()
@@ -1223,6 +1307,7 @@ pub fn ingest_unwrapped_welcome(
 }
 
 async fn sync_pending_welcomes() -> Result<usize, String> {
+    let session_gen = auth_store::session_generation();
     let pubkey_hex = active_pubkey_hex()?;
     let our_pk = PublicKey::parse(&pubkey_hex).map_err(|e| format!("Invalid pubkey: {e}"))?;
     let client = nostr_client::get_client().ok_or_else(|| "Client not initialized".to_string())?;
@@ -1232,6 +1317,9 @@ async fn sync_pending_welcomes() -> Result<usize, String> {
 
     // Target the user's GOSSIP kind-10050 DM inbox relays (not the general READ pool!).
     let dm_relays = relay::specialty::ensure_dm_relays_connected(&client).await;
+    if !auth_store::session_current(session_gen) {
+        return Ok(0);
+    }
     let filter = Filter::new()
         .kind(Kind::GiftWrap)
         .pubkey(our_pk)
@@ -1253,9 +1341,15 @@ async fn sync_pending_welcomes() -> Result<usize, String> {
             .into_iter()
             .collect()
     };
+    if !auth_store::session_current(session_gen) {
+        return Ok(0);
+    }
 
     let mut added = 0usize;
     for wrap in wraps {
+        if !auth_store::session_current(session_gen) {
+            return Ok(added);
+        }
         let wrap_id = wrap.id.to_hex();
         let already_seen = seen_events_lock()
             .lock()
@@ -1267,6 +1361,9 @@ async fn sync_pending_welcomes() -> Result<usize, String> {
         let Ok(unwrapped) = dms::unwrap_gift_wrap_cached(&*active_signer, &wrap).await else {
             continue;
         };
+        if !auth_store::session_current(session_gen) {
+            return Ok(added);
+        }
         if ingest_unwrapped_welcome(wrap_id, &unwrapped) {
             added += 1;
         }
@@ -1431,7 +1528,12 @@ fn process_incoming_group_events_inner(mut ordered: Vec<Event>, notify_live: boo
         }
 
         if state_changed {
-            state_to_persist = export_engine_snapshot_locked(engine).ok();
+            // Never persist an engine snapshot while an outbound commit is
+            // staged and waiting on relay OK; the commit owner persists once
+            // `commit_pending` or `abort_pending_commit` completes.
+            if !engine.has_any_pending_commit() {
+                state_to_persist = export_engine_snapshot_locked(engine).ok();
+            }
             refresh_group_signal_locked(engine);
         }
     }

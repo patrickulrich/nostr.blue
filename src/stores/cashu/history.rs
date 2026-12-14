@@ -22,7 +22,8 @@ pub async fn fetch_history() -> Result<(), String> {
         .ok_or("Client not initialized")?
         .clone();
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let sync_state = if let Some(ref localstore) = *SHARED_LOCALSTORE.read() {
+    let localstore = SHARED_LOCALSTORE.read().clone();
+    let sync_state = if let Some(ref localstore) = localstore {
         match localstore.load_sync_state().await {
             Ok(Some(state)) => {
                 *SYNC_STATE.write() = Some(state.clone());
@@ -30,7 +31,7 @@ pub async fn fetch_history() -> Result<(), String> {
             }
             Ok(None) => SYNC_STATE.read().clone(),
             Err(e) => {
-                log::warn!("Failed to load sync state from IndexedDB: {}", e);
+                log::warn!("Failed to load sync state from localstore: {}", e);
                 SYNC_STATE.read().clone()
             }
         }

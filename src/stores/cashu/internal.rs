@@ -403,21 +403,21 @@ const LEGACY_REDB_NAME: &str = "wallet.redb";
 /// Where the legacy shared database is set aside to.
 #[cfg(feature = "cashu_native")]
 const LEGACY_REDB_ASIDE_NAME: &str = "wallet_legacy.redb";
+const LEGACY_REDB_CLAIMED_NAME: &str = "wallet_legacy.claimed";
 
 /// Bring a pre-scoping installation onto per-account wallet files.
 ///
 /// The legacy shared `wallet.redb` is renamed aside once (`wallet_legacy.redb`,
 /// retained — never deleted by this migration), and the first account to open
 /// its wallet on this device claims its contents by copying the aside file to
-/// the account's own path when that path does not exist yet. Later accounts
-/// start from an empty file and re-derive from mint-side proofs and their
-/// wallet seed, mirroring how the IndexedDB migration attributes legacy data.
-/// Every step is idempotent; a failure leaves the legacy file in place and is
-/// logged (NIP-60 events remain the recovery path).
+/// the account's own path when that path does not exist yet and writing a
+/// `wallet_legacy.claimed` sentinel. Later accounts see the sentinel and start
+/// from an empty file, preventing cross-account wallet DB leakage.
 #[cfg(feature = "cashu_native")]
 fn migrate_legacy_redb(data_dir: &std::path::Path, account_path: &std::path::Path) {
     let legacy = data_dir.join(LEGACY_REDB_NAME);
     let aside = data_dir.join(LEGACY_REDB_ASIDE_NAME);
+    let claimed = data_dir.join(LEGACY_REDB_CLAIMED_NAME);
     if legacy.exists() && !aside.exists() {
         if let Err(e) = std::fs::rename(&legacy, &aside) {
             log::warn!(
@@ -432,7 +432,7 @@ fn migrate_legacy_redb(data_dir: &std::path::Path, account_path: &std::path::Pat
             aside.display()
         );
     }
-    if aside.exists() && !account_path.exists() && account_path != aside {
+    if aside.exists() && !claimed.exists() && !account_path.exists() && account_path != aside {
         if let Some(parent) = account_path.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 log::warn!("Could not create wallet data dir {}: {e}", parent.display());
@@ -440,10 +440,18 @@ fn migrate_legacy_redb(data_dir: &std::path::Path, account_path: &std::path::Pat
             }
         }
         match std::fs::copy(&aside, account_path) {
-            Ok(_) => log::info!(
-                "Claimed the legacy wallet database for this account at {}",
-                account_path.display()
-            ),
+            Ok(_) => {
+                if let Err(e) = std::fs::write(
+                    &claimed,
+                    account_path.to_string_lossy().as_bytes(),
+                ) {
+                    log::warn!("Could not write legacy claim sentinel {}: {e}", claimed.display());
+                }
+                log::info!(
+                    "Claimed the legacy wallet database for this account at {}",
+                    account_path.display()
+                );
+            }
             Err(e) => log::warn!(
                 "Could not copy the legacy wallet database to {}: {e}",
                 account_path.display()
@@ -539,9 +547,10 @@ pub(crate) async fn remove_melt_quote_from_db(quote_id: &str) -> Result<(), Stri
 /// (which could leave proofs in Reserved state).
 fn validate_proof_format(proof: &cdk::nuts::Proof) -> Result<(), String> {
     let keyset_str = proof.keyset_id.to_string();
-    if keyset_str.len() != 16 {
+    // NUT-02 v1 keysets are 16 hex chars ("00" + 14 hex); v2 keysets are 66 hex chars ("01" + 64 hex).
+    if keyset_str.len() != 16 && keyset_str.len() != 66 {
         return Err(format!(
-            "Invalid keyset_id length: expected 16, got {}",
+            "Invalid keyset_id length: expected 16 or 66, got {}",
             keyset_str.len()
         ));
     }

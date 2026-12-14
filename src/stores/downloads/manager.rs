@@ -67,19 +67,8 @@ fn network_metered() -> bool {
     false
 }
 
-fn download_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            // Per-read stall bound (not a total deadline): large media
-            // transfers may legitimately run for minutes, but a server that
-            // stops sending must not hold one of the MAX_CONCURRENT slots
-            // forever.
-            .read_timeout(Duration::from_secs(30))
-            .build()
-            .expect("Failed to build download client")
-    })
+fn download_client() -> Result<reqwest::Client, String> {
+    crate::platform::http::download_http_client()
 }
 
 /// Relative file path (posix separators) for a track under the media root.
@@ -572,7 +561,15 @@ async fn run_download(id: &str) {
     // range-ignoring 2xx handling (truncate, then stream the full body).
     let mut retried_without_range = false;
     let (response, partial) = loop {
-        let mut request = download_client().get(&item.remote_url);
+        let client = match download_client() {
+            Ok(c) => c,
+            Err(e) => {
+                finish_with_error(id, format!("HTTP client error: {e}"));
+                cleanup_cancel(id);
+                return;
+            }
+        };
+        let mut request = client.get(&item.remote_url);
         if start_offset > 0 {
             request = request.header("Range", format!("bytes={start_offset}-"));
         }

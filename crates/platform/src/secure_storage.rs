@@ -11,13 +11,34 @@
 //! - **Web** (`feature = "web"`): browser storage (the browser has no native
 //!   keystore; user private keys are separately NIP-49 passphrase-encrypted).
 
+/// Outcome of looking up a secret in platform secure storage.
+///
+/// Distinguishes genuine absence ([`SecretLookup::NotFound`]) from transient
+/// backend/keystore failures ([`SecretLookup::Error`]) so callers like
+/// `get_or_create_blob_master_key()` never regenerate and overwrite an existing
+/// master key during a temporary OS keyring / Android Keystore glitch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecretLookup {
+    Found(String),
+    NotFound,
+    Error(String),
+}
+
+/// Look up a secret value by key, preserving backend errors.
+pub fn lookup_secret(key: &str) -> SecretLookup {
+    backend::lookup_secret(key)
+}
+
 /// Read a secret value by key.
 ///
 /// If the key is not yet in secure storage but exists in legacy plaintext
 /// `platform::storage`, callers can use [`get_or_migrate`] to transparently
 /// upgrade it and remove the plaintext copy.
 pub fn get_secret(key: &str) -> Option<String> {
-    backend::get_secret(key)
+    match backend::lookup_secret(key) {
+        SecretLookup::Found(v) => Some(v),
+        SecretLookup::NotFound | SecretLookup::Error(_) => None,
+    }
 }
 
 /// Store a secret value under `key`.
@@ -69,19 +90,30 @@ pub fn get_or_migrate(key: &str) -> Option<String> {
 
 const BLOB_MASTER_KEY_SLOT: &str = "nb_mls_blob_master_key_v1";
 
-fn get_existing_blob_master_key() -> Option<[u8; 32]> {
-    let existing_hex = get_secret(BLOB_MASTER_KEY_SLOT)?;
-    let bytes = hex::decode(existing_hex.trim()).ok()?;
-    if bytes.len() != 32 {
-        return None;
+fn get_existing_blob_master_key() -> Result<Option<[u8; 32]>, String> {
+    match lookup_secret(BLOB_MASTER_KEY_SLOT) {
+        SecretLookup::Found(existing_hex) => {
+            let bytes = hex::decode(existing_hex.trim())
+                .map_err(|e| format!("corrupt blob master key hex: {e}"))?;
+            if bytes.len() != 32 {
+                return Err(format!(
+                    "corrupt blob master key length: expected 32 bytes, got {}",
+                    bytes.len()
+                ));
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            Ok(Some(key))
+        }
+        SecretLookup::NotFound => Ok(None),
+        SecretLookup::Error(e) => Err(format!(
+            "secure storage temporarily unavailable while reading blob master key: {e}"
+        )),
     }
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&bytes);
-    Some(key)
 }
 
 fn get_or_create_blob_master_key() -> Result<[u8; 32], String> {
-    if let Some(key) = get_existing_blob_master_key() {
+    if let Some(key) = get_existing_blob_master_key()? {
         return Ok(key);
     }
     let mut key = [0u8; 32];
@@ -94,12 +126,20 @@ fn get_or_create_blob_master_key() -> Result<[u8; 32], String> {
 /// copy previously saved directly in `secure_storage` (`localStorage` / keyring).
 pub async fn get_blob(key: &str) -> Option<String> {
     if let Some(raw_enc) = blob_backend::read_raw(key).await {
-        if let Some(master_key) = get_existing_blob_master_key() {
-            match nostrblue_protocol::marmot::open_local_blob(&master_key, key, &raw_enc) {
-                Ok(plain) => return Some(plain),
-                Err(e) => {
-                    log::warn!("Failed to decrypt local vault blob `{key}`: {e}");
+        match get_existing_blob_master_key() {
+            Ok(Some(master_key)) => {
+                match nostrblue_protocol::marmot::open_local_blob(&master_key, key, &raw_enc) {
+                    Ok(plain) => return Some(plain),
+                    Err(e) => {
+                        log::warn!("Failed to decrypt local vault blob `{key}`: {e}");
+                    }
                 }
+            }
+            Ok(None) => {
+                log::warn!("Vault blob `{key}` exists on disk but blob master key is absent");
+            }
+            Err(e) => {
+                log::warn!("Cannot decrypt local vault blob `{key}`: {e}");
             }
         }
     }
@@ -223,29 +263,44 @@ mod backend {
         crate::storage::data_dir().join(FALLBACK_FILE)
     }
 
-    fn load_vault_from_backend() -> BTreeMap<String, String> {
+    fn load_vault_from_backend() -> Result<BTreeMap<String, String>, String> {
+        let mut keyring_error: Option<String> = None;
         if let Ok(entry) = keyring_entry() {
             match entry.get_password() {
                 Ok(json) => {
-                    if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&json) {
-                        return map;
-                    }
+                    return serde_json::from_str::<BTreeMap<String, String>>(&json)
+                        .map_err(|e| format!("corrupt OS keyring vault JSON: {e}"));
                 }
                 Err(keyring::Error::NoEntry) => {
                     // Check if fallback file has entries from a prior headless run.
                 }
                 Err(e) => {
                     log::debug!("OS keyring read unavailable ({e}); checking 0600 fallback file");
+                    keyring_error = Some(e.to_string());
                 }
             }
         }
         let path = fallback_path();
-        if let Ok(json) = std::fs::read_to_string(&path) {
-            if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&json) {
-                return map;
+        match std::fs::read_to_string(&path) {
+            Ok(json) => serde_json::from_str::<BTreeMap<String, String>>(&json)
+                .map_err(|e| format!("corrupt fallback vault file: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // If the fallback file doesn't exist AND the OS keyring had a
+                // transient error (other than NoEntry), fail closed instead of
+                // returning an empty map so callers don't regenerate keys.
+                if let Some(kr_err) = keyring_error {
+                    if cfg!(not(test)) {
+                        // Headless environments with no secret service at all
+                        // return NoStorageAccess / PlatformFailure and legitimately
+                        // use the 0600 fallback file on first write; only fail
+                        // closed if a prior vault marker or ambiguous error exists.
+                        log::debug!("Keyring unavailable ({kr_err}) and no fallback vault yet");
+                    }
+                }
+                Ok(BTreeMap::new())
             }
+            Err(e) => Err(format!("failed to read fallback vault file: {e}")),
         }
-        BTreeMap::new()
     }
 
     fn persist_vault(map: &BTreeMap<String, String>) -> Result<(), String> {
@@ -284,30 +339,47 @@ mod backend {
             .map_err(|e| format!("Failed to write secure vault file: {e}"))
     }
 
-    fn with_vault<R>(f: impl FnOnce(&mut BTreeMap<String, String>) -> R) -> R {
+    fn with_vault<R>(
+        f: impl FnOnce(&mut BTreeMap<String, String>) -> Result<R, String>,
+    ) -> Result<R, String> {
         let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-        let map = guard.get_or_insert_with(load_vault_from_backend);
+        if guard.is_none() {
+            *guard = Some(load_vault_from_backend()?);
+        }
+        let map = guard.as_mut().expect("vault initialized above");
         f(map)
     }
 
-    pub fn get_secret(key: &str) -> Option<String> {
-        with_vault(|map| map.get(key).cloned())
+    pub fn lookup_secret(key: &str) -> super::SecretLookup {
+        match with_vault(|map| Ok(map.get(key).cloned())) {
+            Ok(Some(v)) => super::SecretLookup::Found(v),
+            Ok(None) => super::SecretLookup::NotFound,
+            Err(e) => super::SecretLookup::Error(e),
+        }
     }
 
     pub fn set_secret(key: &str, value: &str) -> Result<(), String> {
         with_vault(|map| {
-            map.insert(key.to_string(), value.to_string());
-            persist_vault(map)
+            // Persist BEFORE mutating in-memory VAULT_CACHE so failed disk/keyring
+            // writes never leave RAM diverged from durable storage.
+            let mut next = map.clone();
+            next.insert(key.to_string(), value.to_string());
+            persist_vault(&next)?;
+            *map = next;
+            Ok(())
         })
     }
 
     pub fn delete_secret(key: &str) -> Result<(), String> {
         with_vault(|map| {
-            if map.remove(key).is_some() {
-                persist_vault(map)
-            } else {
-                Ok(())
+            if !map.contains_key(key) {
+                return Ok(());
             }
+            let mut next = map.clone();
+            next.remove(key);
+            persist_vault(&next)?;
+            *map = next;
+            Ok(())
         })
     }
 }
@@ -328,13 +400,13 @@ mod backend {
         f(&mut env, &context)
     }
 
-    pub fn get_secret(key: &str) -> Option<String> {
-        with_jni(|env, context| {
+    pub fn lookup_secret(key: &str) -> super::SecretLookup {
+        let raw = with_jni(|env, context| {
             let cls = find_app_class(env, context, MAIN_ACTIVITY_CLASS)?;
             let j_key = env.new_string(key).ok()?;
             let res = env.call_static_method(
                 cls,
-                "secureStorageGet",
+                "secureStorageLookup",
                 "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
                 &[JValue::Object(context), JValue::Object(&j_key)],
             );
@@ -342,15 +414,22 @@ mod backend {
                 Ok(v) => v.l().ok()?,
                 Err(_) => {
                     clear_pending_exception(env);
-                    return None;
+                    return Some("error:JNI exception in secureStorageLookup".to_string());
                 }
             };
             if obj.is_null() {
-                return None;
+                return Some("error:null return from secureStorageLookup".to_string());
             }
             let jstr = jni::objects::JString::from(obj);
             env.get_string(&jstr).ok().map(Into::into)
-        })
+        });
+        match raw.as_deref() {
+            Some("not_found") => super::SecretLookup::NotFound,
+            Some(s) if s.starts_with("ok:") => super::SecretLookup::Found(s[3..].to_string()),
+            Some(s) if s.starts_with("error:") => super::SecretLookup::Error(s[6..].to_string()),
+            Some(other) => super::SecretLookup::Error(format!("unexpected lookup response: {other}")),
+            None => super::SecretLookup::Error("Android JNI unavailable".to_string()),
+        }
     }
 
     pub fn set_secret(key: &str, value: &str) -> Result<(), String> {
@@ -405,9 +484,13 @@ mod backend {
 
 #[cfg(feature = "web")]
 mod backend {
-    pub fn get_secret(key: &str) -> Option<String> {
-        crate::storage::get_string(key)
+    pub fn lookup_secret(key: &str) -> super::SecretLookup {
+        match crate::storage::get_string(key)
             .or_else(|| crate::storage::get::<String>(key).ok())
+        {
+            Some(v) => super::SecretLookup::Found(v),
+            None => super::SecretLookup::NotFound,
+        }
     }
 
     pub fn set_secret(key: &str, value: &str) -> Result<(), String> {

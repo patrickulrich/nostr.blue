@@ -221,7 +221,8 @@ pub async fn fetch_tokens() -> Result<(), String> {
         .ok_or("Client not initialized")?
         .clone();
     let pubkey = PublicKey::parse(&pubkey_str).map_err(|e| format!("Invalid pubkey: {}", e))?;
-    let sync_state = if let Some(ref localstore) = *SHARED_LOCALSTORE.read() {
+    let localstore = SHARED_LOCALSTORE.read().clone();
+    let sync_state = if let Some(ref localstore) = localstore {
         match localstore.load_sync_state().await {
             Ok(Some(state)) => {
                 *SYNC_STATE.write() = Some(state.clone());
@@ -229,7 +230,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
             }
             Ok(None) => SYNC_STATE.read().clone(),
             Err(e) => {
-                log::warn!("Failed to load sync state from IndexedDB: {}", e);
+                log::warn!("Failed to load sync state from localstore: {}", e);
                 SYNC_STATE.read().clone()
             }
         }
@@ -237,7 +238,16 @@ pub async fn fetch_tokens() -> Result<(), String> {
         SYNC_STATE.read().clone()
     };
     let last_sync_ts = sync_state.as_ref().map(|s| s.last_token_sync).unwrap_or(0);
-    let is_incremental = last_sync_ts > 0;
+    // Cold-start safety: if in-memory WALLET_TOKENS is empty (or has no real
+    // NIP-60 event IDs yet), force a full kind-7375 sync so prior token event
+    // IDs are never lost across reloads.
+    let has_synced_nip60_tokens = WALLET_TOKENS
+        .read()
+        .data()
+        .read()
+        .iter()
+        .any(|t| !t.event_id.is_empty());
+    let is_incremental = last_sync_ts > 0 && has_synced_nip60_tokens;
     if is_incremental {
         log::info!("Fetching token events (incremental since {})", last_sync_ts);
     } else {
@@ -334,9 +344,14 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 .union(&deleted_via_del_field)
                 .cloned()
                 .collect();
+            let mut events_sorted: Vec<_> = events.iter().collect();
+            // Process newest events first so proof-secret deduplication keeps
+            // the latest NIP-60 token event owning any duplicate proof secret.
+            events_sorted.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+            let mut seen_proof_secrets: HashSet<String> = HashSet::new();
             let mut tokens = Vec::new();
             let mut total_balance = 0u64;
-            for event in &events {
+            for event in events_sorted {
                 let event_id_hex = event.id.to_hex();
                 if all_deleted_events.contains(&event_id_hex) {
                     log::debug!("Skipping deleted token event: {}", event_id_hex);
@@ -351,6 +366,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
                         let proofs: Vec<ProofData> = token_event
                             .proofs
                             .iter()
+                            .filter(|p| seen_proof_secrets.insert(p.secret.clone()))
                             .map(|p| ProofData {
                                 id: if p.id.is_empty() {
                                     format!("{}_{}", p.secret, p.amount)
@@ -408,9 +424,16 @@ pub async fn fetch_tokens() -> Result<(), String> {
                     .into_iter()
                     .filter(|t| !all_deleted_events.contains(&t.event_id))
                     .collect();
-                for token in tokens {
+                let mut existing_secrets: HashSet<String> = merged_tokens
+                    .iter()
+                    .flat_map(|t| t.proofs.iter().map(|p| p.secret.clone()))
+                    .collect();
+                for mut token in tokens {
                     if !existing_event_ids.contains(&token.event_id) {
-                        merged_tokens.push(token);
+                        token.proofs.retain(|p| existing_secrets.insert(p.secret.clone()));
+                        if !token.proofs.is_empty() {
+                            merged_tokens.push(token);
+                        }
                     }
                 }
                 total_balance = merged_tokens
@@ -434,6 +457,7 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 );
                 *WALLET_TOKENS.read().data().write() = tokens;
             }
+            super::proofs::rebuild_proof_event_map();
             super::signals::update_wallet_balances();
             let new_sync_ts = Timestamp::now().as_secs().saturating_sub(300);
             let known_ids: HashSet<String> = WALLET_TOKENS
@@ -456,7 +480,8 @@ pub async fn fetch_tokens() -> Result<(), String> {
                 known_token_event_ids: known_ids,
             };
             *SYNC_STATE.write() = Some(new_sync_state.clone());
-            if let Some(ref localstore) = *SHARED_LOCALSTORE.read() {
+            let save_localstore = SHARED_LOCALSTORE.read().clone();
+            if let Some(ref localstore) = save_localstore {
                 if let Err(e) = localstore.save_sync_state(&new_sync_state).await {
                     log::warn!("Failed to persist sync state to IndexedDB: {}", e);
                 }

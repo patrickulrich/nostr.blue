@@ -699,11 +699,14 @@ fn ConversationView(
                     );
                     let mut decrypted = Vec::new();
                     for msg in conversation.messages {
+                        if msg.is_expired() {
+                            continue;
+                        }
                         match dms::decrypt_dm(&msg).await {
                             Ok(content) => {
                                 log::debug!(
-                                    "Decrypted message: {}",
-                                    crate::utils::format::safe_slice(&content, 50)
+                                    "Decrypted DM message ({} bytes)",
+                                    content.len()
                                 );
                                 decrypted.push((msg, content));
                             }

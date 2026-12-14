@@ -106,6 +106,7 @@ pub fn zap_request_from_receipt(receipt: &Event) -> Result<Event, ZapError> {
     if receipt.kind != Kind::ZapReceipt {
         return Err(ZapError::NotZapReceipt);
     }
+    receipt.verify().map_err(|_| ZapError::ReceiptSignerMismatch)?;
     let description = tag_content(receipt, "description").ok_or(ZapError::MissingTag("description"))?;
     let request = Event::from_json(description).map_err(|_| ZapError::InvalidZapRequest)?;
     if request.kind != Kind::ZapRequest {
@@ -178,7 +179,12 @@ pub fn verify_zap_receipt(receipt: &Event, expected: &ZapExpectation<'_>) -> Res
             return Err(ZapError::TargetMismatch);
         }
     }
-    let recipient = request.tags.public_keys().next().ok_or(ZapError::InvalidZapRequest)?;
+    // Per NIP-57, a zap request must name a single unambiguous recipient `p` tag.
+    let mut p_tags = request.tags.public_keys();
+    let recipient = p_tags.next().ok_or(ZapError::InvalidZapRequest)?;
+    if p_tags.any(|other| other != recipient) {
+        return Err(ZapError::InvalidZapRequest);
+    }
     if let Some(target) = expected.target_pubkey {
         if recipient != *target {
             return Err(ZapError::TargetMismatch);

@@ -249,7 +249,7 @@ out body;"#,
     // then we drain the rest looking for an Ok.
     let futures: Vec<_> = OVERPASS_ENDPOINTS
         .iter()
-        .map(|endpoint| Box::pin(query_endpoint(client, endpoint, &query)))
+        .map(|endpoint| Box::pin(query_endpoint(&client, endpoint, &query)))
         .collect();
     let mut remaining = futures;
     let mut last_error = String::new();

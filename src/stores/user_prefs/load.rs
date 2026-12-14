@@ -160,9 +160,11 @@ pub async fn load_slot<B: PrefsBlob>() -> SlotLoad<B> {
         return SlotLoad::Unavailable;
     }
     blob.apply(BlobSource::Relay);
+    *slot.event_created_at.write() = Some(event.created_at.as_secs());
 
-    // Cache the decrypted blob.
-    if let Ok(json) = serde_json::to_string(&blob) {
+    // Cache only non-secret preference fields in plaintext platform::storage.
+    let cacheable = blob.sanitized_for_local_cache();
+    if let Ok(json) = serde_json::to_string(&cacheable) {
         let _ = crate::platform::storage::set(&cache_key, &json);
     }
     mark_applied(guard, slot.event_id, slot.load_state);

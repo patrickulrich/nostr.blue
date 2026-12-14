@@ -103,6 +103,8 @@ pub const MOSTRO_PREFS_CACHE_PREFIX: &str = "nostr.blue/p2p/";
 /// Event-id of the last event we successfully applied (from any source).
 /// Used for event-id dedup in `apply::apply_if_newer`.
 pub static USER_PREFS_EVENT_ID: GlobalSignal<Option<nostr::event::EventId>> = Signal::global(|| None);
+/// Timestamp (`created_at`) of the newest main prefs event applied in this session.
+pub static USER_PREFS_CREATED_AT: GlobalSignal<Option<u64>> = Signal::global(|| None);
 /// Event-id of the most recent event *we* published. The subscription
 /// handler checks this to skip phantom-decrypt prompts on NIP-07/46/55
 /// (self-published events echo back via the subscription).
@@ -113,6 +115,7 @@ pub static USER_PREFS_STATE: GlobalSignal<Nip78LoadState> =
 
 /// Same signals for the Mostro blob.
 pub static MOSTRO_PREFS_EVENT_ID: GlobalSignal<Option<nostr::event::EventId>> = Signal::global(|| None);
+pub static MOSTRO_PREFS_CREATED_AT: GlobalSignal<Option<u64>> = Signal::global(|| None);
 pub static LAST_PUBLISHED_MOSTRO_EVENT_ID: GlobalSignal<Option<nostr::event::EventId>> =
     Signal::global(|| None);
 pub static MOSTRO_PREFS_LOAD_STATE: GlobalSignal<Nip78LoadState> =
@@ -167,6 +170,8 @@ pub struct BlobSlot {
     pub debounce_task: &'static str,
     /// Event id of the last event applied from this slot.
     pub event_id: &'static GlobalSignal<Option<nostr::event::EventId>>,
+    /// Timestamp (`created_at` secs) of the newest event applied from this slot.
+    pub event_created_at: &'static GlobalSignal<Option<u64>>,
     /// Event id of the most recent event *we* published from this slot.
     pub last_published: &'static GlobalSignal<Option<nostr::event::EventId>>,
     /// Load state of this slot.
@@ -199,6 +204,7 @@ pub const MAIN_SLOT: BlobSlot = BlobSlot {
     debounce: Duration::from_millis(2000),
     debounce_task: "user_prefs_main_debounce",
     event_id: &USER_PREFS_EVENT_ID,
+    event_created_at: &USER_PREFS_CREATED_AT,
     last_published: &LAST_PUBLISHED_EVENT_ID,
     load_state: &USER_PREFS_STATE,
     subscription: &MAIN_SUBSCRIPTION,
@@ -215,6 +221,7 @@ pub const MOSTRO_SLOT: BlobSlot = BlobSlot {
     debounce: Duration::from_millis(500),
     debounce_task: "user_prefs_mostro_debounce",
     event_id: &MOSTRO_PREFS_EVENT_ID,
+    event_created_at: &MOSTRO_PREFS_CREATED_AT,
     last_published: &LAST_PUBLISHED_MOSTRO_EVENT_ID,
     load_state: &MOSTRO_PREFS_LOAD_STATE,
     subscription: &MOSTRO_SUBSCRIPTION,
@@ -240,6 +247,12 @@ pub trait PrefsBlob:
 
     /// Decrypt and parse the content of one of the slot's events.
     fn open(content: String) -> BoxFuture<Result<Self, String>>;
+
+    /// Return a copy stripped of secret credentials before writing to plaintext
+    /// `platform::storage` cache (`localStorage` / `settings.json`).
+    fn sanitized_for_local_cache(&self) -> Self {
+        self.clone()
+    }
 
     /// The slot's save queue (see [`save`]).
     fn queue() -> save::Queue<Self>;

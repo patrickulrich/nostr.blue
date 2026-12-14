@@ -96,10 +96,13 @@ pub async fn unwrap_gift_wrap(
     }
     seal.verify().map_err(|e| e.to_string())?;
     let rumor_json = signer.nip44_decrypt(&seal.pubkey, &seal.content).await?;
-    let rumor: UnsignedEvent = serde_json::from_str(&rumor_json).map_err(|e| e.to_string())?;
+    let mut rumor: UnsignedEvent = serde_json::from_str(&rumor_json).map_err(|e| e.to_string())?;
     rumor
         .verify_id()
         .map_err(|e| format!("rumor id verification failed: {}", e))?;
+    // `verify_id()` succeeds when `rumor.id` is `None`; compute it so downstream
+    // deduplication always keys by the canonical rumor ID rather than the outer wrap ID.
+    rumor.ensure_id();
     if rumor.pubkey != seal.pubkey {
         return Err("gift wrap sender mismatch: rumor pubkey != seal pubkey".to_string());
     }
@@ -142,8 +145,24 @@ pub async fn gift_wrap(
         nip44::Version::default(),
     )
     .map_err(|e| e.to_string())?;
+    let mut wrap_tags = vec![nostr::event::Tag::public_key(receiver)];
+    // If the inner rumor carries a NIP-40 disappearing expiration tag, attach a
+    // coarse jittered (+48h) expiration tag to the outer gift wrap so NIP-40
+    // compliant relays also prune expired envelopes without leaking exact TTL.
+    if let Some(rumor_exp) = rumor
+        .tags
+        .iter()
+        .find(|t| t.kind() == "expiration")
+        .and_then(|t| t.content())
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        let outer_exp = rumor_exp.saturating_add(48 * 60 * 60);
+        wrap_tags.push(nostr::event::Tag::expiration(nostr::types::Timestamp::from(
+            outer_exp,
+        )));
+    }
     EventBuilder::new(Kind::GiftWrap, wrap_content)
-        .tags(vec![nostr::event::Tag::public_key(receiver)])
+        .tags(wrap_tags)
         .custom_created_at(tweaked_timestamp())
         .finalize(&one_time)
         .map_err(|e| e.to_string())

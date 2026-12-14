@@ -483,7 +483,7 @@ pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
     if !invalid_mints.is_empty() {
         return Err(format!("Invalid mint URLs: {}", invalid_mints.join(", ")));
     }
-    let wallet_event = WalletEvent::new(wallet_privkey.clone(), mint_urls, Some(seed_hex.clone()));
+    let wallet_event = WalletEvent::new(wallet_privkey.clone(), mint_urls.clone(), Some(seed_hex.clone()));
     let json_content = wallet_event_content(&wallet_event)?;
     let encrypted_content = signer
         .nip44_encrypt(&pubkey, &json_content)
@@ -506,6 +506,11 @@ pub async fn create_wallet(mints: Vec<String>) -> Result<(), String> {
         mints: mints.clone(),
         initialized: true,
     });
+    init_multi_mint_wallet(&mint_urls).await?;
+    publish_queue::start_processor();
+    if let Err(e) = cashu_cdk_bridge::sync_wallet_state().await {
+        log::warn!("Failed initial wallet state sync after creation: {}", e);
+    }
     *WALLET_STATUS.write() = WalletStatus::Ready;
     Ok(())
 }

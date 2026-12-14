@@ -1452,8 +1452,9 @@ class MainActivity : WryActivity() {
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         private const val KEYSTORE_ALIAS = "nostr_blue_master_v1"
         private const val SECURE_PREFS_NAME = "nostr_blue_secure_vault"
+        private val keystoreLock = Any()
 
-        private fun getOrCreateMasterKey(): SecretKey {
+        private fun getOrCreateMasterKey(): SecretKey = synchronized(keystoreLock) {
             val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
             (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return it }
             val keyGenerator = KeyGenerator.getInstance(
@@ -1469,7 +1470,7 @@ class MainActivity : WryActivity() {
                 .setKeySize(256)
                 .build()
             keyGenerator.init(spec)
-            return keyGenerator.generateKey()
+            keyGenerator.generateKey()
         }
 
         @JvmStatic
@@ -1496,23 +1497,29 @@ class MainActivity : WryActivity() {
         }
 
         @JvmStatic
-        fun secureStorageGet(context: Context, key: String): String? {
+        fun secureStorageLookup(context: Context, key: String): String {
             return try {
                 val b64 = context.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
-                    .getString(key, null) ?: return null
+                    .getString(key, null) ?: return "not_found"
                 val packed = android.util.Base64.decode(b64, android.util.Base64.NO_WRAP)
-                if (packed.size < 14) return null
+                if (packed.size < 14) return "error:corrupt packed payload"
                 val ivLen = packed[0].toInt() and 0xFF
-                if (ivLen < 12 || 1 + ivLen >= packed.size) return null
+                if (ivLen < 12 || 1 + ivLen >= packed.size) return "error:invalid iv length"
                 val iv = packed.copyOfRange(1, 1 + ivLen)
                 val ct = packed.copyOfRange(1 + ivLen, packed.size)
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.DECRYPT_MODE, getOrCreateMasterKey(), GCMParameterSpec(128, iv))
-                String(cipher.doFinal(ct), Charsets.UTF_8)
+                "ok:" + String(cipher.doFinal(ct), Charsets.UTF_8)
             } catch (e: Exception) {
-                Log.e(TAG, "secureStorageGet failed for $key", e)
-                null
+                Log.e(TAG, "secureStorageLookup failed for $key", e)
+                "error:" + (e.message ?: e.javaClass.simpleName)
             }
+        }
+
+        @JvmStatic
+        fun secureStorageGet(context: Context, key: String): String? {
+            val res = secureStorageLookup(context, key)
+            return if (res.startsWith("ok:")) res.substring(3) else null
         }
 
         @JvmStatic

@@ -108,7 +108,11 @@ pub fn record_active_account(
         return;
     }
     // Mirror active encrypted key material into per-account namespace if present.
-    if method == RosterLoginMethod::PrivateKey {
+    // Skip mirroring Google-Drive-backup sessions whose ncryptsec uses an
+    // un-unlockable generated password (they restore via Google OAuth instead).
+    if method == RosterLoginMethod::PrivateKey
+        && storage::get_string("google_backup_user").is_none()
+    {
         if let Some(ncryptsec) = storage::get_string("nostr_ncryptsec") {
             let _ = secure_storage::set_secret(&account_ncryptsec_key(&pk), &ncryptsec);
         }
@@ -133,7 +137,9 @@ pub fn record_active_account(
     save_roster(&roster);
 }
 
-/// Remove an account from the roster and wipe its per-account secret entries.
+/// Remove an account from the roster and wipe its per-account secret entries
+/// and persisted local state (credentials, Mostro seed, DM read state, prefs
+/// cache, and encrypted Marmot MLS vault blobs).
 pub fn remove_account(pubkey_hex: &str) {
     let pk = pubkey_hex.trim().to_ascii_lowercase();
     let mut roster = load_roster();
@@ -141,6 +147,22 @@ pub fn remove_account(pubkey_hex: &str) {
     save_roster(&roster);
     let _ = secure_storage::delete_secret(&account_ncryptsec_key(&pk));
     let _ = secure_storage::delete_secret(&account_app_keys_key(&pk));
+    crate::stores::mostro::keys::purge_account_storage(&pk);
+    let _ = storage::delete(&format!("nb_dm_last_read_v1:{pk}"));
+    let _ = storage::delete(&format!("marmot_kp_ref_{pk}"));
+    let _ = storage::delete(&format!("{}{pk}", crate::stores::user_prefs::PREFS_CACHE_PREFIX));
+    let _ = storage::delete(&format!(
+        "{}{pk}",
+        crate::stores::user_prefs::MOSTRO_PREFS_CACHE_PREFIX
+    ));
+    let _ = storage::delete(&format!("nostr_blue_redeemed_nutzaps_{pk}"));
+    let _ = storage::delete(&format!("nostr_blue_unsent_nutzaps_{pk}"));
+    let state_key = format!("marmot_mls_state_{pk}");
+    let msgs_key = format!("marmot_mls_messages_{pk}");
+    crate::platform::spawn::spawn_detached(async move {
+        let _ = secure_storage::delete_blob(&state_key).await;
+        let _ = secure_storage::delete_blob(&msgs_key).await;
+    });
 }
 
 #[cfg(test)]

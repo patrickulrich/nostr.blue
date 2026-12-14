@@ -104,7 +104,7 @@ fn build_markers_js(id_json: &str, markers_json: &str) -> String {
                 let popup = '';
                 if (m.type === 'nostr' || m.type === 'nostr_btcmap') {{
                     const isOpen = hours ? window.__placesIsOpenNow(m.hours) : null;
-                    const fmtHours = hours ? window.__placesFormatHours(m.hours) : '';
+                    const fmtHours = hours ? esc(window.__placesFormatHours(m.hours)) : '';
                     const addrLine = [street, city, state].filter(Boolean).join(', ');
                     popup = `<div style="min-width:220px;max-width:280px;color:#e5e5e5;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:13px;line-height:1.4;">
                         <div style="font-size:15px;font-weight:600;color:#fff;margin-bottom:2px;">${{name}}</div>
@@ -132,7 +132,7 @@ fn build_markers_js(id_json: &str, markers_json: &str) -> String {
                         ${{addr ? '<div style="color:#a3a3a3;font-size:12px;margin-bottom:3px;">📍 ' + addr + '</div>' : ''}}
                         ${{phone ? '<div style="margin-bottom:3px;"><a href="tel:' + phone + '" style="color:#a78bfa;text-decoration:none;font-size:12px;">📞 ' + phone + '</a></div>' : ''}}
                         ${{safeWeb ? '<div style="margin-bottom:3px;"><a href="' + safeWeb + '" target="_blank" rel="noopener" style="color:#a78bfa;text-decoration:none;font-size:12px;word-break:break-all;">🌐 ' + safeWeb.replace(new RegExp("^https?://"), "") + '</a></div>' : ''}}
-                        ${{hours ? '<div style="color:#737373;font-size:11px;">' + window.__placesFormatHours(m.hours) + '</div>' : ''}}
+                        ${{hours ? '<div style="color:#737373;font-size:11px;">' + esc(window.__placesFormatHours(m.hours)) + '</div>' : ''}}
                         <div style="margin-top:8px;">
                             <button class="dir-btn" data-lat="${{m.lat}}" data-lng="${{m.lng}}" data-name="${{name}}"
                                 style="padding:5px 14px;border-radius:6px;background:#7c3aed;color:#fff;border:none;cursor:pointer;font-size:12px;font-weight:500;">
@@ -267,9 +267,10 @@ pub fn PlacesMapContainer() -> Element {
             }};
             window.__placesFormatHours = function(hoursStr) {{
                 if (!hoursStr) return '';
-                return hoursStr.replace(/\b(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b/g, (m) => {{
+                const formatted = String(hoursStr).replace(/\b(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b/g, (m) => {{
                     return {{Monday:'Mo',Tuesday:'Tu',Wednesday:'We',Thursday:'Th',Friday:'Fr',Saturday:'Sa',Sunday:'Su'}}[m] || m.slice(0,2);
                 }});
+                return window.__placesEscapeHtml ? window.__placesEscapeHtml(formatted) : formatted;
             }};
             "#
         );

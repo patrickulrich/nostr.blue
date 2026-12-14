@@ -76,7 +76,6 @@ pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String
         return Err("No tokens found for this mint".to_string());
     }
     let all_proofs = validate_proofs_with_mint(&mint_url, all_proofs).await?;
-    let event_ids_to_delete = get_event_ids_for_mint(&mint_url);
     let total_available: u64 = all_proofs
         .iter()
         .map(|p| u64::from(p.amount))
@@ -112,6 +111,9 @@ pub async fn send_tokens(mint_url: String, amount: u64) -> Result<String, String
             return Err(e);
         }
     };
+    // Re-read active event IDs AFTER retry so any TokenAlreadySpent cleanup
+    // event ID created inside execute_send_with_retry is included in deletions.
+    let event_ids_to_delete = get_event_ids_for_mint(&mint_url);
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     if let Err(e) = update_local_state_after_send(
         &mint_url,
@@ -212,7 +214,6 @@ pub async fn send_tokens_p2pk(
         return Err("No tokens found for this mint".to_string());
     }
     let all_proofs = validate_proofs_with_mint(&mint_url, all_proofs).await?;
-    let event_ids_to_delete = get_event_ids_for_mint(&mint_url);
     let total_available: u64 = all_proofs
         .iter()
         .map(|p| u64::from(p.amount))
@@ -248,6 +249,9 @@ pub async fn send_tokens_p2pk(
             return Err(e);
         }
     };
+    // Re-read active event IDs AFTER retry so any TokenAlreadySpent cleanup
+    // event ID created inside execute_send_with_retry is included in deletions.
+    let event_ids_to_delete = get_event_ids_for_mint(&mint_url);
     let pending_event_id = format!("pending_{}", uuid::Uuid::new_v4());
     if let Err(e) = update_local_state_after_send(
         &mint_url,

@@ -185,9 +185,11 @@ fn reset_nip78_preference_signals() {
 fn reset_user_prefs_markers() {
     use crate::stores::user_prefs;
     *user_prefs::USER_PREFS_EVENT_ID.write() = None;
+    *user_prefs::USER_PREFS_CREATED_AT.write() = None;
     *user_prefs::LAST_PUBLISHED_EVENT_ID.write() = None;
     *user_prefs::USER_PREFS_STATE.write() = Nip78LoadState::default();
     *user_prefs::MOSTRO_PREFS_EVENT_ID.write() = None;
+    *user_prefs::MOSTRO_PREFS_CREATED_AT.write() = None;
     *user_prefs::LAST_PUBLISHED_MOSTRO_EVENT_ID.write() = None;
     *user_prefs::MOSTRO_PREFS_LOAD_STATE.write() = Nip78LoadState::default();
 }
@@ -449,9 +451,11 @@ const CLEARED_AT_LOGOUT: &[(&str, &str, &str)] = &[
     ("stores/user_prefs/mod.rs", "LAST_PUBLISHED_EVENT_ID", "stores/account_reset.rs"),
     ("stores/user_prefs/mod.rs", "LAST_PUBLISHED_MOSTRO_EVENT_ID", "stores/account_reset.rs"),
     ("stores/user_prefs/mod.rs", "MAIN_SUBSCRIPTION", "stores/user_prefs/sidecar.rs"),
+    ("stores/user_prefs/mod.rs", "MOSTRO_PREFS_CREATED_AT", "stores/account_reset.rs"),
     ("stores/user_prefs/mod.rs", "MOSTRO_PREFS_EVENT_ID", "stores/account_reset.rs"),
     ("stores/user_prefs/mod.rs", "MOSTRO_PREFS_LOAD_STATE", "stores/account_reset.rs"),
     ("stores/user_prefs/mod.rs", "MOSTRO_SUBSCRIPTION", "stores/user_prefs/sidecar.rs"),
+    ("stores/user_prefs/mod.rs", "USER_PREFS_CREATED_AT", "stores/account_reset.rs"),
     ("stores/user_prefs/mod.rs", "USER_PREFS_EVENT_ID", "stores/account_reset.rs"),
     ("stores/user_prefs/mod.rs", "USER_PREFS_STATE", "stores/account_reset.rs"),
     ("stores/webbookmarks.rs", "WEB_BOOKMARKS", "stores/webbookmarks.rs"),
@@ -1428,18 +1432,22 @@ mod tests {
         use crate::stores::user_prefs;
         let id = || Some(EventId::from_slice(&[7; 32]).unwrap());
         *user_prefs::USER_PREFS_EVENT_ID.write() = id();
+        *user_prefs::USER_PREFS_CREATED_AT.write() = Some(12345);
         *user_prefs::LAST_PUBLISHED_EVENT_ID.write() = id();
         *user_prefs::USER_PREFS_STATE.write() = Nip78LoadState::Loaded;
         *user_prefs::MOSTRO_PREFS_EVENT_ID.write() = id();
+        *user_prefs::MOSTRO_PREFS_CREATED_AT.write() = Some(12345);
         *user_prefs::LAST_PUBLISHED_MOSTRO_EVENT_ID.write() = id();
         *user_prefs::MOSTRO_PREFS_LOAD_STATE.write() = Nip78LoadState::Loaded;
     }
     fn user_prefs_markers_cleared() -> bool {
         use crate::stores::user_prefs;
         user_prefs::USER_PREFS_EVENT_ID.peek().is_none()
+            && user_prefs::USER_PREFS_CREATED_AT.peek().is_none()
             && user_prefs::LAST_PUBLISHED_EVENT_ID.peek().is_none()
             && *user_prefs::USER_PREFS_STATE.peek() == Nip78LoadState::default()
             && user_prefs::MOSTRO_PREFS_EVENT_ID.peek().is_none()
+            && user_prefs::MOSTRO_PREFS_CREATED_AT.peek().is_none()
             && user_prefs::LAST_PUBLISHED_MOSTRO_EVENT_ID.peek().is_none()
             && *user_prefs::MOSTRO_PREFS_LOAD_STATE.peek() == Nip78LoadState::default()
     }

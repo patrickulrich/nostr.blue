@@ -59,6 +59,8 @@
          See: https://developer.android.com/ndk/guides/tagged-pointers -->
     <application
         android:hasCode="true"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
         android:supportsRtl="true"
         android:icon="@mipmap/ic_launcher"
         android:allowNativeHeapPointerTagging="false"
