@@ -1,14 +1,39 @@
+//! Unified Nostr Sign-In & Account Creation Card
+//!
+//! Shared across `/welcome` (Step 1 of guided onboarding) and `LoginModal`
+//! (in-place sign-in prompts on `/dms`, `/music`, `/podcast`, etc.).
+//!
+//! Enforces unified App-Wide Terms acceptance before any sign-in or signup
+//! method and supports:
+//! - Android Signer (NIP-55 / Amber) on `mobile_platform`
+//! - Browser Extension (NIP-07) on `web`
+//! - Remote Signer (NIP-46 `bunker://` URI and `nostrconnect://` QR pairing)
+//! - Sign in with Google (encrypted Google Drive key backup/restore) on `wasm` / `mobile_platform`
+//! - Create New Account (password-encrypted local keypair)
+//! - Private Key (`nsec`, NIP-49 password-encrypted) & Read-Only (`npub`)
+//! - Pre-connect Tor / SOCKS5 proxy toggle on `native` builds
+
+use crate::components::modal::{DialogTitle, ModalSize};
+use crate::components::{CopyButton, Modal, QrCodeSvg};
+use crate::hooks::use_stale_guard;
 use crate::routes::Route;
-use crate::stores::auth_store;
+use crate::stores::{auth_store, onboarding};
 use crate::utils::nip49;
 use crate::utils::zeroize_string::ZeroizeString;
 use dioxus::prelude::*;
 use nostr::nips::nip19::ToBech32;
 
-use crate::components::modal::DialogTitle;
-use crate::components::Modal;
-use crate::components::modal::ModalSize;
+/// Outcome reported by [`AuthSignInCard`] once a sign-in or signup finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthCompleted {
+    /// `true` when a brand-new Nostr identity was just generated (skipping
+    /// remote returning-user discovery on `/welcome`).
+    pub is_new_signup: bool,
+    /// `true` when the user entered read-only `npub` mode (no signer).
+    pub is_read_only: bool,
+}
 
+#[cfg(feature = "mobile_platform")]
 #[derive(Clone, PartialEq, Debug)]
 enum Nip55State {
     Idle,
@@ -32,6 +57,7 @@ pub fn HelpModal(on_close: EventHandler<()>) -> Element {
                     "About Nostr Sign-In Methods"
                 }
                 button {
+                    r#type: "button",
                     class: "text-muted-foreground hover:text-foreground text-2xl",
                     onclick: move |_| on_close.call(()),
                     "×"
@@ -71,7 +97,7 @@ pub fn HelpModal(on_close: EventHandler<()>) -> Element {
                         }
                     }
                     p { class: "text-sm text-muted-foreground mb-2",
-                        "Remote signers let you keep your keys on a separate device (like your phone with Amber) or a dedicated service (like nsecBunker). This app connects to your signer and requests signatures remotely."
+                        "Remote signers let you keep your keys on a separate device (like your phone with Amber) or a dedicated service (like nsecBunker). Paste a bunker:// URI or scan a nostrconnect:// QR code."
                     }
                     ul { class: "text-sm text-muted-foreground list-disc list-inside space-y-1",
                         li { "Keys stay on your signing device" }
@@ -79,8 +105,13 @@ pub fn HelpModal(on_close: EventHandler<()>) -> Element {
                         li { "Compatible signers: Amber (Android), nsecBunker" }
                         li { "Most secure for untrusted devices" }
                     }
-                    p { class: "text-xs text-primary mt-2",
-                        "To use: Get a bunker:// URI from your signing app and paste it above."
+                }
+                div {
+                    h4 { class: "font-semibold text-foreground mb-2 flex items-center gap-2",
+                        "☁️ Google Drive Encrypted Backup"
+                    }
+                    p { class: "text-sm text-muted-foreground",
+                        "Encrypts your Nostr key locally with a passphrase before uploading to your own Google Drive app folder so you can restore it across devices."
                     }
                 }
                 div {
@@ -91,13 +122,12 @@ pub fn HelpModal(on_close: EventHandler<()>) -> Element {
                         }
                     }
                     p { class: "text-sm text-muted-foreground mb-2",
-                        "Entering your private key (nsec) directly gives this app full access to your account. Your key is stored in browser localStorage."
+                        "Entering your private key (nsec) directly encrypts it with your password (NIP-49) and stores it on this device."
                     }
                     ul { class: "text-sm text-muted-foreground list-disc list-inside space-y-1",
                         li { "⚠️ Only use on devices you fully trust" }
                         li { "⚠️ Never share your nsec with anyone" }
-                        li { "⚠️ Stored in browser (cleared if you clear data)" }
-                        li { "Can be compromised if device is compromised" }
+                        li { "⚠️ Back up your keys offline before clearing site/app data" }
                     }
                 }
                 div {
@@ -105,23 +135,13 @@ pub fn HelpModal(on_close: EventHandler<()>) -> Element {
                         "👁️ Public Key (npub) - Read Only"
                     }
                     p { class: "text-sm text-muted-foreground",
-                        "Using just your public key (npub) lets you browse and view content, but you cannot post, react, or send messages. Perfect for exploring Nostr without committing."
-                    }
-                }
-                div {
-                    h4 { class: "font-semibold text-foreground mb-2",
-                        "🛡️ Security Best Practices"
-                    }
-                    ul { class: "text-sm text-muted-foreground list-disc list-inside space-y-1",
-                        li { "Always prefer browser extensions or remote signers" }
-                        li { "Never enter your nsec on untrusted websites" }
-                        li { "Backup your keys securely (offline)" }
-                        li { "Use different keys for testing and main account" }
+                        "Using just your public key (npub) lets you browse your feed and view content, but you cannot post, react, or send messages."
                     }
                 }
             }
             div { class: "sticky bottom-0 bg-muted border-t border-border px-6 py-4",
                 button {
+                    r#type: "button",
                     class: "w-full px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition",
                     onclick: move |_| on_close.call(()),
                     "Got it!"
@@ -132,62 +152,58 @@ pub fn HelpModal(on_close: EventHandler<()>) -> Element {
 }
 
 #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
-fn google_sign_in_ui() -> Element {
-    rsx! { GoogleSignInCard {} }
-}
-
-#[cfg(not(any(target_family = "wasm", feature = "mobile_platform")))]
-fn google_sign_in_ui() -> Element {
-    rsx! {}
-}
-
-#[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
 #[component]
-fn GoogleSignInCard() -> Element {
+fn GoogleSignInCard(
+    terms_checked: ReadSignal<bool>,
+    on_terms_required: EventHandler<()>,
+) -> Element {
     use crate::services::cloud_backup::GoogleBackupState;
     use crate::stores::auth_store::GOOGLE_BACKUP_STATE;
 
-    // The nsec typed into the import box is held in a zeroizing string: the
-    // signal's buffer is wiped when it is replaced (on reset/submit) and
-    // when the component unmounts, instead of lingering in heap memory.
     let mut import_nsec = use_signal(|| ZeroizeString(String::new()));
-    // Passphrase that encrypts a Google Drive backup made at login time.
-    // The backup holds the account key, so it is never uploaded without one.
     let mut backup_passphrase = use_signal(|| ZeroizeString(String::new()));
     let mut mnemonic_ack = use_signal(|| false);
     let state = GOOGLE_BACKUP_STATE.read().clone();
 
     let reset = move |_| {
         import_nsec.set(ZeroizeString(String::new()));
+        backup_passphrase.set(ZeroizeString(String::new()));
         mnemonic_ack.set(false);
-        crate::stores::auth_store::reset_google_backup_state();
+        auth_store::reset_google_backup_state();
     };
 
     rsx! {
-        div { class: "mb-6 p-4 bg-accent/50 rounded-lg border-2 border-primary/50",
+        div { class: "p-4 rounded-xl border border-border bg-accent/30 space-y-3",
             match state {
                 GoogleBackupState::Idle => rsx! {
-                    div { class: "flex items-start gap-3 mb-3",
-                        div { class: "text-2xl", "☁️" }
-                        div { class: "flex-1",
-                            span { class: "font-semibold text-foreground block mb-1",
+                    div { class: "flex items-start gap-3",
+                        div { class: "text-xl leading-none pt-0.5", "☁️" }
+                        div { class: "flex-1 min-w-0",
+                            span { class: "text-sm font-semibold text-foreground block",
                                 "Sign in with Google"
                             }
-                            p { class: "text-sm text-muted-foreground",
-                                "Back up and restore your Nostr keys with Google Drive"
+                            p { class: "text-xs text-muted-foreground",
+                                "Back up and restore your encrypted Nostr keys with Google Drive."
                             }
                         }
                     }
                     button {
-                        class: "w-full px-4 py-2.5 bg-white hover:bg-gray-50 text-gray-800 rounded-lg font-medium transition shadow-xs border border-gray-300 flex items-center justify-center gap-2",
+                        r#type: "button",
+                        "data-testid": "welcome-google-signin-btn",
+                        class: "w-full px-4 py-2.5 bg-white hover:bg-gray-50 text-gray-800 rounded-xl font-medium text-sm transition shadow-xs border border-gray-300 flex items-center justify-center gap-2",
                         onclick: move |_| {
+                            if !*terms_checked.read() {
+                                on_terms_required.call(());
+                                return;
+                            }
+                            onboarding::accept_app_terms_local(None);
                             spawn(async move {
-                                crate::stores::auth_store::start_google_sign_in().await;
+                                auth_store::start_google_sign_in().await;
                             });
                         },
                         svg {
                             "aria-hidden": "true",
-                            class: "w-5 h-5",
+                            class: "w-5 h-5 shrink-0",
                             view_box: "0 0 24 24",
                             path { d: "M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92a5.06 5.06 0 0 1-2.2 3.32v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.1z", fill: "#4285F4" }
                             path { d: "M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z", fill: "#34A853" }
@@ -201,10 +217,11 @@ fn GoogleSignInCard() -> Element {
                 GoogleBackupState::SigningIn => rsx! {
                     div { class: "flex items-center gap-3",
                         span { class: "inline-block w-5 h-5 border-2 border-primary border-t-transparent rounded-full animate-spin" }
-                        span { class: "text-foreground", "Signing in with Google..." }
+                        span { class: "text-sm text-foreground", "Signing in with Google..." }
                     }
                     button {
-                        class: "mt-3 text-sm text-muted-foreground hover:text-foreground transition",
+                        r#type: "button",
+                        class: "text-xs text-muted-foreground hover:text-foreground transition",
                         onclick: reset,
                         "Cancel"
                     }
@@ -213,40 +230,41 @@ fn GoogleSignInCard() -> Element {
                 GoogleBackupState::CheckingDrive => rsx! {
                     div { class: "flex items-center gap-3",
                         span { class: "inline-block w-5 h-5 border-2 border-primary border-t-transparent rounded-full animate-spin" }
-                        span { class: "text-foreground", "Checking for backups..." }
+                        span { class: "text-sm text-foreground", "Checking Google Drive for backups..." }
                     }
                     button {
-                        class: "mt-3 text-sm text-muted-foreground hover:text-foreground transition",
+                        r#type: "button",
+                        class: "text-xs text-muted-foreground hover:text-foreground transition",
                         onclick: reset,
                         "Cancel"
                     }
                 },
 
                 GoogleBackupState::Choose { entries, .. } => rsx! {
-                    div { class: "flex items-start gap-3 mb-3",
-                        div { class: "text-2xl", "☁️" }
-                        div { class: "flex-1",
-                            span { class: "font-semibold text-foreground block mb-1",
+                    div { class: "flex items-start gap-3",
+                        div { class: "text-xl", "☁️" }
+                        div { class: "flex-1 min-w-0",
+                            span { class: "text-sm font-semibold text-foreground block",
                                 "Choose Account"
                             }
-                            p { class: "text-sm text-muted-foreground",
+                            p { class: "text-xs text-muted-foreground",
                                 "Found {entries.len()} account(s) in your Google Drive"
                             }
                         }
                     }
-                    label { class: "block mb-2",
+                    label { class: "block",
                         span { class: "text-xs text-muted-foreground block mb-1",
                             "Backup passphrase"
                         }
                         input {
-                            class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground",
+                            class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-background text-foreground",
                             r#type: "password",
                             placeholder: "The passphrase this backup was encrypted with",
                             value: backup_passphrase.read().to_string(),
                             oninput: move |evt| backup_passphrase.set(ZeroizeString(evt.value())),
                         }
                     }
-                    div { class: "space-y-2 mb-3",
+                    div { class: "space-y-2",
                         {
                             let items: Vec<(String, String, Option<String>, String)> = entries
                                 .into_iter()
@@ -270,20 +288,21 @@ fn GoogleSignInCard() -> Element {
                                         rsx! {
                                             button {
                                                 key: "{fid}",
-                                                class: "w-full flex items-center gap-3 p-3 bg-card hover:bg-accent rounded-lg border border-border transition text-left",
-disabled: backup_passphrase.read().chars().count() < 8,
+                                                r#type: "button",
+                                                class: "w-full flex items-center gap-3 p-3 bg-background hover:bg-accent rounded-lg border border-border transition text-left disabled:opacity-50",
+                                                disabled: backup_passphrase.read().chars().count() < 8,
                                                 onclick: move |_| {
                                                     let id = fid.clone();
                                                     let passphrase = backup_passphrase.read().to_string();
                                                     backup_passphrase.set(ZeroizeString(String::new()));
                                                     spawn(async move {
-                                                        crate::stores::auth_store::restore_google_backup(&id, &passphrase).await;
+                                                        auth_store::restore_google_backup(&id, &passphrase).await;
                                                     });
                                                 },
                                                 if let Some(url) = &pic {
-                                                    img { class: "w-10 h-10 rounded-full object-cover shrink-0", src: "{url}" }
+                                                    img { class: "w-9 h-9 rounded-full object-cover shrink-0", src: "{url}" }
                                                 } else {
-                                                    div { class: "w-10 h-10 rounded-full bg-muted flex items-center justify-center text-muted-foreground font-medium text-sm shrink-0",
+                                                    div { class: "w-9 h-9 rounded-full bg-muted flex items-center justify-center text-muted-foreground font-medium text-sm shrink-0",
                                                         "{initial}"
                                                     }
                                                 }
@@ -298,37 +317,39 @@ disabled: backup_passphrase.read().chars().count() < 8,
                             }
                         }
                     }
-                    div { class: "space-y-2 mt-3 pt-3 border-t border-border",
+                    div { class: "space-y-2 pt-3 border-t border-border",
                         p { class: "text-xs text-muted-foreground",
                             "Your backup is encrypted with this passphrase before it leaves this device. Losing it means losing the backup — there is no reset."
                         }
                         input {
-                            class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground",
+                            class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-background text-foreground",
                             r#type: "password",
                             placeholder: "Backup passphrase (at least 8 characters)",
                             value: backup_passphrase.read().to_string(),
                             oninput: move |evt| backup_passphrase.set(ZeroizeString(evt.value())),
                         }
                         button {
-                            class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition shadow-xs disabled:opacity-50",
+                            r#type: "button",
+                            class: "w-full px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-sm font-medium transition disabled:opacity-50",
                             disabled: backup_passphrase.read().chars().count() < 8,
                             onclick: move |_| {
                                 let passphrase = backup_passphrase.read().to_string();
                                 backup_passphrase.set(ZeroizeString(String::new()));
                                 spawn(async move {
-                                    crate::stores::auth_store::create_key_with_google(&passphrase).await;
+                                    auth_store::create_key_with_google(&passphrase).await;
                                 });
                             },
                             "Create New Account"
                         }
                         button {
-                            class: "w-full px-4 py-2.5 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg font-medium transition",
+                            r#type: "button",
+                            class: "w-full px-4 py-2 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg text-sm font-medium transition",
                             onclick: move |_| {
                                 let st = GOOGLE_BACKUP_STATE.read().clone();
                                 if let GoogleBackupState::Choose { auth, .. } = st {
                                     *GOOGLE_BACKUP_STATE.write() = GoogleBackupState::ImportKey {
                                         auth,
-                                        nsec_input: crate::utils::zeroize_string::ZeroizeString::default(),
+                                        nsec_input: ZeroizeString::default(),
                                         error: None,
                                     };
                                 }
@@ -337,52 +358,55 @@ disabled: backup_passphrase.read().chars().count() < 8,
                         }
                     }
                     button {
-                        class: "mt-3 text-sm text-muted-foreground hover:text-foreground transition",
+                        r#type: "button",
+                        class: "text-xs text-muted-foreground hover:text-foreground transition",
                         onclick: reset,
                         "← Back"
                     }
                 },
 
                 GoogleBackupState::NoBackup(_) => rsx! {
-                    div { class: "flex items-start gap-3 mb-3",
-                        div { class: "text-2xl", "☁️" }
-                        div { class: "flex-1",
-                            span { class: "font-semibold text-foreground block mb-1",
+                    div { class: "flex items-start gap-3",
+                        div { class: "text-xl", "☁️" }
+                        div { class: "flex-1 min-w-0",
+                            span { class: "text-sm font-semibold text-foreground block",
                                 "No Backups Found"
                             }
-                            p { class: "text-sm text-muted-foreground",
-                                "No Nostr keys found in your Google Drive."
+                            p { class: "text-xs text-muted-foreground",
+                                "No Nostr keys found in your Google Drive yet."
                             }
                         }
                     }
                     div { class: "space-y-2",
                         input {
-                            class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground",
+                            class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-background text-foreground",
                             r#type: "password",
                             placeholder: "Backup passphrase (at least 8 characters)",
                             value: backup_passphrase.read().to_string(),
                             oninput: move |evt| backup_passphrase.set(ZeroizeString(evt.value())),
                         }
                         button {
-                            class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition shadow-xs disabled:opacity-50",
+                            r#type: "button",
+                            class: "w-full px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-sm font-medium transition disabled:opacity-50",
                             disabled: backup_passphrase.read().chars().count() < 8,
                             onclick: move |_| {
                                 let passphrase = backup_passphrase.read().to_string();
                                 backup_passphrase.set(ZeroizeString(String::new()));
                                 spawn(async move {
-                                    crate::stores::auth_store::create_key_with_google(&passphrase).await;
+                                    auth_store::create_key_with_google(&passphrase).await;
                                 });
                             },
                             "Create New Account"
                         }
                         button {
-                            class: "w-full px-4 py-2.5 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg font-medium transition",
+                            r#type: "button",
+                            class: "w-full px-4 py-2 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg text-sm font-medium transition",
                             onclick: move |_| {
                                 let st = GOOGLE_BACKUP_STATE.read().clone();
                                 if let GoogleBackupState::NoBackup(auth) = st {
                                     *GOOGLE_BACKUP_STATE.write() = GoogleBackupState::ImportKey {
                                         auth,
-                                        nsec_input: crate::utils::zeroize_string::ZeroizeString::default(),
+                                        nsec_input: ZeroizeString::default(),
                                         error: None,
                                     };
                                 }
@@ -391,33 +415,34 @@ disabled: backup_passphrase.read().chars().count() < 8,
                         }
                     }
                     button {
-                        class: "mt-3 text-sm text-muted-foreground hover:text-foreground transition",
+                        r#type: "button",
+                        class: "text-xs text-muted-foreground hover:text-foreground transition",
                         onclick: reset,
                         "← Back"
                     }
                 },
 
                 GoogleBackupState::ImportKey { .. } => rsx! {
-                    div { class: "mb-3",
-                        span { class: "font-semibold text-foreground block mb-1",
+                    div {
+                        span { class: "text-sm font-semibold text-foreground block",
                             "Import Existing Key"
                         }
-                        p { class: "text-sm text-muted-foreground",
+                        p { class: "text-xs text-muted-foreground",
                             "Enter your private key (nsec) to back it up and sign in."
                         }
                     }
                     input {
-                        class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground mb-2",
+                        class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-background text-foreground",
                         r#type: "password",
                         placeholder: "nsec1...",
                         value: import_nsec.read().to_string(),
                         oninput: move |evt| import_nsec.set(ZeroizeString(evt.value())),
                     }
-                    p { class: "text-xs text-muted-foreground mb-2",
+                    p { class: "text-xs text-muted-foreground",
                         "Your backup is encrypted with this passphrase before it leaves this device. Losing it means losing the backup — there is no reset."
                     }
                     input {
-                        class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground mb-2",
+                        class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-background text-foreground",
                         r#type: "password",
                         placeholder: "Backup passphrase (at least 8 characters)",
                         value: backup_passphrase.read().to_string(),
@@ -425,26 +450,24 @@ disabled: backup_passphrase.read().chars().count() < 8,
                     }
                     div { class: "flex gap-2",
                         button {
-                            class: "flex-1 px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition disabled:opacity-50",
+                            r#type: "button",
+                            class: "flex-1 px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-sm font-medium transition disabled:opacity-50",
                             disabled: import_nsec.read().is_empty()
                                 || backup_passphrase.read().chars().count() < 8,
                             onclick: move |_| {
                                 let nsec = import_nsec.read().clone();
                                 let passphrase = backup_passphrase.read().to_string();
-                                // Wipe the input buffers now that the secrets
-                                // have been handed to the import.
                                 import_nsec.set(ZeroizeString(String::new()));
                                 backup_passphrase.set(ZeroizeString(String::new()));
                                 spawn(async move {
-                                    crate::stores::auth_store::import_key_to_google(&nsec, &passphrase).await;
-                                    // `nsec` (a ZeroizeString) is wiped when this
-                                    // scope ends.
+                                    auth_store::import_key_to_google(&nsec, &passphrase).await;
                                 });
                             },
                             "Import & Sign In"
                         }
                         button {
-                            class: "px-4 py-2 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg transition",
+                            r#type: "button",
+                            class: "px-4 py-2 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg text-sm transition",
                             onclick: reset,
                             "Cancel"
                         }
@@ -452,15 +475,15 @@ disabled: backup_passphrase.read().chars().count() < 8,
                 },
 
                 GoogleBackupState::ShowMnemonic { words, .. } => rsx! {
-                    div { class: "mb-3",
-                        span { class: "font-semibold text-foreground block mb-1",
+                    div {
+                        span { class: "text-sm font-semibold text-foreground block",
                             "Your Recovery Phrase"
                         }
-                        p { class: "text-sm text-muted-foreground",
+                        p { class: "text-xs text-muted-foreground",
                             "Write down these 12 words in order and keep them safe."
                         }
                     }
-                    div { class: "p-3 bg-card border border-border rounded-lg mb-3",
+                    div { class: "p-3 bg-background border border-border rounded-lg",
                         {
                             let word_pairs: Vec<(usize, String)> = words
                                 .split(' ')
@@ -470,44 +493,43 @@ disabled: backup_passphrase.read().chars().count() < 8,
                             rsx! {
                                 div { class: "grid grid-cols-3 gap-2",
                                     for (num, word) in word_pairs {
-                                        div { key: "{word}",
-                                            class: "flex items-center gap-2 text-sm",
-                                            span { class: "text-muted-foreground text-xs w-5 text-right",
-                                                "{num}"
+                                        div { key: "{num}-{word}",
+                                            class: "flex items-center gap-1.5 text-xs font-mono",
+                                            span { class: "text-muted-foreground w-5 text-right select-none",
+                                                "{num}."
                                             }
-                                            span { class: "text-foreground font-medium", "{word}" }
+                                            span { class: "text-foreground font-semibold", "{word}" }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    label { class: "flex items-center gap-2 mb-3 cursor-pointer",
+                    label { class: "flex items-center gap-2 cursor-pointer",
                         input {
                             r#type: "checkbox",
                             checked: *mnemonic_ack.read(),
-                            onchange: move |_| {
-                                let current = *mnemonic_ack.read();
-                                mnemonic_ack.set(!current);
-                            },
+                            onchange: move |evt| mnemonic_ack.set(evt.checked()),
                         }
-                        span { class: "text-sm text-muted-foreground",
+                        span { class: "text-xs text-muted-foreground",
                             "I have written down my recovery phrase"
                         }
                     }
                     div { class: "flex gap-2",
                         button {
-                            class: "flex-1 px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition disabled:opacity-50",
+                            r#type: "button",
+                            class: "flex-1 px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-sm font-medium transition disabled:opacity-50",
                             onclick: move |_| {
                                 spawn(async move {
-                                    crate::stores::auth_store::confirm_mnemonic_and_create().await;
+                                    auth_store::confirm_mnemonic_and_create().await;
                                 });
                             },
                             disabled: !*mnemonic_ack.read(),
                             "Create Account"
                         }
                         button {
-                            class: "px-4 py-2 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg transition",
+                            r#type: "button",
+                            class: "px-4 py-2 bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg text-sm transition",
                             onclick: reset,
                             "Cancel"
                         }
@@ -517,28 +539,29 @@ disabled: backup_passphrase.read().chars().count() < 8,
                 GoogleBackupState::Working => rsx! {
                     div { class: "flex items-center gap-3",
                         span { class: "inline-block w-5 h-5 border-2 border-primary border-t-transparent rounded-full animate-spin" }
-                        span { class: "text-foreground", "Working..." }
+                        span { class: "text-sm text-foreground", "Working..." }
                     }
                 },
 
                 GoogleBackupState::Done { is_new_account } => rsx! {
                     div { class: "text-center py-2",
-                        div { class: "text-3xl mb-2",
+                        div { class: "text-2xl mb-1",
                             if is_new_account { "🎉" } else { "✓" }
                         }
-                        p { class: "text-foreground font-medium",
+                        p { class: "text-sm text-foreground font-medium",
                             if is_new_account { "Account Created!" } else { "Account Restored!" }
                         }
-                        p { class: "text-sm text-muted-foreground mt-1", "Redirecting..." }
+                        p { class: "text-xs text-muted-foreground mt-0.5", "Continuing..." }
                     }
                 },
 
                 GoogleBackupState::Error(msg) => rsx! {
-                    div { class: "p-3 bg-destructive/10 border border-destructive/30 rounded-lg mb-3",
-                        p { class: "text-sm text-destructive", "{msg}" }
+                    div { class: "p-3 bg-destructive/10 border border-destructive/30 rounded-lg",
+                        p { class: "text-xs text-destructive", "{msg}" }
                     }
                     button {
-                        class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition",
+                        r#type: "button",
+                        class: "w-full px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-sm font-medium transition",
                         onclick: reset,
                         "Try Again"
                     }
@@ -548,514 +571,874 @@ disabled: backup_passphrase.read().chars().count() < 8,
     }
 }
 
+/// Unified sign-in and account creation card used by `/welcome` (Step 1) and `LoginModal`.
 #[component]
-pub fn LoginSection() -> Element {
-    // S8: the nsec is held in a zeroizing string rather than a plain
-    // `String`. The buffer is wiped when the signal value is replaced (on
-    // successful login and via `generate_new`) and when the component
-    // unmounts, so the key does not linger in heap memory after the form
-    // is gone.
-    let mut nsec_input = use_signal(|| ZeroizeString(String::new()));
-    let mut npub_input = use_signal(String::new);
-    let mut bunker_uri_input = use_signal(String::new);
-    let mut error = use_signal(|| None::<String>);
-    let mut show_advanced = use_signal(|| false);
+pub fn AuthSignInCard(
+    on_authenticated: EventHandler<AuthCompleted>,
+    #[props(default = false)] in_modal: bool,
+    #[props(default)] on_open_welcome: Option<EventHandler<()>>,
+) -> Element {
+    let mut terms_checked = use_signal(onboarding::has_accepted_app_terms);
+    let mut show_terms_detail = use_signal(|| false);
     let mut show_help_modal = use_signal(|| false);
+    let mut auth_tab = use_signal(|| "signin"); // "signin" | "signup" | "advanced"
+
+    // Remote signer (bunker:// & nostrconnect:// QR)
+    let mut bunker_input = use_signal(String::new);
     let mut connecting_bunker = use_signal(|| false);
-    let mut nsec_password = use_signal(String::new);
-    let mut nsec_confirm_password = use_signal(String::new);
-    let mut show_nsec_password = use_signal(|| false);
-    let login_with_nsec = move |_| {
-        let nsec = nsec_input.read().clone();
-        let password = nsec_password.read().clone();
-        let confirm = nsec_confirm_password.read().clone();
-        if password != confirm {
-            error.set(Some("Passwords do not match".to_string()));
-            return;
-        }
-        if let Some(err) = nip49::validate_password(&password) {
-            error.set(Some(err));
-            return;
-        }
-        spawn(async move {
-            match auth_store::login_with_nsec(&nsec, &password).await {
-                Ok(_) => {
-                    // Wipe the input buffer now that the key is stored
-                    // (NIP-49-encrypted) — before the route change unmounts us.
-                    nsec_input.set(ZeroizeString(String::new()));
-                    error.set(None)
-                }
-                Err(e) => error.set(Some(e)),
-            }
-            // `nsec` (a ZeroizeString) is wiped when this scope ends.
-        });
-    };
-    let login_with_npub = move |_| {
-        let npub = npub_input.read().clone();
-        spawn(async move {
-            match auth_store::login_with_npub(&npub).await {
-                Ok(_) => error.set(None),
-                Err(e) => error.set(Some(e)),
-            }
-        });
-    };
-    let mut qr_connect_uri = use_signal(|| None::<String>);
+    let mut qr_connect_uri = use_signal(|| Option::<String>::None);
     let mut qr_connect_waiting = use_signal(|| false);
-    let login_with_bunker = move |_| {
-        let uri = bunker_uri_input.read().clone();
-        connecting_bunker.set(true);
-        error.set(None);
-        spawn(async move {
-            match auth_store::login_with_nostr_connect(&uri).await {
-                Ok(_) => {
-                    bunker_uri_input.set(String::new());
-                    error.set(None);
-                }
-                Err(e) => error.set(Some(e)),
-            }
-            connecting_bunker.set(false);
-        });
-    };
-    let start_qr_pairing = move |_| {
-        error.set(None);
-        match auth_store::start_nostr_connect_qr_pairing(None) {
-            Ok((uri, nostr_connect)) => {
-                qr_connect_uri.set(Some(uri));
-                qr_connect_waiting.set(true);
-                spawn(async move {
-                    match auth_store::complete_nostr_connect_pairing(nostr_connect).await {
-                        Ok(_) => {
-                            qr_connect_uri.set(None);
-                            error.set(None);
-                        }
-                        Err(e) => {
-                            error.set(Some(e));
-                            qr_connect_uri.set(None);
-                        }
-                    }
-                    qr_connect_waiting.set(false);
-                });
-            }
-            Err(e) => error.set(Some(e)),
+    let qr_connect_guard = use_stale_guard();
+
+    // Local nsec / npub / signup (secret buffers zeroized on replace/drop)
+    let mut nsec_input = use_signal(|| ZeroizeString(String::new()));
+    let mut nsec_pass = use_signal(String::new);
+    let mut nsec_pass_confirm = use_signal(String::new);
+    let mut show_nsec_pass = use_signal(|| false);
+    let mut npub_input = use_signal(String::new);
+    let mut signup_pass = use_signal(String::new);
+    let mut signup_pass_confirm = use_signal(String::new);
+    let mut created_nsec_backup = use_signal(|| Option::<ZeroizeString>::None);
+
+    let mut auth_busy = use_signal(|| false);
+    let mut auth_error = use_signal(|| Option::<String>::None);
+
+    #[cfg(feature = "mobile_platform")]
+    let mut nip55_state = use_signal(|| Nip55State::Idle);
+
+    // Pre-connect native Tor / SOCKS5 proxy toggle
+    #[cfg(feature = "native")]
+    let mut tor_enabled = use_signal(|| {
+        crate::stores::ui::settings_store::SETTINGS
+            .peek()
+            .proxy_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+    });
+    #[cfg(feature = "native")]
+    let mut proxy_addr = use_signal(|| {
+        crate::stores::ui::settings_store::SETTINGS
+            .peek()
+            .proxy_url
+            .clone()
+            .unwrap_or_else(|| "socks5h://127.0.0.1:9050".to_string())
+    });
+    #[cfg(feature = "native")]
+    let mut proxy_notice = use_signal(|| Option::<String>::None);
+
+    // Advance cleanly when Google Sign-In completes
+    #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+    use_effect(move || {
+        let state = auth_store::GOOGLE_BACKUP_STATE.read().clone();
+        if let crate::services::cloud_backup::GoogleBackupState::Done { is_new_account } = state {
+            auth_store::reset_google_backup_state();
+            on_authenticated.call(AuthCompleted {
+                is_new_signup: is_new_account,
+                is_read_only: false,
+            });
+        }
+    });
+
+    let require_terms = move || -> bool {
+        if !*terms_checked.read() {
+            let mut err_sig = auth_error;
+            err_sig.set(Some(
+                "Please accept the Terms of Use before signing in or creating an account."
+                    .to_string(),
+            ));
+            false
+        } else {
+            onboarding::accept_app_terms_local(None);
+            true
         }
     };
-    let generate_new = move |_| {
-        let keys = auth_store::generate_keys();
-        let nsec = keys.secret_key().to_bech32().unwrap();
-        // Moves the bech32 buffer into the zeroizing wrapper (replacing, and
-        // thus wiping, whatever was typed before).
-        nsec_input.set(ZeroizeString(nsec));
-    };
-    let login_with_extension = move |_| {
-        spawn(async move {
-            match auth_store::login_with_browser_extension().await {
-                Ok(_) => error.set(None),
-                Err(e) => error.set(Some(e)),
-            }
-        });
-    };
+
+    #[cfg(feature = "web")]
     let has_extension = auth_store::is_browser_extension_available();
-    let has_android_signer = auth_store::is_android_signer_available();
-    let mut nip55_state = use_signal(|| Nip55State::Idle);
-    let nip55_connect = move |_| {
-        error.set(None);
-        nip55_state.set(Nip55State::Checking);
-        spawn(async move {
-            match auth_store::login_with_android_signer_auto().await {
-                Ok(result) => match result {
-                    auth_store::AndroidSignerAutoResult::LoggedIn(package) => {
-                        log::info!("NIP-55: auto-connected to signer: {}", package);
-                        error.set(None);
-                        nip55_state.set(Nip55State::Idle);
-                    }
-                    auth_store::AndroidSignerAutoResult::Error(e) => {
-                        log::error!("NIP-55: auto-detect error: {}", e);
-                        nip55_state.set(Nip55State::Error(e));
-                    }
-                },
-                Err(e) => {
-                    log::error!("NIP-55: auto-detect failed: {}", e);
-                    nip55_state.set(Nip55State::Error(e));
-                }
-            }
-        });
+
+    let card_class = if in_modal {
+        "p-5 space-y-5"
+    } else {
+        "rounded-2xl border border-border bg-card p-5 sm:p-6 shadow-sm space-y-5"
     };
-    let nip55_retry = move |_| {
-        error.set(None);
-        nip55_state.set(Nip55State::Idle);
-    };
+
     rsx! {
-        div { class: "p-6 max-w-lg mx-auto",
-            div { class: "flex items-center justify-between mb-6",
-                h3 { class: "text-2xl font-bold text-foreground", "Welcome to Nostr" }
+        div { class: "{card_class}",
+            div { class: "flex items-start justify-between gap-3",
+                div { class: "space-y-1 min-w-0",
+                    h2 { class: "text-lg font-bold text-foreground",
+                        "Sign in or create your Nostr identity"
+                    }
+                    p { class: "text-sm text-muted-foreground",
+                        "Own your social graph, encrypted DMs, and self-custodial Cashu / P2P keys across Web, Desktop, and Android."
+                    }
+                }
                 button {
-                    class: "px-3 py-1.5 text-sm bg-accent text-accent-foreground hover:bg-accent/80 rounded-lg transition",
+                    r#type: "button",
+                    class: "shrink-0 px-3 py-1.5 text-xs font-medium bg-accent text-accent-foreground hover:bg-accent/80 rounded-lg transition",
                     onclick: move |_| show_help_modal.set(true),
                     "Learn More"
                 }
             }
-            p { class: "text-muted-foreground mb-6",
-                "Choose a secure sign-in method to get started with the decentralized social network."
-            }
-            if let Some(err) = error.read().as_ref() {
-                div { class: "mb-4 p-3 bg-destructive/10 text-destructive rounded-lg text-sm",
-                    "❌ {err}"
-                }
-            }
-            div { class: "mb-6",
-                h4 { class: "text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3",
-                    "Recommended (Secure)"
-                }
-                div { class: "space-y-3",
-                    if has_extension {
-                        div { class: "p-4 bg-accent/50 rounded-lg border-2 border-primary/50",
-                            div { class: "flex items-start gap-3 mb-3",
-                                div { class: "text-2xl", "🔌" }
-                                div { class: "flex-1",
-                                    div { class: "flex items-center gap-2 mb-1",
-                                        span { class: "font-semibold text-foreground",
-                                            "Browser Extension"
-                                        }
-                                        span { class: "px-2 py-0.5 text-xs bg-primary text-primary-foreground rounded-full",
-                                            "RECOMMENDED"
+
+            // Pre-connect Tor / SOCKS5 proxy toggle (native only, full welcome page)
+            {
+                #[cfg(feature = "native")]
+                {
+                    if !in_modal {
+                        rsx! {
+                            div { class: "rounded-xl border border-border bg-accent/30 p-3.5 space-y-2.5",
+                                div { class: "flex items-center justify-between gap-2",
+                                    div { class: "min-w-0",
+                                        p { class: "text-xs font-semibold text-foreground", "Connect via Tor / SOCKS5 Proxy" }
+                                        p { class: "text-[11px] text-muted-foreground",
+                                            "Enable before signing in so all relay & HTTP traffic routes through your proxy."
                                         }
                                     }
-                                    p { class: "text-sm text-muted-foreground",
-                                        "Your keys stay in the extension, never exposed to websites."
+                                    input {
+                                        r#type: "checkbox",
+                                        class: "h-4 w-4 rounded border-border shrink-0",
+                                        checked: *tor_enabled.read(),
+                                        onchange: move |evt| {
+                                            let on = evt.checked();
+                                            tor_enabled.set(on);
+                                            let target = if on {
+                                                let v = proxy_addr.read().trim().to_string();
+                                                if v.is_empty() {
+                                                    Some("socks5h://127.0.0.1:9050".to_string())
+                                                } else {
+                                                    Some(v)
+                                                }
+                                            } else {
+                                                None
+                                            };
+                                            spawn(async move {
+                                                match crate::stores::ui::settings_store::update_proxy_url(target).await {
+                                                    Ok(()) => proxy_notice.set(Some(if on {
+                                                        "Proxy active for relay and HTTP connections.".to_string()
+                                                    } else {
+                                                        "Direct connection restored.".to_string()
+                                                    })),
+                                                    Err(e) => proxy_notice.set(Some(format!("Proxy error: {e}"))),
+                                                }
+                                            });
+                                        },
                                     }
                                 }
-                            }
-                            button {
-                                class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition shadow-xs",
-                                onclick: login_with_extension,
-                                "Connect Extension"
-                            }
-                        }
-                    }
-                    if has_android_signer {
-                        div { class: "p-4 bg-accent/50 rounded-lg border-2 border-primary/50",
-                            div { class: "flex items-start gap-3 mb-3",
-                                div { class: "text-2xl", "📱" }
-                                div { class: "flex-1",
-                                    div { class: "flex items-center gap-2 mb-1",
-                                        span { class: "font-semibold text-foreground",
-                                            "Android Signer (NIP-55)"
-                                        }
-                                        span { class: "px-2 py-0.5 text-xs bg-primary text-primary-foreground rounded-full",
-                                            "RECOMMENDED"
-                                        }
-                                    }
-                                    p { class: "text-sm text-muted-foreground",
-                                        "Use Amber or another NIP-55 signer app. Your keys never leave the signer."
-                                    }
-                                }
-                            }
-                            match &*nip55_state.read() {
-                                Nip55State::Idle => rsx! {
-                                    button {
-                                        class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition shadow-xs",
-                                        onclick: nip55_connect,
-                                        "Connect Signer"
-                                    }
-                                },
-                                Nip55State::Checking => rsx! {
-                                    button {
-                                        class: "w-full px-4 py-2.5 bg-primary/70 text-primary-foreground rounded-lg font-medium transition shadow-xs cursor-not-allowed",
-                                        disabled: true,
-                                        "Connecting..."
-                                    }
-                                },
-                                Nip55State::Error(msg) => rsx! {
-                                    div { class: "space-y-3",
-                                        div { class: "p-3 bg-destructive/10 border border-destructive/30 rounded-lg",
-                                            p { class: "text-sm text-destructive", "{msg}" }
-                                        }
-                                        button {
-                                            class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition shadow-xs",
-                                            onclick: nip55_retry,
-                                            "Try Again"
-                                        }
-                                    }
-                                },
-                            }
-                        }
-                    }
-                    div { class: "p-4 bg-accent/50 rounded-lg border-2 border-primary/50",
-                        div { class: "flex items-start gap-3 mb-3",
-                            div { class: "text-2xl", "🔐" }
-                            div { class: "flex-1",
-                                div { class: "flex items-center gap-2 mb-1",
-                                    span { class: "font-semibold text-foreground",
-                                        "Remote Signer"
-                                    }
-                                    span { class: "px-2 py-0.5 text-xs bg-primary text-primary-foreground rounded-full",
-                                        "RECOMMENDED"
-                                    }
-                                }
-                                p { class: "text-sm text-muted-foreground",
-                                    "Use Amber, nsecBunker, or other NIP-46 signers. Keys never leave your device."
-                                }
-                            }
-                        }
-                        div { class: "space-y-2",
-                            input {
-                                class: "w-full px-3 py-2 text-sm border border-primary/50 rounded-lg bg-card text-foreground focus:ring-2 focus:ring-primary focus:border-transparent",
-                                r#type: "text",
-                                placeholder: "bunker://...",
-                                value: "{bunker_uri_input}",
-                                oninput: move |evt| bunker_uri_input.set(evt.value()),
-                                disabled: *connecting_bunker.read(),
-                            }
-                            button {
-                                class: "w-full px-4 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-medium transition shadow-xs disabled:opacity-50 disabled:cursor-not-allowed",
-                                onclick: login_with_bunker,
-                                disabled: bunker_uri_input.read().is_empty() || *connecting_bunker.read(),
-                                if *connecting_bunker.read() {
-                                    "Connecting..."
-                                } else {
-                                    "Connect Remote Signer"
-                                }
-                            }
-                            if *connecting_bunker.read() {
-                                p { class: "text-xs text-primary text-center",
-                                    "Waiting for approval on your signing device (up to 2 minutes)..."
-                                }
-                            }
-                            div { class: "pt-2 border-t border-border/60",
-                                if let Some(uri) = qr_connect_uri.read().clone() {
-                                    div { class: "flex flex-col items-center gap-2 p-3 bg-card rounded-lg border border-border",
-                                        crate::components::QrCodeSvg {
-                                            value: uri.clone(),
-                                            label: Some("Nostr Connect pairing QR code".to_string()),
-                                            class: Some("w-44 h-44 rounded".to_string()),
-                                        }
-                                        p { class: "text-xs text-muted-foreground text-center",
-                                            "Scan with your NIP-46 signer app or copy the URI below:"
-                                        }
-                                        div { class: "w-full flex items-center gap-2",
-                                            input {
-                                                class: "flex-1 px-2 py-1 text-xs font-mono bg-muted rounded border border-border text-foreground",
-                                                r#type: "text",
-                                                readonly: true,
-                                                value: "{uri}",
-                                            }
-                                            crate::components::CopyButton { value: uri.clone() }
+                                if *tor_enabled.read() {
+                                    div { class: "flex gap-2",
+                                        input {
+                                            class: "flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-border bg-background",
+                                            placeholder: "socks5h://127.0.0.1:9050",
+                                            value: "{proxy_addr}",
+                                            oninput: move |evt| proxy_addr.set(evt.value()),
                                         }
                                         button {
                                             r#type: "button",
-                                            class: "text-xs text-muted-foreground hover:text-foreground",
+                                            class: "shrink-0 px-3 py-1.5 text-xs font-medium rounded-lg border border-border hover:bg-accent",
                                             onclick: move |_| {
-                                                qr_connect_uri.set(None);
-                                                qr_connect_waiting.set(false);
+                                                let v = proxy_addr.read().trim().to_string();
+                                                spawn(async move {
+                                                    match crate::stores::ui::settings_store::update_proxy_url(Some(v)).await {
+                                                        Ok(()) => proxy_notice.set(Some("Proxy updated.".to_string())),
+                                                        Err(e) => proxy_notice.set(Some(format!("Proxy error: {e}"))),
+                                                    }
+                                                });
                                             },
-                                            "Cancel QR pairing"
+                                            "Apply"
                                         }
                                     }
-                                } else {
-                                    button {
-                                        r#type: "button",
-                                        class: "w-full px-3 py-2 text-xs font-medium rounded-lg border border-border hover:bg-accent text-foreground transition",
-                                        disabled: *connecting_bunker.read() || *qr_connect_waiting.read(),
-                                        onclick: start_qr_pairing,
-                                        "Or Pair via QR Code (nostrconnect://)"
-                                    }
+                                }
+                                if let Some(msg) = proxy_notice.read().as_ref() {
+                                    p { class: "text-[11px] text-muted-foreground", "{msg}" }
                                 }
                             }
                         }
+                    } else {
+                        rsx! {}
+                    }
+                }
+                #[cfg(not(feature = "native"))]
+                {
+                    rsx! {}
+                }
+            }
+
+            // Unified App-Wide Terms acceptance checkbox + expandable summary
+            div { class: "rounded-xl border border-border bg-accent/25 p-4 space-y-2",
+                label { class: "flex items-start gap-2.5 text-xs text-foreground cursor-pointer",
+                    input {
+                        r#type: "checkbox",
+                        "data-testid": "welcome-terms-checkbox",
+                        class: "mt-0.5 h-4 w-4 rounded border-border shrink-0",
+                        checked: *terms_checked.read(),
+                        onchange: move |evt| {
+                            terms_checked.set(evt.checked());
+                            if evt.checked() {
+                                auth_error.set(None);
+                            }
+                        },
+                    }
+                    span {
+                        "I agree to the "
+                        strong { "nostr.blue Terms of Use" }
+                        ", decentralized relay moderation policy, and self-custodial disclaimers for Cashu ecash, Lightning zaps, and Mostro P2P."
+                    }
+                }
+                div { class: "flex flex-wrap items-center gap-3 pl-6 text-[11px]",
+                    button {
+                        r#type: "button",
+                        class: "text-primary hover:underline",
+                        onclick: move |_| {
+                            let cur = *show_terms_detail.read();
+                            show_terms_detail.set(!cur);
+                        },
+                        if *show_terms_detail.read() { "Hide summary" } else { "Read summary" }
+                    }
+                    Link {
+                        to: Route::Terms {},
+                        class: "text-muted-foreground hover:underline",
+                        "Full Terms"
+                    }
+                    Link {
+                        to: Route::Privacy {},
+                        class: "text-muted-foreground hover:underline",
+                        "Privacy Policy"
+                    }
+                }
+                if *show_terms_detail.read() {
+                    div { class: "mt-2 pl-6 space-y-1.5 text-[11px] text-muted-foreground border-t border-border/60 pt-2",
+                        p { "• Decentralized network: nostr.blue connects directly to independent Nostr relays. You control mute lists, blocks, and content reporting at all times." }
+                        p { "• Self-custodial financial tools: Cashu ecash wallets, Lightning zaps, and Mostro P2P trades run directly between you and your chosen mints/nodes. nostr.blue never holds funds or keys." }
+                        p { "• Back up your keys: losing your Nostr key or 12-word Funds Recovery Phrase permanently loses access to associated funds." }
                     }
                 }
             }
-            {google_sign_in_ui()}
-            div { class: "border-t border-border pt-6",
+
+            // Auth mode tabs
+            div { class: "flex gap-1.5 p-1 rounded-lg bg-muted",
                 button {
-                    class: "w-full flex items-center justify-between p-3 bg-muted hover:bg-accent rounded-lg transition",
-                    onclick: move |_| {
-                        let current = *show_advanced.read();
-                        show_advanced.set(!current);
+                    r#type: "button",
+                    class: if *auth_tab.read() == "signin" {
+                        "flex-1 py-2 text-xs font-semibold rounded-md bg-background text-foreground shadow-sm"
+                    } else {
+                        "flex-1 py-2 text-xs font-medium rounded-md text-muted-foreground hover:text-foreground"
                     },
-                    div { class: "flex items-center gap-2",
-                        span { class: "text-muted-foreground", "⚠️" }
-                        span { class: "font-medium text-foreground", "Advanced Options" }
+                    onclick: move |_| {
+                        auth_tab.set("signin");
+                        auth_error.set(None);
+                    },
+                    "Sign In"
+                }
+                button {
+                    r#type: "button",
+                    class: if *auth_tab.read() == "signup" {
+                        "flex-1 py-2 text-xs font-semibold rounded-md bg-background text-foreground shadow-sm"
+                    } else {
+                        "flex-1 py-2 text-xs font-medium rounded-md text-muted-foreground hover:text-foreground"
+                    },
+                    onclick: move |_| {
+                        auth_tab.set("signup");
+                        auth_error.set(None);
+                    },
+                    "Create Account"
+                }
+                button {
+                    r#type: "button",
+                    class: if *auth_tab.read() == "advanced" {
+                        "flex-1 py-2 text-xs font-semibold rounded-md bg-background text-foreground shadow-sm"
+                    } else {
+                        "flex-1 py-2 text-xs font-medium rounded-md text-muted-foreground hover:text-foreground"
+                    },
+                    onclick: move |_| {
+                        auth_tab.set("advanced");
+                        auth_error.set(None);
+                    },
+                    "Key / Read-Only"
+                }
+            }
+
+            if *auth_tab.read() == "signin" {
+                div { class: "space-y-3",
+                    // 1. Platform-native signer first: Android NIP-55
+                    {
+                        #[cfg(feature = "mobile_platform")]
+                        {
+                            let has_android_signer = auth_store::is_android_signer_available();
+                            rsx! {
+                                div { class: "p-4 rounded-xl border-2 border-primary/40 bg-accent/35 space-y-2.5",
+                                    div { class: "flex items-start gap-3",
+                                        div { class: "text-xl leading-none pt-0.5", "📱" }
+                                        div { class: "flex-1 min-w-0",
+                                            div { class: "flex flex-wrap items-center gap-2",
+                                                span { class: "text-sm font-semibold text-foreground", "Android Signer (NIP-55)" }
+                                                if has_android_signer {
+                                                    span { class: "px-2 py-0.5 text-[10px] font-semibold bg-primary text-primary-foreground rounded-full", "RECOMMENDED" }
+                                                }
+                                            }
+                                            p { class: "text-xs text-muted-foreground",
+                                                "Use Amber or another NIP-55 signer app. Your keys never leave the signer."
+                                            }
+                                        }
+                                    }
+                                    match &*nip55_state.read() {
+                                        Nip55State::Idle => rsx! {
+                                            button {
+                                                r#type: "button",
+                                                class: "w-full py-2.5 px-4 rounded-xl bg-primary text-primary-foreground font-semibold text-sm hover:bg-primary/90 disabled:opacity-50 transition",
+                                                disabled: *auth_busy.read(),
+                                                onclick: move |_| {
+                                                    if !require_terms() {
+                                                        return;
+                                                    }
+                                                    auth_busy.set(true);
+                                                    auth_error.set(None);
+                                                    nip55_state.set(Nip55State::Checking);
+                                                    spawn(async move {
+                                                        match auth_store::login_with_android_signer_auto().await {
+                                                            Ok(auth_store::AndroidSignerAutoResult::LoggedIn(package)) => {
+                                                                log::info!("NIP-55: auto-connected to signer: {}", package);
+                                                                nip55_state.set(Nip55State::Idle);
+                                                                auth_busy.set(false);
+                                                                on_authenticated.call(AuthCompleted {
+                                                                    is_new_signup: false,
+                                                                    is_read_only: false,
+                                                                });
+                                                            }
+                                                            Ok(auth_store::AndroidSignerAutoResult::Error(e)) => {
+                                                                nip55_state.set(Nip55State::Error(e));
+                                                                auth_busy.set(false);
+                                                            }
+                                                            Err(e) => {
+                                                                nip55_state.set(Nip55State::Error(e));
+                                                                auth_busy.set(false);
+                                                            }
+                                                        }
+                                                    });
+                                                },
+                                                "Connect Android Signer (NIP-55 / Amber)"
+                                            }
+                                        },
+                                        Nip55State::Checking => rsx! {
+                                            button {
+                                                r#type: "button",
+                                                class: "w-full py-2.5 px-4 rounded-xl bg-primary/70 text-primary-foreground font-semibold text-sm cursor-not-allowed",
+                                                disabled: true,
+                                                "Connecting..."
+                                            }
+                                        },
+                                        Nip55State::Error(msg) => rsx! {
+                                            div { class: "space-y-2",
+                                                div { class: "p-2.5 rounded-lg bg-destructive/10 border border-destructive/30 text-xs text-destructive",
+                                                    "{msg}"
+                                                }
+                                                button {
+                                                    r#type: "button",
+                                                    class: "w-full py-2 px-4 rounded-xl bg-primary text-primary-foreground font-semibold text-xs hover:bg-primary/90 transition",
+                                                    onclick: move |_| nip55_state.set(Nip55State::Idle),
+                                                    "Try Again"
+                                                }
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "mobile_platform"))]
+                        {
+                            rsx! {}
+                        }
                     }
-                    span { class: "text-muted-foreground",
-                        if *show_advanced.read() {
-                            "▼"
-                        } else {
-                            "▶"
+
+                    // 2. Platform-native signer first: Web NIP-07 extension
+                    {
+                        #[cfg(feature = "web")]
+                        {
+                            rsx! {
+                                div { class: "p-4 rounded-xl border-2 border-primary/40 bg-accent/35 space-y-2.5",
+                                    div { class: "flex items-start gap-3",
+                                        div { class: "text-xl leading-none pt-0.5", "🔌" }
+                                        div { class: "flex-1 min-w-0",
+                                            div { class: "flex flex-wrap items-center gap-2",
+                                                span { class: "text-sm font-semibold text-foreground", "Browser Extension (NIP-07)" }
+                                                if has_extension {
+                                                    span { class: "px-2 py-0.5 text-[10px] font-semibold bg-primary text-primary-foreground rounded-full", "RECOMMENDED" }
+                                                }
+                                            }
+                                            p { class: "text-xs text-muted-foreground",
+                                                "Alby, nos2x, or other NIP-07 extensions keep your keys out of websites."
+                                            }
+                                        }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "w-full py-2.5 px-4 rounded-xl bg-primary text-primary-foreground font-semibold text-sm hover:bg-primary/90 disabled:opacity-50 transition",
+                                        disabled: *auth_busy.read(),
+                                        onclick: move |_| {
+                                            if !require_terms() {
+                                                return;
+                                            }
+                                            auth_busy.set(true);
+                                            auth_error.set(None);
+                                            spawn(async move {
+                                                match auth_store::login_with_browser_extension().await {
+                                                    Ok(()) => {
+                                                        auth_busy.set(false);
+                                                        on_authenticated.call(AuthCompleted {
+                                                            is_new_signup: false,
+                                                            is_read_only: false,
+                                                        });
+                                                    }
+                                                    Err(e) => {
+                                                        auth_error.set(Some(e));
+                                                        auth_busy.set(false);
+                                                    }
+                                                }
+                                            });
+                                        },
+                                        "Sign In with Browser Extension (NIP-07)"
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "web"))]
+                        {
+                            rsx! {}
+                        }
+                    }
+
+                    // 3. Cross-platform Remote Signer (NIP-46 bunker:// AND nostrconnect:// QR code)
+                    div { class: "p-4 rounded-xl border border-border bg-accent/30 space-y-3",
+                        div { class: "flex items-start gap-3",
+                            div { class: "text-xl leading-none pt-0.5", "🔐" }
+                            div { class: "flex-1 min-w-0",
+                                div { class: "flex flex-wrap items-center gap-2",
+                                    span { class: "text-sm font-semibold text-foreground", "Remote Signer (NIP-46)" }
+                                    span { class: "px-2 py-0.5 text-[10px] font-semibold bg-primary text-primary-foreground rounded-full", "RECOMMENDED" }
+                                }
+                                p { class: "text-xs text-muted-foreground",
+                                    "Use Amber, nsecBunker, or another NIP-46 signer. Keys stay on your signing device."
+                                }
+                            }
+                        }
+                        div { class: "flex gap-2",
+                            input {
+                                class: "flex-1 min-w-0 px-3 py-2 text-sm rounded-lg border border-border bg-background text-foreground",
+                                r#type: "text",
+                                placeholder: "bunker://...",
+                                value: "{bunker_input}",
+                                disabled: *connecting_bunker.read() || *auth_busy.read(),
+                                oninput: move |evt| bunker_input.set(evt.value()),
+                            }
+                            button {
+                                r#type: "button",
+                                class: "shrink-0 px-4 py-2 text-sm font-medium rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition",
+                                disabled: *auth_busy.read() || *connecting_bunker.read() || bunker_input.read().trim().is_empty(),
+                                onclick: move |_| {
+                                    if !require_terms() {
+                                        return;
+                                    }
+                                    let uri = bunker_input.read().trim().to_string();
+                                    connecting_bunker.set(true);
+                                    auth_busy.set(true);
+                                    auth_error.set(None);
+                                    spawn(async move {
+                                        match auth_store::login_with_nostr_connect(&uri).await {
+                                            Ok(()) => {
+                                                bunker_input.set(String::new());
+                                                connecting_bunker.set(false);
+                                                auth_busy.set(false);
+                                                on_authenticated.call(AuthCompleted {
+                                                    is_new_signup: false,
+                                                    is_read_only: false,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                auth_error.set(Some(e));
+                                                connecting_bunker.set(false);
+                                                auth_busy.set(false);
+                                            }
+                                        }
+                                    });
+                                },
+                                if *connecting_bunker.read() { "Connecting..." } else { "Connect" }
+                            }
+                        }
+                        if *connecting_bunker.read() {
+                            p { class: "text-xs text-primary text-center",
+                                "Waiting for approval on your signing device (up to 2 minutes)..."
+                            }
+                        }
+                        div { class: "pt-2 border-t border-border/60",
+                            if let Some(uri) = qr_connect_uri.read().clone() {
+                                div { class: "flex flex-col items-center gap-2.5 p-3 bg-background rounded-lg border border-border",
+                                    QrCodeSvg {
+                                        value: uri.clone(),
+                                        label: Some("Nostr Connect pairing QR code".to_string()),
+                                        class: Some("w-44 h-44 rounded".to_string()),
+                                    }
+                                    p { class: "text-xs text-muted-foreground text-center",
+                                        "Scan with your NIP-46 signer app or copy the URI below:"
+                                    }
+                                    div { class: "w-full flex items-center gap-2",
+                                        input {
+                                            class: "flex-1 min-w-0 px-2 py-1 text-xs font-mono bg-muted rounded border border-border text-foreground",
+                                            r#type: "text",
+                                            readonly: true,
+                                            value: "{uri}",
+                                        }
+                                        CopyButton { value: uri.clone() }
+                                    }
+                                    button {
+                                        r#type: "button",
+                                        class: "text-xs text-muted-foreground hover:text-foreground",
+                                        onclick: move |_| {
+                                            qr_connect_guard.bump();
+                                            qr_connect_uri.set(None);
+                                            qr_connect_waiting.set(false);
+                                        },
+                                        "Cancel QR pairing"
+                                    }
+                                }
+                            } else {
+                                button {
+                                    r#type: "button",
+                                    "data-testid": "welcome-qr-connect-btn",
+                                    class: "w-full px-3 py-2 text-xs font-medium rounded-lg border border-border hover:bg-accent text-foreground disabled:opacity-50 transition",
+                                    disabled: *connecting_bunker.read() || *qr_connect_waiting.read() || *auth_busy.read(),
+                                    onclick: move |_| {
+                                        if !require_terms() {
+                                            return;
+                                        }
+                                        auth_error.set(None);
+                                        match auth_store::start_nostr_connect_qr_pairing(None) {
+                                            Ok((uri, nostr_connect)) => {
+                                                let stamp = qr_connect_guard.bump();
+                                                qr_connect_uri.set(Some(uri));
+                                                qr_connect_waiting.set(true);
+                                                spawn(async move {
+                                                    match auth_store::complete_nostr_connect_pairing(nostr_connect).await {
+                                                        Ok(()) => {
+                                                            if qr_connect_guard.is_stale(stamp) {
+                                                                return;
+                                                            }
+                                                            qr_connect_uri.set(None);
+                                                            qr_connect_waiting.set(false);
+                                                            auth_error.set(None);
+                                                            on_authenticated.call(AuthCompleted {
+                                                                is_new_signup: false,
+                                                                is_read_only: false,
+                                                            });
+                                                        }
+                                                        Err(e) => {
+                                                            if qr_connect_guard.is_stale(stamp) {
+                                                                return;
+                                                            }
+                                                            auth_error.set(Some(e));
+                                                            qr_connect_uri.set(None);
+                                                            qr_connect_waiting.set(false);
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                            Err(e) => auth_error.set(Some(e)),
+                                        }
+                                    },
+                                    "Or Pair via QR Code (nostrconnect://)"
+                                }
+                            }
+                        }
+                    }
+
+                    // 4. Sign in with Google (encrypted Google Drive key backup/restore)
+                    {
+                        #[cfg(any(target_family = "wasm", feature = "mobile_platform"))]
+                        {
+                            rsx! {
+                                GoogleSignInCard {
+                                    terms_checked,
+                                    on_terms_required: move |_| {
+                                        auth_error.set(Some(
+                                            "Please accept the Terms of Use before signing in or creating an account."
+                                                .to_string(),
+                                        ));
+                                    },
+                                }
+                            }
+                        }
+                        #[cfg(not(any(target_family = "wasm", feature = "mobile_platform")))]
+                        {
+                            rsx! {}
                         }
                     }
                 }
-                if *show_advanced.read() {
-                    div { class: "mt-4 p-4 bg-accent/30 border border-border rounded-lg space-y-4",
-                        div { class: "p-3 bg-accent/50 rounded-lg",
-                            p { class: "text-sm text-foreground font-medium",
-                                "⚠️ Security Warning"
+            } else if *auth_tab.read() == "signup" {
+                div { class: "space-y-3",
+                    p { class: "text-xs text-muted-foreground",
+                        "Generate a brand-new Nostr identity protected with an on-device encryption password. You'll also set up a 12-word Funds Recovery Phrase next."
+                    }
+                    if let Some(nsec_backup) = created_nsec_backup.read().as_ref() {
+                        div { class: "p-3.5 rounded-lg bg-amber-500/10 border border-amber-500/30 space-y-2",
+                            p { class: "text-xs font-semibold text-amber-700 dark:text-amber-300",
+                                "Save your new Nostr private key (nsec) before continuing:"
                             }
-                            p { class: "text-xs text-muted-foreground mt-1",
-                                "These methods store keys in your browser. Only use on devices you fully trust."
+                            p { class: "text-xs font-mono break-all bg-background p-2 rounded border border-border",
+                                "{nsec_backup.0}"
                             }
-                        }
-                        div {
-                            h5 { class: "font-medium text-foreground mb-2 text-sm",
-                                "🔑 Private Key (nsec)"
-                            }
-                            div { class: "space-y-2",
-                                input {
-                                    class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground",
-                                    r#type: "password",
-                                    placeholder: "nsec1...",
-                                    value: nsec_input.read().to_string(),
-                                    oninput: move |evt| nsec_input.set(ZeroizeString(evt.value())),
-                                }
-                                div { class: "relative",
-                                    input {
-                                        class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground pr-10",
-                                        r#type: if *show_nsec_password.read() { "text" } else { "password" },
-                                        placeholder: "Set encryption password",
-                                        value: "{nsec_password}",
-                                        oninput: move |evt| nsec_password.set(evt.value()),
-                                    }
-                                    button {
-                                        class: "absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground",
-                                        r#type: "button",
-                                        onclick: move |_| {
-                                            let current = *show_nsec_password.read();
-                                            show_nsec_password.set(!current);
-                                        },
-                                        if *show_nsec_password.read() {
-                                            "🙈"
-                                        } else {
-                                            "👁️"
-                                        }
-                                    }
-                                }
-                                input {
-                                    class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground",
-                                    r#type: if *show_nsec_password.read() { "text" } else { "password" },
-                                    placeholder: "Confirm password",
-                                    value: "{nsec_confirm_password}",
-                                    oninput: move |evt| nsec_confirm_password.set(evt.value()),
-                                }
-                                p { class: "text-xs text-muted-foreground",
-                                    "🔐 Your key will be encrypted with this password"
-                                }
-                                div { class: "flex gap-2",
-                                    button {
-                                        class: "flex-1 px-3 py-2 text-sm bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg transition disabled:opacity-50 disabled:cursor-not-allowed",
-                                        onclick: login_with_nsec,
-                                        disabled: nsec_input.read().is_empty() || nsec_password.read().is_empty()
-                                            || nsec_confirm_password.read().is_empty(),
-                                        "Login"
-                                    }
-                                    button {
-                                        class: "px-3 py-2 text-sm bg-accent hover:bg-accent/80 text-accent-foreground rounded-lg transition",
-                                        onclick: generate_new,
-                                        "Generate"
-                                    }
-                                }
-                            }
-                        }
-                        div {
-                            h5 { class: "font-medium text-foreground mb-2 text-sm",
-                                "👁️ Public Key (npub) - Read Only"
-                            }
-                            div { class: "space-y-2",
-                                input {
-                                    class: "w-full px-3 py-2 text-sm border border-border rounded-lg bg-card text-foreground",
-                                    r#type: "text",
-                                    placeholder: "npub1...",
-                                    value: "{npub_input}",
-                                    oninput: move |evt| npub_input.set(evt.value()),
+                            div { class: "flex justify-end gap-2",
+                                button {
+                                    r#type: "button",
+                                    class: "px-3 py-1.5 text-xs rounded-lg border border-border hover:bg-accent",
+                                    onclick: move |_| {
+                                        let k = created_nsec_backup
+                                            .read()
+                                            .as_ref()
+                                            .map(|z| z.0.clone())
+                                            .unwrap_or_default();
+                                        spawn(async move {
+                                            let _ = crate::platform::clipboard::copy_to_clipboard(&k).await;
+                                        });
+                                    },
+                                    "Copy nsec"
                                 }
                                 button {
-                                    class: "w-full px-3 py-2 text-sm bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg transition",
-                                    onclick: login_with_npub,
-                                    "View Profile (Read-Only)"
+                                    r#type: "button",
+                                    class: "px-4 py-1.5 text-xs font-semibold rounded-lg bg-primary text-primary-foreground",
+                                    onclick: move |_| {
+                                        created_nsec_backup.set(None);
+                                        on_authenticated.call(AuthCompleted {
+                                            is_new_signup: true,
+                                            is_read_only: false,
+                                        });
+                                    },
+                                    if in_modal { "Continue →" } else { "Continue Setup →" }
                                 }
-                                p { class: "text-xs text-muted-foreground",
-                                    "ℹ️ You can browse but cannot post or interact."
+                            }
+                        }
+                    } else {
+                        input {
+                            r#type: "password",
+                            class: "w-full px-3 py-2 text-sm rounded-lg border border-border bg-background",
+                            placeholder: "Create encryption password (8+ characters)",
+                            value: "{signup_pass}",
+                            oninput: move |evt| signup_pass.set(evt.value()),
+                        }
+                        input {
+                            r#type: "password",
+                            class: "w-full px-3 py-2 text-sm rounded-lg border border-border bg-background",
+                            placeholder: "Confirm encryption password",
+                            value: "{signup_pass_confirm}",
+                            oninput: move |evt| signup_pass_confirm.set(evt.value()),
+                        }
+                        button {
+                            r#type: "button",
+                            "data-testid": "welcome-create-account-btn",
+                            class: "w-full py-3 px-4 rounded-xl bg-primary text-primary-foreground font-semibold text-sm hover:bg-primary/90 disabled:opacity-50 transition",
+                            disabled: *auth_busy.read(),
+                            onclick: move |_| {
+                                if !require_terms() {
+                                    return;
                                 }
+                                let p1 = signup_pass.read().clone();
+                                let p2 = signup_pass_confirm.read().clone();
+                                if let Some(err) = nip49::validate_password(&p1) {
+                                    auth_error.set(Some(format!("{err}.")));
+                                    return;
+                                }
+                                if p1 != p2 {
+                                    auth_error.set(Some("Passwords do not match.".to_string()));
+                                    return;
+                                }
+                                auth_busy.set(true);
+                                auth_error.set(None);
+                                let keys = auth_store::generate_keys();
+                                let nsec = match keys.secret_key().to_bech32() {
+                                    Ok(s) => ZeroizeString(s),
+                                    Err(e) => {
+                                        auth_error.set(Some(format!("Key generation failed: {e}")));
+                                        auth_busy.set(false);
+                                        return;
+                                    }
+                                };
+                                spawn(async move {
+                                    match auth_store::login_with_nsec(&nsec, &p1).await {
+                                        Ok(()) => {
+                                            created_nsec_backup.set(Some(nsec));
+                                            signup_pass.set(String::new());
+                                            signup_pass_confirm.set(String::new());
+                                            auth_busy.set(false);
+                                        }
+                                        Err(e) => {
+                                            auth_error.set(Some(e));
+                                            auth_busy.set(false);
+                                        }
+                                    }
+                                });
+                            },
+                            if *auth_busy.read() { "Creating Account..." } else { "Generate New Account" }
+                        }
+                    }
+                }
+            } else {
+                // Advanced: nsec login + read-only npub
+                div { class: "space-y-4",
+                    div { class: "p-3 rounded-lg bg-accent/40 border border-border/60",
+                        p { class: "text-xs font-semibold text-foreground", "⚠️ Security Warning" }
+                        p { class: "text-[11px] text-muted-foreground mt-0.5",
+                            "Entering an nsec stores a password-encrypted key (NIP-49) on this device. Prefer a browser extension or remote signer on shared devices."
+                        }
+                    }
+                    div { class: "space-y-2",
+                        label { class: "block text-xs font-semibold text-foreground",
+                            "Private Key (nsec)"
+                        }
+                        input {
+                            r#type: "password",
+                            class: "w-full px-3 py-2 text-sm rounded-lg border border-border bg-background",
+                            placeholder: "nsec1...",
+                            value: nsec_input.read().to_string(),
+                            oninput: move |evt| nsec_input.set(ZeroizeString(evt.value())),
+                        }
+                        div { class: "relative",
+                            input {
+                                r#type: if *show_nsec_pass.read() { "text" } else { "password" },
+                                class: "w-full px-3 py-2 pr-10 text-sm rounded-lg border border-border bg-background",
+                                placeholder: "Encryption password",
+                                value: "{nsec_pass}",
+                                oninput: move |evt| nsec_pass.set(evt.value()),
+                            }
+                            button {
+                                r#type: "button",
+                                class: "absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground text-sm",
+                                onclick: move |_| {
+                                    let cur = *show_nsec_pass.read();
+                                    show_nsec_pass.set(!cur);
+                                },
+                                if *show_nsec_pass.read() { "🙈" } else { "👁️" }
+                            }
+                        }
+                        input {
+                            r#type: if *show_nsec_pass.read() { "text" } else { "password" },
+                            class: "w-full px-3 py-2 text-sm rounded-lg border border-border bg-background",
+                            placeholder: "Confirm encryption password",
+                            value: "{nsec_pass_confirm}",
+                            oninput: move |evt| nsec_pass_confirm.set(evt.value()),
+                        }
+                        button {
+                            r#type: "button",
+                            "data-testid": "welcome-nsec-signin-btn",
+                            class: "w-full py-2.5 px-4 rounded-xl bg-primary text-primary-foreground font-semibold text-sm hover:bg-primary/90 disabled:opacity-50 transition",
+                            disabled: *auth_busy.read(),
+                            onclick: move |_| {
+                                if !require_terms() {
+                                    return;
+                                }
+                                let k = ZeroizeString(nsec_input.read().trim().to_string());
+                                let p1 = nsec_pass.read().clone();
+                                let p2 = nsec_pass_confirm.read().clone();
+                                if k.is_empty() {
+                                    auth_error.set(Some("Enter your private key (nsec1...).".to_string()));
+                                    return;
+                                }
+                                if let Some(err) = nip49::validate_password(&p1) {
+                                    auth_error.set(Some(format!("{err}.")));
+                                    return;
+                                }
+                                if p1 != p2 {
+                                    auth_error.set(Some("Passwords do not match.".to_string()));
+                                    return;
+                                }
+                                auth_busy.set(true);
+                                auth_error.set(None);
+                                spawn(async move {
+                                    match auth_store::login_with_nsec(&k, &p1).await {
+                                        Ok(()) => {
+                                            nsec_input.set(ZeroizeString(String::new()));
+                                            nsec_pass.set(String::new());
+                                            nsec_pass_confirm.set(String::new());
+                                            auth_busy.set(false);
+                                            on_authenticated.call(AuthCompleted {
+                                                is_new_signup: false,
+                                                is_read_only: false,
+                                            });
+                                        }
+                                        Err(e) => {
+                                            auth_error.set(Some(e));
+                                            auth_busy.set(false);
+                                        }
+                                    }
+                                });
+                            },
+                            if *auth_busy.read() { "Signing In..." } else { "Sign In with nsec" }
+                        }
+                    }
+
+                    div { class: "border-t border-border pt-3 space-y-2",
+                        label { class: "block text-xs font-semibold text-foreground",
+                            "Read-Only Public Key (npub)"
+                        }
+                        div { class: "flex gap-2",
+                            input {
+                                class: "flex-1 min-w-0 px-3 py-2 text-sm rounded-lg border border-border bg-background",
+                                placeholder: "npub1...",
+                                value: "{npub_input}",
+                                oninput: move |evt| npub_input.set(evt.value()),
+                            }
+                            button {
+                                r#type: "button",
+                                class: "shrink-0 px-4 py-2 text-sm font-medium rounded-lg border border-border hover:bg-accent disabled:opacity-50",
+                                disabled: *auth_busy.read() || npub_input.read().trim().is_empty(),
+                                onclick: move |_| {
+                                    if !require_terms() {
+                                        return;
+                                    }
+                                    let pk = npub_input.read().trim().to_string();
+                                    auth_busy.set(true);
+                                    auth_error.set(None);
+                                    spawn(async move {
+                                        match auth_store::login_with_npub(&pk).await {
+                                            Ok(()) => {
+                                                auth_busy.set(false);
+                                                on_authenticated.call(AuthCompleted {
+                                                    is_new_signup: false,
+                                                    is_read_only: true,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                auth_error.set(Some(e));
+                                                auth_busy.set(false);
+                                            }
+                                        }
+                                    });
+                                },
+                                "Enter Read-Only"
                             }
                         }
                     }
                 }
             }
-            div { class: "pt-2 text-center",
-                Link {
-                    to: Route::Welcome {},
-                    class: "inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline",
-                    "New to nostr.blue? Start Guided Welcome Setup →"
+
+            if let Some(err) = auth_error.read().as_ref() {
+                div { class: "p-3 rounded-lg bg-destructive/10 border border-destructive/30 text-destructive text-xs",
+                    "{err}"
                 }
             }
+
+            if in_modal {
+                if let Some(open_welcome) = on_open_welcome {
+                    div { class: "pt-2 border-t border-border/60 text-center",
+                        button {
+                            r#type: "button",
+                            class: "text-xs font-medium text-primary hover:underline",
+                            onclick: move |_| open_welcome.call(()),
+                            "Need guided setup (Funds Key & Follow Packs)? Open /welcome →"
+                        }
+                    }
+                }
+            }
+
             if *show_help_modal.read() {
                 HelpModal { on_close: move |_| show_help_modal.set(false) }
-            }
-        }
-    }
-}
-
-#[component]
-pub fn ProfileSection() -> Element {
-    let auth = auth_store::AUTH_STATE.read();
-    let mut logout_error = use_signal(|| None::<String>);
-    rsx! {
-        div { class: "bg-white dark:bg-gray-800 rounded-lg shadow-lg p-6",
-            div { class: "flex justify-between items-start mb-4",
-                h3 { class: "text-xl font-semibold text-gray-900 dark:text-white",
-                    "👤 Your Profile"
-                }
-                button {
-                    class: "px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg font-medium transition",
-                    onclick: move |_| {
-                        let nav = navigator();
-                        spawn(async move {
-                            match auth_store::logout().await {
-                                Ok(()) => {
-                                    logout_error.set(None);
-                                    nav.push(Route::Home { list: String::new() });
-                                }
-                                Err(e) => {
-                                    log::error!("{}", e);
-                                    logout_error.set(Some(e));
-                                }
-                            }
-                        });
-                    },
-                    "Logout"
-                }
-            }
-            if let Some(error) = logout_error.read().as_ref() {
-                p { class: "mb-4 rounded-lg bg-red-100 p-3 text-sm text-red-700 dark:bg-red-900/30 dark:text-red-300",
-                    "{error}"
-                }
-            }
-            div { class: "space-y-3",
-                div { class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                    p { class: "text-sm text-gray-600 dark:text-gray-400 mb-1", "Public Key" }
-                    if let Some(pubkey) = &auth.pubkey {
-                        Link {
-                            to: Route::AddressViewer {
-                                address: crate::utils::nips::nip19_urls::profile_route_id(pubkey),
-                            },
-                            class: "font-mono text-sm text-blue-600 dark:text-blue-400 hover:underline break-all",
-                            "{pubkey}"
-                        }
-                    }
-                }
-                div { class: "p-3 bg-gray-50 dark:bg-gray-700 rounded-lg",
-                    p { class: "text-sm text-gray-600 dark:text-gray-400 mb-1", "Login Method" }
-                    p { class: "text-gray-900 dark:text-white",
-                        match auth.login_method {
-                            Some(auth_store::LoginMethod::PrivateKey) => "🔑 Private Key",
-                            Some(auth_store::LoginMethod::ReadOnly) => "👁️ Read-Only",
-                            Some(auth_store::LoginMethod::BrowserExtension) => "🔌 Browser Extension",
-                            Some(auth_store::LoginMethod::RemoteSigner) => "🔐 Remote Signer",
-                            #[cfg(feature = "mobile_platform")]
-                            Some(auth_store::LoginMethod::AndroidSigner) => "📱 Android Signer",
-                            None => "Unknown",
-                        }
-                    }
-                }
             }
         }
     }

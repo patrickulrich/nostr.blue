@@ -899,7 +899,7 @@ impl Route {
     pub fn fallback_route(&self) -> Option<Route> {
         // Pages whose back target is not their section's root.
         match self {
-            Route::Home { .. } => return None,
+            Route::Home { .. } | Route::Welcome {} => return None,
             Route::Note { .. } => return note_back_target(self),
             // A 30312 naddr viewed through `/:address` is a nest: back goes
             // to Nests. Decode is cheap (a sync bech32 parse). Other kinds

@@ -982,6 +982,7 @@ pub async fn login_with_browser_extension() -> Result<(), String> {
     }
 }
 /// Check if browser extension (NIP-07) is available
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
 pub fn is_browser_extension_available() -> bool {
     #[cfg(target_family = "wasm")]
     {
@@ -1763,6 +1764,13 @@ pub fn get_pubkey() -> Option<String> {
 pub fn is_authenticated() -> bool {
     AUTH_STATE.read().is_authenticated
 }
+/// Synchronous storage probe indicating whether a previous login method is
+/// persisted on disk/localStorage and still being restored on cold boot.
+pub fn has_stored_session_hint() -> bool {
+    crate::platform::storage::get::<String>(STORAGE_KEY_METHOD)
+        .ok()
+        .is_some_and(|m| !m.trim().is_empty())
+}
 /// Get login method
 pub fn get_login_method() -> Option<LoginMethod> {
     AUTH_STATE.read().login_method.clone()
@@ -1987,6 +1995,7 @@ pub enum AndroidSignerAutoResult {
 }
 
 /// Check if an Android signer (NIP-55) is available
+#[cfg_attr(not(feature = "mobile_platform"), allow(dead_code))]
 pub fn is_android_signer_available() -> bool {
     #[cfg(feature = "mobile_platform")]
     {
@@ -2164,6 +2173,7 @@ pub async fn login_with_android_signer_auto() -> Result<AndroidSignerAutoResult,
 
 /// Auto-detect and login with Android signer (NIP-55) — non-mobile stub.
 #[cfg(not(feature = "mobile_platform"))]
+#[allow(dead_code)]
 pub async fn login_with_android_signer_auto() -> Result<AndroidSignerAutoResult, String> {
     Err("Android signer is only available on mobile".to_string())
 }

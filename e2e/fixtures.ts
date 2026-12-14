@@ -58,16 +58,31 @@ export function e2ePath(routePath = '/'): string {
 }
 
 export async function signInWithNsec(page: Page, nsec: string): Promise<void> {
-  const advancedBtn = page.getByRole('button', { name: /advanced options/i }).first();
-  await expect(advancedBtn).toBeVisible({ timeout: 20_000 });
-  await advancedBtn.click();
+  const termsCheckbox = page.getByTestId('welcome-terms-checkbox');
+  await expect(termsCheckbox).toBeVisible({ timeout: 20_000 });
+  if (!(await termsCheckbox.isChecked())) {
+    await termsCheckbox.check();
+  }
+
+  const keyTab = page.getByRole('button', { name: 'Key / Read-Only', exact: true });
+  await expect(keyTab).toBeVisible({ timeout: 10_000 });
+  await keyTab.click();
 
   const nsecInput = page.locator('input[placeholder="nsec1..."]');
   await expect(nsecInput).toBeVisible({ timeout: 10_000 });
   await nsecInput.fill(nsec);
-  await page.locator('input[placeholder="Set encryption password"]').fill('e2e-test-pass-1234');
-  await page.locator('input[placeholder="Confirm password"]').fill('e2e-test-pass-1234');
-  await page.getByRole('button', { name: 'Login', exact: true }).click();
+  await page.locator('input[placeholder="Encryption password"]').fill('e2e-test-pass-1234');
+  await page.locator('input[placeholder="Confirm encryption password"]').fill('e2e-test-pass-1234');
+  await page.getByTestId('welcome-nsec-signin-btn').click();
+
+  // When signing in from `/welcome` (e.g. redirected from signed-out `/`),
+  // jump directly into Home once the session is active.
+  if (new URL(page.url()).pathname === '/welcome') {
+    const backToHome = page.getByRole('link', { name: /back to home/i });
+    await expect(backToHome).toBeVisible({ timeout: 20_000 });
+    await backToHome.click();
+    await expect(page).toHaveURL(/\/(\?(list=|e2e_relay=).*)?$/, { timeout: 15_000 });
+  }
 }
 
 export async function switchFeedDropdownToGlobal(page: Page): Promise<void> {

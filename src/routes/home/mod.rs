@@ -12,9 +12,9 @@ mod realtime_sub;
 mod tests;
 mod wake_policy;
 
-use crate::components::login_section::LoginSection;
 use crate::components::note_composer::NoteMode;
 use crate::components::{ClientInitializing, NewItemsNotice, NoteCardSkeleton, NoteComposer};
+use crate::routes::Route;
 #[cfg(feature = "native")]
 use crate::feeds::classify::classify_event;
 use crate::hooks::{
@@ -205,6 +205,7 @@ const HOME_SCROLL_TRACKER_JS: &str = r#"
 
 #[component]
 pub fn Home(list: String) -> Element {
+    let navigator = use_navigator();
     let mut feed_state = use_signal(|| DataState::<Rc<Vec<FeedItem>>>::Pending);
     let mut refresh_trigger = use_signal(|| 0);
     let mut feed_type = use_signal(|| FeedType::Following);
@@ -380,6 +381,23 @@ pub fn Home(list: String) -> Element {
     #[cfg(feature = "web")]
     use_drop(move || {
         wake_listeners.set(None);
+    });
+
+    // Signed-out visitors on `/` move directly to the unified `/welcome` flow
+    // instead of rendering a separate sign-in wall. Wait while a persisted
+    // session is still restoring on cold boot so returning users stay on `/`.
+    use_effect(move || {
+        let auth = auth_store::AUTH_STATE.read();
+        let has_session = auth.is_authenticated || auth.pubkey.is_some();
+        drop(auth);
+        if has_session {
+            return;
+        }
+        let restoring = *crate::stores::user_prefs::AUTH_RESTORING.read();
+        if restoring && auth_store::has_stored_session_hint() {
+            return;
+        }
+        let _ = navigator.replace(Route::Welcome {});
     });
 
     // Main feed loading effect
@@ -896,12 +914,19 @@ pub fn Home(list: String) -> Element {
 
     let auth = auth_store::AUTH_STATE.read();
     let is_authenticated = auth.is_authenticated;
+    let has_session = is_authenticated || auth.pubkey.is_some();
     let feed_loading = feed_state.read().is_loading();
+
+    if !has_session {
+        return rsx! {
+            div { class: "min-h-screen" }
+        };
+    }
 
     rsx! {
         div { class: "min-h-screen",
             HomeFeedHeader {
-                is_authenticated,
+                is_authenticated: has_session,
                 feed_type,
                 feed_loading,
                 people_lists,
@@ -911,20 +936,8 @@ pub fn Home(list: String) -> Element {
             if is_authenticated {
                 NoteComposer { mode: NoteMode::Inline }
             }
-            if !is_authenticated {
-                div { class: "border-b border-border p-6 bg-blue-50 dark:bg-blue-900/20",
-                    div { class: "max-w-md mx-auto text-center",
-                        h3 { class: "text-lg font-bold mb-2", "Welcome to nostr.blue" }
-                        p { class: "text-muted-foreground mb-4",
-                            "Connect your account to see your feed"
-                        }
-                    }
-                }
-            }
             div {
-                if !is_authenticated {
-                    LoginSection {}
-                } else if !*nostr_client::CLIENT_INITIALIZED.read() {
+                if !*nostr_client::CLIENT_INITIALIZED.read() {
                     ClientInitializing {}
                 } else if feed_state.read().is_pending() || feed_state.read().is_loading() {
                     div { class: "divide-y divide-border",

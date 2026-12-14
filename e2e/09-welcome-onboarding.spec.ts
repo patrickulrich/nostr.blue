@@ -1,15 +1,40 @@
 import { test, expect, e2ePath } from './fixtures';
 
-test('guest deep-link access stays unblocked and /welcome Browse as Guest navigates to Home', async ({
+test('signed-out / redirects to /welcome with Google & QR nostrconnect sign-in, and Browse as Guest navigates to /explore', async ({
   page,
   relay,
   fatalErrors,
 }) => {
   await relay.seed({ scenario: 'base' });
-  await page.goto(e2ePath('/welcome'));
+  await page.goto(e2ePath('/'));
+  await expect(page).toHaveURL(/\/welcome(\?.*)?$/, { timeout: 20_000 });
   await expect(page.getByText('Welcome to nostr.blue')).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText('Connect your account to see your feed')).toBeHidden();
+
+  // Integrated Google Sign-In and NIP-46 QR pairing must be present directly on /welcome
+  await expect(page.getByTestId('welcome-google-signin-btn')).toBeVisible();
+  const qrBtn = page.getByTestId('welcome-qr-connect-btn');
+  await expect(qrBtn).toBeVisible();
+
+  // Terms are enforced before starting QR pairing
+  await qrBtn.click();
+  await expect(page.getByText(/please accept the terms/i)).toBeVisible();
+
+  // Accepting Terms and clicking QR pairing renders a nostrconnect:// QR code & URI
+  await page.getByTestId('welcome-terms-checkbox').check();
+  await qrBtn.click();
+  await expect(
+    page.getByRole('img', { name: 'Nostr Connect pairing QR code' }),
+  ).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('input[readonly]')).toHaveValue(/^nostrconnect:\/\//, {
+    timeout: 10_000,
+  });
+  await page.getByRole('button', { name: /cancel qr pairing/i }).click();
+  await expect(qrBtn).toBeVisible();
+
+  // Browse as Guest navigates to /explore cleanly without redirecting back to /welcome
   await page.getByRole('link', { name: /browse as guest/i }).click();
-  await expect(page).toHaveURL(/\/(\?(list=|e2e_relay=).*)?$/);
+  await expect(page).toHaveURL(/\/explore(\?.*)?$/, { timeout: 15_000 });
   expect(fatalErrors).toEqual([]);
 });
 
