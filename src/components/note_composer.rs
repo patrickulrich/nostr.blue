@@ -284,49 +284,9 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                         },
                         on_focus: move |_| is_focused.set(true),
                         thread_participants: None,
-                    }
-                    div { class: "mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
-                        button {
-                            r#type: "button",
-                            class: "px-2 py-1 rounded hover:bg-accent hover:text-foreground transition",
-                            onclick: move |_| {
-                                let cur = *show_post_options.peek();
-                                show_post_options.set(!cur);
-                            },
-                            if *show_post_options.read() { "▾ Hide options" } else { "▸ Schedule / ZapRaiser" }
-                        }
-                        if *show_post_options.read() {
-                            div { class: "w-full grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1",
-                                label { class: "flex items-center gap-2",
-                                    span { class: "shrink-0", "⚡ Goal (sats):" }
-                                    input {
-                                        r#type: "number",
-                                        min: "0",
-                                        placeholder: "Optional",
-                                        value: "{zapraiser_sats_input}",
-                                        oninput: move |e| zapraiser_sats_input.set(e.value()),
-                                        class: "w-full px-2 py-1 rounded border border-border bg-background text-foreground",
-                                    }
-                                }
-                                label { class: "flex items-center gap-2",
-                                    span { class: "shrink-0", "🕒 Schedule:" }
-                                    select {
-                                        class: "w-full px-2 py-1 rounded border border-border bg-background text-foreground",
-                                        value: "{*schedule_delay_mins.read()}",
-                                        onchange: move |e| {
-                                            if let Ok(m) = e.value().parse::<u64>() {
-                                                schedule_delay_mins.set(m);
-                                            }
-                                        },
-                                        option { value: "0", "Publish now" }
-                                        option { value: "15", "In 15 minutes" }
-                                        option { value: "60", "In 1 hour" }
-                                        option { value: "360", "In 6 hours" }
-                                        option { value: "1440", "In 24 hours" }
-                                    }
-                                }
-                            }
-                        }
+                        show_post_options: Some(show_post_options),
+                        zapraiser_sats: Some(zapraiser_sats_input),
+                        schedule_delay_mins: Some(schedule_delay_mins),
                     }
                 }
             }
@@ -382,9 +342,16 @@ pub fn NoteComposer(mode: NoteMode) -> Element {
                             placeholder: "What's on your mind?".to_string(),
                             textarea_rows,
                             textarea_class: Some("w-full min-h-[200px] p-3 bg-background border border-border rounded-lg resize-y focus:outline-hidden focus:ring-2 focus:ring-blue-500".to_string()),
-                            publish_label: "Post".to_string(),
+                            publish_label: if *schedule_delay_mins.read() > 0 {
+                                format!("Schedule (+{}m)", *schedule_delay_mins.read())
+                            } else {
+                                "Post".to_string()
+                            },
                             on_publish: handle_publish,
                             thread_participants: None,
+                            show_post_options: Some(show_post_options),
+                            zapraiser_sats: Some(zapraiser_sats_input),
+                            schedule_delay_mins: Some(schedule_delay_mins),
                         }
                     }
                 }

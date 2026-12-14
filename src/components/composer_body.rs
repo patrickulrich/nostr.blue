@@ -1,4 +1,6 @@
-use crate::components::icons::{BarChartIcon, CameraIcon, EyeOffIcon, LockIcon, MoreHorizontalIcon};
+use crate::components::icons::{
+    BarChartIcon, CameraIcon, ClockIcon, EyeOffIcon, LockIcon, MoreHorizontalIcon,
+};
 use crate::components::{EmojiPicker, GifPicker, MediaUploader, PollCreatorModal};
 use crate::hooks::use_composer_editor::UseComposerEditor;
 use dioxus::prelude::*;
@@ -22,6 +24,12 @@ pub struct ComposerBodyProps {
     pub on_focus: Option<EventHandler<()>>,
     #[props(default)]
     pub thread_participants: Option<Vec<nostr::key::PublicKey>>,
+    #[props(default)]
+    pub show_post_options: Option<Signal<bool>>,
+    #[props(default)]
+    pub zapraiser_sats: Option<Signal<String>>,
+    #[props(default)]
+    pub schedule_delay_mins: Option<Signal<u64>>,
 }
 
 #[component]
@@ -51,6 +59,12 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
 
     let on_cancel_prop = props.on_cancel;
     let on_publish_prop = props.on_publish;
+    let show_post_options_opt = props.show_post_options;
+    let zapraiser_sats_opt = props.zapraiser_sats;
+    let schedule_delay_mins_opt = props.schedule_delay_mins;
+    let post_options_active = show_post_options_opt.is_some_and(|s| *s.read())
+        || schedule_delay_mins_opt.is_some_and(|s| *s.read() > 0)
+        || zapraiser_sats_opt.is_some_and(|s| !s.read().trim().is_empty());
 
     rsx! {
         div { class: "w-full",
@@ -96,6 +110,51 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
                             sensitive_reason.set(String::new());
                         },
                         "×"
+                    }
+                }
+            }
+            if let Some(mut show_opts) = show_post_options_opt {
+                if *show_opts.read() {
+                    div { class: "mt-2 p-2.5 rounded-lg border border-border bg-muted/30 flex flex-wrap items-center gap-2 text-xs text-muted-foreground",
+                        if let Some(mut zapraiser_sats) = zapraiser_sats_opt {
+                            label { class: "flex items-center gap-1.5 flex-1 min-w-[160px]",
+                                span { class: "shrink-0", "⚡ Goal (sats):" }
+                                input {
+                                    r#type: "number",
+                                    min: "0",
+                                    placeholder: "Optional",
+                                    value: "{zapraiser_sats}",
+                                    oninput: move |e| zapraiser_sats.set(e.value()),
+                                    class: "w-full px-2 py-1 rounded border border-border bg-background text-foreground focus:outline-hidden focus:ring-1 focus:ring-ring",
+                                }
+                            }
+                        }
+                        if let Some(mut schedule_delay_mins) = schedule_delay_mins_opt {
+                            label { class: "flex items-center gap-1.5 flex-1 min-w-[160px]",
+                                span { class: "shrink-0", "🕒 Schedule:" }
+                                select {
+                                    class: "w-full px-2 py-1 rounded border border-border bg-background text-foreground focus:outline-hidden focus:ring-1 focus:ring-ring",
+                                    value: "{*schedule_delay_mins.read()}",
+                                    onchange: move |e| {
+                                        if let Ok(m) = e.value().parse::<u64>() {
+                                            schedule_delay_mins.set(m);
+                                        }
+                                    },
+                                    option { value: "0", "Publish now" }
+                                    option { value: "15", "In 15 minutes" }
+                                    option { value: "60", "In 1 hour" }
+                                    option { value: "360", "In 6 hours" }
+                                    option { value: "1440", "In 24 hours" }
+                                }
+                            }
+                        }
+                        button {
+                            r#type: "button",
+                            class: "p-1 text-muted-foreground hover:text-foreground transition",
+                            title: "Close schedule & goal options",
+                            onclick: move |_| show_opts.set(false),
+                            "×"
+                        }
                     }
                 }
             }
@@ -169,6 +228,23 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
                             disabled: *is_publishing.read(),
                             LockIcon { class: "w-5 h-5".to_string() }
                         }
+                        if let Some(mut show_opts) = show_post_options_opt {
+                            button {
+                                r#type: "button",
+                                class: if post_options_active {
+                                    "p-2 rounded-full bg-amber-500/20 text-amber-600 dark:text-amber-400 transition"
+                                } else {
+                                    "p-2 rounded-full hover:bg-accent transition"
+                                },
+                                title: "Schedule & ZapRaiser",
+                                onclick: move |_| {
+                                    let cur = *show_opts.peek();
+                                    show_opts.set(!cur);
+                                },
+                                disabled: *is_publishing.read(),
+                                ClockIcon { class: "w-5 h-5".to_string() }
+                            }
+                        }
                     }
                     div { class: "lg:hidden",
                         DropdownMenu { default_open: false, class: "relative",
@@ -233,6 +309,20 @@ pub fn ComposerBody(props: ComposerBodyProps) -> Element {
                                         "Remove protection"
                                     } else {
                                         "Protect event (NIP-70)"
+                                    }
+                                }
+                                if let Some(mut show_opts) = show_post_options_opt {
+                                    DropdownMenuItem::<String> {
+                                        value: "post_options".to_string(),
+                                        index: 3usize,
+                                        disabled: *is_publishing.read(),
+                                        on_select: move |_| {
+                                            let cur = *show_opts.peek();
+                                            show_opts.set(!cur);
+                                        },
+                                        class: "flex items-center gap-2 px-3 py-2 text-sm hover:bg-accent transition cursor-pointer rounded-sm mx-1",
+                                        ClockIcon { class: "w-4 h-4".to_string() }
+                                        "Schedule & ZapRaiser"
                                     }
                                 }
                             }

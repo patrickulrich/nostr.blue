@@ -183,8 +183,17 @@ pub fn ResilientImage(props: ResilientImageProps) -> Element {
                     }
                     #[cfg(feature = "web")]
                     {
-                        use dioxus::web::WebEventExt;
-                        if let Some(target) = _evt.data.as_web_event().target() {
+                        // Work around upstream dioxus-web 0.7.10 bug in `events/load.rs`:
+                        // `HasImageData::as_any` returns `&web_sys::Event`, whereas
+                        // `WebEventExt::try_as_web_event` tries to downcast to
+                        // `WebImageEvent` and always returns `None` (making `as_web_event()`
+                        // panic on every image load). Downcasting directly to
+                        // `web_sys::Event` succeeds safely and never panics.
+                        if let Some(target) = _evt
+                            .data
+                            .downcast::<web_sys::Event>()
+                            .and_then(|e| e.target())
+                        {
                             let w = js_sys::Reflect::get(
                                 target.as_ref(),
                                 &wasm_bindgen::JsValue::from_str("naturalWidth"),
